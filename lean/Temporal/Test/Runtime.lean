@@ -2828,7 +2828,7 @@ private def expectFailedReply
 private def testRegistryRegistrationIsUnambiguous : IO Unit := do
   let handler := fun (value : String) (_ : RegistryContext)
       (_ : Temporal.Cancellation) =>
-    pure (.ok value : Except String String)
+    pure (.ok value : Except Temporal.Payloads.ActivityError String)
   let some registry := (Temporal.Worker.Runtime.Registry.empty).register?
       exampleActivityType echoDecode echoEncode handler
     | fail "a fresh activity registration was rejected"
@@ -2919,6 +2919,160 @@ private def testRegistryTaskLocalFailureShapes : IO Unit := do
   expectEq (← handlerCalls.get) 0
     "a malformed or unroutable task reached a registered handler"
 
+/--
+A plain `String` handler error stays a message-only wire failure: no
+`application_failure_info` is attached, exactly the pre-structured shape.
+-/
+private def testRegistryPlainStringFailureStaysMessageOnly : IO Unit := do
+  let registry := Temporal.Worker.Runtime.Registry.empty
+    (livenessEffects := fastLiveness)
+  let some registry := registry.register?
+      "PlainFail" echoDecode echoEncode
+      (fun (_ : String) (_ : RegistryContext) (_ : Temporal.Cancellation) =>
+        pure (.error "plain failure detail"))
+    | fail "plain-failure registration was rejected"
+  let shutdown ← Temporal.Cancellation.create
+  let heartbeats ← IO.mkRef (0 : Nat)
+  let reply ← match ← registry.dispatch
+      (registryContext (registryTask "PlainFail") shutdown heartbeats) with
+    | .ok reply => pure reply
+    | .error detail => fail s!"plain-failure dispatch failed: {detail}"
+  match reply with
+  | .failed failure =>
+      expectEq failure.«message» "plain failure detail"
+        "the plain failure message changed"
+      expect failure.application_failure_info.isNone
+        "a plain String failure gained application_failure_info"
+  | .completed _ => fail "a failed plain body reported completion"
+  | .canceled _ => fail "a failed plain body settled as canceled"
+
+/--
+A structured `ActivityFailure` reaches the wire: the runtime's
+RespondActivityTaskFailed request carries `application_failure_info` with the
+handler's failure type, non-retryable flag, and details payloads.
+-/
+private def testRegistryStructuredFailureReachesWire : IO Unit := do
+  let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowCalls ← IO.mkRef (0 : Nat)
+  let delivered ← IO.mkRef false
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let failedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
+  let exact := {
+    registryTask "FailingActivity" (some (echoInput "order-41")) with
+    task_token := ByteArray.mk #[0xb1, 0x00, 0xff, 0xb2]
+  }
+  let pollActivity := fun cancellation _ => do
+    if !(← delivered.get) then
+      delivered.set true
+      awaitSignal workflowEntered
+      pure (.ok (some exact))
+    else
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService
+    (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
+    pollActivity
+  let service : Service := {
+    base with
+    failActivityTask := fun request => do
+      failedRequests.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let registry := Temporal.Worker.Runtime.Registry.empty
+    (livenessEffects := fastLiveness)
+  let some registry := registry.register?
+      "FailingActivity" echoDecode echoEncode
+      (fun (value : String) (_ : RegistryContext)
+          (_ : Temporal.Cancellation) =>
+        pure (.error (.application {
+          «type» := "InvalidOrder"
+          «message» := s!"{value} is invalid"
+          nonRetryable := true
+          details := some (echoInput value)
+        })))
+    | fail "structured-failure registration was rejected"
+  let assembled := Temporal.Worker.Runtime.Handlers.ofRegistry
+    (some #[exampleWorkflowType])
+    (Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback fun _ =>
+      pure (.ok { commands := #[completeCommand] }))
+    registry
+  let owner ← match ← (runtime service assembled).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"structured-failure worker start failed: {repr error}"
+  awaitSignal settled
+  -- The structured failure settles task-locally; the worker stays clean.
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"a structured activity failure killed the worker: {repr error}"
+  awaitSignal workflowExited
+  let failures ← failedRequests.get
+  expectEq failures.size 1
+    "the structured failure was not settled exactly once"
+  expect (failures[0]!.task_token == exact.task_token)
+    "the structured settlement changed the opaque task token"
+  let some failure := failures[0]!.failure
+    | fail "the structured settlement omitted its wire failure"
+  expectEq failure.«message» "order-41 is invalid"
+    "the structured failure message changed on the wire"
+  let some info := failure.application_failure_info
+    | fail "the structured settlement lost application_failure_info"
+  expectEq info.«type» "InvalidOrder"
+    "the structured failure type changed on the wire"
+  expectEq info.non_retryable true
+    "the structured non-retryable flag changed on the wire"
+  let some details := info.details
+    | fail "the structured settlement lost its details payloads"
+  match Temporal.Payloads.stringAt details.payloads 0 "detail" with
+  | .ok value =>
+      expectEq value "order-41"
+        "the structured failure details changed on the wire"
+  | .error error =>
+      fail s!"the structured failure details were invalid: {repr error}"
+
+/--
+The registry threads the polled task's heartbeat timeout into liveness: a
+5-second timeout heartbeats immediately and again at tick eight (the derived
+4-second interval).  Under the 30 s default cadence only the immediate
+heartbeat would have fired, so this test fails if the polled value stops
+reaching the liveness owner.
+-/
+private def testRegistryDerivesHeartbeatCadenceFromPolledTimeout : IO Unit := do
+  let release : IO.Promise (Option Unit) ← IO.Promise.new
+  let ticks ← IO.mkRef (0 : Nat)
+  let heartbeats ← IO.mkRef (0 : Nat)
+  let registry := Temporal.Worker.Runtime.Registry.empty
+    (livenessEffects := {
+      sleepMs := fun _ => do
+        let tick ← ticks.modifyGet fun value => (value, value + 1)
+        if tick == 8 then release.resolve (some ())
+        IO.sleep 1
+    })
+  let some registry := registry.register?
+      "EchoActivity" echoDecode echoEncode
+      (fun value (_ : RegistryContext) (_ : Temporal.Cancellation) => do
+        awaitSignal release
+        pure (.ok value : Except Temporal.Payloads.ActivityError String))
+    | fail "cadence registration was rejected"
+  let shutdown ← Temporal.Cancellation.create
+  let task := {
+    registryTask "EchoActivity" (some (echoInput "beat")) with
+    heartbeat_timeout := some { seconds := 5 }
+  }
+  let reply ← match ← registry.dispatch
+      (registryContext task shutdown heartbeats) with
+    | .ok reply => pure reply
+    | .error detail => fail s!"cadence dispatch failed: {detail}"
+  expectEq (← replyDocument reply) "beat"
+    "the cadence-driven body changed its result payload"
+  expectEq (← heartbeats.get) 2
+    "the heartbeat cadence was not derived from the polled heartbeat timeout"
+
 private def testRegistryWrapsBodiesInLiveness : IO Unit := do
   let release : IO.Promise (Option Unit) ← IO.Promise.new
   let heartbeats ← IO.mkRef (0 : Nat)
@@ -2956,7 +3110,7 @@ private def testRegistryServerCancellationSettlesCanceled : IO Unit := do
       (fun (_ : String) (_ : RegistryContext) cancellation => do
         Temporal.Cancellation.wait cancellation
         bodyExited.resolve (some ())
-        pure (.error "canceled" : Except String String))
+        pure (.error "canceled" : Except Temporal.Payloads.ActivityError String))
     | fail "echo registration was rejected"
   let shutdown ← Temporal.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
@@ -2989,7 +3143,7 @@ private def testRegistryFreshCancellationAndLocalInterruption : IO Unit := do
         else
           secondEntered.resolve (some ())
         Temporal.Cancellation.wait cancellation
-        pure (.error "interrupted" : Except String String))
+        pure (.error "interrupted" : Except Temporal.Payloads.ActivityError String))
     | fail "echo registration was rejected"
   let shutdown ← Temporal.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
@@ -3147,6 +3301,9 @@ def main : IO Unit := do
   testRegistryRegistrationIsUnambiguous
   testRegistryRoutesByActivityTypeWithDecodedInputs
   testRegistryTaskLocalFailureShapes
+  testRegistryPlainStringFailureStaysMessageOnly
+  testRegistryStructuredFailureReachesWire
+  testRegistryDerivesHeartbeatCadenceFromPolledTimeout
   testRegistryWrapsBodiesInLiveness
   testRegistryServerCancellationSettlesCanceled
   testRegistryFreshCancellationAndLocalInterruption

@@ -319,4 +319,43 @@ def boundedFailureDetail (detail : String) : String :=
 def failureOf (detail : String) : Failure :=
   { «message» := boundedFailureDetail detail }
 
+/--
+Structured application failure for one activity body, mirroring
+`temporal.api.failure.v1.ApplicationFailureInfo`: an application-defined
+failure `type` (the value matched against a retry policy's
+`non_retryable_error_types`), a human-readable message, the explicit
+non-retryable flag, and optional structured details payloads.
+-/
+structure ActivityFailure where
+  «type» : String
+  «message» : String := ""
+  nonRetryable : Bool := false
+  details : Option Payloads := none
+
+/--
+Error channel of one activity body.  A plain `String` coerces to `.plain`
+and settles as a message-only wire failure — exactly the previous `String`
+error channel — while `.application` (a coerced `ActivityFailure`) settles
+with `application_failure_info` so the server can honor failure type,
+non-retryability, and details.
+-/
+inductive ActivityError where
+  | plain (detail : String)
+  | application (failure : ActivityFailure)
+
+instance : Coe String ActivityError := ⟨.plain⟩
+instance : Coe ActivityFailure ActivityError := ⟨.application⟩
+
+/-- The exact wire failure for one settled activity error. -/
+def failureOfError : ActivityError → Failure
+  | .plain detail => failureOf detail
+  | .application failure => {
+      «message» := boundedFailureDetail failure.«message»
+      application_failure_info := some {
+        «type» := failure.«type»
+        non_retryable := failure.nonRetryable
+        details := failure.details
+      }
+    }
+
 end Temporal.Payloads

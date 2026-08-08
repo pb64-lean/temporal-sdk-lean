@@ -19,7 +19,7 @@ private def testHeartbeatCadenceAndCompletion : IO Unit := do
   let release : IO.Promise (Option Unit) ← IO.Promise.new
   let ticks ← IO.mkRef 0
   let heartbeats ← IO.mkRef 0
-  let result : Except Error (Outcome String) ← execute shutdown
+  let result : Except Error (Outcome String String) ← execute shutdown
     (do
       heartbeats.modify (· + 1)
       pure (.ok {}))
@@ -37,6 +37,59 @@ private def testHeartbeatCadenceAndCompletion : IO Unit := do
   | other => fail s!"liveness owner did not return body completion: {repr other}"
   expect ((← heartbeats.get) == 2)
     "heartbeat cadence was not immediate and every sixty ticks"
+
+/--
+The exact derivation rule: 80% of a positive configured heartbeat timeout,
+floored at one 500 ms tick, capped at the 30 s default; absent or zero
+timeouts fall back to the default.
+-/
+private def testHeartbeatIntervalDerivationRule : IO Unit := do
+  expect (heartbeatIntervalMilliseconds none == 30_000)
+    "an absent heartbeat timeout changed the default interval"
+  expect (heartbeatIntervalMilliseconds (some 0) == 30_000)
+    "a zero heartbeat timeout was not treated as unset"
+  expect (heartbeatIntervalMilliseconds (some 5_000) == 4_000)
+    "the derived interval was not 80% of the configured timeout"
+  expect (heartbeatIntervalMilliseconds (some 500) == 500)
+    "the derived interval lost its one-tick floor"
+  expect (heartbeatIntervalMilliseconds (some 100_000) == 30_000)
+    "the derived interval lost its default cap"
+  expect (heartbeatTicksOf (some 5_000) == 8)
+    "the derived tick cadence changed"
+  expect (heartbeatTicksOf none == heartbeatEveryTicks)
+    "the fallback tick cadence changed"
+
+/--
+A 5-second task heartbeat timeout derives a 4-second interval (eight ticks):
+the owner heartbeats immediately and again at tick eight.  Under the 30 s
+default cadence only the immediate heartbeat would have been emitted before
+the body completes, so this test fails if the polled timeout stops driving
+the cadence.
+-/
+private def testDerivedHeartbeatCadence : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let release : IO.Promise (Option Unit) ← IO.Promise.new
+  let ticks ← IO.mkRef 0
+  let heartbeats ← IO.mkRef 0
+  let result : Except Error (Outcome String String) ← execute shutdown
+    (do
+      heartbeats.modify (· + 1)
+      pure (.ok {}))
+    (fun _ => do
+      awaitSignal release
+      pure (.ok "done"))
+    {
+      sleepMs := fun _ => do
+        let tick ← ticks.modifyGet fun value => (value, value + 1)
+        if tick == 8 then release.resolve (some ())
+        IO.sleep 1
+    }
+    (heartbeatTimeoutMilliseconds := some 5_000)
+  match result with
+  | .ok (.completed "done") => pure ()
+  | other => fail s!"derived-cadence owner changed its outcome: {repr other}"
+  expect ((← heartbeats.get) == 2)
+    "the heartbeat cadence was not derived from the task heartbeat timeout"
 
 private def testServerCancellationJoinsBody : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
@@ -59,7 +112,7 @@ private def testShutdownCancellationJoinsBody : IO Unit := do
   shutdown.cancel
   let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
   let heartbeatCalls ← IO.mkRef 0
-  let result : Except Error (Outcome Unit) ← execute shutdown
+  let result : Except Error (Outcome String Unit) ← execute shutdown
     (do heartbeatCalls.modify (· + 1); pure (.ok {}))
     (fun cancellation => do
       cancellation.wait
@@ -79,7 +132,7 @@ private def testShutdownCancellationJoinsBody : IO Unit := do
 private def testHeartbeatFailureCancelsBody : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
   let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
-  let result : Except Error (Outcome Unit) ← execute shutdown
+  let result : Except Error (Outcome String Unit) ← execute shutdown
     (pure (.error "network down"))
     (fun cancellation => do
       cancellation.wait
@@ -93,7 +146,7 @@ private def testHeartbeatFailureCancelsBody : IO Unit := do
 
 private def testBodyFailure : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
-  let result : Except Error (Outcome Unit) ← execute shutdown
+  let result : Except Error (Outcome String Unit) ← execute shutdown
     (pure (.ok {}))
     (fun _ => pure (.error "agent failed" : Except String Unit))
     { sleepMs := fun _ => IO.sleep 1 }
@@ -104,7 +157,7 @@ private def testBodyFailure : IO Unit := do
 private def testTimerFailureCancelsAndJoinsBody : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
   let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
-  let result : Except Error (Outcome Unit) ← execute shutdown
+  let result : Except Error (Outcome String Unit) ← execute shutdown
     (pure (.ok {}))
     (fun cancellation => do
       cancellation.wait
@@ -119,7 +172,7 @@ private def testTimerFailureCancelsAndJoinsBody : IO Unit := do
 
 private def testBodyTaskExceptionIsJoinFailure : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
-  let result : Except Error (Outcome Unit) ← execute shutdown
+  let result : Except Error (Outcome String Unit) ← execute shutdown
     (pure (.ok {}))
     (fun _ =>
       (throw (IO.userError "injected body task exception") :
@@ -132,7 +185,7 @@ private def testBodyTaskExceptionIsJoinFailure : IO Unit := do
 private def testPostAllocationExceptionCancelsAndJoinsBody : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
   let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
-  let result : Except Error (Outcome Unit) ← execute shutdown
+  let result : Except Error (Outcome String Unit) ← execute shutdown
     (pure (.ok {}))
     (fun cancellation => do
       cancellation.wait
@@ -151,6 +204,8 @@ private def testPostAllocationExceptionCancelsAndJoinsBody : IO Unit := do
 
 def run : IO Unit := do
   testHeartbeatCadenceAndCompletion
+  testHeartbeatIntervalDerivationRule
+  testDerivedHeartbeatCadence
   testServerCancellationJoinsBody
   testShutdownCancellationJoinsBody
   testHeartbeatFailureCancelsBody

@@ -181,12 +181,28 @@ def locallyInterruptedReply : ActivityReply :=
   }
 
 /--
+Milliseconds of one optional wire duration; non-positive values are treated
+as unset, matching the proto convention that a zero duration means
+"not configured".
+-/
+private def durationMilliseconds?
+    (duration : Option _root_.google.protobuf.Duration) : Option Nat :=
+  duration.bind fun duration =>
+    let milliseconds :=
+      duration.seconds.toInt * 1000 + duration.nanos.toInt / 1_000_000
+    if milliseconds ≤ 0 then none else some milliseconds.toNat
+
+/--
 Run one activity body under the liveness owner and map its settled outcome to
-the exact terminal reply shape.
+the exact terminal reply shape.  The heartbeat cadence is derived from the
+polled task's `heartbeat_timeout` (falling back to the liveness default when
+the task carries none), and a structured body failure settles with
+`application_failure_info` on the wire.
 -/
 def superviseActivity
     (context : ActivityContext)
-    (body : Temporal.Cancellation → IO (Except String Payloads))
+    (body : Temporal.Cancellation →
+      IO (Except Temporal.Payloads.ActivityError Payloads))
     (effects : Temporal.Worker.Liveness.Effects := {}) :
     IO ActivityReply := do
   let heartbeat :
@@ -195,11 +211,14 @@ def superviseActivity
     | .ok response => pure (.ok response)
     | .error _ => pure (.error "Temporal activity heartbeat failed")
   match ← Temporal.Worker.Liveness.execute
-      context.shutdown heartbeat body effects with
+      context.shutdown heartbeat body effects
+      (heartbeatTimeoutMilliseconds :=
+        durationMilliseconds? context.task.heartbeat_timeout) with
   | .error error =>
       pure (failureReply s!"Temporal activity liveness failed: {repr error}")
   | .ok (.completed result) => pure (.completed (some result))
-  | .ok (.failed detail) => pure (failureReply detail)
+  | .ok (.failed error) =>
+      pure (.failed (Temporal.Payloads.failureOfError error))
   -- Only a server-observed cancellation request may settle as CANCELED; the
   -- frontend rejects that respond otherwise and a worker-local interruption
   -- must fail the task instead.
@@ -208,11 +227,14 @@ def superviseActivity
 
 /--
 One registered activity handler: decoded input, the runtime context, and the
-fresh liveness-owned cancellation for exactly this body.
+fresh liveness-owned cancellation for exactly this body.  The error channel
+accepts a plain `String` (message-only failure) or a structured
+`Temporal.Payloads.ActivityFailure` carrying failure type, non-retryability,
+and details.
 -/
 abbrev ActivityHandler (Input Output : Type) :=
   Input → ActivityContext → Temporal.Cancellation →
-    IO (Except String Output)
+    IO (Except Temporal.Payloads.ActivityError Output)
 
 private structure ActivityEntry where
   name : String
@@ -263,7 +285,7 @@ def register?
                 (fun cancellation => do
                   match ← handler decoded context cancellation with
                   | .ok output => pure (.ok (encode output))
-                  | .error detail => pure (.error detail))
+                  | .error error => pure (.error error))
                 effects
       })
       registry.livenessEffects)
