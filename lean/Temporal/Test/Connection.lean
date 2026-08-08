@@ -46,16 +46,28 @@ production constant so any drift of the prefix breaks this suite.
 -/
 private def pinnedIdentityPrefix : String := "temporal-lean-worker-"
 
+/--
+The shared-queue provider deliberately omits `taskQueuePolicy`, so this
+suite exercises the `Access` default itself and fails if the default ever
+stops being `.shared`.
+-/
 private def provider
-    (calls : IO.Ref Nat)
-    (policy : Temporal.Worker.Connection.TaskQueuePolicy :=
-      .shared) : Temporal.Worker.Connection.AccessProvider := do
+    (calls : IO.Ref Nat) : Temporal.Worker.Connection.AccessProvider := do
   calls.modify (· + 1)
   pure (.ok {
     address := "http://127.0.0.1:1"
     temporalNamespace := "test-namespace"
     taskQueue := "test-queue"
-    taskQueuePolicy := policy
+  })
+
+private def processPrivateProvider
+    (calls : IO.Ref Nat) : Temporal.Worker.Connection.AccessProvider := do
+  calls.modify (· + 1)
+  pure (.ok {
+    address := "http://127.0.0.1:1"
+    temporalNamespace := "test-namespace"
+    taskQueue := "test-queue"
+    taskQueuePolicy := .processPrivate
   })
 
 private def closeOwner
@@ -110,12 +122,12 @@ private def testSharedTaskQueueIsDefault : IO Unit := do
 private def testProcessPrivateQueuePolicyMintsFreshSuffixes : IO Unit := do
   let calls ← IO.mkRef (0 : Nat)
   let first ← match ← Temporal.Worker.Connection.createWithHooks
-      (provider calls .processPrivate) {} with
+      (processPrivateProvider calls) {} with
     | .ok owner => pure owner
     | .error error =>
         fail s!"first process-private connection owner failed: {repr error}"
   let secondResult ← Temporal.Worker.Connection.createWithHooks
-    (provider calls .processPrivate) {}
+    (processPrivateProvider calls) {}
   let second ← match secondResult with
     | .ok owner => pure owner
     | .error error =>
