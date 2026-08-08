@@ -108,8 +108,15 @@ workflow-handler and activity-registry surfaces; deterministic tests may
 instantiate the raw callbacks directly.
 -/
 structure Handlers where
-  /-- Workflow types this worker admits; anything else fails the task lease. -/
-  supportedWorkflowTypes : Array String
+  /--
+  Optional workflow-type admission list.  `none` (the default) admits every
+  scheduling workflow type — Temporal's standard model, in which tasks are
+  routed by task queue and activity type alone — and is what an
+  activity-only worker uses.  `some types` keeps closed-world gating: a
+  workflow task, or an activity scheduled by a workflow, whose type is
+  outside `types` fails its task lease instead of executing.
+  -/
+  supportedWorkflowTypes : Option (Array String) := none
   workflow : WorkflowTask → IO (Except String WorkflowReply)
   activity : ActivityContext → IO (Except String ActivityReply)
 
@@ -290,7 +297,7 @@ end Registry
 
 /-- Assemble the runtime routing seam from the public handler surfaces. -/
 def Handlers.ofRegistry
-    (supportedWorkflowTypes : Array String)
+    (supportedWorkflowTypes : Option (Array String))
     (workflowHandler : WorkflowTaskHandler)
     (registry : Registry) : Handlers := {
   supportedWorkflowTypes
@@ -437,7 +444,13 @@ structure Runtime where
   service : Service
   /-- Production owner whose exact connection generation encloses the worker. -/
   connection : Option Temporal.Worker.Connection.Owner := none
-  /-- Immutable server namespace ID that every production generation must prove. -/
+  /--
+  Expected immutable server namespace ID.  Empty (the default) resolves the
+  identity from the first connection generation's DescribeNamespace and pins
+  that observation; nonempty pins the expectation a priori.  Either way,
+  every subsequent generation must prove the same identity and a mismatch
+  stays fatal.
+  -/
   namespaceIdentity : String := ""
   /-- Deterministic retained-scope seam; production uses `connection`. -/
   runWorkerGenerationForTest : Option GenerationRunner := none
@@ -450,15 +463,22 @@ structure Runtime where
   effects : Effects := {}
   maxConcurrentActivities : Nat := 512
 
+/--
+Build a production runtime over one connection owner.  The immutable server
+namespace ID is resolved internally from the first connection generation's
+DescribeNamespace and pinned; pass `expectedNamespaceIdentity` only to pin an
+identity known a priori — a first generation observing anything else then
+fails closed.
+-/
 def Runtime.ofConnection
     (connection : Temporal.Worker.Connection.Owner)
-    (namespaceIdentity : String)
     (handlers : Handlers)
     (effects : Effects := {})
-    (maxConcurrentActivities : Nat := 512) : Runtime := {
+    (maxConcurrentActivities : Nat := 512)
+    (expectedNamespaceIdentity : Option String := none) : Runtime := {
   service := connection.workerService
   connection := some connection
-  namespaceIdentity
+  namespaceIdentity := expectedNamespaceIdentity.getD ""
   temporalNamespace := connection.temporalNamespace
   taskQueue := connection.taskQueue
   identity := connection.identity
@@ -1200,12 +1220,13 @@ private def handleActivityTask
       (.failed { «message» := primary.detail })
     return .error primary
   let workflowType := task.workflow_type.map (·.name) |>.getD ""
-  if !runtime.handlers.supportedWorkflowTypes.contains workflowType then
-    let detail :=
-      "Temporal delivered an activity for an unsupported workflow type"
-    settleActivityOrAbandon runtime task resourceId
-      (.failed { «message» := detail })
-    return .error (.localFailure .activityHandler detail)
+  if let some admitted := runtime.handlers.supportedWorkflowTypes then
+    if !admitted.contains workflowType then
+      let detail :=
+        "Temporal delivered an activity for an unsupported workflow type"
+      settleActivityOrAbandon runtime task resourceId
+        (.failed { «message» := detail })
+      return .error (.localFailure .activityHandler detail)
   let replyResult ← try
     runtime.handlers.activity {
       task
@@ -1455,11 +1476,12 @@ private partial def workflowLoop
             | .ok () => return .error error
             | .error cleanup => return .error cleanup
       let workflowType := task.workflow_type.map (·.name) |>.getD ""
-      if !runtime.handlers.supportedWorkflowTypes.contains workflowType then
-        let detail := "Temporal delivered an unsupported workflow type"
-        match ← failWorkflowLease runtime task resourceId detail with
-        | .ok () => return .error (.localFailure .workflowHandler detail)
-        | .error cleanup => return .error cleanup
+      if let some admitted := runtime.handlers.supportedWorkflowTypes then
+        if !admitted.contains workflowType then
+          let detail := "Temporal delivered an unsupported workflow type"
+          match ← failWorkflowLease runtime task resourceId detail with
+          | .ok () => return .error (.localFailure .workflowHandler detail)
+          | .error cleanup => return .error cleanup
       if unsupportedWorkflowTask task then
         let primary := Error.localFailure .workflowHandler
           "Temporal query or protocol-message tasks are not installed"
@@ -1591,11 +1613,15 @@ private def joinOwned
   | none => pure (.ok ())
 
 private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
-  if runtime.handlers.supportedWorkflowTypes.isEmpty ||
-      (runtime.handlers.supportedWorkflowTypes.any fun workflowType =>
-        !Temporal.Identifiers.isSafeNonBlank workflowType) ||
-      runtime.handlers.supportedWorkflowTypes.eraseDups.size !=
-        runtime.handlers.supportedWorkflowTypes.size ||
+  let invalidAdmission :=
+    match runtime.handlers.supportedWorkflowTypes with
+    | none => false
+    | some admitted =>
+        admitted.isEmpty ||
+          (admitted.any fun workflowType =>
+            !Temporal.Identifiers.isSafeNonBlank workflowType) ||
+          admitted.eraseDups.size != admitted.size
+  if invalidAdmission ||
       !Temporal.Identifiers.isSafeNonBlank runtime.temporalNamespace ||
       !Temporal.Identifiers.isSafeNonBlank runtime.taskQueue ||
       !Temporal.Identifiers.isSafeNonBlank runtime.identity ||
@@ -1710,8 +1736,17 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     activitySupervisorSnapshot := activities.snapshot
   })
 
-private def verifyNamespaceGeneration
-    (runtime : Runtime) (service : Service) : IO (Except Error Unit) := do
+/--
+Prove one fresh generation's namespace and return the pinned identity.  The
+first generation with no prior expectation pins its DescribeNamespace
+observation; every later generation — and a first generation with a caller
+expectation — must observe exactly the pinned identity.  The cross-generation
+mismatch check stays fail-closed.
+-/
+private def resolveNamespaceGeneration
+    (runtime : Runtime) (service : Service)
+    (pinnedIdentity : IO.Ref (Option String)) :
+    IO (Except Error String) := do
   let observed ← try
     service.namespaceIdentity runtime.temporalNamespace
   catch _ =>
@@ -1721,12 +1756,17 @@ private def verifyNamespaceGeneration
       pure (.error (.remote .configuration
         "could not prove the Temporal worker namespace generation" error))
   | .ok identity =>
-      if identity == runtime.namespaceIdentity then
-        pure (.ok ())
-      else
-        pure (.error (.remote .configuration
-          "Temporal worker generation belongs to a different namespace"
-          .invalidNamespaceResponse))
+      match ← pinnedIdentity.get with
+      | some expected =>
+          if identity == expected then
+            pure (.ok expected)
+          else
+            pure (.error (.remote .configuration
+              "Temporal worker generation belongs to a different namespace"
+              .invalidNamespaceResponse))
+      | none =>
+          pinnedIdentity.set (some identity)
+          pure (.ok identity)
 
 private abbrev GenerationOwnerTask :=
   Task (Except IO.Error
@@ -1901,11 +1941,16 @@ private def Runtime.startOnGeneration
     | return .error (.localFailure .supervisor
         "could not allocate Temporal worker generation supervision")
   let stateOption :
-      Option (IO.Ref Bool × IO.Ref (Option (Except Error Unit))) ← try
-    pure (some (← IO.mkRef false, ← IO.mkRef none))
+      Option (IO.Ref Bool × IO.Ref (Option (Except Error Unit)) ×
+        IO.Ref (Option String)) ← try
+    let expectedIdentity :=
+      if runtime.namespaceIdentity.isEmpty then none
+      else some runtime.namespaceIdentity
+    pure (some (← IO.mkRef false, ← IO.mkRef none,
+      ← IO.mkRef expectedIdentity))
   catch _ =>
     pure none
-  let some (generationStarted, innerResult) := stateOption
+  let some (generationStarted, innerResult, pinnedIdentity) := stateOption
     | return .error (.localFailure .supervisor
         "could not allocate Temporal worker generation state")
   let isClosing : IO Bool :=
@@ -1924,20 +1969,21 @@ private def Runtime.startOnGeneration
       (Except Temporal.Transport.CallError (Except Error Unit)) := do
     try
       let generationResult ← runGeneration fun service => do
-        let pinned : Runtime := {
-          runtime with
-          service
-          connection := none
-          runWorkerGenerationForTest := none
-          exactGeneration := true
-        }
-        match ← verifyNamespaceGeneration pinned service with
+        match ← resolveNamespaceGeneration runtime service pinnedIdentity with
         | .error error =>
             innerResult.set (some (Except.error error))
             if publishReadiness then
               ready.resolve (some (Except.error error))
             pure (Except.error error)
-        | .ok () =>
+        | .ok namespaceIdentity =>
+            let pinned : Runtime := {
+              runtime with
+              service
+              connection := none
+              runWorkerGenerationForTest := none
+              namespaceIdentity
+              exactGeneration := true
+            }
             match ← pinned.startPinned with
             | .error error =>
                 innerResult.set (some (Except.error error))

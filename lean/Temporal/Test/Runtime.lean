@@ -105,7 +105,7 @@ private def eagerActivityCommand :
 
 private def handlers :
     Temporal.Worker.Runtime.Handlers := {
-  supportedWorkflowTypes := #[exampleWorkflowType]
+  supportedWorkflowTypes := some #[exampleWorkflowType]
   workflow := fun _ => pure (.ok { commands := #[completeCommand] })
   activity := fun _ => pure (.ok (.completed none))
 }
@@ -328,7 +328,7 @@ private def testAdditionalWorkflowTypeDispatch : IO Unit := do
   let admittedHandlers : Temporal.Worker.Runtime.Handlers := {
     handlers with
     supportedWorkflowTypes :=
-      #[exampleWorkflowType,
+      some #[exampleWorkflowType,
         reportWorkflowType]
     workflow := fun task => do
       handlerTypes.modify
@@ -389,7 +389,7 @@ private def testAdditionalActivityTypeDispatch : IO Unit := do
   let admittedHandlers : Temporal.Worker.Runtime.Handlers := {
     handlers with
     supportedWorkflowTypes :=
-      #[exampleWorkflowType,
+      some #[exampleWorkflowType,
         reportWorkflowType]
     activity := fun context => do
       handlerTypes.modify
@@ -529,6 +529,81 @@ private def testUnsupportedWorkflowTypesSettleExactTokens : IO Unit := do
     | .error _ => pure ()
     | .ok () => fail "unsupported activity close lost the worker failure"
 
+/--
+Activity-only worker end-to-end: with no workflow-type admission list
+(`supportedWorkflowTypes := none`) the worker is constructible and dispatches
+an activity regardless of its scheduling workflow's type.  This test fails if
+type gating returns to the ungated path: the delivered task's workflow type
+is registered nowhere, so a gate would fail the task instead of completing it.
+-/
+private def testActivityOnlyWorkerDispatchesUngatedActivities : IO Unit := do
+  let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowCalls ← IO.mkRef (0 : Nat)
+  let delivered ← IO.mkRef false
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let handlerTypes ← IO.mkRef (#[] : Array String)
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
+  let failedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
+  let exact := {
+    activityTask with
+    task_token := ByteArray.mk #[0xa1, 0x00, 0xff, 0xa2]
+    workflow_type := some { name := "ForeignSdkWorkflow" }
+  }
+  let pollActivity := fun cancellation _ => do
+    if !(← delivered.get) then
+      delivered.set true
+      awaitSignal workflowEntered
+      pure (.ok (some exact))
+    else
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService
+    (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
+    pollActivity
+  let service : Service := {
+    base with
+    completeActivityTask := fun request => do
+      completedRequests.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+    failActivityTask := fun request => do
+      failedRequests.modify (·.push request)
+      pure (.ok ())
+  }
+  let activityOnlyHandlers : Temporal.Worker.Runtime.Handlers := {
+    supportedWorkflowTypes := none
+    workflow := fun _ =>
+      pure (.error "an activity-only worker executed a workflow task")
+    activity := fun context => do
+      handlerTypes.modify
+        (·.push (context.task.workflow_type.map (·.name) |>.getD ""))
+      pure (.ok (.completed none))
+  }
+  let owner ← match ← (runtime service activityOnlyHandlers).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"activity-only worker start failed: {repr error}"
+  awaitSignal settled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"activity-only worker failed: {repr error}"
+  awaitSignal workflowExited
+  expectEq (← handlerTypes.get) #["ForeignSdkWorkflow"]
+    "the ungated activity did not reach the handler exactly once"
+  expectEq (← failedRequests.get).size 0
+    "an ungated activity was failed instead of executed"
+  let requests ← completedRequests.get
+  expectEq requests.size 1
+    "the ungated activity was not completed exactly once"
+  expect (requests[0]!.task_token == exact.task_token)
+    "the ungated activity completion changed the opaque task token"
+
 private def testInvalidWorkflowTypeAdmissionsFailBeforePolling : IO Unit := do
   let workflowPolls ← IO.mkRef (0 : Nat)
   let activityPolls ← IO.mkRef (0 : Nat)
@@ -548,7 +623,7 @@ private def testInvalidWorkflowTypeAdmissionsFailBeforePolling : IO Unit := do
   ]
   for admission in invalidAdmissions do
     let invalidHandlers : Temporal.Worker.Runtime.Handlers := {
-      handlers with supportedWorkflowTypes := admission
+      handlers with supportedWorkflowTypes := some admission
     }
     match ← (runtime service invalidHandlers).start with
     | .error error =>
@@ -2496,6 +2571,72 @@ private def testRebuiltGenerationNamespaceMismatchStaysFatal : IO Unit := do
   | .ok () => fail "a namespace-mismatched worker close reported success"
 
 /--
+With no caller-supplied namespace identity, the runtime resolves the
+immutable server namespace ID from the first generation's DescribeNamespace,
+pins that observation, and verifies every rebuilt generation against it: the
+worker starts without any identity argument, and a rebuilt generation
+answering with a different identity is still fatal.
+-/
+private def testNamespaceIdentityIsResolvedInternallyAndPinned : IO Unit := do
+  let firstObservedIdentity :=
+    "00000000-0000-0000-0000-0000000000da"
+  let generationRuns ← IO.mkRef (0 : Nat)
+  let identityProbes ← IO.mkRef (0 : Nat)
+  let firstService :=
+    let base := baseService
+      (fun _ _ => pure (.error unavailable))
+      (fun cancellation _ => do
+        Temporal.Cancellation.wait cancellation
+        pure (.error ownerCancelled))
+    ({ base with
+      namespaceIdentity := fun _ => do
+        identityProbes.modify (· + 1)
+        pure (.ok firstObservedIdentity)
+    } : Service)
+  let driftedService :=
+    let base := baseService
+      (fun _ _ => fail "a drifted generation reached workflow polling")
+      (fun _ _ => fail "a drifted generation reached activity polling")
+    ({ base with
+      namespaceIdentity := fun _ =>
+        pure (.ok "22222222-2222-2222-2222-222222222222")
+    } : Service)
+  let effects : Temporal.Worker.Runtime.Effects := {
+    sleepMs := fun _ => pure ()
+    reportWorkerReconnect := fun _ => pure ()
+  }
+  let configured :=
+    Temporal.Worker.Runtime.Runtime.createForTest firstService
+      "default" "queue-1" "worker-1" handlers effects
+      (runWorkerGenerationForTest := some fun action => do
+        let run ← generationRuns.modifyGet fun value => (value, value + 1)
+        pure (.ok (← action
+          (if run == 0 then firstService else driftedService))))
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"internal namespace resolution start failed: {repr error}"
+  match ← owner.await with
+  | .ok () => fail "a drifted rebuilt namespace reported clean completion"
+  | .error error =>
+      expectEq error.phase .configuration
+        "a drifted rebuilt namespace changed its failure phase"
+      match error.client with
+      | some .invalidNamespaceResponse => pure ()
+      | other =>
+          fail s!"a drifted rebuilt namespace changed provenance: {repr other}"
+  expectEq (← generationRuns.get) 2
+    "the pinned first observation was not verified on exactly the rebuilt \
+      generation"
+  expectEq (← identityProbes.get) 1
+    "the first generation did not resolve the namespace identity exactly once"
+  match ← owner.close with
+  | .error error =>
+      expectEq error.phase .configuration
+        "close lost the internally pinned namespace mismatch"
+  | .ok () => fail "an identity-drifted worker close reported success"
+
+/--
 A close requested during the reconnect backoff stops the supervisor without
 building another generation, and the worker settles cleanly.
 -/
@@ -2602,7 +2743,7 @@ private def testConnectionAuthorityRebindsQueueAndIdentity : IO Unit := do
         fail s!"authority connection acquisition failed: {repr error}"
   try
     let base := Temporal.Worker.Runtime.Runtime.ofConnection connection
-      "00000000-0000-0000-0000-0000000000aa" handlers
+      handlers
     let hijacked := {
       base with
       temporalNamespace := "hijacked-namespace"
@@ -2940,7 +3081,7 @@ private def testRegistryUnknownTypeSettlesExactTokenThroughRuntime :
         pure (.ok value))
     | fail "echo registration was rejected"
   let assembled := Temporal.Worker.Runtime.Handlers.ofRegistry
-    #[exampleWorkflowType]
+    (some #[exampleWorkflowType])
     (Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback fun _ =>
       pure (.ok { commands := #[completeCommand] }))
     registry
@@ -2971,6 +3112,7 @@ def main : IO Unit := do
   testAdditionalWorkflowTypeDispatch
   testAdditionalActivityTypeDispatch
   testUnsupportedWorkflowTypesSettleExactTokens
+  testActivityOnlyWorkerDispatchesUngatedActivities
   testInvalidWorkflowTypeAdmissionsFailBeforePolling
   testCloseCancelsAndJoinsBothExactPolls
   testRejectedClaimDrainsPublishedOwner
@@ -2998,6 +3140,7 @@ def main : IO Unit := do
   testTransportPollFailureRebuildsGenerationAndContinuesPolling
   testNonTransportWorkerFailureStaysFatalWithoutRebuild
   testRebuiltGenerationNamespaceMismatchStaysFatal
+  testNamespaceIdentityIsResolvedInternallyAndPinned
   testCloseDuringReconnectDelayStopsRebuilding
   testStartupGenerationFailureFailsStartSynchronously
   testConnectionAuthorityRebindsQueueAndIdentity
