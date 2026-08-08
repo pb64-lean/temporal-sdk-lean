@@ -36,6 +36,21 @@ def uuidV4OfBytes? (bytes : ByteArray) : Option String :=
   else
     none
 
+/-- Printable identifier characters: no C0/C1 controls and no DEL. -/
+def isSafeCharacter (character : Char) : Bool :=
+  let value := character.toNat
+  0x20 <= value && (value < 0x7f || 0x9f < value)
+
+/--
+Nonempty, non-blank text without C0/C1 controls or DEL.  Namespaces, task
+queues, worker identities, and workflow/activity type names must satisfy this
+before they are sent to the server.
+-/
+def isSafeNonBlank (value : String) : Bool :=
+  !value.isEmpty &&
+    !value.toList.all Char.isWhitespace &&
+    value.toList.all isSafeCharacter
+
 /-- Allocate the same textual identity shape as Java's `UUID.randomUUID()`. -/
 def randomUuidV4 : IO String := do
   let bytes ← IO.getRandomBytes 16

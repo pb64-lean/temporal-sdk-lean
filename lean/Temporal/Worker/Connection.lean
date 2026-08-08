@@ -1,0 +1,390 @@
+import Temporal.Identifiers
+import Temporal.Client.WorkflowClient
+import Temporal.Worker.Client
+
+/-!
+# Worker connection owner
+
+At startup a host resolves where and as whom this process talks to Temporal —
+endpoint, namespace, task-queue base, and per-call credentials — through a
+caller-supplied `CredentialsProvider`.  This module performs that exchange and
+creates two lazy, exactly-owned shared channels for the process: workflow
+mutation/recovery and the process-lifetime worker must be able to retire
+independently.
+
+Every acquisition appends a fresh, internally generated UUIDv4 to the task
+queue base.  This is both an activity-custody boundary and an intentional
+workflow interpreter version boundary: a later process cannot poll command
+histories scheduled on a crashed process's queue.  The provider supplies only
+the base, and no production configuration or construction hook can replace the
+suffix with a stable value.
+
+## Credential refresh
+
+The provider effect is consulted exactly once per acquisition; endpoint,
+namespace, and queue identity are pinned for the life of the returned owner.
+Rotating per-call credential material is expressed through
+`Temporal.Transport.CallCredentials.ofProvider`: the transport re-invokes that
+provider on every call, so each rebuilt connection generation — the lazy
+channel reconnects on its next RPC after a transport-liveness failure —
+automatically presents current material without re-running this exchange.
+
+TLS is selected by the provider's endpoint scheme: an `https` endpoint uses
+the transport's production trust-anchor loading; `http` stays plaintext.
+-/
+
+namespace Temporal.Worker.Connection
+
+def maximumTaskQueueBytes : Nat := 1000
+
+/-- Worker identity prefix; the process-unique UUIDv4 suffix is appended. -/
+def identityPrefix : String := "temporal-lean-worker-"
+
+/--
+The complete connection material one acquisition needs.  `taskQueue` is the
+server- or operator-assigned base; the owner appends its own fresh suffix.
+-/
+structure Access where
+  /-- `http[s]://host[:port]` endpoint text, parsed with the SDK policy. -/
+  address : String
+  temporalNamespace : String
+  taskQueue : String
+  credentials : Temporal.Transport.CallCredentials := .anonymous
+  deadline : Temporal.Transport.RpcDeadline := .default
+
+/--
+Caller-supplied acquisition effect.  Hosts typically exchange a local
+credential with their control plane here; a static deployment returns a fixed
+`Access` with rotating `CallCredentials`.
+-/
+abbrev CredentialsProvider := IO (Except String Access)
+
+/-- Deterministic construction seams with production-equivalent defaults. -/
+structure CreationHooks where
+  createChannel :
+    Temporal.Transport.Configuration →
+      IO (Temporal.Transport.SharedChannel Grpc.Client.Connection) :=
+    Temporal.Transport.SharedChannel.create
+  initializationCleanupBudgetMilliseconds : Nat :=
+    Temporal.Transport.productionCloseBudgetMilliseconds
+  beforeWorkerChannelCreation : IO Unit := pure ()
+  beforeInitializationCleanup : IO Unit := pure ()
+
+/-- Terminal channel provenance for a fully constructed connection owner. -/
+inductive CloseError where
+  | workflow (error : Temporal.Transport.CloseError)
+  | worker (error : Temporal.Transport.CloseError)
+deriving BEq, DecidableEq, Repr
+
+namespace CloseError
+
+def render : CloseError → String
+  | .workflow error => s!"Temporal workflow channel close failed: {error}"
+  | .worker error => s!"Temporal worker channel close failed: {error}"
+
+end CloseError
+
+instance : ToString CloseError := ⟨CloseError.render⟩
+
+/--
+One bounded observation of both independently-owned Temporal channels.
+Nonterminal observations are structural and never flattened into a transport
+error: `needsDriver` retains unpublished driver debt, while `stillClosing`
+proves at least one exact channel generation remains owned by a published
+close task or by one starter's structural publication obligation. The
+enclosing owner remains the supervisor for both channels.
+-/
+inductive CloseObservation where
+  | settled (result : Except CloseError Unit)
+  | stillClosing
+  | needsDriver
+deriving Repr
+
+/--
+Why compensating close of the partial workflow channel did not settle.  The
+exact `InitializationCleanupOwner` accompanies every constructor result of
+this shape, including a raised observation boundary.
+-/
+inductive InitializationCleanupFailure where
+  | terminal (error : Temporal.Transport.CloseError)
+  | stillClosing
+  | needsDriver
+  | raised
+deriving BEq, DecidableEq, Repr
+
+/--
+The exact partial workflow-channel owner retained when construction of the
+second channel fails and the first compensating close does not settle.  Its
+only effects are bounded observation and idempotent join of that same close
+generation.
+-/
+structure InitializationCleanupOwner where
+  closeWithin : Nat → IO Temporal.Transport.CloseObservation
+  close : IO (Except Temporal.Transport.CloseError Unit)
+
+instance : Repr InitializationCleanupOwner where
+  reprPrec _ _ := Std.Format.text "[retained Temporal initialization owner]"
+
+inductive Error where
+  | access (detail : String)
+  | invalidAddress
+  | invalidNamespace
+  | invalidTaskQueue
+  | entropy
+  | initialization
+  | initializationCleanup
+      (failure : InitializationCleanupFailure)
+      (owner : InitializationCleanupOwner)
+deriving Repr
+
+/--
+Local ownership provenance for a failed connection acquisition.  Every error
+except `initializationCleanup` is returned before a local channel owner exists,
+or after the only partially-created channel has closed successfully.  A failed
+initialization close carries the exact partial owner; callers must retain it
+and refuse a fresh acquisition until that close succeeds.
+-/
+inductive FailedAcquisitionOwnership where
+  | ownerFree
+  | cleanupUncertain
+deriving BEq, DecidableEq, Repr
+
+namespace Error
+
+def failedAcquisitionOwnership : Error → FailedAcquisitionOwnership
+  | .initializationCleanup _ _ => .cleanupUncertain
+  | _ => .ownerFree
+
+end Error
+
+structure Owner where
+  service : Temporal.WorkflowClient.Service
+  workerService : Temporal.WorkerClient.Service
+  temporalNamespace : String
+  /--
+  Canonical scheme/host/effective-port identity retained for durable workflow
+  recovery. It contains no credential material.
+  -/
+  endpointIdentity : String
+  taskQueue : String
+  identity : String
+  private workflowChannel :
+    Temporal.Transport.SharedChannel Grpc.Client.Connection
+  /--
+  The long-lived worker generation is intentionally isolated from workflow
+  mutation/recovery generations. Retiring either channel can therefore join
+  its own exact leases without waiting for the process-lifetime lease on the
+  other channel.
+  -/
+  private workerChannel :
+    Temporal.Transport.SharedChannel Grpc.Client.Connection
+  close :
+    IO (Except Temporal.Transport.CloseError Unit)
+
+private def observeRequestedUntil
+    (channel : Temporal.Transport.SharedChannel Grpc.Client.Connection)
+    (deadline : Nat)
+    (requested : Temporal.Transport.CloseObservation) :
+    IO Temporal.Transport.CloseObservation :=
+  match requested with
+  | .stillClosing => channel.awaitCloseUntil deadline
+  | .settled result => pure (.settled result)
+  | .needsDriver => pure .needsDriver
+
+private def aggregateClose
+    (workflow worker : Temporal.Transport.CloseObservation) :
+    CloseObservation :=
+  match workflow, worker with
+  | .needsDriver, _ | _, .needsDriver => .needsDriver
+  | .stillClosing, _ | _, .stillClosing => .stillClosing
+  | .settled (.error error), .settled _ =>
+      .settled (.error (.workflow error))
+  | .settled (.ok ()), .settled (.error error) =>
+      .settled (.error (.worker error))
+  | .settled (.ok ()), .settled (.ok ()) => .settled (.ok ())
+
+/--
+Request both independent close generations before awaiting either, then
+observe them against the same absolute monotonic deadline. Every channel is
+observed even when its peer has already failed; nonterminal custody dominates
+terminal errors, and a workflow terminal error precedes a worker terminal
+error once both have settled.
+-/
+def Owner.closeUntil (owner : Owner) (deadline : Nat) :
+    IO CloseObservation := do
+  let workflowRequested ← owner.workflowChannel.requestClose
+  let workerRequested ← owner.workerChannel.requestClose
+  let workflow ←
+    observeRequestedUntil owner.workflowChannel deadline workflowRequested
+  let worker ←
+    observeRequestedUntil owner.workerChannel deadline workerRequested
+  pure (aggregateClose workflow worker)
+
+/--
+Observe close for one relative budget. The absolute deadline is captured
+before either request, so request/allocation overhead consumes that same
+budget rather than granting a fresh interval to either channel.
+-/
+def Owner.closeWithin (owner : Owner) (milliseconds : Nat) :
+    IO CloseObservation := do
+  let startedAt ← IO.monoMsNow
+  owner.closeUntil (startedAt + milliseconds)
+
+/-- Production bounded close using the shared transport observation budget. -/
+def Owner.closeBounded (owner : Owner) : IO CloseObservation :=
+  owner.closeWithin Temporal.Transport.productionCloseBudgetMilliseconds
+
+/--
+Run a compound WorkflowService action on one exact retained connection
+generation. This is a method rather than a polymorphic structure field so the
+resource owner remains universe-small and can itself be returned through IO.
+-/
+def Owner.withWorkflowGeneration
+    (owner : Owner)
+    (action : Temporal.WorkflowClient.Service → IO Result) :
+    IO (Except Temporal.Transport.CallError Result) :=
+  let client :=
+    Temporal.WorkflowClient.Client.ofSharedChannel owner.workflowChannel
+  client.withServiceGeneration action
+
+/--
+Run the complete worker owner on one exact retained connection generation.
+The worker keeps this callback alive until its pollers and every accepted
+activity owner have joined, so no task-token capability outlives the
+generation lease.
+-/
+def Owner.withWorkerGeneration
+    (owner : Owner)
+    (action : Temporal.WorkerClient.Service → IO Result) :
+    IO (Except Temporal.Transport.CallError Result) :=
+  let client :=
+    Temporal.WorkerClient.Client.ofSharedChannel owner.workerChannel
+  client.withServiceGeneration action
+
+private def processNonce : IO (Except Error String) := do
+  try
+    pure (.ok (← Temporal.Identifiers.randomUuidV4))
+  catch _ =>
+    pure (.error .entropy)
+
+private def refinedConfiguration
+    (access : Access) :
+    Except Error Temporal.Transport.Configuration := do
+  let endpoint ← match Temporal.Transport.parseEndpoint access.address with
+    | .ok endpoint => pure endpoint
+    | .error _ => throw .invalidAddress
+  pure {
+    endpoint
+    credentials := access.credentials
+    deadline := access.deadline
+  }
+
+/--
+Acquire connection settings once and construct the process-unique lazy
+channels.  No Temporal socket is opened until the first RPC on its respective
+owner.
+-/
+def createWithHooks
+    (provider : CredentialsProvider)
+    (hooks : CreationHooks) :
+    IO (Except Error Owner) := do
+  let accessResult : Except String Access ← try
+    provider
+  catch _ =>
+    pure (.error "the Temporal credentials provider raised unexpectedly")
+  let access ← match accessResult with
+    | .ok access => pure access
+    | .error detail => return .error (.access detail)
+  unless Temporal.Identifiers.isSafeNonBlank access.temporalNamespace do
+    return .error .invalidNamespace
+  unless Temporal.Identifiers.isSafeNonBlank access.taskQueue do
+    return .error .invalidTaskQueue
+  let nonce ← match ← processNonce with
+    | .ok nonce => pure nonce
+    | .error error => return .error error
+  let taskQueue := access.taskQueue ++ "-" ++ nonce
+  if taskQueue.toUTF8.size > maximumTaskQueueBytes then
+    return .error .invalidTaskQueue
+  let configuration ← match refinedConfiguration access with
+    | .ok configuration => pure configuration
+    | .error error => return .error error
+  let workflowChannelResult : Except IO.Error
+      (Temporal.Transport.SharedChannel Grpc.Client.Connection) ←
+    try
+      pure (Except.ok (← hooks.createChannel configuration))
+    catch failure =>
+      pure (Except.error failure)
+  match workflowChannelResult with
+  | .error _ => pure (.error .initialization)
+  | .ok workflowChannel =>
+      let workerChannelResult : Except IO.Error
+          (Temporal.Transport.SharedChannel Grpc.Client.Connection) ←
+        try
+          hooks.beforeWorkerChannelCreation
+          pure (Except.ok (← hooks.createChannel configuration))
+        catch failure =>
+          pure (Except.error failure)
+      let workerChannel ← match workerChannelResult with
+        | .ok channel => pure channel
+        | .error _ =>
+            let cleanupOwner : InitializationCleanupOwner := {
+              closeWithin := fun milliseconds =>
+                workflowChannel.closeWithin milliseconds
+              close :=
+                Temporal.Transport.SharedChannel.close workflowChannel
+            }
+            let closed : Except IO.Error
+                Temporal.Transport.CloseObservation ← try
+              hooks.beforeInitializationCleanup
+              pure (Except.ok (← cleanupOwner.closeWithin
+                hooks.initializationCleanupBudgetMilliseconds))
+            catch error =>
+              pure (Except.error error)
+            match closed with
+            | .ok (.settled (.ok ())) => return .error .initialization
+            | .ok (.settled (.error error)) =>
+                return .error (.initializationCleanup
+                  (.terminal error) cleanupOwner)
+            | .ok .stillClosing =>
+                return .error (.initializationCleanup
+                  .stillClosing cleanupOwner)
+            | .ok .needsDriver =>
+                return .error (.initializationCleanup
+                  .needsDriver cleanupOwner)
+            | .error _ =>
+                return .error
+                  (.initializationCleanup .raised cleanupOwner)
+      let workflowClient :=
+        Temporal.WorkflowClient.Client.ofSharedChannel workflowChannel
+      let workerClient :=
+        Temporal.WorkerClient.Client.ofSharedChannel workerChannel
+      pure (.ok {
+        service := workflowClient.service
+        workerService := workerClient.service
+        temporalNamespace := access.temporalNamespace
+        endpointIdentity := configuration.endpoint.canonicalIdentity
+        taskQueue
+        identity := identityPrefix ++ nonce
+        workflowChannel
+        workerChannel
+        close := do
+          -- Publish both independent close requests before joining either.
+          -- A joining close can recover any needs-driver result, while neither
+          -- channel remains accepting behind a blocked peer.
+          discard <|
+            Temporal.Transport.SharedChannel.requestClose workflowChannel
+          discard <|
+            Temporal.Transport.SharedChannel.requestClose workerChannel
+          let workflowResult ←
+            Temporal.Transport.SharedChannel.close workflowChannel
+          let workerResult ←
+            Temporal.Transport.SharedChannel.close workerChannel
+          match workflowResult with
+          | .error error => pure (.error error)
+          | .ok () => pure workerResult
+      })
+
+def create (provider : CredentialsProvider) : IO (Except Error Owner) :=
+  createWithHooks provider {}
+
+end Temporal.Worker.Connection
