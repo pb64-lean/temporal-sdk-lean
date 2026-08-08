@@ -1,11 +1,12 @@
 import Temporal.Worker.Connection
 
 /-!
-# Connection version-boundary tests
+# Connection acquisition tests
 
-Each acquisition must mint a fresh task-queue suffix and worker identity: an
-abandoned process's queue is evidence only, and a later process must never
-poll command histories scheduled for a crashed process's interpreter.
+The default `.shared` policy must poll exactly the provider's task queue so
+worker fleets can share one queue, while the opt-in `.processPrivate` policy
+must mint a fresh queue suffix per acquisition.  Worker identities stay
+process-unique under either policy.
 -/
 
 namespace Temporal.Test.Connection
@@ -39,59 +40,107 @@ private def validUuidV4 (value : String) : Bool :=
       else
         lowerHexDigit character
 
+/--
+The wire-visible worker identity prefix, pinned independently of the
+production constant so any drift of the prefix breaks this suite.
+-/
+private def pinnedIdentityPrefix : String := "temporal-lean-worker-"
+
 private def provider
-    (calls : IO.Ref Nat) : Temporal.Worker.Connection.CredentialsProvider := do
+    (calls : IO.Ref Nat)
+    (policy : Temporal.Worker.Connection.TaskQueuePolicy :=
+      .shared) : Temporal.Worker.Connection.CredentialsProvider := do
   calls.modify (· + 1)
   pure (.ok {
     address := "http://127.0.0.1:1"
     temporalNamespace := "test-namespace"
     taskQueue := "test-queue"
+    taskQueuePolicy := policy
   })
 
 private def closeOwner
     (owner : Temporal.Worker.Connection.Owner) : IO Unit := do
   match ← owner.close with
   | .ok () => pure ()
-  | .error _ => fail "process-unique connection owner failed to close"
+  | .error _ => fail "connection owner failed to close"
 
-private def testTaskQueueAcquisitionIsVersionBoundary : IO Unit := do
+private def expectFreshIdentity
+    (owner : Temporal.Worker.Connection.Owner) : IO Unit := do
+  expectEq Temporal.Worker.Connection.identityPrefix pinnedIdentityPrefix
+    "the production worker identity prefix drifted from its pinned value"
+  expect (owner.identity.startsWith pinnedIdentityPrefix)
+    "worker identity omitted its pinned prefix"
+  expect (validUuidV4
+      (owner.identity.drop pinnedIdentityPrefix.length).toString)
+    "internally generated worker identity suffix was not UUIDv4"
+
+private def testSharedTaskQueueIsDefault : IO Unit := do
   let calls ← IO.mkRef (0 : Nat)
   let first ← match ←
       Temporal.Worker.Connection.createWithHooks (provider calls) {} with
     | .ok owner => pure owner
     | .error error =>
-        fail s!"first process-unique connection owner failed: {repr error}"
+        fail s!"first shared-queue connection owner failed: {repr error}"
   let secondResult ←
     Temporal.Worker.Connection.createWithHooks (provider calls) {}
   let second ← match secondResult with
     | .ok owner => pure owner
     | .error error =>
         closeOwner first
-        fail s!"second process-unique connection owner failed: {repr error}"
+        fail s!"second shared-queue connection owner failed: {repr error}"
+  try
+    for owner in #[first, second] do
+      expectEq owner.temporalNamespace "test-namespace"
+        "connection owner changed its provider-assigned namespace"
+      -- Exact equality: this assertion fails if any suffix returns to the
+      -- default path, so shared queues stay the default deployment model.
+      expectEq owner.taskQueue "test-queue"
+        "the default policy did not poll exactly the provider's task queue"
+      expectFreshIdentity owner
+    expectEq first.taskQueue second.taskQueue
+      "independent shared-queue owners diverged from the provider queue"
+    expect (first.identity != second.identity)
+      "independent connection owners reused a Temporal identity"
+    expectEq (← calls.get) 2
+      "independent owners did not perform independent access exchanges"
+  finally
+    closeOwner first
+    closeOwner second
+
+private def testProcessPrivateQueuePolicyMintsFreshSuffixes : IO Unit := do
+  let calls ← IO.mkRef (0 : Nat)
+  let first ← match ← Temporal.Worker.Connection.createWithHooks
+      (provider calls .processPrivate) {} with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"first process-private connection owner failed: {repr error}"
+  let secondResult ← Temporal.Worker.Connection.createWithHooks
+    (provider calls .processPrivate) {}
+  let second ← match secondResult with
+    | .ok owner => pure owner
+    | .error error =>
+        closeOwner first
+        fail s!"second process-private connection owner failed: {repr error}"
   try
     let queuePrefix := "test-queue-"
-    let identityPrefix := Temporal.Worker.Connection.identityPrefix
     for owner in #[first, second] do
       expectEq owner.temporalNamespace "test-namespace"
         "connection owner changed its provider-assigned namespace"
       expect (owner.taskQueue.startsWith queuePrefix)
-        "task queue omitted the provider base or internal suffix"
-      expect (owner.identity.startsWith identityPrefix)
-        "worker identity omitted its internal process suffix"
+        "process-private queue omitted the provider base or fresh suffix"
+      expectFreshIdentity owner
       let queueSuffix :=
         (owner.taskQueue.drop queuePrefix.length).toString
       let identitySuffix :=
-        (owner.identity.drop identityPrefix.length).toString
+        (owner.identity.drop pinnedIdentityPrefix.length).toString
       expectEq queueSuffix identitySuffix
         "worker queue and process identity used different fresh suffixes"
       expect (validUuidV4 queueSuffix)
         "internally generated task-queue suffix was not UUIDv4"
     expect (first.taskQueue != second.taskQueue)
-      "independent connection owners reused a Temporal task queue"
+      "independent process-private owners reused a Temporal task queue"
     expect (first.identity != second.identity)
       "independent connection owners reused a Temporal identity"
-    expectEq (← calls.get) 2
-      "independent owners did not perform independent access exchanges"
   finally
     closeOwner first
     closeOwner second
@@ -110,9 +159,14 @@ private def testInvalidAccessFailsOwnerFree : IO Unit := do
     ({ address := "http://127.0.0.1:1", temporalNamespace := "n",
        taskQueue := "" },
       (fun | .invalidTaskQueue => true | _ => false),
-      "a blank task-queue base was accepted"),
+      "a blank task queue was accepted"),
     ({ address := "http://127.0.0.1:1", temporalNamespace := "n",
-       taskQueue := String.join (List.replicate 1000 "q") },
+       taskQueue := String.join (List.replicate 1001 "q") },
+      (fun | .invalidTaskQueue => true | _ => false),
+      "an oversized shared task queue was accepted"),
+    ({ address := "http://127.0.0.1:1", temporalNamespace := "n",
+       taskQueue := String.join (List.replicate 1000 "q"),
+       taskQueuePolicy := .processPrivate },
       (fun | .invalidTaskQueue => true | _ => false),
       "an oversized suffixed task queue was accepted")
   ]
@@ -147,7 +201,8 @@ private def testProviderFailureIsOwnerFree : IO Unit := do
       fail "a provider exception produced a connection owner"
 
 def main : IO Unit := do
-  testTaskQueueAcquisitionIsVersionBoundary
+  testSharedTaskQueueIsDefault
+  testProcessPrivateQueuePolicyMintsFreshSuffixes
   testInvalidAccessFailsOwnerFree
   testProviderFailureIsOwnerFree
   IO.println "Temporal connection tests passed"

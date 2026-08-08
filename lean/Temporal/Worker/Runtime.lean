@@ -2013,11 +2013,28 @@ private def Runtime.startOnGeneration
           | none => owner.activitySupervisorSnapshot
       })
 
+/--
+Rebind the polled queue, namespace, worker identity, and service to the
+connection owner's authoritative values.  `Runtime.start` applies this before
+starting any connection-backed worker, so a record update on the runtime can
+never desync the polled queue from the connection's published
+`Owner.taskQueue`.
+-/
+def Runtime.withConnectionAuthority
+    (runtime : Runtime)
+    (connection : Temporal.Worker.Connection.Owner) : Runtime := {
+  runtime with
+  service := connection.workerService
+  temporalNamespace := connection.temporalNamespace
+  taskQueue := connection.taskQueue
+  identity := connection.identity
+}
+
 private def Runtime.startOnConnection
     (runtime : Runtime)
     (connection : Temporal.Worker.Connection.Owner) :
     IO (Except Error Owner) :=
-  runtime.startOnGeneration fun action =>
+  (runtime.withConnectionAuthority connection).startOnGeneration fun action =>
     connection.withWorkerGeneration action
 
 /--

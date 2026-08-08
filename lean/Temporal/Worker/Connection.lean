@@ -6,18 +6,27 @@ import Temporal.Worker.Client
 # Worker connection owner
 
 At startup a host resolves where and as whom this process talks to Temporal —
-endpoint, namespace, task-queue base, and per-call credentials — through a
+endpoint, namespace, task queue, and per-call credentials — through a
 caller-supplied `CredentialsProvider`.  This module performs that exchange and
 creates two lazy, exactly-owned shared channels for the process: workflow
 mutation/recovery and the process-lifetime worker must be able to retire
 independently.
 
-Every acquisition appends a fresh, internally generated UUIDv4 to the task
-queue base.  This is both an activity-custody boundary and an intentional
-workflow interpreter version boundary: a later process cannot poll command
-histories scheduled on a crashed process's queue.  The provider supplies only
-the base, and no production configuration or construction hook can replace the
-suffix with a stable value.
+## Task-queue policy
+
+`Access.taskQueuePolicy` selects how the polled queue is derived from the
+provider's queue.  The default `.shared` policy polls exactly the provider's
+queue, so any number of worker processes can serve one queue — Temporal's
+standard worker deployment model.  The opt-in `.processPrivate` policy
+appends a fresh, internally generated UUIDv4 to the queue base on every
+acquisition, so no other process — including a restart of this one — ever
+polls work scheduled onto this process's queue.  For a non-sticky runtime
+that replays complete histories, a process-private queue provides replay
+isolation across process restarts: work scheduled onto one process's queue is
+never picked up by a later process running a different workflow interpreter,
+and instead fails visibly through its schedule-to-start timeout.
+
+Every acquisition mints a fresh UUIDv4 worker identity under either policy.
 
 ## Credential refresh
 
@@ -41,14 +50,32 @@ def maximumTaskQueueBytes : Nat := 1000
 def identityPrefix : String := "temporal-lean-worker-"
 
 /--
+How one acquisition derives the polled task queue from `Access.taskQueue`.
+
+* `.shared` (default): poll exactly the provider's queue.  Any number of
+  workers may share it; work scheduled by other clients and SDKs on that
+  queue is served by this worker.
+* `.processPrivate`: append a fresh, internally generated UUIDv4 per
+  acquisition, giving this process a queue no other process will ever poll.
+  Useful as replay isolation across process restarts for a non-sticky
+  runtime whose host schedules work onto its own process's queue.
+-/
+inductive TaskQueuePolicy where
+  | shared
+  | processPrivate
+deriving BEq, DecidableEq, Repr
+
+/--
 The complete connection material one acquisition needs.  `taskQueue` is the
-server- or operator-assigned base; the owner appends its own fresh suffix.
+queue this worker serves; `taskQueuePolicy` selects whether the owner polls
+it directly (the default) or derives a fresh process-private queue from it.
 -/
 structure Access where
   /-- `http[s]://host[:port]` endpoint text, parsed with the SDK policy. -/
   address : String
   temporalNamespace : String
   taskQueue : String
+  taskQueuePolicy : TaskQueuePolicy := .shared
   credentials : Temporal.Transport.CallCredentials := .anonymous
   deadline : Temporal.Transport.RpcDeadline := .default
 
@@ -302,7 +329,10 @@ def createWithHooks
   let nonce ← match ← processNonce with
     | .ok nonce => pure nonce
     | .error error => return .error error
-  let taskQueue := access.taskQueue ++ "-" ++ nonce
+  let taskQueue :=
+    match access.taskQueuePolicy with
+    | .shared => access.taskQueue
+    | .processPrivate => access.taskQueue ++ "-" ++ nonce
   if taskQueue.toUTF8.size > maximumTaskQueueBytes then
     return .error .invalidTaskQueue
   let configuration ← match refinedConfiguration access with

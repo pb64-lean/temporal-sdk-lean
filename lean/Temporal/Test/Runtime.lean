@@ -2583,6 +2583,46 @@ private def testStartupGenerationFailureFailsStartSynchronously : IO Unit := do
   expectEq (← sleeps.get) 0
     "a failed startup generation entered the reconnect delay"
 
+/--
+The connection owner is authoritative for the polled queue and identity: a
+record update on a connection-backed runtime is rebound to the connection's
+published values before any poller starts, so `Owner.taskQueue` and the
+polled queue can never diverge.  The shared-queue default also holds here:
+the restored queue is exactly the provider's queue, with no suffix.
+-/
+private def testConnectionAuthorityRebindsQueueAndIdentity : IO Unit := do
+  let connection ← match ← Temporal.Worker.Connection.createWithHooks
+      (pure (.ok {
+        address := "http://127.0.0.1:1"
+        temporalNamespace := "authority-namespace"
+        taskQueue := "authority-queue"
+      })) {} with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"authority connection acquisition failed: {repr error}"
+  try
+    let base := Temporal.Worker.Runtime.Runtime.ofConnection connection
+      "00000000-0000-0000-0000-0000000000aa" handlers
+    let hijacked := {
+      base with
+      temporalNamespace := "hijacked-namespace"
+      taskQueue := "hijacked-queue"
+      identity := "hijacked-identity"
+    }
+    let restored := hijacked.withConnectionAuthority connection
+    expectEq restored.taskQueue connection.taskQueue
+      "connection authority did not restore the polled task queue"
+    expectEq restored.temporalNamespace connection.temporalNamespace
+      "connection authority did not restore the namespace"
+    expectEq restored.identity connection.identity
+      "connection authority did not restore the worker identity"
+    expectEq restored.taskQueue "authority-queue"
+      "the shared-queue default changed the connection's polled queue"
+  finally
+    match ← connection.close with
+    | .ok () => pure ()
+    | .error _ => fail "authority connection close failed"
+
 /-!
 ## Activity registry and workflow-handler seam
 -/
@@ -2960,6 +3000,7 @@ def main : IO Unit := do
   testRebuiltGenerationNamespaceMismatchStaysFatal
   testCloseDuringReconnectDelayStopsRebuilding
   testStartupGenerationFailureFailsStartSynchronously
+  testConnectionAuthorityRebindsQueueAndIdentity
   testRegistryRegistrationIsUnambiguous
   testRegistryRoutesByActivityTypeWithDecodedInputs
   testRegistryTaskLocalFailureShapes
