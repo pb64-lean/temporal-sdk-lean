@@ -1,0 +1,9 @@
+"""Root package for the Temporal SDK for Lean."""
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "SDK_CONCEPTS.md",
+    "lean-toolchain",
+])
+
