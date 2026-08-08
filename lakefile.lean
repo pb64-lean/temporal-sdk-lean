@@ -14,5 +14,7 @@ package «temporal-sdk-lean»
 @[default_target]
 lean_lib «TemporalCore» where
   srcDir := "lean"
-  roots := #[]
-
+  roots := #[
+    `Temporal.Json,
+    `Temporal.Cancellation
+  ]

@@ -8,14 +8,8 @@ lean_library(
     name = "temporal",
     srcs = ["Temporal.lean"],
     deps = [
-        "@grpc_lean_protobuf//:protobuf",
-        "@rules_lean_grpc//:grpc_lean",
+        "//lean/Temporal:cancellation",
+        "//lean/Temporal:json",
     ],
     strip_module_prefix = "lean",
-    target_compatible_with = select({
-        "//:linux": [],
-        "//:macos": [],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
 )
-

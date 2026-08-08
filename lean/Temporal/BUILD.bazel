@@ -1,0 +1,17 @@
+"""Core SDK library targets."""
+
+load("@rules_lean//lean:defs.bzl", "lean_library")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "json",
+    srcs = ["Json.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "cancellation",
+    srcs = ["Cancellation.lean"],
+    strip_module_prefix = "lean",
+)

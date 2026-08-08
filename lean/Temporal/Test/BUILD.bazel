@@ -1,0 +1,12 @@
+"""SDK test targets."""
+
+load("@rules_lean//lean:defs.bzl", "lean_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_test(
+    name = "json_test",
+    srcs = ["Json.lean"],
+    deps = ["//lean/Temporal:json"],
+    strip_module_prefix = "lean",
+)
