@@ -19,6 +19,13 @@ lean_test(
 )
 
 lean_test(
+    name = "payloads_test",
+    srcs = ["Payloads.lean"],
+    deps = ["//lean/Temporal:payloads"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "endpoint_test",
     srcs = ["Endpoint.lean"],
     deps = ["//lean/Temporal/Transport:endpoint"],

@@ -12,6 +12,7 @@ import Temporal.Transport.Call
 import Temporal.Transport.Channel
 import Temporal.Proto.Wire
 import Temporal.Proto.WorkerWire
+import Temporal.Payloads
 import Temporal.Client.WorkflowClient
 import Temporal.Client.ExactStart
 import Temporal.Worker.Client

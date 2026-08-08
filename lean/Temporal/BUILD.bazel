@@ -21,3 +21,15 @@ lean_library(
     srcs = ["Identifiers.lean"],
     strip_module_prefix = "lean",
 )
+
+lean_library(
+    name = "payloads",
+    srcs = ["Payloads.lean"],
+    deps = [
+        ":json",
+        "//lean/Temporal/Proto:wire",
+        "@grpc_lean_protobuf//:protobuf",
+        "@rules_lean_grpc//:grpc_lean",
+    ],
+    strip_module_prefix = "lean",
+)

@@ -11,6 +11,7 @@ lean_library(
         "//lean/Temporal:cancellation",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:json",
+        "//lean/Temporal:payloads",
         "//lean/Temporal/Net:native",
         "//lean/Temporal/Net:posix",
         "//lean/Temporal/Net:resolver",
