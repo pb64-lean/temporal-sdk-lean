@@ -1,0 +1,26 @@
+"""Pinned Temporal WorkflowService wire-subset targets."""
+
+load("@rules_lean//lean:defs.bzl", "lean_library")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "wire",
+    srcs = ["Wire.lean"],
+    deps = [
+        "@grpc_lean_protobuf//:protobuf",
+        "@rules_lean_grpc//:grpc_lean",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "worker_wire",
+    srcs = ["WorkerWire.lean"],
+    deps = [
+        ":wire",
+        "@grpc_lean_protobuf//:protobuf",
+        "@rules_lean_grpc//:grpc_lean",
+    ],
+    strip_module_prefix = "lean",
+)

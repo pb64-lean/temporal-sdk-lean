@@ -14,6 +14,8 @@ lean_library(
         "//lean/Temporal/Net:posix",
         "//lean/Temporal/Net:resolver",
         "//lean/Temporal/Net:trust_anchors",
+        "//lean/Temporal/Proto:wire",
+        "//lean/Temporal/Proto:worker_wire",
         "//lean/Temporal/Transport:call",
         "//lean/Temporal/Transport:channel",
         "//lean/Temporal/Transport:channel_lease",
