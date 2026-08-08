@@ -20,5 +20,7 @@ lean_lib «TemporalCore» where
     `Temporal.Net.Native,
     `Temporal.Net.Posix,
     `Temporal.Net.Resolver,
-    `Temporal.Transport.Endpoint
+    `Temporal.Transport.Endpoint,
+    `Temporal.Transport.ChannelLease,
+    `Temporal.Transport.ChannelOwner
   ]

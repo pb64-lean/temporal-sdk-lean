@@ -26,6 +26,27 @@ lean_test(
 )
 
 lean_test(
+    name = "channel_lease_test",
+    srcs = ["ChannelLease.lean"],
+    deps = ["//lean/Temporal/Transport:channel_lease"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "channel_owner_test",
+    srcs = ["ChannelOwner.lean"],
+    deps = ["//lean/Temporal/Transport:channel_owner"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "call_test",
+    srcs = ["Call.lean"],
+    deps = ["//lean/Temporal/Transport:call"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "resolver_test",
     srcs = ["Resolver.lean"],
     deps = ["//lean/Temporal/Net:resolver"],

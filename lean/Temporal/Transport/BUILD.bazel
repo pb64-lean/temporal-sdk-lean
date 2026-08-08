@@ -9,3 +9,27 @@ lean_library(
     srcs = ["Endpoint.lean"],
     strip_module_prefix = "lean",
 )
+
+lean_library(
+    name = "channel_lease",
+    srcs = ["ChannelLease.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "channel_owner",
+    srcs = ["ChannelOwner.lean"],
+    deps = [":channel_lease"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "call",
+    srcs = ["Call.lean"],
+    deps = [
+        ":endpoint",
+        "//lean/Temporal:cancellation",
+        "@rules_lean_grpc//:grpc_lean",
+    ],
+    strip_module_prefix = "lean",
+)
