@@ -26,6 +26,13 @@ lean_test(
 )
 
 lean_test(
+    name = "liveness_test",
+    srcs = ["Liveness.lean"],
+    deps = ["//lean/Temporal/Worker:liveness"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "endpoint_test",
     srcs = ["Endpoint.lean"],
     deps = ["//lean/Temporal/Transport:endpoint"],

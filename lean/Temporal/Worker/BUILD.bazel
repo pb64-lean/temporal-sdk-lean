@@ -5,6 +5,18 @@ load("@rules_lean//lean:defs.bzl", "lean_library")
 package(default_visibility = ["//visibility:public"])
 
 lean_library(
+    name = "liveness",
+    srcs = ["Liveness.lean"],
+    deps = [
+        "//lean/Temporal:cancellation",
+        "//lean/Temporal/Proto:worker_wire",
+        "@grpc_lean_protobuf//:protobuf",
+        "@rules_lean_grpc//:grpc_lean",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "client",
     srcs = ["Client.lean"],
     deps = [

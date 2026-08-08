@@ -16,6 +16,7 @@ import Temporal.Payloads
 import Temporal.Client.WorkflowClient
 import Temporal.Client.ExactStart
 import Temporal.Worker.Client
+import Temporal.Worker.Liveness
 
 /-!
 # Temporal

@@ -21,6 +21,7 @@ lean_library(
         "//lean/Temporal/Proto:wire",
         "//lean/Temporal/Proto:worker_wire",
         "//lean/Temporal/Worker:client",
+        "//lean/Temporal/Worker:liveness",
         "//lean/Temporal/Transport:call",
         "//lean/Temporal/Transport:channel",
         "//lean/Temporal/Transport:channel_lease",
