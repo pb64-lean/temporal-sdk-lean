@@ -8,9 +8,13 @@ import Temporal.Transport.Endpoint
 import Temporal.Transport.ChannelLease
 import Temporal.Transport.ChannelOwner
 import Temporal.Transport.Call
+import Temporal.Transport.Channel
 
 /-!
 # Temporal
 
-Root module for the Temporal SDK for Lean.
+Root module for the Temporal SDK for Lean.  The current surface is the
+service-client transport foundation: strict JSON parsing, bounded cancellation
+utilities, endpoint refinement, DNS resolution and trust-anchor loading, and
+the certified shared gRPC channel with typed unary calls.
 -/
