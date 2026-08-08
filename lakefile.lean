@@ -8,8 +8,11 @@ the authoritative build system.
 
 package «temporal-sdk-lean»
 
+/- Keep the explicitly listed Lake-compatible roots.  Modules that reach the
+   gRPC or TLS runtimes (the transport call/channel layer and trust-anchor
+   loading) remain in the authoritative Bazel graph. -/
 @[default_target]
-lean_lib «Temporal» where
+lean_lib «TemporalCore» where
   srcDir := "lean"
-  roots := #[`Temporal]
+  roots := #[]
 
