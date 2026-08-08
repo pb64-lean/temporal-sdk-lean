@@ -1,0 +1,11 @@
+"""Service-client transport targets."""
+
+load("@rules_lean//lean:defs.bzl", "lean_library")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "endpoint",
+    srcs = ["Endpoint.lean"],
+    strip_module_prefix = "lean",
+)

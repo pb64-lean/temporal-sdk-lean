@@ -1,12 +1,53 @@
 """SDK test targets."""
 
-load("@rules_lean//lean:defs.bzl", "lean_test")
+load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
 
 package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "fixtures",
+    testonly = True,
+    srcs = ["Fixtures.lean"],
+    strip_module_prefix = "lean",
+)
 
 lean_test(
     name = "json_test",
     srcs = ["Json.lean"],
     deps = ["//lean/Temporal:json"],
     strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "endpoint_test",
+    srcs = ["Endpoint.lean"],
+    deps = ["//lean/Temporal/Transport:endpoint"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "resolver_test",
+    srcs = ["Resolver.lean"],
+    deps = ["//lean/Temporal/Net:resolver"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
+    name = "trust_anchors_test",
+    srcs = ["TrustAnchors.lean"],
+    deps = [
+        ":fixtures",
+        "//lean/Temporal/Net:trust_anchors",
+    ],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )

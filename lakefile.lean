@@ -16,5 +16,9 @@ lean_lib «TemporalCore» where
   srcDir := "lean"
   roots := #[
     `Temporal.Json,
-    `Temporal.Cancellation
+    `Temporal.Cancellation,
+    `Temporal.Net.Native,
+    `Temporal.Net.Posix,
+    `Temporal.Net.Resolver,
+    `Temporal.Transport.Endpoint
   ]
