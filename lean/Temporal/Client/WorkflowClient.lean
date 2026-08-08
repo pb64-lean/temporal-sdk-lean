@@ -1,0 +1,607 @@
+import Temporal.Transport.Channel
+import Temporal.Proto.Wire
+
+/-!
+# Typed Temporal WorkflowService client
+
+This adapter sends genuine Temporal WorkflowService RPCs over grpc-lean.  It
+owns every unary/long-poll call through the shared-channel lifecycle,
+preserves exact peer statuses, and exposes only the operations needed by a
+workflow-session owner.
+-/
+
+namespace Temporal.WorkflowClient
+
+abbrev StartRequest :=
+  _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest
+abbrev StartResponse :=
+  _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse
+abbrev DescribeNamespaceRequest :=
+  _root_.temporal.api.workflowservice.v1.DescribeNamespaceRequest
+abbrev DescribeNamespaceResponse :=
+  _root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse
+abbrev DescribeRequest :=
+  _root_.temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest
+abbrev DescribeResponse :=
+  _root_.temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse
+abbrev CancelRequest :=
+  _root_.temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest
+abbrev CancelResponse :=
+  _root_.temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionResponse
+abbrev TerminateRequest :=
+  _root_.temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest
+abbrev TerminateResponse :=
+  _root_.temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse
+abbrev SignalRequest :=
+  _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest
+abbrev SignalResponse :=
+  _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse
+abbrev HistoryRequest :=
+  _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest
+abbrev HistoryResponse :=
+  _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse
+abbrev HistoryEvent := _root_.temporal.api.history.v1.HistoryEvent
+abbrev Payloads := _root_.temporal.api.common.v1.Payloads
+
+inductive Error where
+  | transport (error : Temporal.Transport.CallError)
+  | invalidStartResponse
+  | invalidNamespaceResponse
+  | invalidDescribeResponse
+  | invalidHistoryResponse
+deriving Repr
+
+namespace Error
+
+def peerStatus? : Error → Option Grpc.Status
+  | .transport (.rpc status) => some status
+  | _ => none
+
+end Error
+
+structure Execution where
+  workflowId : String
+  runId : String
+deriving BEq, Repr
+
+/--
+How Temporal satisfied a successful `StartWorkflowExecution` request.
+
+The service may return the original run for an idempotent request-ID replay.
+That is still an OK response, but it is observably different from creating a
+new execution and its status may already be terminal.  Older servers omit
+both newer fields, which decodes as a deduplicated acknowledgement with
+`UNSPECIFIED` status.
+-/
+inductive StartDisposition where
+  | freshlyStarted
+  | existingOrDeduplicated
+deriving BEq, Repr
+
+/--
+The exact execution acknowledged by `StartWorkflowExecution`, together with
+the server's fresh-versus-deduplicated distinction and current status.
+
+Defaults preserve the compact deterministic service seams used throughout the
+test suite; the real wire adapter always fills both evidence fields explicitly.
+-/
+structure StartOutcome extends Execution where
+  disposition : StartDisposition := .freshlyStarted
+  status : Int32 := Temporal.Proto.workflowExecutionStatusRunning
+deriving BEq, Repr
+
+instance : Coe Execution StartOutcome where
+  coe execution := {
+    workflowId := execution.workflowId
+    runId := execution.runId
+  }
+
+def StartOutcome.execution (outcome : StartOutcome) : Execution := {
+  workflowId := outcome.workflowId
+  runId := outcome.runId
+}
+
+structure RequestIdEvidence where
+  eventType : Int32
+  eventId : Int64
+  buffered : Bool
+deriving BEq, Repr
+
+structure Description where
+  execution : Execution
+  firstRunId : String
+  status : Int32
+  requestIds : List (String × RequestIdEvidence) := []
+deriving BEq, Repr
+
+def Description.hasStartedRequest
+    (description : Description) (requestId : String) : Bool :=
+  description.requestIds.any fun (recordedId, evidence) =>
+    recordedId == requestId &&
+      evidence.eventType ==
+        Temporal.Proto.eventWorkflowExecutionStarted &&
+      evidence.eventId == 1 &&
+      !evidence.buffered
+
+structure StartEvidence where
+  workflowType : Option
+    _root_.temporal.api.common.v1.WorkflowType
+  taskQueue : Option
+    _root_.temporal.api.taskqueue.v1.TaskQueue
+  input : Option
+    _root_.temporal.api.common.v1.Payloads
+  originalExecutionRunId : String
+  identity : String
+  firstExecutionRunId : String
+  attempt : Int32
+
+inductive CloseEvent where
+  | completed (result : Payloads)
+  | failed (detail : String)
+  | timedOut
+  | canceled
+  | terminated (reason : String)
+  | continuedAsNew (runId : String)
+
+structure ClosePage where
+  event : Option CloseEvent
+  nextPageToken : ByteArray
+
+/--
+Generic trusted seam. Production constructs it from an exact shared gRPC
+channel; tests can record typed requests without opening a socket.
+-/
+structure TrustedUnaryInvoker where
+  invoke :
+    {Request Response EncodeError DecodeError : Type} →
+      Grpc.MethodName →
+      (Request → Except EncodeError ByteArray) →
+      (ByteArray → Except DecodeError Response) →
+      Option Temporal.Transport.RpcDeadline →
+      Option Temporal.Cancellation →
+      Request →
+      IO (Except Temporal.Transport.CallError Response)
+
+/--
+Higher-rank owner for one exact transport generation. Production keeps both
+the shared-channel lease and the exact inner connection lease until the
+callback and every invocation it admitted have returned. The underlying
+generation gate revokes a captured invoker after the callback returns.
+-/
+structure TrustedGenerationInvoker where
+  withGeneration :
+    {Result : Type} →
+      (TrustedUnaryInvoker → IO Result) →
+      IO (Except Temporal.Transport.CallError Result)
+
+structure Client where
+  private mk ::
+  private invoker : TrustedUnaryInvoker
+  private generationInvoker : TrustedGenerationInvoker
+
+namespace Client
+
+def ofSharedChannel
+    (channel :
+      Temporal.Transport.SharedChannel
+        Grpc.Client.Connection) : Client :=
+  .mk
+    {
+      invoke := fun method encode decode deadline cancellation request =>
+        match deadline, cancellation with
+        | none, none =>
+            Temporal.Transport.SharedChannel.unary
+              channel method encode decode request
+        | some deadline, none =>
+            Temporal.Transport.SharedChannel.unaryWithDeadline
+              channel deadline method encode decode request
+        | none, some cancellation =>
+            Temporal.Transport.SharedChannel.unaryWithCancellation
+              channel cancellation method encode decode request
+        | some deadline, some cancellation =>
+            Temporal.Transport.SharedChannel.unaryWithDeadlineAndCancellation
+              channel deadline cancellation method encode decode request
+    }
+    {
+      withGeneration := fun action =>
+        Temporal.Transport.SharedChannel.withGeneration channel fun generation => do
+          let pinned : TrustedUnaryInvoker := {
+            invoke := fun method encode decode deadline cancellation request =>
+              Temporal.Transport.SharedChannel.Generation.invoke
+                generation method encode decode deadline cancellation request
+          }
+          pure (.ok (← action pinned))
+    }
+
+def ofTrustedInvoker (invoker : TrustedUnaryInvoker) : Client :=
+  .mk invoker {
+    -- Deterministic test invokers have no reconnecting resource beneath
+    -- them. They still exercise the same higher-rank API shape.
+    withGeneration := fun action => do
+      pure (.ok (← action invoker))
+  }
+
+/-- Run against one exact connection generation for the callback's lifetime. -/
+def withGeneration
+    (client : Client)
+    (action : Client → IO Result) :
+    IO (Except Temporal.Transport.CallError Result) :=
+  client.generationInvoker.withGeneration fun invoker =>
+    action (.mk invoker {
+      -- A nested scope is already pinned and therefore must not reacquire or
+      -- select a different shared generation.
+      withGeneration := fun nested => do
+        pure (.ok (← nested invoker))
+    })
+
+end Client
+
+private def invoke
+    (client : Client)
+    (method : Grpc.MethodName)
+    (encode : Request → Except EncodeError ByteArray)
+    (decode : ByteArray → Except DecodeError Response)
+    (deadline : Option Temporal.Transport.RpcDeadline)
+    (cancellation : Option Temporal.Cancellation)
+    (request : Request) :
+    IO (Except Error Response) := do
+  pure ((← client.invoker.invoke method encode decode deadline cancellation request)
+    |>.mapError .transport)
+
+private def startUsing
+    (client : Client)
+    (cancellation : Option Temporal.Cancellation)
+    (request : StartRequest) :
+    IO (Except Error StartOutcome) := do
+  let response ← match ← invoke client
+      Temporal.Proto.startWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.decode
+      none cancellation request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if request.workflow_id.isEmpty || response.run_id.isEmpty then
+    pure (.error .invalidStartResponse)
+  else
+    pure (.ok {
+      workflowId := request.workflow_id
+      runId := response.run_id
+      disposition := if response.started then
+        .freshlyStarted
+      else
+        .existingOrDeduplicated
+      status := response.status
+    })
+
+/--
+Start a workflow without installing a local cancellation capability.
+
+This is the default Start behavior. In particular, it must not acquire or
+fabricate a cancellation owner at this adapter boundary.
+-/
+def start
+    (client : Client) (request : StartRequest) :
+    IO (Except Error StartOutcome) :=
+  startUsing client none request
+
+/--
+Start a workflow while the transport owns the exact caller-provided local
+cancellation capability. Cancellation only settles the local RPC owner; it is
+not evidence that Temporal did not commit the immutable Start request.
+-/
+def startWithCancellation
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : StartRequest) :
+    IO (Except Error StartOutcome) :=
+  startUsing client (some cancellation) request
+
+/--
+Resolve the server-generated immutable ID of one exact namespace. The request
+uses the namespace name (not a previously cached ID), and strong consistency
+is retained so this value can fence durable workflow ownership.
+-/
+def namespaceIdentity
+    (client : Client) (temporalNamespace : String) :
+    IO (Except Error String) := do
+  if temporalNamespace.isEmpty then
+    return .error .invalidNamespaceResponse
+  let response ← match ← invoke client
+      Temporal.Proto.describeNamespaceMethod
+      _root_.temporal.api.workflowservice.v1.DescribeNamespaceRequest.encode
+      _root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse.decode
+      none none {
+        «namespace» := temporalNamespace
+        weak_consistency := false
+      } with
+    | .ok response => pure response
+    | .error error => return .error error
+  let some info := response.namespace_info
+    | return .error .invalidNamespaceResponse
+  if info.name != temporalNamespace ||
+      info.id.isEmpty ||
+      256 < info.id.toUTF8.size then
+    pure (.error .invalidNamespaceResponse)
+  else
+    pure (.ok info.id)
+
+def describe
+    (client : Client) (request : DescribeRequest) :
+    IO (Except Error Execution) := do
+  let response ← match ← invoke client
+      Temporal.Proto.describeWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.decode
+      none none request with
+    | .ok response => pure response
+    | .error error => return .error error
+  let some requested := request.execution
+    | return .error .invalidDescribeResponse
+  let some info := response.workflow_execution_info
+    | return .error .invalidDescribeResponse
+  let some execution := info.execution
+    | return .error .invalidDescribeResponse
+  if requested.workflow_id.isEmpty ||
+      execution.workflow_id != requested.workflow_id ||
+      execution.run_id.isEmpty then
+    pure (.error .invalidDescribeResponse)
+  else
+    pure (.ok {
+      workflowId := execution.workflow_id
+      runId := execution.run_id
+    })
+
+/--
+Describe the current execution together with its stable chain identity and
+server status. Recovery uses `first_run_id`, rather than the current run ID,
+as the mutation fence across Continue-As-New, retry, and reset.
+-/
+def describeDetailed
+    (client : Client) (request : DescribeRequest) :
+    IO (Except Error Description) := do
+  let response ← match ← invoke client
+      Temporal.Proto.describeWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.decode
+      none none request with
+    | .ok response => pure response
+    | .error error => return .error error
+  let some requested := request.execution
+    | return .error .invalidDescribeResponse
+  let some info := response.workflow_execution_info
+    | return .error .invalidDescribeResponse
+  let some execution := info.execution
+    | return .error .invalidDescribeResponse
+  if requested.workflow_id.isEmpty ||
+      execution.workflow_id != requested.workflow_id ||
+      (!requested.run_id.isEmpty &&
+        execution.run_id != requested.run_id) ||
+      execution.run_id.isEmpty ||
+      info.first_run_id.isEmpty then
+    pure (.error .invalidDescribeResponse)
+  else
+    let requestIds :=
+      response.workflow_extended_info
+        |>.map (·.request_id_infos.toList.map fun (requestId, evidence) =>
+          (requestId, {
+            eventType := evidence.event_type
+            eventId := evidence.event_id
+            buffered := evidence.buffered
+          }))
+        |>.getD []
+    pure (.ok {
+      execution := {
+        workflowId := execution.workflow_id
+        runId := execution.run_id
+      }
+      firstRunId := info.first_run_id
+      status := info.status
+      requestIds
+    })
+
+def requestCancel
+    (client : Client) (request : CancelRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client
+      Temporal.Proto.requestCancelWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def terminate
+    (client : Client) (request : TerminateRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client
+      Temporal.Proto.terminateWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def signal
+    (client : Client) (request : SignalRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client
+      Temporal.Proto.signalWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def closeEventDeadline : Temporal.Transport.RpcDeadline :=
+  (Temporal.Transport.RpcDeadline.ofSeconds? 70).getD
+    Temporal.Transport.RpcDeadline.default
+
+/--
+Fetch and validate event 1 of one exact workflow run. Ambiguous Start recovery
+uses this together with Describe's request-ID record before it accepts a
+server-described chain as the result of the persisted immutable Start request.
+-/
+def getStartEvidence
+    (client : Client)
+    (request : HistoryRequest) :
+    IO (Except Error StartEvidence) := do
+  let response ← match ← invoke client
+      Temporal.Proto.getWorkflowExecutionHistoryMethod
+      _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.encode
+      _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.decode
+      (some closeEventDeadline) none request with
+    | .ok response => pure response
+    | .error error => return .error error
+  let events := response.history.map (·.events) |>.getD #[]
+  let some event := events[0]?
+    | return .error .invalidHistoryResponse
+  if events.size != 1 ||
+      event.event_id != 1 ||
+      event.event_type != Temporal.Proto.eventWorkflowExecutionStarted then
+    return .error .invalidHistoryResponse
+  let some attributes :=
+      event.workflow_execution_started_event_attributes
+    | return .error .invalidHistoryResponse
+  pure (.ok {
+    workflowType := attributes.workflow_type
+    taskQueue := attributes.task_queue
+    input := attributes.input
+    originalExecutionRunId := attributes.original_execution_run_id
+    identity := attributes.identity
+    firstExecutionRunId := attributes.first_execution_run_id
+    attempt := attributes.attempt
+  })
+
+private def closeEventOf (event : HistoryEvent) : Except Error CloseEvent := do
+  if event.event_type == Temporal.Proto.eventWorkflowExecutionCompleted then
+    let result ← match event.workflow_execution_completed_event_attributes with
+      | some attributes =>
+          match attributes.result with
+          | some result => pure result
+          | none => throw .invalidHistoryResponse
+      | none => throw .invalidHistoryResponse
+    pure (.completed result)
+  else if event.event_type == Temporal.Proto.eventWorkflowExecutionFailed then
+    let detail ← match event.workflow_execution_failed_event_attributes with
+      | some attributes =>
+          pure ((attributes.failure.map (·.«message»)).getD
+            "Temporal workflow failed")
+      | none => throw .invalidHistoryResponse
+    pure (.failed detail)
+  else if event.event_type == Temporal.Proto.eventWorkflowExecutionTimedOut then
+    if event.workflow_execution_timed_out_event_attributes.isSome then
+      pure .timedOut
+    else
+      throw .invalidHistoryResponse
+  else if event.event_type == Temporal.Proto.eventWorkflowExecutionCanceled then
+    if event.workflow_execution_canceled_event_attributes.isSome then
+      pure .canceled
+    else
+      throw .invalidHistoryResponse
+  else if event.event_type == Temporal.Proto.eventWorkflowExecutionTerminated then
+    let reason ← match event.workflow_execution_terminated_event_attributes with
+      | some attributes => pure attributes.reason
+      | none => throw .invalidHistoryResponse
+    pure (.terminated reason)
+  else if event.event_type ==
+      Temporal.Proto.eventWorkflowExecutionContinuedAsNew then
+    let runId ← match
+        event.workflow_execution_continued_as_new_event_attributes with
+      | some attributes =>
+          if attributes.new_execution_run_id.isEmpty then
+            throw .invalidHistoryResponse
+          else
+            pure attributes.new_execution_run_id
+      | none => throw .invalidHistoryResponse
+    pure (.continuedAsNew runId)
+  else
+    throw .invalidHistoryResponse
+
+/--
+One server-side long poll for the close event. Local cancellation cancels and
+joins the exact HTTP/2 stream before this function returns.
+-/
+def getClosePage
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : HistoryRequest) :
+    IO (Except Error ClosePage) := do
+  let response ← match ← invoke client
+      Temporal.Proto.getWorkflowExecutionHistoryMethod
+      _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.encode
+      _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.decode
+      (some closeEventDeadline) (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  let events := response.history.map (·.events) |>.getD #[]
+  if 1 < events.size then
+    pure (.error .invalidHistoryResponse)
+  else
+    match events[0]? with
+    | some event =>
+        match closeEventOf event with
+        | .ok event => pure (.ok {
+            event := some event
+            nextPageToken := response.next_page_token
+          })
+        | .error error => pure (.error error)
+    | none => pure (.ok {
+        event := none
+        nextPageToken := response.next_page_token
+      })
+
+/--
+Universe-small capability surface retained by effectful runtime owners.  The
+generic `Client` keeps its higher-rank codec seam private to construction;
+session owners receive only these monomorphic workflow actions.
+-/
+structure Service where
+  start : StartRequest → IO (Except Error StartOutcome)
+  startWithCancellation :
+    Temporal.Cancellation →
+      StartRequest → IO (Except Error StartOutcome) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  namespaceIdentity :
+    String → IO (Except Error String) :=
+      fun _ => pure (.error (.transport .channelClosed))
+  describe : DescribeRequest → IO (Except Error Execution)
+  requestCancel : CancelRequest → IO (Except Error Unit)
+  describeDetailed :
+    DescribeRequest → IO (Except Error Description) :=
+      fun _ => pure (.error (.transport .channelClosed))
+  getStartEvidence :
+    HistoryRequest → IO (Except Error StartEvidence) :=
+      fun _ => pure (.error (.transport .channelClosed))
+  terminate : TerminateRequest → IO (Except Error Unit) :=
+    fun _ => pure (.error (.transport .channelClosed))
+  signal : SignalRequest → IO (Except Error Unit) :=
+    fun _ => pure (.error (.transport .channelClosed))
+  getClosePage :
+    Temporal.Cancellation →
+      HistoryRequest → IO (Except Error ClosePage)
+
+def Client.service (client : Client) : Service := {
+  start := WorkflowClient.start client
+  startWithCancellation := WorkflowClient.startWithCancellation client
+  namespaceIdentity := WorkflowClient.namespaceIdentity client
+  describe := WorkflowClient.describe client
+  requestCancel := WorkflowClient.requestCancel client
+  describeDetailed := WorkflowClient.describeDetailed client
+  getStartEvidence := WorkflowClient.getStartEvidence client
+  terminate := WorkflowClient.terminate client
+  signal := WorkflowClient.signal client
+  getClosePage := WorkflowClient.getClosePage client
+}
+
+/--
+Domain-specific view of `Client.withGeneration`.  This is the capability
+stored by production Temporal owners: every service passed to the callback is
+backed by the exact generation selected for that scope.
+-/
+def Client.withServiceGeneration
+    (client : Client)
+    (action : Service → IO Result) :
+    IO (Except Temporal.Transport.CallError Result) :=
+  client.withGeneration fun pinned => action pinned.service
+
+end Temporal.WorkflowClient

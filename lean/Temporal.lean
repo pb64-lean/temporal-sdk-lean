@@ -1,5 +1,6 @@
 import Temporal.Json
 import Temporal.Cancellation
+import Temporal.Identifiers
 import Temporal.Net.Native
 import Temporal.Net.Posix
 import Temporal.Net.Resolver
@@ -11,6 +12,8 @@ import Temporal.Transport.Call
 import Temporal.Transport.Channel
 import Temporal.Proto.Wire
 import Temporal.Proto.WorkerWire
+import Temporal.Client.WorkflowClient
+import Temporal.Worker.Client
 
 /-!
 # Temporal

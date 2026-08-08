@@ -1,0 +1,341 @@
+import Temporal.Transport.Channel
+import Temporal.Proto.WorkerWire
+
+/-!
+# Typed Temporal worker client
+
+This module owns raw WorkflowService worker RPCs over the shared channel.
+Polls carry an explicit shutdown cancellation and a bounded long-poll
+deadline. It is transport only: it does not acknowledge a task, invent replay
+semantics, or run an activity.
+-/
+
+namespace Temporal.WorkerClient
+
+abbrev PollWorkflowRequest :=
+  _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest
+abbrev PollWorkflowResponse :=
+  _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse
+abbrev CompleteWorkflowRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest
+abbrev CompleteWorkflowResponse :=
+  _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse
+abbrev FailWorkflowRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest
+abbrev FailWorkflowResponse :=
+  _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse
+abbrev PollActivityRequest :=
+  _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueRequest
+abbrev PollActivityResponse :=
+  _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse
+abbrev CompleteActivityRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest
+abbrev CompleteActivityResponse :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse
+abbrev FailActivityRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest
+abbrev FailActivityResponse :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse
+abbrev CancelActivityRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest
+abbrev CancelActivityResponse :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse
+abbrev HeartbeatRequest :=
+  _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest
+abbrev HeartbeatResponse :=
+  _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse
+abbrev HistoryRequest :=
+  _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest
+abbrev HistoryResponse :=
+  _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse
+
+inductive Error where
+  | transport (error : Temporal.Transport.CallError)
+  | invalidNamespaceResponse
+deriving Repr
+
+namespace Error
+
+def peerStatus? : Error → Option Grpc.Status
+  | .transport (.rpc status) => some status
+  | _ => none
+
+end Error
+
+structure TrustedUnaryInvoker where
+  invoke :
+    {Request Response EncodeError DecodeError : Type} →
+      Grpc.MethodName →
+      (Request → Except EncodeError ByteArray) →
+      (ByteArray → Except DecodeError Response) →
+      Option Temporal.Transport.RpcDeadline →
+      Option Temporal.Cancellation →
+      Request →
+      IO (Except Temporal.Transport.CallError Response)
+
+/--
+Higher-rank owner for one exact worker transport generation.  A worker task
+token must never escape this scope: the poll, any history/heartbeat calls, and
+its terminal response all use the `TrustedUnaryInvoker` supplied here. The
+runtime generation gate also revokes captured invokers after callback return.
+-/
+structure TrustedGenerationInvoker where
+  withGeneration :
+    {Result : Type} →
+      (TrustedUnaryInvoker → IO Result) →
+      IO (Except Temporal.Transport.CallError Result)
+
+structure Client where
+  private mk ::
+  private invoker : TrustedUnaryInvoker
+  private generationInvoker : TrustedGenerationInvoker
+
+namespace Client
+
+def ofSharedChannel
+    (channel :
+      Temporal.Transport.SharedChannel
+        Grpc.Client.Connection) : Client :=
+  .mk
+    {
+      invoke := fun method encode decode deadline cancellation request =>
+        match deadline, cancellation with
+        | none, none =>
+            Temporal.Transport.SharedChannel.unary
+              channel method encode decode request
+        | some deadline, none =>
+            Temporal.Transport.SharedChannel.unaryWithDeadline
+              channel deadline method encode decode request
+        | none, some cancellation =>
+            Temporal.Transport.SharedChannel.unaryWithCancellation
+              channel cancellation method encode decode request
+        | some deadline, some cancellation =>
+            Temporal.Transport.SharedChannel.unaryWithDeadlineAndCancellation
+              channel deadline cancellation method encode decode request
+    }
+    {
+      withGeneration := fun action =>
+        Temporal.Transport.SharedChannel.withGeneration channel fun generation => do
+          let pinned : TrustedUnaryInvoker := {
+            invoke := fun method encode decode deadline cancellation request =>
+              Temporal.Transport.SharedChannel.Generation.invoke
+                generation method encode decode deadline cancellation request
+          }
+          pure (.ok (← action pinned))
+    }
+
+def ofTrustedInvoker (invoker : TrustedUnaryInvoker) : Client :=
+  .mk invoker {
+    -- A deterministic invoker has no reconnecting resource below it, but it
+    -- retains the same scoped API shape used by production.
+    withGeneration := fun action => do
+      pure (.ok (← action invoker))
+  }
+
+def withGeneration
+    (client : Client)
+    (action : Client → IO Result) :
+    IO (Except Temporal.Transport.CallError Result) :=
+  client.generationInvoker.withGeneration fun invoker =>
+    action (.mk invoker {
+      -- Nested scopes remain on the already-retained generation.
+      withGeneration := fun nested => do
+        pure (.ok (← nested invoker))
+    })
+
+end Client
+
+private def invoke
+    (client : Client)
+    (method : Grpc.MethodName)
+    (encode : Request → Except EncodeError ByteArray)
+    (decode : ByteArray → Except DecodeError Response)
+    (deadline : Option Temporal.Transport.RpcDeadline)
+    (cancellation : Option Temporal.Cancellation)
+    (request : Request) :
+    IO (Except Error Response) := do
+  pure ((← client.invoker.invoke method encode decode deadline cancellation request)
+    |>.mapError .transport)
+
+/-- Resolve the immutable server identity of the worker's namespace. -/
+def namespaceIdentity
+    (client : Client) (temporalNamespace : String) :
+    IO (Except Error String) := do
+  if temporalNamespace.isEmpty then
+    return .error .invalidNamespaceResponse
+  let response ← match ← invoke client
+      Temporal.Proto.describeNamespaceMethod
+      _root_.temporal.api.workflowservice.v1.DescribeNamespaceRequest.encode
+      _root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse.decode
+      none none {
+        «namespace» := temporalNamespace
+        weak_consistency := false
+      } with
+    | .ok response => pure response
+    | .error error => return .error error
+  let some info := response.namespace_info
+    | return .error .invalidNamespaceResponse
+  if info.name != temporalNamespace || info.id.isEmpty ||
+      256 < info.id.toUTF8.size then
+    pure (.error .invalidNamespaceResponse)
+  else
+    pure (.ok info.id)
+
+def pollDeadline : Temporal.Transport.RpcDeadline :=
+  (Temporal.Transport.RpcDeadline.ofSeconds? 70).getD
+    Temporal.Transport.RpcDeadline.default
+
+def pollWorkflowTask
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : PollWorkflowRequest) :
+    IO (Except Error (Option PollWorkflowResponse)) := do
+  let response ← match ← invoke client
+      Temporal.Proto.pollWorkflowTaskQueueMethod
+      _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest.encode
+      _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.decode
+      (some pollDeadline) (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.task_token.isEmpty then
+    pure (.ok none)
+  else
+    pure (.ok (some response))
+
+def pollActivityTask
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : PollActivityRequest) :
+    IO (Except Error (Option PollActivityResponse)) := do
+  let response ← match ← invoke client
+      Temporal.Proto.pollActivityTaskQueueMethod
+      _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueRequest.encode
+      _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.decode
+      (some pollDeadline) (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.task_token.isEmpty then
+    pure (.ok none)
+  else
+    pure (.ok (some response))
+
+def completeWorkflowTask
+    (client : Client) (request : CompleteWorkflowRequest) :
+    IO (Except Error CompleteWorkflowResponse) :=
+  invoke client Temporal.Proto.respondWorkflowTaskCompletedMethod
+    _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode
+    _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.decode
+    none none request
+
+def failWorkflowTask
+    (client : Client) (request : FailWorkflowRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.respondWorkflowTaskFailedMethod
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.encode
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def completeActivityTask
+    (client : Client) (request : CompleteActivityRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.respondActivityTaskCompletedMethod
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.encode
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def failActivityTask
+    (client : Client) (request : FailActivityRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.respondActivityTaskFailedMethod
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.encode
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def cancelActivityTask
+    (client : Client) (request : CancelActivityRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.respondActivityTaskCanceledMethod
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.encode
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def heartbeatActivityTask
+    (client : Client) (request : HeartbeatRequest) :
+    IO (Except Error HeartbeatResponse) :=
+  invoke client Temporal.Proto.recordActivityTaskHeartbeatMethod
+    _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.encode
+    _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse.decode
+    none none request
+
+/--
+Fetch one non-long-poll history continuation for a workflow task. The caller
+must concatenate every page before replay; acknowledging a partial history is
+never valid.
+-/
+def getHistoryPage
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : HistoryRequest) :
+    IO (Except Error HistoryResponse) :=
+  invoke client Temporal.Proto.getWorkflowExecutionHistoryMethod
+    _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.encode
+    _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.decode
+    none (some cancellation) request
+
+structure Service where
+  namespaceIdentity :
+    String → IO (Except Error String) :=
+      fun _ => pure (.error (.transport .channelClosed))
+  pollWorkflowTask :
+    Temporal.Cancellation →
+      PollWorkflowRequest →
+      IO (Except Error (Option PollWorkflowResponse))
+  pollActivityTask :
+    Temporal.Cancellation →
+      PollActivityRequest →
+      IO (Except Error (Option PollActivityResponse))
+  completeWorkflowTask :
+    CompleteWorkflowRequest → IO (Except Error CompleteWorkflowResponse)
+  failWorkflowTask : FailWorkflowRequest → IO (Except Error Unit)
+  completeActivityTask : CompleteActivityRequest → IO (Except Error Unit)
+  failActivityTask : FailActivityRequest → IO (Except Error Unit)
+  cancelActivityTask : CancelActivityRequest → IO (Except Error Unit)
+  heartbeatActivityTask :
+    HeartbeatRequest → IO (Except Error HeartbeatResponse)
+  getHistoryPage :
+    Temporal.Cancellation →
+      HistoryRequest → IO (Except Error HistoryResponse)
+
+def Client.service (client : Client) : Service := {
+  namespaceIdentity := WorkerClient.namespaceIdentity client
+  pollWorkflowTask := WorkerClient.pollWorkflowTask client
+  pollActivityTask := WorkerClient.pollActivityTask client
+  completeWorkflowTask := WorkerClient.completeWorkflowTask client
+  failWorkflowTask := WorkerClient.failWorkflowTask client
+  completeActivityTask := WorkerClient.completeActivityTask client
+  failActivityTask := WorkerClient.failActivityTask client
+  cancelActivityTask := WorkerClient.cancelActivityTask client
+  heartbeatActivityTask := WorkerClient.heartbeatActivityTask client
+  getHistoryPage := WorkerClient.getHistoryPage client
+}
+
+/--
+Run a complete worker lifecycle against one exact retained connection
+generation.  Production keeps this scope alive until every accepted task token
+has either received its terminal response or the worker has failed closed.
+-/
+def Client.withServiceGeneration
+    (client : Client)
+    (action : Service → IO Result) :
+    IO (Except Temporal.Transport.CallError Result) :=
+  client.withGeneration fun pinned => action pinned.service
+
+end Temporal.WorkerClient

@@ -1,0 +1,470 @@
+import Temporal.Worker.Client
+
+namespace Temporal.Test.WorkerClient
+
+open Temporal
+open Temporal.WorkerClient
+
+private def fail (detail : String) : IO α :=
+  throw (IO.userError detail)
+
+private def expect (condition : Bool) (detail : String) : IO Unit :=
+  unless condition do fail detail
+
+private def expectEq [BEq α] [Repr α]
+    (actual expected : α) (detail : String) : IO Unit :=
+  unless actual == expected do
+    fail s!"{detail}: expected {repr expected}, got {repr actual}"
+
+private def exampleWorkflowType : String := "ExampleWorkflow"
+
+private def exampleActivityType : String := "ExampleActivity"
+
+private structure CallShape where
+  path : String
+  deadlineSeconds : Option Nat
+  cancellation : Bool
+deriving BEq, Repr
+
+private structure Harness where
+  calls : IO.Ref (Array CallShape)
+  requests : IO.Ref (Array ByteArray)
+  workflowResponse : IO.Ref PollWorkflowResponse
+  activityResponse : IO.Ref PollActivityResponse
+
+private def encodeResponse
+    (method : Grpc.MethodName) (h : Harness) :
+    IO (Except Temporal.Transport.CallError ByteArray) := do
+  if method == Temporal.Proto.describeNamespaceMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode {
+        namespace_info := some {
+          name := "default"
+          id := "00000000-0000-0000-0000-0000000000cc"
+        }
+      }).mapError fun _ => .responseDecoding
+  else if method == Temporal.Proto.pollWorkflowTaskQueueMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode
+        (← h.workflowResponse.get)).mapError fun _ => .responseDecoding
+  else if method ==
+      Temporal.Proto.respondWorkflowTaskCompletedMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode
+        {}).mapError fun _ => .responseDecoding
+  else if method ==
+      Temporal.Proto.respondWorkflowTaskFailedMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode
+        {}).mapError fun _ => .responseDecoding
+  else if method == Temporal.Proto.pollActivityTaskQueueMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode
+        (← h.activityResponse.get)).mapError fun _ => .responseDecoding
+  else if method ==
+      Temporal.Proto.respondActivityTaskCompletedMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.encode
+        {}).mapError fun _ => .responseDecoding
+  else if method ==
+      Temporal.Proto.respondActivityTaskFailedMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.encode
+        {}).mapError fun _ => .responseDecoding
+  else if method ==
+      Temporal.Proto.respondActivityTaskCanceledMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse.encode
+        {}).mapError fun _ => .responseDecoding
+  else if method ==
+      Temporal.Proto.recordActivityTaskHeartbeatMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse.encode
+        { cancel_requested := true }).mapError fun _ => .responseDecoding
+  else if method == Temporal.Proto.getWorkflowExecutionHistoryMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode
+        { history := some {} }).mapError fun _ => .responseDecoding
+  else
+    pure (.error .actionFailed)
+
+private def Harness.client (h : Harness) : Client :=
+  Client.ofTrustedInvoker {
+    invoke := fun method encode decode deadline cancellation request => do
+      h.calls.modify (·.push {
+        path := method.path
+        deadlineSeconds := deadline.map (·.seconds)
+        cancellation := cancellation.isSome
+      })
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes
+        | .error _ => return .error .requestEncoding
+      h.requests.modify (·.push bytes)
+      if let some signal := cancellation then
+        Temporal.Cancellation.cancel signal
+      match ← encodeResponse method h with
+      | .error error => pure (.error error)
+      | .ok response =>
+          pure <| decode response |>.mapError fun _ => .responseDecoding
+  }
+
+private def harness : IO Harness := do
+  let calls ← IO.mkRef (#[] : Array CallShape)
+  let requests ← IO.mkRef (#[] : Array ByteArray)
+  let workflowResponse ← IO.mkRef ({
+    task_token := ByteArray.mk #[1, 2]
+    workflow_execution := some {
+      workflow_id := "workflow-1"
+      run_id := "run-1"
+    }
+    workflow_type := some { name := exampleWorkflowType }
+    history := some { events := #[] }
+  } : PollWorkflowResponse)
+  let activityResponse ← IO.mkRef ({
+    task_token := ByteArray.mk #[3, 4]
+    workflow_namespace := "default"
+    workflow_type := some { name := exampleWorkflowType }
+    workflow_execution := some {
+      workflow_id := "workflow-1"
+      run_id := "run-1"
+    }
+    activity_type := some {
+      name := exampleActivityType
+    }
+    activity_id := "1"
+    input := some { payloads := #[] }
+    attempt := 1
+  } : PollActivityResponse)
+  pure { calls, requests, workflowResponse, activityResponse }
+
+private def workflowPollRequest : PollWorkflowRequest := {
+  «namespace» := "default"
+  task_queue := some { name := "queue-1" }
+  identity := "worker-1"
+}
+
+private def activityPollRequest : PollActivityRequest := {
+  «namespace» := "default"
+  task_queue := some { name := "queue-1" }
+  identity := "worker-1"
+}
+
+private def testNamespaceIdentityUsesWorkerInvoker : IO Unit := do
+  let h ← harness
+  match ← namespaceIdentity (Harness.client h) "default" with
+  | .ok identity =>
+      expectEq identity "00000000-0000-0000-0000-0000000000cc"
+        "worker namespace probe lost the immutable server identity"
+  | .error error => fail s!"worker namespace probe failed: {repr error}"
+  expectEq (← h.calls.get) #[{
+    path :=
+      "/temporal.api.workflowservice.v1.WorkflowService/DescribeNamespace"
+    deadlineSeconds := none
+    cancellation := false
+  }] "worker namespace evidence did not use the selected invoker"
+
+private def testWorkerMethodsAndOwnership : IO Unit := do
+  let h ← harness
+  let client := Harness.client h
+  let workflowCancellation ← Temporal.Cancellation.create
+  match ← pollWorkflowTask client workflowCancellation workflowPollRequest with
+  | .ok (some response) =>
+      expect (response.task_token == ByteArray.mk #[1, 2])
+        "workflow poll changed the task token"
+  | _ => fail "valid workflow task was not returned"
+  expect (← workflowCancellation.isCancelled)
+    "workflow poll did not carry the exact cancellation capability"
+
+  let activityCancellation ← Temporal.Cancellation.create
+  match ← pollActivityTask client activityCancellation activityPollRequest with
+  | .ok (some response) =>
+      expect (response.task_token == ByteArray.mk #[3, 4])
+        "activity poll changed the task token"
+  | _ => fail "valid activity task was not returned"
+  expect (← activityCancellation.isCancelled)
+    "activity poll did not carry the exact cancellation capability"
+
+  match ← completeWorkflowTask client {
+      task_token := ByteArray.mk #[1, 2]
+      commands := #[]
+      identity := "worker-1"
+      «namespace» := "default"
+      resource_id := "workflow-1"
+    } with
+  | .ok _ => pure ()
+  | .error error => fail s!"workflow completion failed: {repr error}"
+  match ← failWorkflowTask client {
+      task_token := ByteArray.mk #[1, 2]
+      failure := some { «message» := "replay failed" }
+      identity := "worker-1"
+      «namespace» := "default"
+      resource_id := "workflow-1"
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"workflow failure response failed: {repr error}"
+  match ← completeActivityTask client {
+      task_token := ByteArray.mk #[3, 4]
+      result := some { payloads := #[] }
+      identity := "worker-1"
+      «namespace» := "default"
+      resource_id := "workflow-1"
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"activity completion failed: {repr error}"
+  match ← failActivityTask client {
+      task_token := ByteArray.mk #[3, 4]
+      failure := some { «message» := "activity failed" }
+      identity := "worker-1"
+      «namespace» := "default"
+      resource_id := "workflow-1"
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"activity failure response failed: {repr error}"
+  match ← cancelActivityTask client {
+      task_token := ByteArray.mk #[3, 4]
+      identity := "worker-1"
+      «namespace» := "default"
+      resource_id := "workflow-1"
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"activity cancellation response failed: {repr error}"
+  match ← heartbeatActivityTask client {
+      task_token := ByteArray.mk #[3, 4]
+      identity := "worker-1"
+      «namespace» := "default"
+      resource_id := "workflow-1"
+    } with
+  | .ok response =>
+      expect response.cancel_requested
+        "activity heartbeat lost the cancellation response"
+  | .error error => fail s!"activity heartbeat failed: {repr error}"
+
+  let historyCancellation ← Temporal.Cancellation.create
+  match ← getHistoryPage client historyCancellation {
+      «namespace» := "default"
+      execution := some {
+        workflow_id := "workflow-1"
+        run_id := "run-1"
+      }
+      next_page_token := ByteArray.mk #[9]
+    } with
+  | .ok _ => pure ()
+  | .error error => fail s!"history continuation failed: {repr error}"
+  expect (← historyCancellation.isCancelled)
+    "history continuation did not carry shutdown cancellation"
+
+  let requests ← h.requests.get
+  expectEq requests.size 9
+    "worker request-shape capture count changed"
+  let workflowCompleted ← match
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode
+        requests[2]! with
+    | .ok request => pure request
+    | .error _ => fail "workflow completion request did not decode"
+  let workflowFailed ← match
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode
+        requests[3]! with
+    | .ok request => pure request
+    | .error _ => fail "workflow failure request did not decode"
+  let activityCompleted ← match
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.decode
+        requests[4]! with
+    | .ok request => pure request
+    | .error _ => fail "activity completion request did not decode"
+  let activityFailed ← match
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode
+        requests[5]! with
+    | .ok request => pure request
+    | .error _ => fail "activity failure request did not decode"
+  let activityCanceled ← match
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.decode
+        requests[6]! with
+    | .ok request => pure request
+    | .error _ => fail "activity cancellation request did not decode"
+  let activityHeartbeat ← match
+      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.decode
+        requests[7]! with
+    | .ok request => pure request
+    | .error _ => fail "activity heartbeat request did not decode"
+  for resourceId in #[
+      workflowCompleted.resource_id,
+      workflowFailed.resource_id,
+      activityCompleted.resource_id,
+      activityFailed.resource_id,
+      activityCanceled.resource_id,
+      activityHeartbeat.resource_id] do
+    expectEq resourceId "workflow-1"
+      "token-based worker request lost its workflow resource ID on the wire"
+
+  expectEq (← h.calls.get) #[
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue"
+      deadlineSeconds := some 70
+      cancellation := true
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/PollActivityTaskQueue"
+      deadlineSeconds := some 70
+      cancellation := true
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskCompleted"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskFailed"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompleted"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailed"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCanceled"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeat"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory"
+      deadlineSeconds := none
+      cancellation := true
+    }
+  ] "worker RPC method/deadline/cancellation policy changed"
+
+private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
+  let h ← harness
+  let client := Harness.client h
+  h.workflowResponse.set {}
+  match ← pollWorkflowTask client (← Temporal.Cancellation.create)
+      workflowPollRequest with
+  | .ok none => pure ()
+  | _ => fail "empty workflow long poll fabricated a task"
+  h.workflowResponse.set { task_token := ByteArray.mk #[1] }
+  match ← pollWorkflowTask client (← Temporal.Cancellation.create)
+      workflowPollRequest with
+  | .ok (some response) =>
+      expect (response.task_token == ByteArray.mk #[1])
+        "malformed workflow response lost its exact task token"
+      expect response.workflow_execution.isNone
+        "worker client fabricated a workflow execution"
+  | _ => fail "token-bearing workflow response was discarded"
+
+  h.activityResponse.set {}
+  match ← pollActivityTask client (← Temporal.Cancellation.create)
+      activityPollRequest with
+  | .ok none => pure ()
+  | _ => fail "empty activity long poll fabricated a task"
+  h.activityResponse.set { task_token := ByteArray.mk #[2] }
+  match ← pollActivityTask client (← Temporal.Cancellation.create)
+      activityPollRequest with
+  | .ok (some response) =>
+      expect (response.task_token == ByteArray.mk #[2])
+        "malformed activity response lost its exact task token"
+      expect response.activity_type.isNone
+        "worker client fabricated an activity type"
+  | _ => fail "token-bearing activity response was discarded"
+
+private def testProtocolFieldNumbersAndPeerStatus : IO Unit := do
+  let encoded ← match
+      _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest.encode {
+        «namespace» := "ns"
+        task_queue := some { name := "q" }
+        identity := "id"
+      } with
+    | .ok bytes => pure bytes
+    | .error _ => fail "worker poll request did not encode"
+  expect (encoded == ByteArray.mk #[
+    0x0a, 0x02, 0x6e, 0x73,
+    0x12, 0x03, 0x0a, 0x01, 0x71,
+    0x1a, 0x02, 0x69, 0x64
+  ]) "worker poll field numbers diverged from Temporal API 1.36.1"
+
+  let workflowCompleted ← match
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode
+        { resource_id := "w" } with
+    | .ok bytes => pure bytes
+    | .error _ => fail "workflow completion resource ID did not encode"
+  let workflowFailed ← match
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.encode
+        { resource_id := "w" } with
+    | .ok bytes => pure bytes
+    | .error _ => fail "workflow failure resource ID did not encode"
+  let activityCompleted ← match
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.encode
+        { resource_id := "w" } with
+    | .ok bytes => pure bytes
+    | .error _ => fail "activity completion resource ID did not encode"
+  let activityFailed ← match
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.encode
+        { resource_id := "w" } with
+    | .ok bytes => pure bytes
+    | .error _ => fail "activity failure resource ID did not encode"
+  let activityCanceled ← match
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.encode
+        { resource_id := "w" } with
+    | .ok bytes => pure bytes
+    | .error _ => fail "activity cancellation resource ID did not encode"
+  let activityHeartbeat ← match
+      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.encode
+        { resource_id := "w" } with
+    | .ok bytes => pure bytes
+    | .error _ => fail "activity heartbeat resource ID did not encode"
+  expect (#[
+      workflowCompleted,
+      workflowFailed,
+      activityCompleted,
+      activityFailed,
+      activityCanceled,
+      activityHeartbeat] == #[
+      ByteArray.mk #[0x92, 0x01, 0x01, 0x77],
+      ByteArray.mk #[0x5a, 0x01, 0x77],
+      ByteArray.mk #[0x42, 0x01, 0x77],
+      ByteArray.mk #[0x4a, 0x01, 0x77],
+      ByteArray.mk #[0x42, 0x01, 0x77],
+      ByteArray.mk #[0x2a, 0x01, 0x77]])
+    "worker resource ID field numbers diverged from the Temporal API"
+
+  let status := Grpc.Status.error .resourceExhausted "pollers exhausted"
+  let peer := Client.ofTrustedInvoker {
+    invoke := fun _ _ _ _ _ _ => pure (.error (.rpc status))
+  }
+  match ← pollWorkflowTask peer (← Temporal.Cancellation.create)
+      workflowPollRequest with
+  | .error error =>
+      expectEq error.peerStatus? (some status)
+        "worker client lost the exact Temporal peer status"
+  | .ok _ => fail "worker client accepted a peer failure"
+
+def main : IO Unit := do
+  testNamespaceIdentityUsesWorkerInvoker
+  testWorkerMethodsAndOwnership
+  testEmptyPollsAndTokenBearingResponses
+  testProtocolFieldNumbersAndPeerStatus
+  IO.println "Temporal worker transport tests passed"
+
+end Temporal.Test.WorkerClient
+
+def main : IO Unit :=
+  Temporal.Test.WorkerClient.main

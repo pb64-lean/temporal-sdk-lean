@@ -17,6 +17,7 @@ lean_lib «TemporalCore» where
   roots := #[
     `Temporal.Json,
     `Temporal.Cancellation,
+    `Temporal.Identifiers,
     `Temporal.Net.Native,
     `Temporal.Net.Posix,
     `Temporal.Net.Resolver,
