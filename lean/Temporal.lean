@@ -18,6 +18,7 @@ import Temporal.Client.ExactStart
 import Temporal.Worker.Client
 import Temporal.Worker.Liveness
 import Temporal.Worker.Connection
+import Temporal.Worker.Runtime
 
 /-!
 # Temporal

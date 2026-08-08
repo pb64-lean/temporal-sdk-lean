@@ -1,0 +1,2037 @@
+import Temporal.Payloads
+import Temporal.Worker.Connection
+import Temporal.Worker.Liveness
+import Std.Sync.Mutex
+
+/-!
+# Owned Temporal worker poll supervisor
+
+This runtime owns two non-sticky poll loops and every task token they receive.
+The workflow-task handler and activity implementations remain injected: a
+workflow task reaches one `WorkflowTaskHandler`, and activity tasks are routed
+by activity type through a caller-built `Registry`.  A body is executed once;
+only its immutable terminal response may be retried.
+
+Production runs the worker beneath a supervised connection generation: a
+transport-liveness failure (a dead or unprovable connection) retires the
+poisoned generation and rebuilds a fresh one with bounded backoff, matching
+the Java Temporal SDK's poller, which retries transport failures indefinitely
+and never terminates the process. All other failures stay fail-closed.
+-/
+
+namespace Temporal.Worker.Runtime
+
+abbrev Service := Temporal.WorkerClient.Service
+abbrev ClientError := Temporal.WorkerClient.Error
+abbrev WorkflowTask := Temporal.WorkerClient.PollWorkflowResponse
+abbrev ActivityTask := Temporal.WorkerClient.PollActivityResponse
+abbrev Command := _root_.temporal.api.command.v1.Command
+abbrev Payloads := _root_.temporal.api.common.v1.Payloads
+abbrev Failure := _root_.temporal.api.failure.v1.Failure
+abbrev WorkflowExecution :=
+  _root_.temporal.api.common.v1.WorkflowExecution
+
+inductive Phase where
+  | configuration
+  | workflowPoll
+  | workflowHistory
+  | workflowHandler
+  | workflowResponse
+  | activityPoll
+  | activityHandler
+  | activityResponse
+  | supervisor
+deriving BEq, DecidableEq, Repr
+
+structure Error where
+  phase : Phase
+  detail : String
+  client : Option ClientError := none
+deriving Repr
+
+namespace Error
+
+def localFailure (phase : Phase) (detail : String) : Error :=
+  { phase, detail }
+
+def remote (phase : Phase) (detail : String) (client : ClientError) : Error :=
+  { phase, detail, client := some client }
+
+def peerStatus? (error : Error) : Option Grpc.Status :=
+  error.client.bind (·.peerStatus?)
+
+/--
+Transport-liveness classification for one settled worker failure.  The
+generation supervisor rebuilds the connection generation exactly for these
+failures and fails closed for everything else.  True only for a peer status in
+the channel's transport-ambiguous set — the codes the transport can synthesize
+for a dead connection (`CANCELLED`, `UNKNOWN`, `DEADLINE_EXCEEDED`,
+`RESOURCE_EXHAUSTED`, `INTERNAL`, `UNAVAILABLE`) — and for the local long-poll
+deadline.  Worker-authentication and namespace failures
+(`invalidNamespaceResponse`, `UNAUTHENTICATED`, `PERMISSION_DENIED`), protocol
+violations, configuration errors, channel-lifecycle violations, and every
+local supervisor failure remain fatal.
+-/
+def transportLiveness (error : Error) : Bool :=
+  match error.client with
+  | some (.transport transport) =>
+      match transport with
+      | .rpc status =>
+          Temporal.Transport.SharedChannel.rpcCodeRequiresGenerationRetirement
+            status.code
+      | .localDeadlineExceeded => true
+      | _ => false
+  | some .invalidNamespaceResponse => false
+  | none => false
+
+end Error
+
+structure WorkflowReply where
+  commands : Array Command
+
+inductive ActivityReply where
+  | completed (result : Option Payloads := none)
+  | failed (failure : Failure)
+  | canceled (details : Option Payloads := none)
+
+structure ActivityContext where
+  task : ActivityTask
+  shutdown : Temporal.Cancellation
+  heartbeat :
+    Option Payloads →
+      IO (Except Error
+        _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse)
+
+/--
+The runtime's routing seam.  `Handlers.ofRegistry` builds this from the public
+workflow-handler and activity-registry surfaces; deterministic tests may
+instantiate the raw callbacks directly.
+-/
+structure Handlers where
+  /-- Workflow types this worker admits; anything else fails the task lease. -/
+  supportedWorkflowTypes : Array String
+  workflow : WorkflowTask → IO (Except String WorkflowReply)
+  activity : ActivityContext → IO (Except String ActivityReply)
+
+/-!
+## Workflow-task handler seam
+
+The runtime owns polling, complete history pagination, command validation, and
+the task-completion/failure mechanics.  A `WorkflowTaskHandler` is only the
+deterministic interpretation step: given one workflow task whose history is
+already complete, produce the commands for its completion or a failure detail
+that fails the task lease.  The SDK's replay engine will implement this
+interface; until then `ofCallback` adapts a caller-supplied interpretation.
+-/
+
+structure WorkflowTaskHandler where
+  handle : WorkflowTask → IO (Except String WorkflowReply)
+
+namespace WorkflowTaskHandler
+
+/-- Pass-through handler over a raw interpretation callback. -/
+def ofCallback
+    (callback : WorkflowTask → IO (Except String WorkflowReply)) :
+    WorkflowTaskHandler :=
+  { handle := callback }
+
+end WorkflowTaskHandler
+
+/-!
+## Activity registry
+
+Activities register by name with a typed decode/encode pair and a handler
+taking the decoded input, the runtime activity context, and a fresh per-body
+cancellation token.  Dispatch routes each polled task by its activity type;
+execution is liveness-wrapped: heartbeats stay live independently of the body,
+a server-observed `cancel_requested` settles as CANCELED, and a worker-local
+interruption settles as a failure carrying canceled provenance (the frontend
+rejects a CANCELED respond without a prior server cancellation request).
+
+Every malformed task, unknown activity type, or body failure becomes a
+task-local terminal reply — never a worker-fatal error.
+-/
+
+private def failureReply (detail : String) : ActivityReply :=
+  .failed (Temporal.Payloads.failureOf detail)
+
+/--
+Settlement for a body interrupted locally (worker shutdown) without any
+server-side cancellation request.  The Temporal frontend rejects
+`RespondActivityTaskCanceled` unless cancellation was requested first
+(`unable to mark activity as canceled without activity being request canceled
+first`), so this must settle through `RespondActivityTaskFailed`.  The Java
+SDK produces the same shape for a locally aborted body: a failure whose
+cancellation provenance is carried as `canceled_failure_info` while the
+activity still fails visibly in the workflow.
+-/
+def locallyInterruptedReply : ActivityReply :=
+  .failed {
+    «message» :=
+      "the Temporal activity was interrupted by local worker shutdown \
+        without a server cancellation request"
+    canceled_failure_info := some {}
+  }
+
+/--
+Run one activity body under the liveness owner and map its settled outcome to
+the exact terminal reply shape.
+-/
+def superviseActivity
+    (context : ActivityContext)
+    (body : Temporal.Cancellation → IO (Except String Payloads))
+    (effects : Temporal.Worker.Liveness.Effects := {}) :
+    IO ActivityReply := do
+  let heartbeat :
+      IO (Except String Temporal.Worker.Liveness.HeartbeatResponse) := do
+    match ← context.heartbeat none with
+    | .ok response => pure (.ok response)
+    | .error _ => pure (.error "Temporal activity heartbeat failed")
+  match ← Temporal.Worker.Liveness.execute
+      context.shutdown heartbeat body effects with
+  | .error error =>
+      pure (failureReply s!"Temporal activity liveness failed: {repr error}")
+  | .ok (.completed result) => pure (.completed (some result))
+  | .ok (.failed detail) => pure (failureReply detail)
+  -- Only a server-observed cancellation request may settle as CANCELED; the
+  -- frontend rejects that respond otherwise and a worker-local interruption
+  -- must fail the task instead.
+  | .ok (.canceled true) => pure (.canceled none)
+  | .ok (.canceled false) => pure locallyInterruptedReply
+
+/--
+One registered activity handler: decoded input, the runtime context, and the
+fresh liveness-owned cancellation for exactly this body.
+-/
+abbrev ActivityHandler (Input Output : Type) :=
+  Input → ActivityContext → Temporal.Cancellation →
+    IO (Except String Output)
+
+private structure ActivityEntry where
+  name : String
+  run :
+    ActivityContext → Payloads → Temporal.Worker.Liveness.Effects →
+      IO ActivityReply
+
+structure Registry where
+  private mk ::
+  private entries : Array ActivityEntry
+  private livenessEffects : Temporal.Worker.Liveness.Effects
+
+namespace Registry
+
+/--
+An empty registry.  `livenessEffects` is a deterministic-test seam; production
+keeps the default 500 ms liveness timer.
+-/
+def empty
+    (livenessEffects : Temporal.Worker.Liveness.Effects := {}) : Registry :=
+  .mk #[] livenessEffects
+
+def names (registry : Registry) : Array String :=
+  registry.entries.map (·.name)
+
+/--
+Register one typed activity.  Returns `none` for a blank/unsafe name or a
+duplicate registration; routing must stay unambiguous.
+-/
+def register?
+    (registry : Registry) (name : String)
+    (decode : Payloads → Except Temporal.Payloads.Error Input)
+    (encode : Output → Payloads)
+    (handler : ActivityHandler Input Output) : Option Registry :=
+  if !Temporal.Identifiers.isSafeNonBlank name ||
+      registry.entries.any (·.name == name) then
+    none
+  else
+    some (.mk
+      (registry.entries.push {
+        name
+        run := fun context input effects => do
+          match decode input with
+          | .error error =>
+              pure (failureReply s!"{name} payload was invalid: {repr error}")
+          | .ok decoded =>
+              superviseActivity context
+                (fun cancellation => do
+                  match ← handler decoded context cancellation with
+                  | .ok output => pure (.ok (encode output))
+                  | .error detail => pure (.error detail))
+                effects
+      })
+      registry.livenessEffects)
+
+/--
+Route one polled activity task.  This dispatcher is exception-total at the
+worker boundary: every malformed task, unroutable activity type, or local body
+failure is represented as a terminal task reply.
+-/
+def dispatch
+    (registry : Registry) (context : ActivityContext) :
+    IO (Except String ActivityReply) := do
+  let reply ← try
+    match context.task.input with
+    | none =>
+        pure (failureReply "Temporal activity omitted its input payloads")
+    | some input =>
+        match context.task.activity_type with
+        | none => pure (failureReply "Temporal activity omitted its type")
+        | some activity =>
+            match registry.entries.find? (·.name == activity.name) with
+            | some entry => entry.run context input registry.livenessEffects
+            | none =>
+                pure (failureReply
+                  s!"unsupported Temporal activity type '{activity.name}'")
+  catch _ =>
+    pure (failureReply "the Temporal activity registry failed unexpectedly")
+  pure (.ok reply)
+
+end Registry
+
+/-- Assemble the runtime routing seam from the public handler surfaces. -/
+def Handlers.ofRegistry
+    (supportedWorkflowTypes : Array String)
+    (workflowHandler : WorkflowTaskHandler)
+    (registry : Registry) : Handlers := {
+  supportedWorkflowTypes
+  workflow := workflowHandler.handle
+  activity := registry.dispatch
+}
+
+/-!
+## Activity ownership supervision
+-/
+
+/--
+Read-only evidence about the activity supervisor's exact capacity and sequence
+ownership. The production mutex stores the same fields together with a proof
+of `Invariant`; this projection is not a detached accounting model.
+-/
+structure ActivitySupervisorSnapshot where
+  configuredCapacity : Nat
+  nextSequence : Nat
+  owned : Nat
+  activeSequences : List Nat
+  pendingSequences : List Nat
+  claimedSequences : List Nat
+deriving BEq, Repr
+
+namespace ActivitySupervisorSnapshot
+
+def valid (snapshot : ActivitySupervisorSnapshot) : Bool :=
+  snapshot.configuredCapacity != 0 &&
+  snapshot.nextSequence != 0 &&
+  decide snapshot.activeSequences.Nodup &&
+  decide snapshot.pendingSequences.Nodup &&
+  decide snapshot.claimedSequences.Nodup &&
+  snapshot.pendingSequences.all
+    (fun sequence => !snapshot.claimedSequences.contains sequence) &&
+  snapshot.pendingSequences.all
+    (fun sequence => snapshot.activeSequences.contains sequence) &&
+  snapshot.claimedSequences.all
+    (fun sequence => snapshot.activeSequences.contains sequence) &&
+  snapshot.activeSequences.all
+    (fun sequence =>
+      snapshot.pendingSequences.contains sequence ||
+        snapshot.claimedSequences.contains sequence) &&
+  snapshot.activeSequences.length == snapshot.owned &&
+  decide (snapshot.owned ≤ snapshot.configuredCapacity) &&
+  snapshot.activeSequences.all
+    (fun sequence => sequence < snapshot.nextSequence) &&
+  snapshot.pendingSequences.all
+    (fun sequence => sequence < snapshot.nextSequence) &&
+  snapshot.claimedSequences.all
+    (fun sequence => sequence < snapshot.nextSequence)
+
+/--
+Every active owner maps to exactly one concrete pending or reaper-claimed
+publication slot. Those custody sets are unique and disjoint; active ownership
+is capacity bounded and drawn strictly below the next fresh sequence.
+`nextSequence` starts positive and can only advance across checked state
+publications.
+-/
+def Invariant (snapshot : ActivitySupervisorSnapshot) : Prop :=
+  snapshot.valid = true
+
+/--
+A checked successor preserves configured capacity and the fresh-sequence
+frontier. New reservations enter pending at or above the previous frontier;
+pending owners may only remain pending or move to claimed; claimed owners
+cannot return to pending; and an active owner may retire only if the previous
+state already carried its claimed concrete slot.
+-/
+def validSuccessor
+    (previous candidate : ActivitySupervisorSnapshot) : Bool :=
+  previous.valid &&
+  candidate.valid &&
+  candidate.configuredCapacity == previous.configuredCapacity &&
+  decide (previous.nextSequence ≤ candidate.nextSequence) &&
+  candidate.activeSequences.all
+    (fun sequence =>
+      previous.activeSequences.contains sequence ||
+        decide (previous.nextSequence ≤ sequence)) &&
+  candidate.pendingSequences.all
+    (fun sequence =>
+      previous.pendingSequences.contains sequence ||
+        decide (previous.nextSequence ≤ sequence)) &&
+  candidate.claimedSequences.all
+    (fun sequence =>
+      previous.claimedSequences.contains sequence ||
+        previous.pendingSequences.contains sequence) &&
+  previous.activeSequences.all
+    (fun sequence =>
+      candidate.activeSequences.contains sequence ||
+        previous.claimedSequences.contains sequence)
+
+end ActivitySupervisorSnapshot
+
+structure Effects where
+  sleepMs : Nat → IO Unit := fun milliseconds =>
+    IO.sleep (UInt32.ofNat milliseconds)
+  spawnActivity :
+      IO (Except Error Unit) →
+        IO (Task (Except IO.Error (Except Error Unit))) :=
+    fun action => IO.asTask action Task.Priority.dedicated
+  /--
+  A fail-closed audit hook over immutable supervisor evidence. Production
+  accepts every successor that satisfies `validSuccessor`; tests and embedders
+  may reject a transition to exercise containment without access to the mutex
+  state or its concrete promises/tasks.
+  -/
+  auditActivitySupervisorSuccessor :
+      ActivitySupervisorSnapshot → ActivitySupervisorSnapshot → Bool :=
+    fun _ _ => true
+  /--
+  Visible report for one abandoned terminal activity settlement.  The Java
+  Temporal SDK never kills the worker when a terminal respond RPC is rejected
+  (`RespondActivityTaskCompleted/Failed/Canceled` errors are logged and
+  dropped; NOT_FOUND after an activity timeout is routine); the task is then
+  resolved server-side by its heartbeat/schedule timeouts, which fail the
+  activity visibly in the workflow.  The default writes to stderr so an
+  unwired embedder can never drop the report silently.
+  -/
+  reportAbandonedActivitySettlement : String → IO Unit :=
+    fun detail => do
+      try IO.eprintln detail catch _ => pure ()
+  /--
+  Visible report for one worker connection-generation rebuild.  The Java
+  Temporal SDK's poller (`io.temporal.internal.worker.Poller`) logs a poll
+  failure and keeps polling after a backoff; a transport failure never
+  terminates the worker or the process.  The default writes to stderr so an
+  unwired embedder can never drop the report silently.
+  -/
+  reportWorkerReconnect : String → IO Unit :=
+    fun detail => do
+      try IO.eprintln detail catch _ => pure ()
+
+/--
+Universe-small monomorphic generation runner.  Production supplies
+`Owner.withWorkerGeneration`; deterministic tests can prove that the callback
+remains live until every owned poll/task has joined.
+-/
+abbrev GenerationRunner :=
+  (Service → IO (Except Error Unit)) →
+    IO (Except Temporal.Transport.CallError (Except Error Unit))
+
+structure Runtime where
+  service : Service
+  /-- Production owner whose exact connection generation encloses the worker. -/
+  connection : Option Temporal.Worker.Connection.Owner := none
+  /-- Immutable server namespace ID that every production generation must prove. -/
+  namespaceIdentity : String := ""
+  /-- Deterministic retained-scope seam; production uses `connection`. -/
+  runWorkerGenerationForTest : Option GenerationRunner := none
+  /-- True only while the worker is running inside an exact retained scope. -/
+  exactGeneration : Bool := false
+  temporalNamespace : String
+  taskQueue : String
+  identity : String
+  handlers : Handlers
+  effects : Effects := {}
+  maxConcurrentActivities : Nat := 512
+
+def Runtime.ofConnection
+    (connection : Temporal.Worker.Connection.Owner)
+    (namespaceIdentity : String)
+    (handlers : Handlers)
+    (effects : Effects := {})
+    (maxConcurrentActivities : Nat := 512) : Runtime := {
+  service := connection.workerService
+  connection := some connection
+  namespaceIdentity
+  temporalNamespace := connection.temporalNamespace
+  taskQueue := connection.taskQueue
+  identity := connection.identity
+  handlers
+  effects
+  maxConcurrentActivities
+}
+
+def Runtime.createForTest
+    (service : Service)
+    (temporalNamespace taskQueue identity : String)
+    (handlers : Handlers)
+    (effects : Effects := {})
+    (maxConcurrentActivities : Nat := 512)
+    (namespaceIdentity : String := "")
+    (runWorkerGenerationForTest : Option GenerationRunner := none) : Runtime := {
+  service
+  namespaceIdentity
+  runWorkerGenerationForTest
+  temporalNamespace
+  taskQueue
+  identity
+  handlers
+  effects
+  maxConcurrentActivities
+}
+
+structure Owner where
+  private mk ::
+  await : IO (Except Error Unit)
+  /--
+  Wait until both owned poller tasks have reached the instruction immediately
+  before their first Poll RPC. This is a local scheduling/dispatch handshake,
+  not evidence that either network request succeeded.
+  -/
+  awaitPollingStarted : IO (Except Error Unit)
+  /--
+  Stop fresh polling and publish local cancellation to every activity body
+  without waiting for those bodies to settle.  Composition owners use this
+  half-close to unblock child runners before joining the worker.
+  -/
+  requestClose : IO Unit
+  close : IO (Except Error Unit)
+  /-- Inspect the proof-carrying activity owner state without mutating it. -/
+  activitySupervisorSnapshot : IO ActivitySupervisorSnapshot
+
+private structure StopSignals where
+  shutdown : Temporal.Cancellation
+  workflowPoll : Temporal.Cancellation
+  activityPoll : Temporal.Cancellation
+
+private def StopSignals.stop (signals : StopSignals) : IO Unit := do
+  Temporal.Cancellation.cancel signals.shutdown
+  Temporal.Cancellation.cancel signals.workflowPoll
+  Temporal.Cancellation.cancel signals.activityPoll
+
+private abbrev ActivityOwnedTask :=
+  Task (Except IO.Error (Except Error Unit))
+
+private abbrev PollReadiness :=
+  IO.Promise (Except Error Unit)
+
+private def awaitPollReadiness
+    (readiness : PollReadiness)
+    (context : String) : IO (Except Error Unit) := do
+  let some result ← IO.wait readiness.result?
+    | pure (.error (.localFailure .supervisor
+        s!"{context} readiness notification was dropped"))
+  pure result
+
+private inductive PublishedActivity where
+  | spawned (task : ActivityOwnedTask)
+  | inline (result : Except Error Unit)
+deriving Nonempty
+
+private structure ActivitySlot where
+  sequence : Nat
+  publication : IO.Promise PublishedActivity
+
+private structure ActivitySupervisorDraft where
+  closing : Bool := false
+  configuredCapacity : Nat
+  nextSequence : Nat := 1
+  owned : Nat := 0
+  active : List Nat := []
+  pending : List ActivitySlot := []
+  claimed : List ActivitySlot := []
+  wake : IO.Promise Unit
+  firstFailure : Option Error := none
+
+private def ActivitySupervisorDraft.snapshot
+    (state : ActivitySupervisorDraft) : ActivitySupervisorSnapshot := {
+  configuredCapacity := state.configuredCapacity
+  nextSequence := state.nextSequence
+  owned := state.owned
+  activeSequences := state.active
+  pendingSequences := state.pending.map ActivitySlot.sequence
+  claimedSequences := state.claimed.map ActivitySlot.sequence
+}
+
+/--
+The mutex stores proof with the actual pending and reaper-claimed promise
+slots, counters, and owner sequence lists. A reaper claim never moves the sole
+concrete slot onto an unchecked stack: the same slot remains in `claimed`
+until its published task has actually joined. There is no unchecked public
+constructor for this state.
+-/
+private structure ActivitySupervisorState where
+  closing : Bool
+  configuredCapacity : Nat
+  nextSequence : Nat
+  owned : Nat
+  active : List Nat
+  pending : List ActivitySlot
+  claimed : List ActivitySlot
+  wake : IO.Promise Unit
+  firstFailure : Option Error
+  invariant : ({
+    configuredCapacity
+    nextSequence
+    owned
+    activeSequences := active
+    pendingSequences := pending.map ActivitySlot.sequence
+    claimedSequences := claimed.map ActivitySlot.sequence
+  } : ActivitySupervisorSnapshot).Invariant
+
+private def ActivitySupervisorState.toDraft
+    (state : ActivitySupervisorState) : ActivitySupervisorDraft := {
+  closing := state.closing
+  configuredCapacity := state.configuredCapacity
+  nextSequence := state.nextSequence
+  owned := state.owned
+  active := state.active
+  pending := state.pending
+  claimed := state.claimed
+  wake := state.wake
+  firstFailure := state.firstFailure
+}
+
+private def ActivitySupervisorState.snapshot
+    (state : ActivitySupervisorState) : ActivitySupervisorSnapshot := {
+  configuredCapacity := state.configuredCapacity
+  nextSequence := state.nextSequence
+  owned := state.owned
+  activeSequences := state.active
+  pendingSequences := state.pending.map ActivitySlot.sequence
+  claimedSequences := state.claimed.map ActivitySlot.sequence
+}
+
+private def ActivitySupervisorDraft.checked
+    (state : ActivitySupervisorDraft)
+    (context : String) : Except Error ActivitySupervisorState :=
+  let snapshot := state.snapshot
+  if invariant : snapshot.valid = true then
+    .ok {
+      closing := state.closing
+      configuredCapacity := state.configuredCapacity
+      nextSequence := state.nextSequence
+      owned := state.owned
+      active := state.active
+      pending := state.pending
+      claimed := state.claimed
+      wake := state.wake
+      firstFailure := state.firstFailure
+      invariant := invariant
+    }
+  else
+    .error (.localFailure .supervisor
+      s!"Temporal activity supervisor invariant violation during {context}: \
+        {repr snapshot}")
+
+private def ActivitySupervisorDraft.checkedAfter
+    (state : ActivitySupervisorDraft)
+    (previous : ActivitySupervisorState)
+    (audit : ActivitySupervisorSnapshot →
+      ActivitySupervisorSnapshot → Bool)
+    (context : String) : Except Error ActivitySupervisorState :=
+  let previousSnapshot := previous.snapshot
+  let candidateSnapshot := state.snapshot
+  if !ActivitySupervisorSnapshot.validSuccessor
+      previousSnapshot candidateSnapshot ||
+      !audit previousSnapshot candidateSnapshot then
+    .error (.localFailure .supervisor
+      s!"Temporal activity supervisor rejected an invalid successor during \
+        {context}: previous={repr previousSnapshot}, \
+        candidate={repr candidateSnapshot}")
+  else
+    state.checked context
+
+/--
+Contain a rejected transition while retaining the last proven structural
+state. Only control fields change, so the stored invariant proof remains exact.
+-/
+private def ActivitySupervisorState.contain
+    (state : ActivitySupervisorState)
+    (wake : IO.Promise Unit)
+    (error : Error) : ActivitySupervisorState := {
+  closing := true
+  configuredCapacity := state.configuredCapacity
+  nextSequence := state.nextSequence
+  owned := state.owned
+  active := state.active
+  pending := state.pending
+  claimed := state.claimed
+  wake
+  firstFailure := state.firstFailure.orElse fun _ => some error
+  invariant := state.invariant
+}
+
+private def ActivitySupervisorState.updateControl
+    (state : ActivitySupervisorState)
+    (closing : Bool)
+    (wake : IO.Promise Unit)
+    (failure : Option Error) : ActivitySupervisorState := {
+  closing
+  configuredCapacity := state.configuredCapacity
+  nextSequence := state.nextSequence
+  owned := state.owned
+  active := state.active
+  pending := state.pending
+  claimed := state.claimed
+  wake
+  firstFailure := state.firstFailure.orElse fun _ => failure
+  invariant := state.invariant
+}
+
+private structure ActivitySupervisor where
+  runtime : Runtime
+  signals : StopSignals
+  state : Std.Mutex ActivitySupervisorState
+
+private inductive ActivityAdmission where
+  | admitted (slot : ActivitySlot)
+  | closing
+  | capacity
+  | failed (error : Error)
+
+private inductive NextActivity where
+  | slot (slot : ActivitySlot)
+  | wait (wake : IO.Promise Unit)
+  | stop
+  /--
+  The checked claim was rejected. `ownedSlots` is the last proven concrete
+  set of pending and claimed publications whose task/token custody must still
+  be joined before the supervisor may report the invariant failure.
+  -/
+  | failed (error : Error) (ownedSlots : List ActivitySlot)
+
+private def ActivitySupervisor.create
+    (runtime : Runtime) (signals : StopSignals) :
+    IO (Except Error ActivitySupervisor) := do
+  let wake ← IO.Promise.new
+  match (ActivitySupervisorDraft.checked {
+      configuredCapacity := runtime.maxConcurrentActivities
+      wake
+    } "initialization") with
+  | .error error => pure (.error error)
+  | .ok initial =>
+      pure (.ok {
+        runtime
+        signals
+        state := ← Std.Mutex.new initial
+      })
+
+private def ActivitySupervisor.reserve
+    (supervisor : ActivitySupervisor) : IO ActivityAdmission := do
+  let publication ← IO.Promise.new
+  let admission : ActivityAdmission ← supervisor.state.atomically do
+    let state ← get
+    if state.closing then
+      pure ActivityAdmission.closing
+    else if state.owned >= state.configuredCapacity then
+      pure ActivityAdmission.capacity
+    else
+      let slot : ActivitySlot := {
+        sequence := state.nextSequence
+        publication
+      }
+      let nextWake ← IO.Promise.new
+      let candidate : ActivitySupervisorDraft := {
+        state.toDraft with
+        nextSequence := state.nextSequence + 1
+        owned := state.owned + 1
+        active := state.active ++ [slot.sequence]
+        pending := state.pending ++ [slot]
+        wake := nextWake
+      }
+      match candidate.checkedAfter state
+          supervisor.runtime.effects.auditActivitySupervisorSuccessor
+          "activity reservation" with
+      | .ok next =>
+          set next
+          state.wake.resolve ()
+          pure (ActivityAdmission.admitted slot)
+      | .error error =>
+          set (state.contain nextWake error)
+          state.wake.resolve ()
+          pure (ActivityAdmission.failed error)
+  match admission with
+  | .failed _ => supervisor.signals.stop
+  | _ => pure ()
+  pure admission
+
+private def ActivitySupervisor.next
+    (supervisor : ActivitySupervisor) : IO NextActivity := do
+  let next : NextActivity ← supervisor.state.atomically do
+    let state ← get
+    match state.pending with
+    | slot :: pending =>
+        let candidate : ActivitySupervisorDraft := {
+          state.toDraft with
+          pending
+          claimed := state.claimed ++ [slot]
+        }
+        match candidate.checkedAfter state
+            supervisor.runtime.effects.auditActivitySupervisorSuccessor
+            "activity reaper claim" with
+        | .ok next =>
+            set next
+            pure (NextActivity.slot slot)
+        | .error error =>
+            let nextWake ← IO.Promise.new
+            set (state.contain nextWake error)
+            state.wake.resolve ()
+            pure (NextActivity.failed error (state.pending ++ state.claimed))
+    | [] =>
+        if state.closing &&
+            (state.owned == 0 || state.firstFailure.isSome) then
+          pure NextActivity.stop
+        else
+          pure (NextActivity.wait state.wake)
+  match next with
+  | .failed _ _ => supervisor.signals.stop
+  | _ => pure ()
+  pure next
+
+private def ActivitySupervisor.requestClose
+    (supervisor : ActivitySupervisor) : IO Unit := do
+  let wake ← supervisor.state.atomically do
+    let state ← get
+    let nextWake ← IO.Promise.new
+    set (state.updateControl true nextWake none)
+    pure state.wake
+  wake.resolve ()
+  supervisor.signals.stop
+
+private def ActivitySupervisor.recordFailure
+    (supervisor : ActivitySupervisor) (error : Error) : IO Unit := do
+  let wake ← supervisor.state.atomically do
+    let state ← get
+    let nextWake ← IO.Promise.new
+    set (state.updateControl true nextWake (some error))
+    pure state.wake
+  wake.resolve ()
+  supervisor.signals.stop
+
+private def ActivitySupervisor.finishRunning
+    (supervisor : ActivitySupervisor)
+    (slot : ActivitySlot)
+    (result : Except Error Unit) : IO (Except Error Unit) := do
+  let (wake, shouldStop, invariantFailure) ← supervisor.state.atomically do
+    let state ← get
+    let resultFailure :=
+      match result with
+      | .ok () => none
+      | .error error => some error
+    let invariantFailure :=
+      if state.active.contains slot.sequence then
+        none
+      else
+        some (Error.localFailure .supervisor
+          s!"Temporal activity owner {slot.sequence} finished without active ownership")
+    let failure :=
+      invariantFailure.orElse fun _ => resultFailure
+    let nextWake ← IO.Promise.new
+    set (state.updateControl
+      (state.closing || failure.isSome) nextWake failure)
+    pure (state.wake, failure.isSome, invariantFailure)
+  wake.resolve ()
+  if shouldStop then supervisor.signals.stop
+  match invariantFailure with
+  | none => pure (.ok ())
+  | some error => pure (.error error)
+
+private def ActivitySupervisor.finishJoined
+    (supervisor : ActivitySupervisor)
+    (slot : ActivitySlot)
+    (result : Except Error Unit) : IO (Except Error Unit) := do
+  -- `reap` reaches this transition only after waiting for the publication and
+  -- then for the exact spawned task, if any.
+  -- The body records its terminal result before it returns. The reaper repeats
+  -- this idempotently so an unexpected task exception is still recorded before
+  -- the exact owned-capacity lease is released below.
+  match ← supervisor.finishRunning slot result with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let (wake, publicationFailure) ← supervisor.state.atomically do
+    let state ← get
+    let nextWake ← IO.Promise.new
+    let exactOwnershipFailure :=
+      if state.owned == 0 then
+        some (Error.localFailure .supervisor
+          "Temporal activity was joined without an owned task")
+      else if !state.active.contains slot.sequence then
+        some (Error.localFailure .supervisor
+          s!"Temporal activity owner {slot.sequence} was joined without active ownership")
+      else if state.pending.any (fun pending =>
+          pending.sequence == slot.sequence) then
+        some (Error.localFailure .supervisor
+          s!"Temporal activity owner {slot.sequence} was joined before reaper claim")
+      else if !state.claimed.any (fun claimed =>
+          claimed.sequence == slot.sequence) then
+        some (Error.localFailure .supervisor
+          s!"Temporal activity owner {slot.sequence} was joined without claimed ownership")
+      else
+        none
+    match exactOwnershipFailure with
+    | some error =>
+        set (state.contain nextWake error)
+        pure (state.wake, some error)
+    | none =>
+        let candidate : ActivitySupervisorDraft := {
+          state.toDraft with
+          owned := state.owned - 1
+          active := state.active.filter (· != slot.sequence)
+          claimed := state.claimed.filter
+            (fun claimed => claimed.sequence != slot.sequence)
+          wake := nextWake
+        }
+        match candidate.checkedAfter state
+            supervisor.runtime.effects.auditActivitySupervisorSuccessor
+            "activity owner release" with
+        | .ok next =>
+            set next
+            pure (state.wake, none)
+        | .error error =>
+            set (state.contain nextWake error)
+            pure (state.wake, some error)
+  wake.resolve ()
+  match publicationFailure with
+  | none => pure (.ok ())
+  | some error =>
+      supervisor.signals.stop
+      pure (.error error)
+
+private def ActivitySupervisor.failure?
+    (supervisor : ActivitySupervisor) : IO (Option Error) :=
+  supervisor.state.atomically do
+    pure (← get).firstFailure
+
+private def ActivitySupervisor.snapshot
+    (supervisor : ActivitySupervisor) : IO ActivitySupervisorSnapshot :=
+  supervisor.state.atomically do
+    pure (← get).snapshot
+
+private def retryable (runtime : Runtime) : ClientError → Bool
+  | .transport .localDeadlineExceeded => true
+  | .transport error =>
+      let statusRetryable := match error with
+        | .rpc status =>
+            status.code == .unavailable ||
+            status.code == .deadlineExceeded ||
+            status.code == .resourceExhausted ||
+            status.code == .aborted
+        | _ => false
+      statusRetryable &&
+        (!runtime.exactGeneration ||
+          !Temporal.Transport.SharedChannel.requiresGenerationRetirement error)
+  | .invalidNamespaceResponse => false
+
+private def sleepRetry
+    (runtime : Runtime) (phase : Phase) : IO (Except Error Unit) := do
+  try
+    runtime.effects.sleepMs 200
+    pure (.ok ())
+  catch _ =>
+    pure (.error (.localFailure phase "Temporal worker retry delay failed"))
+
+def maximumConsecutiveLocalPollDeadlines : Nat := 2
+
+/--
+The poller retains only the one nonfatal local-timeout state. A second local
+deadline cannot be represented as retryable state and must retire the poller.
+-/
+private inductive LocalPollDeadlineStreak where
+  | clear
+  | once
+
+private partial def replyWithRetry
+    (runtime : Runtime)
+    (phase : Phase)
+    (context : String)
+    (remaining : Nat)
+    (action : IO (Except ClientError α)) :
+    IO (Except Error α) := do
+  let result ← try
+    action
+  catch _ =>
+    return .error (.localFailure phase s!"{context} threw unexpectedly")
+  match result with
+  | .ok value => pure (.ok value)
+  | .error error =>
+      if remaining > 0 && retryable runtime error then
+        match ← sleepRetry runtime phase with
+        | .ok () =>
+            replyWithRetry runtime phase context (remaining - 1) action
+        | .error failure => pure (.error failure)
+      else
+        pure (.error (.remote phase context error))
+
+private def workflowPollRequest
+    (runtime : Runtime) :
+    _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest := {
+  «namespace» := runtime.temporalNamespace
+  task_queue := some {
+    name := runtime.taskQueue
+    kind := Temporal.Proto.taskQueueKindNormal
+  }
+  identity := runtime.identity
+}
+
+private def activityPollRequest
+    (runtime : Runtime) :
+    _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueRequest := {
+  «namespace» := runtime.temporalNamespace
+  task_queue := some {
+    name := runtime.taskQueue
+    kind := Temporal.Proto.taskQueueKindNormal
+  }
+  identity := runtime.identity
+}
+
+private def validCommand (command : Command) : Bool :=
+  if command.command_type ==
+      Temporal.Proto.commandScheduleActivityTask then
+    command.schedule_activity_task_command_attributes.isSome
+  else if command.command_type ==
+      Temporal.Proto.commandRequestCancelActivityTask then
+    command.request_cancel_activity_task_command_attributes.isSome
+  else if command.command_type ==
+      Temporal.Proto.commandCompleteWorkflowExecution then
+    command.complete_workflow_execution_command_attributes.isSome
+  else if command.command_type ==
+      Temporal.Proto.commandFailWorkflowExecution then
+    command.fail_workflow_execution_command_attributes.isSome
+  else if command.command_type ==
+      Temporal.Proto.commandCancelWorkflowExecution then
+    command.cancel_workflow_execution_command_attributes.isSome
+  else
+    false
+
+private def unsupportedWorkflowTask (task : WorkflowTask) : Bool :=
+  task.query.isSome || !task.queries.isEmpty || !task.messages.isEmpty
+
+private def workflowResourceId?
+    (execution : Option WorkflowExecution) : Option String :=
+  execution.bind fun execution =>
+    if execution.workflow_id.isEmpty then none
+    else some execution.workflow_id
+
+private def failWorkflowLease
+    (runtime : Runtime) (task : WorkflowTask)
+    (resourceId detail : String) :
+    IO (Except Error Unit) :=
+  replyWithRetry runtime .workflowResponse
+    "could not fail the Temporal workflow task" 2 <|
+    runtime.service.failWorkflowTask {
+      task_token := task.task_token
+      cause :=
+        Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+      failure := some { «message» := detail }
+      identity := runtime.identity
+      «namespace» := runtime.temporalNamespace
+      resource_id := resourceId
+    }
+
+private def appendHistory
+    (prior : Array _root_.temporal.api.history.v1.HistoryEvent)
+    (response :
+      _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse) :
+    Array _root_.temporal.api.history.v1.HistoryEvent :=
+  prior ++ (response.history.map (·.events) |>.getD #[])
+
+private partial def fetchHistoryPages
+    (runtime : Runtime)
+    (signals : StopSignals)
+    (task : WorkflowTask)
+    (events : Array _root_.temporal.api.history.v1.HistoryEvent)
+    (token : ByteArray)
+    (pages : Nat) :
+    IO (Except Error WorkflowTask) := do
+  if pages >= 1024 || events.size > 1_000_000 then
+    return .error (.localFailure .workflowHistory
+      "Temporal workflow history exceeded the replay bound")
+  if token.isEmpty then
+    return .ok { task with
+      history := some { events }
+      next_page_token := ByteArray.empty
+    }
+  let some execution := task.workflow_execution
+    | return .error (.localFailure .workflowHistory
+        "Temporal workflow history omitted its execution")
+  let pageResult ← try
+    runtime.service.getHistoryPage signals.workflowPoll {
+      «namespace» := runtime.temporalNamespace
+      execution := some execution
+      next_page_token := token
+      wait_new_event := false
+      history_event_filter_type := 0
+      skip_archival := true
+    }
+  catch _ =>
+    return .error (.localFailure .workflowHistory
+      "Temporal workflow history pagination threw unexpectedly")
+  match pageResult with
+  | .error error =>
+      pure (.error (.remote .workflowHistory
+        "could not fetch complete Temporal workflow history" error))
+  | .ok response =>
+      fetchHistoryPages runtime signals task (appendHistory events response)
+        response.next_page_token (pages + 1)
+
+private def completeWorkflowLease
+    (runtime : Runtime) (task : WorkflowTask)
+    (resourceId : String) (reply : WorkflowReply) :
+    IO (Except Error (Array ActivityTask)) := do
+  let response ← match ← replyWithRetry runtime .workflowResponse
+      "could not complete the Temporal workflow task" 2 <|
+      runtime.service.completeWorkflowTask {
+        task_token := task.task_token
+        commands := reply.commands
+        identity := runtime.identity
+        return_new_workflow_task := false
+        «namespace» := runtime.temporalNamespace
+        resource_id := resourceId
+      } with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.workflow_task.isSome then
+    pure (.error (.localFailure .workflowResponse
+      "Temporal returned an unowned follow-up workflow task"))
+  else
+    -- When an activity targets the workflow's own queue, Temporal's Java SDK
+    -- requests eager execution.  Every returned task token transfers to this
+    -- worker in the workflow-completion response and must therefore be
+    -- published to the owned activity supervisor before polling continues.
+    pure (.ok response.activity_tasks)
+
+private def heartbeat
+    (runtime : Runtime)
+    (task : ActivityTask)
+    (resourceId : String)
+    (details : Option Payloads) :
+    IO (Except Error
+      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse) :=
+  replyWithRetry runtime .activityResponse
+    "could not heartbeat the Temporal activity task" 2 <|
+    runtime.service.heartbeatActivityTask {
+      task_token := task.task_token
+      details
+      identity := runtime.identity
+      «namespace» := runtime.temporalNamespace
+      resource_id := resourceId
+    }
+
+private def settleActivity
+    (runtime : Runtime) (task : ActivityTask) (resourceId : String) :
+    ActivityReply → IO (Except Error Unit)
+  | .completed result =>
+      replyWithRetry runtime .activityResponse
+        "could not complete the Temporal activity task" 2 <|
+        runtime.service.completeActivityTask {
+          task_token := task.task_token
+          result
+          identity := runtime.identity
+          «namespace» := runtime.temporalNamespace
+          resource_id := resourceId
+        }
+  | .failed failure =>
+      replyWithRetry runtime .activityResponse
+        "could not fail the Temporal activity task" 2 <|
+        runtime.service.failActivityTask {
+          task_token := task.task_token
+          failure := some failure
+          identity := runtime.identity
+          «namespace» := runtime.temporalNamespace
+          resource_id := resourceId
+        }
+  | .canceled details =>
+      replyWithRetry runtime .activityResponse
+        "could not cancel the Temporal activity task" 2 <|
+        runtime.service.cancelActivityTask {
+          task_token := task.task_token
+          details
+          identity := runtime.identity
+          «namespace» := runtime.temporalNamespace
+          resource_id := resourceId
+        }
+
+/--
+Send one terminal activity respond, abandoning the task when the respond
+itself fails.  Java-SDK parity: after transient-retry exhaustion the SDK logs
+the respond error and keeps the worker alive — a settlement rejection (for
+example NOT_FOUND after an activity timeout, or an INVALID_ARGUMENT respond
+the server refuses) is never process-fatal.  Nothing is swallowed: the report
+hook publishes the rejection and the unsettled activity still fails visibly
+through its server-side heartbeat/schedule timeouts; an abandoned task can
+never surface as success.
+-/
+private def settleActivityOrAbandon
+    (runtime : Runtime) (task : ActivityTask) (resourceId : String)
+    (reply : ActivityReply) : IO Unit := do
+  match ← settleActivity runtime task resourceId reply with
+  | .ok () => pure ()
+  | .error error =>
+      let report :=
+        s!"abandoning Temporal activity '{task.activity_id}' on workflow \
+          '{resourceId}': the terminal settlement was rejected and the task \
+          is left to fail through its server-side timeouts: {repr error}"
+      try runtime.effects.reportAbandonedActivitySettlement report
+      catch _ => pure ()
+
+private def handleActivityTask
+    (runtime : Runtime)
+    (signals : StopSignals)
+    (task : ActivityTask) :
+    IO (Except Error Unit) := do
+  if task.task_token.isEmpty then
+    return .error (.localFailure .activityPoll
+      "Temporal returned an activity task without a task token")
+  let some resourceId := workflowResourceId? task.workflow_execution
+    | return .error (.localFailure .activityPoll
+        "Temporal returned an activity task without a workflow resource ID")
+  if task.workflow_type.isNone || task.activity_type.isNone ||
+      task.input.isNone then
+    let primary := Error.localFailure .activityPoll
+      "Temporal returned a malformed activity task"
+    settleActivityOrAbandon runtime task resourceId
+      (.failed { «message» := primary.detail })
+    return .error primary
+  let workflowType := task.workflow_type.map (·.name) |>.getD ""
+  if !runtime.handlers.supportedWorkflowTypes.contains workflowType then
+    let detail :=
+      "Temporal delivered an activity for an unsupported workflow type"
+    settleActivityOrAbandon runtime task resourceId
+      (.failed { «message» := detail })
+    return .error (.localFailure .activityHandler detail)
+  let replyResult ← try
+    runtime.handlers.activity {
+      task
+      shutdown := signals.shutdown
+      heartbeat := heartbeat runtime task resourceId
+    }
+  catch _ =>
+    pure (.error "activity handler threw unexpectedly")
+  let reply ← match replyResult with
+    | .ok reply => pure reply
+    | .error detail =>
+        let primary := Error.localFailure .activityHandler detail
+        settleActivityOrAbandon runtime task resourceId
+          (.failed { «message» := detail })
+        return .error primary
+  settleActivityOrAbandon runtime task resourceId reply
+  pure (.ok ())
+
+private def settleUnstartedActivity
+    (runtime : Runtime) (task : ActivityTask) (detail : String) :
+    IO (Except Error Unit) := do
+  if task.task_token.isEmpty then
+    pure (.error (.localFailure .activityPoll
+      "Temporal returned an activity task without a task token"))
+  else match workflowResourceId? task.workflow_execution with
+    | none =>
+        pure (.error (.localFailure .activityPoll
+          "Temporal returned an activity task without a workflow resource ID"))
+    | some resourceId => do
+        settleActivityOrAbandon runtime task resourceId
+          (.failed { «message» := detail })
+        pure (.ok ())
+
+private def ActivitySupervisor.submitReserved
+    (supervisor : ActivitySupervisor)
+    (task : ActivityTask)
+    (admission : ActivityAdmission) : IO (Except Error Unit) := do
+  match admission with
+  | .failed error =>
+      -- The poll/complete RPC already transferred this task token before the
+      -- local reservation was checked. Even an invariant rejection therefore
+      -- retains the obligation to send one terminal response.
+      match ← settleUnstartedActivity supervisor.runtime task error.detail with
+      | .ok () => pure (.error error)
+      | .error cleanup =>
+          supervisor.recordFailure cleanup
+          pure (.error cleanup)
+  | .closing =>
+      -- A poll can complete concurrently with close.  The token was already
+      -- transferred, so close still owns a terminal response for it.
+      settleUnstartedActivity supervisor.runtime task
+        "Temporal activity worker stopped before execution"
+  | .capacity =>
+      let primary := Error.localFailure .supervisor
+        s!"Temporal activity capacity exhausted at \
+          {supervisor.runtime.maxConcurrentActivities} owned tasks"
+      let result : Except Error Unit ←
+        match ← settleUnstartedActivity supervisor.runtime task primary.detail with
+        | .ok () => pure (Except.error primary)
+        | .error cleanup => pure (Except.error cleanup)
+      match result with
+      | Except.ok () => pure ()
+      | Except.error error => supervisor.recordFailure error
+      pure result
+  | .admitted slot =>
+      let action : IO (Except Error Unit) := do
+        let result ← try
+          handleActivityTask supervisor.runtime supervisor.signals task
+        catch _ =>
+          pure (.error (.localFailure .supervisor
+            "Temporal activity owner failed unexpectedly"))
+        match ← supervisor.finishRunning slot result with
+        | .ok () => pure result
+        | .error error => pure (.error error)
+      let spawned : Except IO.Error ActivityOwnedTask ← try
+        pure (Except.ok (← supervisor.runtime.effects.spawnActivity action))
+      catch error =>
+        pure (Except.error error)
+      match spawned with
+      | .ok owner =>
+          slot.publication.resolve (.spawned owner)
+          pure (.ok ())
+      | .error _ =>
+          let primary := Error.localFailure .supervisor
+            "could not allocate a Temporal activity owner"
+          let result : Except Error Unit ←
+            match ← settleUnstartedActivity supervisor.runtime task primary.detail with
+            | .ok () => pure (Except.error primary)
+            | .error cleanup => pure (Except.error cleanup)
+          let result ← match ← supervisor.finishRunning slot result with
+            | .ok () => pure result
+            | .error error => pure (Except.error error)
+          slot.publication.resolve (.inline result)
+          pure result
+
+private def ActivitySupervisor.submit
+    (supervisor : ActivitySupervisor)
+    (task : ActivityTask) : IO (Except Error Unit) := do
+  let admission ← supervisor.reserve
+  supervisor.submitReserved task admission
+
+private partial def ActivitySupervisor.reap
+    (supervisor : ActivitySupervisor) : IO (Except Error Unit) := do
+  match ← supervisor.next with
+  | .failed error ownedSlots =>
+      -- The proof-bearing graph remains quarantined exactly as it was before
+      -- the rejected transition, but every concrete publication it names is
+      -- still awaited. This prevents a checker regression from orphaning
+      -- already-transferred Temporal activity tokens or live task owners.
+      for slot in ownedSlots do
+        let published ← IO.wait slot.publication.result?
+        match published with
+        | none => pure ()
+        | some (.inline _) => pure ()
+        | some (.spawned task) => discard <| IO.wait task
+      pure (.error error)
+  | .stop => pure (.ok ())
+  | .wait wake =>
+      let some () ← IO.wait wake.result?
+        | let error := Error.localFailure .supervisor
+            "Temporal activity supervisor notification was dropped"
+          supervisor.recordFailure error
+          return .error error
+      supervisor.reap
+  | .slot slot =>
+      let published ← IO.wait slot.publication.result?
+      let result ←
+        match published with
+        | none =>
+            pure (.error (.localFailure .supervisor
+              s!"Temporal activity owner {slot.sequence} was not published"))
+        | some (.inline result) => pure result
+        | some (.spawned task) =>
+            match ← IO.wait task with
+            | .ok result => pure result
+            | .error _ =>
+                pure (.error (.localFailure .supervisor
+                  s!"Temporal activity owner {slot.sequence} could not be joined"))
+      match ← supervisor.finishJoined slot result with
+      | .ok () => supervisor.reap
+      | .error error =>
+          -- `finishJoined` contains the rejected release and closes admission.
+          -- Continue through `next` so every still-pending publication is
+          -- joined before the retained invariant failure is returned.
+          match ← supervisor.reap with
+          | .ok () => pure (.error error)
+          | .error _ => pure (.error error)
+
+/--
+Publish every task whose token was transferred in a workflow completion
+response. Reserve the whole transferred batch before an admitted body may run:
+otherwise a fast malformed first task can close admission before its valid
+sibling has acquired custody. A failure is remembered but never short-circuits
+the array, so every reservation is still published or settled exactly once.
+-/
+private def handleEagerActivityTasks
+    (supervisor : ActivitySupervisor)
+    (tasks : Array ActivityTask) :
+    IO (Except Error Unit) := do
+  let mut reserved : Array (ActivityTask × ActivityAdmission) := #[]
+  for task in tasks do
+    let admission ← supervisor.reserve
+    reserved := reserved.push (task, admission)
+  let mut firstFailure : Option Error := none
+  for entry in reserved do
+    let (task, admission) := entry
+    match ← supervisor.submitReserved task admission with
+    | .ok () => pure ()
+    | .error error =>
+        if firstFailure.isNone then
+          firstFailure := some error
+  match firstFailure with
+  | none => pure (.ok ())
+  | some error => pure (.error error)
+
+private partial def workflowLoop
+    (runtime : Runtime) (signals : StopSignals)
+    (activities : ActivitySupervisor)
+    (readiness : PollReadiness)
+    (localDeadlineStreak : LocalPollDeadlineStreak := .clear) :
+    IO (Except Error Unit) := do
+  if ← signals.shutdown.isCancelled then
+    readiness.resolve (.error (.localFailure .workflowPoll
+      "Temporal workflow poller stopped before its first poll"))
+    return .ok ()
+  -- `Promise.resolve` is idempotent, so recursive polls preserve the first
+  -- exact signal while keeping this instruction adjacent to the RPC.
+  readiness.resolve (.ok ())
+  let polled ← try
+    runtime.service.pollWorkflowTask signals.workflowPoll
+      (workflowPollRequest runtime)
+  catch _ =>
+    return .error (.localFailure .workflowPoll
+      "Temporal workflow polling threw unexpectedly")
+  match polled with
+  | .error error =>
+      if ← signals.shutdown.isCancelled then
+        pure (.ok ())
+      else match error with
+        | .transport .localDeadlineExceeded =>
+            match localDeadlineStreak with
+            | .once =>
+                pure (.error (.remote .workflowPoll
+                  (s!"Temporal workflow polling reached {maximumConsecutiveLocalPollDeadlines} consecutive local deadlines") error))
+            | .clear =>
+                match ← sleepRetry runtime .workflowPoll with
+                | .error failure => pure (.error failure)
+                | .ok () =>
+                    if ← signals.shutdown.isCancelled then
+                      pure (.ok ())
+                    else
+                      workflowLoop runtime signals activities readiness .once
+        | _ =>
+            if retryable runtime error then
+              match ← sleepRetry runtime .workflowPoll with
+              | .error failure => pure (.error failure)
+              | .ok () =>
+                  if ← signals.shutdown.isCancelled then
+                    pure (.ok ())
+                  else
+                    workflowLoop runtime signals activities readiness
+                      localDeadlineStreak
+            else
+              pure (.error (.remote .workflowPoll
+                "Temporal workflow polling failed" error))
+  | .ok none =>
+      workflowLoop runtime signals activities readiness .clear
+  | .ok (some task) =>
+      if task.task_token.isEmpty then
+        return .error (.localFailure .workflowPoll
+          "Temporal returned a workflow task without a task token")
+      let some resourceId := workflowResourceId? task.workflow_execution
+        | return .error (.localFailure .workflowPoll
+            "Temporal returned a workflow task without a workflow resource ID")
+      if task.workflow_type.isNone || task.history.isNone then
+        let primary := Error.localFailure .workflowPoll
+          "Temporal returned a malformed workflow task"
+        match ← failWorkflowLease runtime task resourceId primary.detail with
+        | .ok () => return .error primary
+        | .error cleanup => return .error cleanup
+      let initialEvents := task.history.map (·.events) |>.getD #[]
+      let task ← match ← fetchHistoryPages runtime signals task initialEvents
+          task.next_page_token 0 with
+        | .ok task => pure task
+        | .error error =>
+            match ← failWorkflowLease runtime task resourceId error.detail with
+            | .ok () => return .error error
+            | .error cleanup => return .error cleanup
+      let workflowType := task.workflow_type.map (·.name) |>.getD ""
+      if !runtime.handlers.supportedWorkflowTypes.contains workflowType then
+        let detail := "Temporal delivered an unsupported workflow type"
+        match ← failWorkflowLease runtime task resourceId detail with
+        | .ok () => return .error (.localFailure .workflowHandler detail)
+        | .error cleanup => return .error cleanup
+      if unsupportedWorkflowTask task then
+        let primary := Error.localFailure .workflowHandler
+          "Temporal query or protocol-message tasks are not installed"
+        match ← failWorkflowLease runtime task resourceId primary.detail with
+        | .ok () => return .error primary
+        | .error cleanup => return .error cleanup
+      let replyResult ← try
+        runtime.handlers.workflow task
+      catch _ =>
+        pure (.error "workflow handler threw unexpectedly")
+      let reply ← match replyResult with
+        | .ok reply => pure reply
+        | .error detail =>
+            let primary := Error.localFailure .workflowHandler detail
+            match ← failWorkflowLease runtime task resourceId detail with
+            | .ok () => return .error primary
+            | .error cleanup => return .error cleanup
+      if !reply.commands.all validCommand then
+        let detail := "workflow handler emitted an unsupported command"
+        match ← failWorkflowLease runtime task resourceId detail with
+        | .ok () => return .error (.localFailure .workflowHandler detail)
+        | .error cleanup => return .error cleanup
+      match ← completeWorkflowLease runtime task resourceId reply with
+      | .ok eagerTasks =>
+          match ← handleEagerActivityTasks activities eagerTasks with
+          | .ok () =>
+              workflowLoop runtime signals activities readiness .clear
+          | .error error => pure (.error error)
+      | .error error => pure (.error error)
+
+private partial def activityLoop
+    (runtime : Runtime) (signals : StopSignals)
+    (activities : ActivitySupervisor)
+    (readiness : PollReadiness)
+    (localDeadlineStreak : LocalPollDeadlineStreak := .clear) :
+    IO (Except Error Unit) := do
+  if ← signals.shutdown.isCancelled then
+    readiness.resolve (.error (.localFailure .activityPoll
+      "Temporal activity poller stopped before its first poll"))
+    return .ok ()
+  readiness.resolve (.ok ())
+  let polled ← try
+    runtime.service.pollActivityTask signals.activityPoll
+      (activityPollRequest runtime)
+  catch _ =>
+    return .error (.localFailure .activityPoll
+      "Temporal activity polling threw unexpectedly")
+  match polled with
+  | .error error =>
+      if ← signals.shutdown.isCancelled then
+        pure (.ok ())
+      else match error with
+        | .transport .localDeadlineExceeded =>
+            match localDeadlineStreak with
+            | .once =>
+                pure (.error (.remote .activityPoll
+                  (s!"Temporal activity polling reached {maximumConsecutiveLocalPollDeadlines} consecutive local deadlines") error))
+            | .clear =>
+                match ← sleepRetry runtime .activityPoll with
+                | .error failure => pure (.error failure)
+                | .ok () =>
+                    if ← signals.shutdown.isCancelled then
+                      pure (.ok ())
+                    else
+                      activityLoop runtime signals activities readiness .once
+        | _ =>
+            if retryable runtime error then
+              match ← sleepRetry runtime .activityPoll with
+              | .error failure => pure (.error failure)
+              | .ok () =>
+                  if ← signals.shutdown.isCancelled then
+                    pure (.ok ())
+                  else
+                    activityLoop runtime signals activities readiness
+                      localDeadlineStreak
+            else
+              pure (.error (.remote .activityPoll
+                "Temporal activity polling failed" error))
+  | .ok none =>
+      activityLoop runtime signals activities readiness .clear
+  | .ok (some task) =>
+      match ← activities.submit task with
+      | .ok () =>
+          activityLoop runtime signals activities readiness .clear
+      | .error error => pure (.error error)
+
+private def supervised
+    (activities : ActivitySupervisor)
+    (action : IO (Except Error Unit)) :
+    IO (Except Error Unit) := do
+  let result ← try
+    action
+  catch _ =>
+    pure (.error (.localFailure .supervisor
+      "Temporal worker poller failed unexpectedly"))
+  match result with
+  | .ok () => activities.requestClose
+  | .error error => activities.recordFailure error
+  pure result
+
+private abbrev PollTask :=
+  Task (Except IO.Error (Except Error Unit))
+
+private def joinTask
+    (task : PollTask) (context : String) : IO (Except Error Unit) := do
+  match ← IO.wait task with
+  | .ok result => pure result
+  | .error _ => pure (.error (.localFailure .supervisor
+      s!"{context} could not be joined"))
+
+private def joinOwned
+    (activities : ActivitySupervisor)
+    (workflow activity reaper : PollTask) : IO (Except Error Unit) := do
+  let workflowResult ← joinTask workflow "Temporal workflow poller"
+  match workflowResult with
+  | .ok () => pure ()
+  | .error error => activities.recordFailure error
+  let activityResult ← joinTask activity "Temporal activity poller"
+  match activityResult with
+  | .ok () => pure ()
+  | .error error => activities.recordFailure error
+  activities.requestClose
+  let reaperResult ← joinTask reaper "Temporal activity supervisor"
+  match reaperResult with
+  | .ok () => pure ()
+  | .error error => activities.recordFailure error
+  match ← activities.failure? with
+  | some error => pure (.error error)
+  | none => pure (.ok ())
+
+private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
+  if runtime.handlers.supportedWorkflowTypes.isEmpty ||
+      (runtime.handlers.supportedWorkflowTypes.any fun workflowType =>
+        !Temporal.Identifiers.isSafeNonBlank workflowType) ||
+      runtime.handlers.supportedWorkflowTypes.eraseDups.size !=
+        runtime.handlers.supportedWorkflowTypes.size ||
+      !Temporal.Identifiers.isSafeNonBlank runtime.temporalNamespace ||
+      !Temporal.Identifiers.isSafeNonBlank runtime.taskQueue ||
+      !Temporal.Identifiers.isSafeNonBlank runtime.identity ||
+      (runtime.exactGeneration &&
+        (!Temporal.Identifiers.isSafeNonBlank runtime.namespaceIdentity ||
+          256 < runtime.namespaceIdentity.toUTF8.size)) ||
+      runtime.maxConcurrentActivities == 0 then
+    return .error (.localFailure .configuration
+      "Temporal worker settings are incomplete")
+  let signalsResult : Except IO.Error StopSignals ← try
+    let shutdown ← Temporal.Cancellation.create
+    let workflowPoll ← Temporal.Cancellation.create
+    let activityPoll ← Temporal.Cancellation.create
+    pure (Except.ok { shutdown, workflowPoll, activityPoll })
+  catch error =>
+    pure (Except.error error)
+  let signals ← match signalsResult with
+    | Except.ok signals => pure signals
+    | Except.error _ => return .error (.localFailure .supervisor
+        "could not allocate Temporal worker cancellation")
+  let activitiesResult :
+      Except IO.Error (Except Error ActivitySupervisor) ← try
+    pure (Except.ok (← ActivitySupervisor.create runtime signals))
+  catch error =>
+    pure (Except.error error)
+  let activities ← match activitiesResult with
+    | Except.ok (.ok activities) => pure activities
+    | Except.ok (.error error) =>
+        signals.stop
+        return .error error
+    | Except.error _ => return .error (.localFailure .supervisor
+        "could not allocate the Temporal activity supervisor")
+  let readinessResult : Except IO.Error (PollReadiness × PollReadiness) ← try
+    let workflowReadiness : PollReadiness ← IO.Promise.new
+    let activityReadiness : PollReadiness ← IO.Promise.new
+    pure (Except.ok (workflowReadiness, activityReadiness))
+  catch error =>
+    pure (Except.error error)
+  let (workflowReadiness, activityReadiness) ← match readinessResult with
+    | Except.ok readiness => pure readiness
+    | Except.error _ =>
+        activities.requestClose
+        return .error (.localFailure .supervisor
+          "could not allocate Temporal worker readiness")
+  let reaperResult : Except IO.Error PollTask ← try
+    pure (Except.ok (← IO.asTask activities.reap Task.Priority.dedicated))
+  catch error =>
+    pure (Except.error error)
+  let reaper ← match reaperResult with
+    | Except.ok task => pure task
+    | Except.error _ =>
+        activities.requestClose
+        return .error (.localFailure .supervisor
+          "could not allocate the Temporal activity reaper")
+  let workflowResult : Except IO.Error PollTask ← try
+    pure (Except.ok (← IO.asTask
+      (supervised activities
+        (workflowLoop runtime signals activities workflowReadiness))
+      Task.Priority.dedicated))
+  catch error =>
+    pure (Except.error error)
+  let workflow ← match workflowResult with
+    | Except.ok task => pure task
+    | Except.error _ =>
+        activities.requestClose
+        discard <| joinTask reaper "Temporal activity supervisor"
+        return .error (.localFailure .supervisor
+          "could not allocate the Temporal workflow poller")
+  let activityResult : Except IO.Error PollTask ← try
+    pure (Except.ok (← IO.asTask
+      (supervised activities
+        (activityLoop runtime signals activities activityReadiness))
+      Task.Priority.dedicated))
+  catch error =>
+    pure (Except.error error)
+  let activity ← match activityResult with
+    | Except.ok task => pure task
+    | Except.error _ =>
+        activities.requestClose
+        discard <| joinTask workflow "Temporal workflow poller"
+        discard <| joinTask reaper "Temporal activity supervisor"
+        return .error (.localFailure .supervisor
+          "could not allocate the Temporal activity poller")
+  let coordinatorResult : Except IO.Error PollTask ← try
+    pure (Except.ok (← IO.asTask
+      (joinOwned activities workflow activity reaper)
+      Task.Priority.dedicated))
+  catch error =>
+    pure (Except.error error)
+  let coordinator ← match coordinatorResult with
+    | Except.ok task => pure task
+    | Except.error _ =>
+        activities.requestClose
+        discard <| joinTask workflow "Temporal workflow poller"
+        discard <| joinTask activity "Temporal activity poller"
+        discard <| joinTask reaper "Temporal activity supervisor"
+        return .error (.localFailure .supervisor
+          "could not allocate the Temporal worker coordinator")
+  pure (.ok {
+    await := joinTask coordinator "Temporal worker coordinator"
+    awaitPollingStarted := do
+      match ← awaitPollReadiness workflowReadiness
+          "Temporal workflow poller" with
+      | .error error => pure (.error error)
+      | .ok () =>
+          awaitPollReadiness activityReadiness
+            "Temporal activity poller"
+    requestClose := activities.requestClose
+    close := do
+      activities.requestClose
+      joinTask coordinator "Temporal worker coordinator"
+    activitySupervisorSnapshot := activities.snapshot
+  })
+
+private def verifyNamespaceGeneration
+    (runtime : Runtime) (service : Service) : IO (Except Error Unit) := do
+  let observed ← try
+    service.namespaceIdentity runtime.temporalNamespace
+  catch _ =>
+    pure (.error (.transport .actionFailed))
+  match observed with
+  | .error error =>
+      pure (.error (.remote .configuration
+        "could not prove the Temporal worker namespace generation" error))
+  | .ok identity =>
+      if identity == runtime.namespaceIdentity then
+        pure (.ok ())
+      else
+        pure (.error (.remote .configuration
+          "Temporal worker generation belongs to a different namespace"
+          .invalidNamespaceResponse))
+
+private abbrev GenerationOwnerTask :=
+  Task (Except IO.Error
+    (Except Temporal.Transport.CallError (Except Error Unit)))
+
+private def generationFailure
+    (error : Temporal.Transport.CallError) : Error :=
+  .remote .supervisor
+    "the exact Temporal worker connection generation failed"
+    (.transport error)
+
+private def joinGenerationOwner
+    (task : GenerationOwnerTask) : IO (Except Error Unit) := do
+  match ← IO.wait task with
+  | .error _ =>
+      pure (.error (.localFailure .supervisor
+        "the exact Temporal worker generation owner could not be joined"))
+  | .ok (.error error) => pure (.error (generationFailure error))
+  | .ok (.ok result) => pure result
+
+/-!
+## Connection-generation reconnect supervision
+
+A retained worker generation dies whenever its channel records
+transport-ambiguous evidence: the connection actually failed (EOF/GOAWAY, load
+balancer close, reset) or a call could not prove the connection alive.  The
+Java Temporal SDK never escalates that to process death: its poll loop
+(`io.temporal.internal.worker.Poller` with `BackoffThrottler`) logs the poll
+failure, sleeps an exponential backoff — initial interval 100 ms, coefficient
+2, capped at 60 s, reset by the next success — and polls again through a gRPC
+channel that reconnects transparently, for an unbounded number of attempts.
+The supervisor below matches those semantics at generation granularity: a
+transport-liveness failure retires the exact poisoned generation, sleeps the
+bounded backoff, and rebuilds a fresh generation on the same owned channel
+(the lazy channel reconnects on the next RPC); the backoff resets once a
+rebuilt generation proves the connection with a successful RPC.  Every
+non-transport failure — authentication, namespace proof, configuration,
+protocol violations, supervisor invariants — still retires the worker exactly
+as before.
+-/
+
+def reconnectInitialDelayMilliseconds : Nat := 100
+
+def reconnectMaximumDelayMilliseconds : Nat := 60_000
+
+/--
+Exponential reconnect backoff for the given count of consecutive failed
+generations (`BackoffThrottler` parity: 100 ms initial, doubling, 60 s cap).
+-/
+def reconnectDelayMilliseconds (consecutiveFailures : Nat) : Nat :=
+  let doublings := min (consecutiveFailures - 1) 16
+  min reconnectMaximumDelayMilliseconds
+    (reconnectInitialDelayMilliseconds * (2 ^ doublings))
+
+private def reconnectDelaySliceMilliseconds : Nat := 200
+
+/--
+Sleep one reconnect backoff in bounded slices so a close requested during the
+delay is honored within one slice instead of after the full backoff.
+-/
+private partial def reconnectSleep
+    (runtime : Runtime)
+    (isClosing : IO Bool)
+    (remaining : Nat) : IO (Except Error Unit) := do
+  if remaining == 0 then
+    return .ok ()
+  if ← isClosing then
+    return .ok ()
+  let slice := min remaining reconnectDelaySliceMilliseconds
+  let slept : Except Error Unit ← try
+    runtime.effects.sleepMs slice
+    pure (Except.ok ())
+  catch _ =>
+    pure (Except.error (Error.localFailure .supervisor
+      "Temporal worker reconnect delay failed"))
+  match slept with
+  | .error error => pure (.error error)
+  | .ok () => reconnectSleep runtime isClosing (remaining - slice)
+
+/--
+Run connection generations until one settles a terminal outcome.  One
+iteration owns exactly one generation; `generationStarted` is true only when
+that generation proved the fresh connection with a successful RPC and
+published its worker owner, which resets the consecutive-failure backoff.
+`innerResult` retains the worker's own result: sticky channel retirement
+evidence overwrites the callback result at generation close, and a
+non-transport worker failure must stay fatal even when a raced transport
+failure is what the generation scope reports.
+-/
+private partial def superviseWorkerGenerations
+    (runtime : Runtime)
+    (isClosing : IO Bool)
+    (generationStarted : IO.Ref Bool)
+    (innerResult : IO.Ref (Option (Except Error Unit)))
+    (runOne : Bool →
+      IO (Except Temporal.Transport.CallError (Except Error Unit)))
+    (startupGeneration : Bool)
+    (consecutiveFailures : Nat) :
+    IO (Except Temporal.Transport.CallError (Except Error Unit)) := do
+  generationStarted.set false
+  innerResult.set none
+  let result ← runOne startupGeneration
+  let failure? : Option Error :=
+    match result with
+    | .ok (.ok ()) => none
+    | .ok (.error error) => some error
+    | .error error => some (generationFailure error)
+  let some failure := failure?
+    | return result
+  let started ← generationStarted.get
+  if ← isClosing then
+    -- Shutdown owns this outcome: racing teardown errors keep their exact
+    -- close-time visibility instead of spawning a fresh generation.
+    return result
+  if startupGeneration && !started then
+    -- The startup generation stays fail-fast: `start` already returned this
+    -- error synchronously through the readiness handshake.
+    return result
+  let fatalInner :=
+    match ← innerResult.get with
+    | some (.error innerError) => !innerError.transportLiveness
+    | _ => false
+  if fatalInner || !failure.transportLiveness then
+    return result
+  let failures := if started then 1 else consecutiveFailures + 1
+  let delay := reconnectDelayMilliseconds failures
+  try
+    runtime.effects.reportWorkerReconnect
+      s!"Temporal worker connection generation failed; rebuilding a fresh \
+        generation in {delay} ms: {repr failure}"
+  catch _ => pure ()
+  match ← reconnectSleep runtime isClosing delay with
+  | .error sleepFailure => pure (Except.ok (Except.error sleepFailure))
+  | .ok () =>
+      if ← isClosing then
+        -- Close arrived during the backoff; the failed generation has
+        -- already joined, so this settles like a close after clean stop.
+        pure (Except.ok (Except.ok ()))
+      else
+        superviseWorkerGenerations runtime isClosing generationStarted
+          innerResult runOne false failures
+
+/-- Close/forward handshake state between the outer owner and generations. -/
+private structure GenerationSupervision where
+  closing : Bool := false
+  inner : Option Owner := none
+
+/--
+Start the worker beneath an independently owned, process-lifetime connection
+generation, rebuilding that generation after transport-liveness failures.  A
+generation callback does not return until both pollers, the activity reaper,
+and every accepted task owner have joined.  Thus a scoped service may be
+captured by those owned tasks without escaping its retained generation, and at
+most one generation is ever live.
+-/
+private def Runtime.startOnGeneration
+    (runtime : Runtime)
+    (runGeneration : GenerationRunner) :
+    IO (Except Error Owner) := do
+  let readyOption : Option (IO.Promise (Option (Except Error Owner))) ← try
+    pure (some (← IO.Promise.new))
+  catch _ =>
+    pure none
+  let some ready := readyOption
+    | return .error (.localFailure .supervisor
+        "could not allocate Temporal worker generation readiness")
+  let supervisionOption : Option (Std.Mutex GenerationSupervision) ← try
+    pure (some (← Std.Mutex.new {}))
+  catch _ =>
+    pure none
+  let some supervision := supervisionOption
+    | return .error (.localFailure .supervisor
+        "could not allocate Temporal worker generation supervision")
+  let stateOption :
+      Option (IO.Ref Bool × IO.Ref (Option (Except Error Unit))) ← try
+    pure (some (← IO.mkRef false, ← IO.mkRef none))
+  catch _ =>
+    pure none
+  let some (generationStarted, innerResult) := stateOption
+    | return .error (.localFailure .supervisor
+        "could not allocate Temporal worker generation state")
+  let isClosing : IO Bool :=
+    supervision.atomically do
+      let state : GenerationSupervision ← get
+      pure state.closing
+  let requestCloseAll : IO Unit := do
+    let inner? : Option Owner ← supervision.atomically do
+      let state : GenerationSupervision ← get
+      set { state with closing := true }
+      pure state.inner
+    match inner? with
+    | some inner => inner.requestClose
+    | none => pure ()
+  let runOne (publishReadiness : Bool) : IO
+      (Except Temporal.Transport.CallError (Except Error Unit)) := do
+    try
+      let generationResult ← runGeneration fun service => do
+        let pinned : Runtime := {
+          runtime with
+          service
+          connection := none
+          runWorkerGenerationForTest := none
+          exactGeneration := true
+        }
+        match ← verifyNamespaceGeneration pinned service with
+        | .error error =>
+            innerResult.set (some (Except.error error))
+            if publishReadiness then
+              ready.resolve (some (Except.error error))
+            pure (Except.error error)
+        | .ok () =>
+            match ← pinned.startPinned with
+            | .error error =>
+                innerResult.set (some (Except.error error))
+                if publishReadiness then
+                  ready.resolve (some (Except.error error))
+                pure (Except.error error)
+            | .ok owner =>
+                generationStarted.set true
+                let closeRequested : Bool ← supervision.atomically do
+                  let state : GenerationSupervision ← get
+                  set { state with inner := some owner }
+                  pure state.closing
+                -- A close requested before this publication must still
+                -- reach the fresh generation's pollers.
+                if closeRequested then owner.requestClose
+                if publishReadiness then
+                  ready.resolve (some (Except.ok owner))
+                let result ← owner.await
+                innerResult.set (some result)
+                pure result
+      match generationResult with
+      | .ok result => pure (Except.ok result)
+      | .error error =>
+          if publishReadiness then
+            ready.resolve (some (Except.error (generationFailure error)))
+          pure (Except.error error)
+    catch _ =>
+      let error := Error.localFailure .supervisor
+        "Temporal worker generation ownership threw unexpectedly"
+      if publishReadiness then
+        ready.resolve (some (Except.error error))
+      pure (Except.ok (Except.error error))
+  let taskAction : IO
+      (Except Temporal.Transport.CallError (Except Error Unit)) :=
+    superviseWorkerGenerations runtime isClosing generationStarted
+      innerResult runOne true 0
+  let taskResult : Except IO.Error GenerationOwnerTask ← try
+    pure (Except.ok (← IO.asTask taskAction Task.Priority.dedicated))
+  catch error =>
+    pure (Except.error error)
+  let task ← match taskResult with
+    | .ok task => pure task
+    | .error _ => return .error (.localFailure .supervisor
+        "could not allocate the Temporal worker generation owner")
+  let publishedOption : Option (Option (Except Error Owner)) ←
+    IO.wait ready.result?
+  let some published := publishedOption
+    | discard <| joinGenerationOwner task
+      return .error (.localFailure .supervisor
+        "Temporal worker generation readiness was dropped")
+  let some acquired := published
+    | discard <| joinGenerationOwner task
+      return .error (.localFailure .supervisor
+        "Temporal worker generation readiness was empty")
+  match acquired with
+  | .error error =>
+      discard <| joinGenerationOwner task
+      pure (Except.error error)
+  | .ok owner =>
+      pure (Except.ok {
+        await := joinGenerationOwner task
+        awaitPollingStarted := owner.awaitPollingStarted
+        requestClose := requestCloseAll
+        close := do
+          requestCloseAll
+          joinGenerationOwner task
+        activitySupervisorSnapshot := do
+          let inner? : Option Owner ← supervision.atomically do
+            let state : GenerationSupervision ← get
+            pure state.inner
+          match inner? with
+          | some inner => inner.activitySupervisorSnapshot
+          | none => owner.activitySupervisorSnapshot
+      })
+
+private def Runtime.startOnConnection
+    (runtime : Runtime)
+    (connection : Temporal.Worker.Connection.Owner) :
+    IO (Except Error Owner) :=
+  runtime.startOnGeneration fun action =>
+    connection.withWorkerGeneration action
+
+/--
+Start a worker. Production always selects and proves one exact retained worker
+generation before either poller begins. Deterministic services remain
+available for protocol/supervisor tests; an optional test selector exercises
+the same fail-closed retry and namespace checks without owning a real socket.
+-/
+def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
+  match runtime.connection with
+  | some connection => runtime.startOnConnection connection
+  | none =>
+      match runtime.runWorkerGenerationForTest with
+      | none => runtime.startPinned
+      | some runGeneration => runtime.startOnGeneration runGeneration
+
+end Temporal.Worker.Runtime
