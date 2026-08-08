@@ -49,7 +49,7 @@ private def pinnedIdentityPrefix : String := "temporal-lean-worker-"
 private def provider
     (calls : IO.Ref Nat)
     (policy : Temporal.Worker.Connection.TaskQueuePolicy :=
-      .shared) : Temporal.Worker.Connection.CredentialsProvider := do
+      .shared) : Temporal.Worker.Connection.AccessProvider := do
   calls.modify (· + 1)
   pure (.ok {
     address := "http://127.0.0.1:1"

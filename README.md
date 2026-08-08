@@ -28,3 +28,22 @@ of worker connection generations with exponential backoff.  The workflow
 replay engine is not yet implemented; the runtime exposes the workflow-task
 handler seam it will implement.
 
+## Error taxonomy
+
+Each layer surfaces its own error type, named for where it sits in one worker
+start.  Acquiring the connection returns `Temporal.Worker.Connection.Error`
+(provider/validation/initialization failures); closing it settles a
+`Temporal.Worker.Connection.ConnectionCloseError`, which wraps the
+lower-level `Temporal.Transport.CloseError` of whichever shared channel
+failed (the generic channel owner beneath the transport has its own
+`Temporal.Transport.ChannelOwner.OwnerCloseError`).  Individual RPCs fail
+with `Temporal.Transport.CallError` — note the two distinct constructors
+`actionFailed` (a leased channel action threw) and `callActionFailed` (a
+call-level action failed after cleanup, mapped from
+`Temporal.Transport.Call.Error.actionFailed`) — which the worker client
+wraps as `Temporal.WorkerClient.Error`.  The running worker reports
+`Temporal.Worker.Runtime.Error` (phase plus optional client error), activity
+payload decoding reports `Temporal.Payloads.Error`, activity bodies fail
+with `Temporal.Payloads.ActivityError`, and the heartbeat supervisor reports
+`Temporal.Worker.Liveness.Error`.
+

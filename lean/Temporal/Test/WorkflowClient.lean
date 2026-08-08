@@ -326,7 +326,7 @@ private def terminateRequest : TerminateRequest := {
   workflow_execution := some {
     workflow_id := "workflow-7"
   }
-  reason := "daemon startup recovery"
+  reason := "operator requested termination"
   identity := "client-instance"
   first_execution_run_id := "run-7"
 }
@@ -342,7 +342,7 @@ private def signalRequest : SignalRequest := {
     payloads := #[{
       metadata := ({} : Std.HashMap String ByteArray).insert
         "encoding" "json/plain".toUTF8
-      data := "\"session-7\"".toUTF8
+      data := "\"signal-input-7\"".toUTF8
     }]
   }
   identity := "client-instance"

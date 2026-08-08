@@ -31,7 +31,7 @@ inductive UseError where
   | cleanupUncertain
   | supervisorInvariant
 
-inductive CloseError where
+inductive OwnerCloseError where
   | transport (cause : IO.Error)
   | supervisorInvariant (cause : FinishCloseError)
   | completionDropped
@@ -49,7 +49,7 @@ structure Owner (Resource : Type) where
   private hooks : Hooks Resource
   private state : Std.Mutex RuntimeState
   private drained : IO.Promise Unit
-  private completion : IO.Promise (Option (Except CloseError Unit))
+  private completion : IO.Promise (Option (Except OwnerCloseError Unit))
 
 namespace Owner
 
@@ -114,13 +114,13 @@ def withResource
         | .error error => pure (Except.error (.action error))
 
 private def awaitCompletion
-    (owner : Owner Resource) : IO (Except CloseError Unit) := do
+    (owner : Owner Resource) : IO (Except OwnerCloseError Unit) := do
   let some (some result) ← IO.wait owner.completion.result?
     | pure (.error .completionDropped)
   pure result
 
 private def publishClosed (owner : Owner Resource) :
-    IO (Except CloseError Unit) :=
+    IO (Except OwnerCloseError Unit) :=
   owner.state.atomically do
     let current ← get
     match finishClose current.model with
@@ -130,12 +130,12 @@ private def publishClosed (owner : Owner Resource) :
         pure (.ok ())
 
 private def finishClaimedClose
-    (owner : Owner Resource) : IO (Except CloseError Unit) := do
+    (owner : Owner Resource) : IO (Except OwnerCloseError Unit) := do
   let some () ← IO.wait owner.drained.result?
-    | let result : Except CloseError Unit := .error .completionDropped
+    | let result : Except OwnerCloseError Unit := .error .completionDropped
       owner.completion.resolve (some result)
       return result
-  let transportResult : Except CloseError Unit ←
+  let transportResult : Except OwnerCloseError Unit ←
     try
       owner.hooks.close owner.resource
       pure (Except.ok ())
@@ -232,7 +232,7 @@ Join the shared terminal close result after `requestClose` has been issued.
 Calling this while the current action still owns one of this owner's leases
 would wait on that same lease and is therefore invalid.
 -/
-def awaitClose (owner : Owner Resource) : IO (Except CloseError Unit) :=
+def awaitClose (owner : Owner Resource) : IO (Except OwnerCloseError Unit) :=
   owner.awaitCompletion
 
 /--
@@ -249,7 +249,7 @@ returns to release its lease, and only then may an unleased caller call
 the same rule: it is the elected close driver itself and must not recursively
 join its own `close` or `awaitClose` completion.
 -/
-def close (owner : Owner Resource) : IO (Except CloseError Unit) := do
+def close (owner : Owner Resource) : IO (Except OwnerCloseError Unit) := do
   discard <| owner.requestClose
   owner.awaitClose
 

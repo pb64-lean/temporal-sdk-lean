@@ -11,7 +11,7 @@ meta import Protobuf.Notation
 The SDK implements and advertises an exact, hand-pinned subset of the Temporal
 server API (`temporal.api.workflowservice.v1`) instead of blindly generating
 the full surface.  These declarations are the exact protobuf fields needed by
-a workflow-session client:
+a workflow lifecycle client:
 
 * start a workflow on a caller-selected task queue;
 * signal, cancel, terminate, and inspect the exact workflow execution chain;

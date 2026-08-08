@@ -7,7 +7,7 @@ import Temporal.Worker.Client
 
 At startup a host resolves where and as whom this process talks to Temporal —
 endpoint, namespace, task queue, and per-call credentials — through a
-caller-supplied `CredentialsProvider`.  This module performs that exchange and
+caller-supplied `AccessProvider`.  This module performs that exchange and
 creates two lazy, exactly-owned shared channels for the process: workflow
 mutation/recovery and the process-lifetime worker must be able to retire
 independently.
@@ -28,15 +28,19 @@ and instead fails visibly through its schedule-to-start timeout.
 
 Every acquisition mints a fresh UUIDv4 worker identity under either policy.
 
-## Credential refresh
+## The two provider seams
 
-The provider effect is consulted exactly once per acquisition; endpoint,
-namespace, and queue identity are pinned for the life of the returned owner.
-Rotating per-call credential material is expressed through
-`Temporal.Transport.CallCredentials.ofProvider`: the transport re-invokes that
-provider on every call, so each rebuilt connection generation — the lazy
-channel reconnects on its next RPC after a transport-liveness failure —
-automatically presents current material without re-running this exchange.
+Connection configuration and credential rotation are deliberately separate
+seams.  The `AccessProvider` supplies *where and as whom* — endpoint,
+namespace, task queue, deadline — and is consulted exactly once per
+acquisition; those identities are pinned for the life of the returned owner
+and the provider is never re-invoked.  Rotating credential material must not
+be fetched there: it flows through
+`Temporal.Transport.CallCredentials.ofProvider` inside `Access.credentials`,
+which the transport re-invokes on every call, so each rebuilt connection
+generation — the lazy channel reconnects on its next RPC after a
+transport-liveness failure — automatically presents current material without
+re-running the access exchange.
 
 TLS is selected by the provider's endpoint scheme: an `https` endpoint uses
 the transport's production trust-anchor loading; `http` stays plaintext.
@@ -80,11 +84,13 @@ structure Access where
   deadline : Temporal.Transport.RpcDeadline := .default
 
 /--
-Caller-supplied acquisition effect.  Hosts typically exchange a local
-credential with their control plane here; a static deployment returns a fixed
-`Access` with rotating `CallCredentials`.
+Caller-supplied acquisition effect resolving the connection configuration —
+consulted exactly once per acquisition and never re-invoked.  Expiring
+per-call credentials do not belong here: express them through
+`Temporal.Transport.CallCredentials.ofProvider` in `Access.credentials`,
+which the transport consults on every call.
 -/
-abbrev CredentialsProvider := IO (Except String Access)
+abbrev AccessProvider := IO (Except String Access)
 
 /-- Deterministic construction seams with production-equivalent defaults. -/
 structure CreationHooks where
@@ -98,20 +104,20 @@ structure CreationHooks where
   beforeInitializationCleanup : IO Unit := pure ()
 
 /-- Terminal channel provenance for a fully constructed connection owner. -/
-inductive CloseError where
+inductive ConnectionCloseError where
   | workflow (error : Temporal.Transport.CloseError)
   | worker (error : Temporal.Transport.CloseError)
 deriving BEq, DecidableEq, Repr
 
-namespace CloseError
+namespace ConnectionCloseError
 
-def render : CloseError → String
+def render : ConnectionCloseError → String
   | .workflow error => s!"Temporal workflow channel close failed: {error}"
   | .worker error => s!"Temporal worker channel close failed: {error}"
 
-end CloseError
+end ConnectionCloseError
 
-instance : ToString CloseError := ⟨CloseError.render⟩
+instance : ToString ConnectionCloseError := ⟨ConnectionCloseError.render⟩
 
 /--
 One bounded observation of both independently-owned Temporal channels.
@@ -121,8 +127,8 @@ proves at least one exact channel generation remains owned by a published
 close task or by one starter's structural publication obligation. The
 enclosing owner remains the supervisor for both channels.
 -/
-inductive CloseObservation where
-  | settled (result : Except CloseError Unit)
+inductive ConnectionCloseObservation where
+  | settled (result : Except ConnectionCloseError Unit)
   | stillClosing
   | needsDriver
 deriving Repr
@@ -220,7 +226,7 @@ private def observeRequestedUntil
 
 private def aggregateClose
     (workflow worker : Temporal.Transport.CloseObservation) :
-    CloseObservation :=
+    ConnectionCloseObservation :=
   match workflow, worker with
   | .needsDriver, _ | _, .needsDriver => .needsDriver
   | .stillClosing, _ | _, .stillClosing => .stillClosing
@@ -238,7 +244,7 @@ terminal errors, and a workflow terminal error precedes a worker terminal
 error once both have settled.
 -/
 def Owner.closeUntil (owner : Owner) (deadline : Nat) :
-    IO CloseObservation := do
+    IO ConnectionCloseObservation := do
   let workflowRequested ← owner.workflowChannel.requestClose
   let workerRequested ← owner.workerChannel.requestClose
   let workflow ←
@@ -253,12 +259,12 @@ before either request, so request/allocation overhead consumes that same
 budget rather than granting a fresh interval to either channel.
 -/
 def Owner.closeWithin (owner : Owner) (milliseconds : Nat) :
-    IO CloseObservation := do
+    IO ConnectionCloseObservation := do
   let startedAt ← IO.monoMsNow
   owner.closeUntil (startedAt + milliseconds)
 
 /-- Production bounded close using the shared transport observation budget. -/
-def Owner.closeBounded (owner : Owner) : IO CloseObservation :=
+def Owner.closeBounded (owner : Owner) : IO ConnectionCloseObservation :=
   owner.closeWithin Temporal.Transport.productionCloseBudgetMilliseconds
 
 /--
@@ -312,7 +318,7 @@ channels.  No Temporal socket is opened until the first RPC on its respective
 owner.
 -/
 def createWithHooks
-    (provider : CredentialsProvider)
+    (provider : AccessProvider)
     (hooks : CreationHooks) :
     IO (Except Error Owner) := do
   let accessResult : Except String Access ← try
@@ -414,7 +420,7 @@ def createWithHooks
           | .ok () => pure workerResult
       })
 
-def create (provider : CredentialsProvider) : IO (Except Error Owner) :=
+def create (provider : AccessProvider) : IO (Except Error Owner) :=
   createWithHooks provider {}
 
 end Temporal.Worker.Connection

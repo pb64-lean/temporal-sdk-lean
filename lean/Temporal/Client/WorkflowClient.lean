@@ -7,7 +7,7 @@ import Temporal.Proto.Wire
 This adapter sends genuine Temporal WorkflowService RPCs over grpc-lean.  It
 owns every unary/long-poll call through the shared-channel lifecycle,
 preserves exact peer statuses, and exposes only the operations needed by a
-workflow-session owner.
+caller that owns a workflow execution's lifecycle.
 -/
 
 namespace Temporal.WorkflowClient
@@ -553,7 +553,7 @@ def getClosePage
 /--
 Universe-small capability surface retained by effectful runtime owners.  The
 generic `Client` keeps its higher-rank codec seam private to construction;
-session owners receive only these monomorphic workflow actions.
+workflow lifecycle owners receive only these monomorphic workflow actions.
 -/
 structure Service where
   start : StartRequest → IO (Except Error StartOutcome)

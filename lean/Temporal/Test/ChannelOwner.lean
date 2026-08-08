@@ -190,7 +190,7 @@ private def testConcurrentRequestAndCloseElection : IO Unit := do
     if count == 4 then requestsDone.resolve (some ())
 
   let mut requesters :
-      Array (Task (Except IO.Error (Except CloseError Unit))) := #[]
+      Array (Task (Except IO.Error (Except OwnerCloseError Unit))) := #[]
   for _ in [0:4] do
     let task ← IO.asTask (do
       markReady
@@ -200,7 +200,7 @@ private def testConcurrentRequestAndCloseElection : IO Unit := do
     requesters := requesters.push task
 
   let mut closers :
-      Array (Task (Except IO.Error (Except CloseError Unit))) := #[]
+      Array (Task (Except IO.Error (Except OwnerCloseError Unit))) := #[]
   for _ in [0:4] do
     let task ← IO.asTask (do
       markReady

@@ -4912,7 +4912,7 @@ private structure PreparedInvocationBudget where
 /--
 One exact connected generation retained for the whole scope of a compound
 operation. Unlike selecting a `Channel` and issuing separate calls, this
-capability keeps the inner `RemoteChannelOwner` lease across every admitted
+capability keeps the inner `Temporal.Transport.ChannelOwner.Owner` lease across every admitted
 invocation. Its runtime gate makes capture safe: admission closes when the
 callback returns, admitted invocations drain before lease release, and later
 uses of an escaped value fail with `scopeClosed`.

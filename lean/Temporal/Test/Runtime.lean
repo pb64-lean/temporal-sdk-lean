@@ -1017,10 +1017,10 @@ private def invalidArgumentSettleRejection :
     "unable to mark activity as canceled without activity being request canceled first"))
 
 /--
-Live-run regression: a terminal activity respond the frontend rejects
-(INVALID_ARGUMENT) must not kill the worker. Java-SDK parity: the respond
-error is reported and the task is abandoned to its server-side timeouts while
-the worker keeps polling and settling later tasks.
+Transport-failure regression guard: a terminal activity respond the frontend
+rejects (INVALID_ARGUMENT) must not kill the worker. Java-SDK parity: the
+respond error is reported and the task is abandoned to its server-side
+timeouts while the worker keeps polling and settling later tasks.
 -/
 private def testRejectedActivitySettlementIsAbandonedNonfatally : IO Unit := do
   let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -1117,9 +1117,9 @@ private def testRejectedActivitySettlementIsAbandonedNonfatally : IO Unit := do
     "the abandonment report lost its exact activity context"
 
 /--
-The exact live failure shape: a CANCELED respond rejected with
-INVALID_ARGUMENT because no server cancellation was requested. The worker
-reports and abandons the task instead of escalating to a daemon exit.
+The exact rejection shape: a CANCELED respond refused with INVALID_ARGUMENT
+because no server cancellation was requested. The worker reports and abandons
+the task instead of escalating to a fatal worker error.
 -/
 private def testRejectedCanceledSettlementIsAbandonedNonfatally : IO Unit := do
   let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -2201,10 +2201,11 @@ private def testLocalPollDeadlineStreaksAreIndependent : IO Unit := do
   awaitSignal activityExited
 
 /--
-Live-run regression (root cause H2): a retirement-class transport failure on
-the retained worker generation poisons exactly that generation.  The old
-supervisor escalated it to a fatal worker error, which retired the daemon
-(exit 70) whenever the long-lived Temporal connection died.  Java-SDK parity
+Transport-failure regression guard: a retirement-class transport failure on
+the retained worker generation poisons exactly that generation.  Escalating a
+dead long-lived connection to a fatal worker error would kill the worker on
+every load-balancer reset; the generation supervisor must instead retire the
+poisoned generation and rebuild.  Java-SDK parity
 (`io.temporal.internal.worker.Poller`): the poll failure is logged, the poller
 backs off, and polling resumes over a reconnected channel — the process never
 dies.  This test proves the failed exact generation is retired once, a fresh
@@ -2337,9 +2338,10 @@ Poller` + `BackoffThrottler`: unbounded attempts, exponential backoff from
 inside a generation and a transport connect failure of the generation runner
 itself must each rebuild a NEW generation and continue polling — the third
 generation settles a real workflow task — while the backoff resets once a
-rebuilt generation proves the connection with its namespace probe.  Restoring
-the old supervisor-fatal behavior stops the rebuild after the first failure,
-so the settled-task and repoll signals never resolve and this test fails.
+rebuilt generation proves the connection with its namespace probe.  A
+supervisor-fatal regression — retiring the worker on a transport failure
+instead of rebuilding — stops after the first failure, so the settled-task
+and repoll signals never resolve and this test fails.
 -/
 private def testTransportPollFailureRebuildsGenerationAndContinuesPolling :
     IO Unit := do
