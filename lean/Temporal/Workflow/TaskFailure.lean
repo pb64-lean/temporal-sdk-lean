@@ -170,6 +170,24 @@ private def fromMachineHistoryError
   | .external (.malformedReference _) => malformedHistory detail
   | _ => nondeterminism detail
 
+private def fromUpdateCompletionError
+    (error : Temporal.Workflow.UpdateBoundary.Error) :
+    Except Temporal.Failure.Error TaskFailure :=
+  let detail := s!"Workflow Update completion failed: {repr error}"
+  match error with
+  | .replayRejection _
+  | .replayLifecycleMismatch _ => nondeterminism detail
+  | _ => handler detail
+
+private def fromUpdateDeliveryError
+    (error : Temporal.Workflow.UpdateBoundary.Error) :
+    Except Temporal.Failure.Error TaskFailure :=
+  let detail := s!"Workflow Update delivery failed: {repr error}"
+  match error with
+  | .unsupportedBodyType _ _
+  | .unsupportedCommandSequencing _ _ => unsupportedFeature detail
+  | _ => malformedHistory detail
+
 /-- Classify the pure live Engine's typed failure for Worker settlement. -/
 def ofEngineError [Repr FrontendError]
     [FrontendErrorClassification FrontendError]
@@ -181,8 +199,6 @@ def ofEngineError [Repr FrontendError]
   | .machineHistory machineError => fromMachineHistoryError machineError
   | .sideEffectLedger _
   | .missingReplayLookahead _ => malformedHistory detail
-  | .queryDelivery (.unsupportedProtocolMessages _) =>
-      unsupportedFeature detail
   | .incompleteHistory _
   | .semanticHistory _
   | .history _
@@ -194,6 +210,7 @@ def ofEngineError [Repr FrontendError]
   | .missingWorkflowTaskCompletion _ _
   | .activationBuilder _
   | .queryDelivery _ => malformedHistory detail
+  | .updateDelivery updateError => fromUpdateDeliveryError updateError
   | .frontendFailure _ frontendError =>
       match FrontendErrorClassification.kind? frontendError with
       | some kind => classified kind detail
@@ -205,5 +222,7 @@ def ofEngineError [Repr FrontendError]
   | .querySnapshotMutation _ _
   | .queryCompletion _
   | .commandEncoding _ => handler detail
+  | .updateCompletion updateError =>
+      fromUpdateCompletionError updateError
 
 end Temporal.Workflow.TaskFailure

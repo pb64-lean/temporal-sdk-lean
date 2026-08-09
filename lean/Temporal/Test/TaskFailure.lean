@@ -101,6 +101,10 @@ private def testEngineClassification : IO Unit := do
       (.frontendFailure 3 "frontend invariant"))
     .handler Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     Temporal.Failure.handlerFailureType
+  let _ ← expectTask (ofEngineError (FrontendError := String)
+      (.updateCompletion (.replayLifecycleMismatch "update-1")))
+    .nondeterminism Temporal.Proto.workflowTaskFailedCauseNonDeterministic
+    Temporal.Failure.nondeterminismFailureType
 
   let nondeterministicAbort : Temporal.Workflow.Engine.Error
       (Temporal.Workflow.Deterministic.Error String) :=

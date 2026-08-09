@@ -45,7 +45,6 @@ structure EncodedResults where
   legacyResult : Option WireQueryResult
 
 inductive Error where
-  | unsupportedProtocolMessages (count : Nat)
   | conflictingQueryForms
   | invalidRequestId (requestId : String)
   | invalidQueryType (id : Activation.QueryId) (queryType : String)
@@ -76,12 +75,10 @@ private def queryJob
 /--
 Extract query work from one poll response.  Keyed queries are sorted by their
 opaque request ID before jobs are produced, independent of `HashMap` layout.
-Nonempty protocol messages are rejected explicitly until Update handling is
-implemented.
+Protocol messages are owned by `UpdateBoundary` and are intentionally ignored
+at this query-only boundary.
 -/
 def extract (task : PollResponse) : Except Error Delivery := do
-  unless task.messages.isEmpty do
-    throw (.unsupportedProtocolMessages task.messages.size)
   match task.query with
   | some legacyQuery =>
       unless task.queries.isEmpty do

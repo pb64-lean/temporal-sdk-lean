@@ -151,12 +151,11 @@ private def testMalformedPollFields : IO Unit := do
     })
     .conflictingQueryForms
     "legacy and keyed query forms together"
-  expectError
-    (extract {
-      messages := #[{ id := "update-1" }, { id := "update-2" }]
-    })
-    (.unsupportedProtocolMessages 2)
-    "unsupported protocol messages"
+  let protocolOnly ← getOk "protocol-only query extraction failed" <| extract {
+    messages := #[{ id := "update-1" }, { id := "update-2" }]
+  }
+  expect (protocolOnly.jobs.isEmpty && protocolOnly.queryIds.isEmpty)
+    "query boundary consumed protocol messages owned by the Update boundary"
 
 private def failure : Activation.Failure := {
   «message» := "query failed"

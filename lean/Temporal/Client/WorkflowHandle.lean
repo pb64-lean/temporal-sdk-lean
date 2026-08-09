@@ -38,6 +38,8 @@ deriving BEq, DecidableEq, Repr
 inductive RequestField where
   | signalName
   | queryName
+  | updateName
+  | updateId
   | requestId
   | cancellationReason
   | terminationReason
@@ -55,8 +57,10 @@ inductive Error where
   | invalidIdentity (field : IdentityField) (value : String)
   | invalidRequest (field : RequestField) (value : String)
   | client (error : ClientError)
+  | updateClient (error : Temporal.WorkflowClient.UpdateError)
   | resultDecoding (error : Temporal.Payloads.Error)
   | queryDecoding (error : Temporal.Payloads.Error)
+  | updateDecoding (error : Temporal.Payloads.Error)
   | queryRejected (status : Int32)
   | failureDecoding (error : Temporal.Failure.Error)
   | paginationLimitExceeded (maximumEmptyPages : Nat)
@@ -87,6 +91,51 @@ end QueryRejectCondition
 structure QueryOptions where
   rejectCondition : QueryRejectCondition := .none
 deriving BEq, DecidableEq, Repr
+
+abbrev UpdateStage := Temporal.WorkflowClient.UpdateStage
+
+/-- A valid lifecycle stage at which an Update RPC may return. -/
+inductive UpdateWaitStage where
+  | admitted
+  | accepted
+  | completed
+deriving BEq, DecidableEq, Repr
+
+namespace UpdateWaitStage
+
+def toWire : UpdateWaitStage →
+    _root_.temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage
+  | .admitted => Temporal.Proto.updateLifecycleStageAdmitted
+  | .accepted => Temporal.Proto.updateLifecycleStageAccepted
+  | .completed => Temporal.Proto.updateLifecycleStageCompleted
+
+end UpdateWaitStage
+
+/-- Typed name and payload conversion contract for one Workflow Update. -/
+structure UpdateDefinition (Input Output : Type) where
+  name : String
+  inputCodec : Temporal.Payloads.Codec Input
+  outputCodec : Temporal.Payloads.Codec Output
+
+/-- Stable identifiers and failure bounds for one logical Workflow Update. -/
+structure UpdateOptions where
+  /-- Workflow-scoped logical Update and result-correlation identifier. -/
+  updateId : String
+  /-- Stable identifier carried by the initiating service request. -/
+  requestId : String
+  failureLimits : Temporal.Failure.Limits := Temporal.Failure.defaultLimits
+deriving BEq, DecidableEq, Repr
+
+/-- Typed terminal outcome of a completed Workflow Update. -/
+inductive UpdateOutcome (Output : Type) where
+  | succeeded (result : Output)
+  | failed (failure : Temporal.Failure.View)
+
+/-- One typed server observation of a Workflow Update. -/
+structure UpdateObservation (Output : Type) where
+  stage : UpdateStage
+  /-- Present exactly when `stage` is `completed`. -/
+  outcome : Option (UpdateOutcome Output)
 
 namespace Identity
 
@@ -129,6 +178,48 @@ structure Handle (Result : Type) where
   private service : Service
   private codec : Temporal.Payloads.Codec Result
   private clientIdentity : String
+
+/--
+A typed capability for one Workflow Update on one exact Workflow run.  The
+exact run, Update ID, output codec, and failure bounds are retained across
+every Poll RPC.
+-/
+structure UpdateHandle (Output : Type) where
+  private mk ::
+  identity : Identity
+  updateId : String
+  private service : Service
+  private outputCodec : Temporal.Payloads.Codec Output
+  private failureLimits : Temporal.Failure.Limits
+  private clientIdentity : String
+
+/-- The retained Update handle and the lifecycle stage reached by its start RPC. -/
+structure StartedUpdate (Output : Type) where
+  handle : UpdateHandle Output
+  observation : UpdateObservation Output
+
+private def typedUpdateOutcome
+    (codec : Temporal.Payloads.Codec Output)
+    (limits : Temporal.Failure.Limits) :
+    Temporal.WorkflowClient.UpdateOutcome → Except Error (UpdateOutcome Output)
+  | .succeeded payloads =>
+      match codec.decode payloads with
+      | .ok result => .ok (.succeeded result)
+      | .error error => .error (.updateDecoding error)
+  | .failed failure =>
+      match Temporal.Failure.fromWire failure limits with
+      | .ok failure => .ok (.failed failure)
+      | .error error => .error (.failureDecoding error)
+
+private def typedUpdateObservation
+    (codec : Temporal.Payloads.Codec Output)
+    (limits : Temporal.Failure.Limits)
+    (observation : Temporal.WorkflowClient.UpdateObservation) :
+    Except Error (UpdateObservation Output) := do
+  pure {
+    stage := observation.stage
+    outcome := ← observation.outcome.mapM (typedUpdateOutcome codec limits)
+  }
 
 namespace Handle
 
@@ -199,6 +290,82 @@ private def validateRequestText
     (field : RequestField) (value : String) : Except Error Unit := do
   unless Temporal.Identifiers.isSafeNonBlank value do
     throw (.invalidRequest field value)
+
+private def updateWaitPolicy
+    (stage : Option UpdateWaitStage) :
+    Option _root_.temporal.api.update.v1.WaitPolicy :=
+  stage.map fun stage => { lifecycle_stage := stage.toWire }
+
+/--
+Recover a typed handle for an existing Workflow Update on this exact run.
+This is useful when an initiating RPC had an ambiguous transport outcome: the
+caller can retain the logical Update ID and resume polling without issuing a
+second initiation request.
+-/
+def updateHandle
+    (handle : Handle Result)
+    (updateId : String)
+    (outputCodec : Temporal.Payloads.Codec Output)
+    (failureLimits : Temporal.Failure.Limits :=
+      Temporal.Failure.defaultLimits) :
+    Except Error (UpdateHandle Output) := do
+  handle.validateClientIdentity
+  validateRequestText .updateId updateId
+  pure {
+    identity := handle.identity
+    updateId
+    service := handle.service
+    outputCodec
+    failureLimits
+    clientIdentity := handle.clientIdentity
+  }
+
+/--
+Start one typed Workflow Update on this exact run. The two caller-provided IDs
+retain their canonical roles: `updateId` identifies the logical Update while
+`requestId` identifies the initiating service request. The returned Update
+handle retains the exact run and Update ID for every subsequent Poll.
+-/
+def startUpdate
+    (handle : Handle Result)
+    (cancellation : Temporal.Cancellation)
+    (update : UpdateDefinition Input Output)
+    (input : Input)
+    (options : UpdateOptions)
+    (waitFor : Option UpdateWaitStage := some .accepted) :
+    IO (Except Error (StartedUpdate Output)) := do
+  let updateHandle ← match handle.updateHandle options.updateId
+      update.outputCodec options.failureLimits with
+    | .ok updateHandle => pure updateHandle
+    | .error error => return .error error
+  match validateRequestText .updateName update.name with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateRequestText .requestId options.requestId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match ← handle.service.updateWorkflowExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      workflow_execution := some handle.execution
+      wait_policy := updateWaitPolicy waitFor
+      request := some {
+        «meta» := some {
+          update_id := options.updateId
+          identity := handle.clientIdentity
+        }
+        input := some {
+          name := update.name
+          args := some (update.inputCodec.encode input)
+        }
+        request_id := options.requestId
+      }
+    } with
+  | .error error => pure (.error (.updateClient error))
+  | .ok observation =>
+      match typedUpdateObservation update.outputCodec options.failureLimits
+          observation with
+      | .ok observation => pure (.ok { handle := updateHandle, observation })
+      | .error error => pure (.error error)
 
 /-- Signal this exact run with an explicitly injected request ID. -/
 def signal
@@ -327,6 +494,89 @@ def describe
     } with
   | .ok description => pure (.ok description)
   | .error error => pure (.error (.client error))
+
+end Handle
+
+namespace UpdateHandle
+
+private def execution (handle : UpdateHandle Output) :
+    _root_.temporal.api.common.v1.WorkflowExecution := {
+  workflow_id := handle.identity.workflowId
+  run_id := handle.identity.runId
+}
+
+/--
+Poll this exact Workflow Update once. `none` requests the canonical nonblocking
+poll; `some stage` asks the server to wait until that lifecycle stage, subject
+to the bounded service wait and caller cancellation.
+-/
+def poll
+    (handle : UpdateHandle Output)
+    (cancellation : Temporal.Cancellation)
+    (waitFor : Option UpdateWaitStage := some .completed) :
+    IO (Except Error (UpdateObservation Output)) := do
+  match Identity.validate .clientIdentity handle.clientIdentity with
+  | .error error => return .error error
+  | .ok () => pure ()
+  unless Temporal.Identifiers.isSafeNonBlank handle.updateId do
+    return .error (.invalidRequest .updateId handle.updateId)
+  match ← handle.service.pollWorkflowExecutionUpdate cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      update_ref := some {
+        workflow_execution := some handle.execution
+        update_id := handle.updateId
+      }
+      identity := handle.clientIdentity
+      wait_policy := waitFor.map fun stage => {
+        lifecycle_stage := stage.toWire
+      }
+    } with
+  | .error error => pure (.error (.updateClient error))
+  | .ok observation =>
+      pure (typedUpdateObservation handle.outputCodec handle.failureLimits
+        observation)
+
+/-- Await and decode this Update's terminal outcome across bounded Poll RPCs. -/
+partial def result
+    (handle : UpdateHandle Output)
+    (cancellation : Temporal.Cancellation) :
+    IO (Except Error (UpdateOutcome Output)) := do
+  match ← handle.poll cancellation (some .completed) with
+  | .error error => pure (.error error)
+  | .ok observation =>
+      match observation.outcome with
+      | some outcome => pure (.ok outcome)
+      | none =>
+          -- A server wait bound may return before the requested stage. Yield a
+          -- small host-side backoff so an immediately returning service cannot
+          -- turn that condition into a hot polling loop.
+          IO.sleep 10
+          handle.result cancellation
+
+end UpdateHandle
+
+namespace Handle
+
+/--
+Start one Update and await its terminal success or Failure. If the initiating
+RPC returns before completion because the server-side wait bound elapsed, the
+returned exact Update reference is polled until completion with the same caller
+cancellation capability.
+-/
+def executeUpdate
+    (handle : Handle Result)
+    (cancellation : Temporal.Cancellation)
+    (update : UpdateDefinition Input Output)
+    (input : Input)
+    (options : UpdateOptions) :
+    IO (Except Error (UpdateOutcome Output)) := do
+  match ← handle.startUpdate cancellation update input options
+      (some .completed) with
+  | .error error => pure (.error error)
+  | .ok started =>
+      match started.observation.outcome with
+      | some outcome => pure (.ok outcome)
+      | none => started.handle.result cancellation
 
 end Handle
 

@@ -101,6 +101,13 @@ lean_test(
 )
 
 lean_test(
+    name = "update_boundary_test",
+    srcs = ["UpdateBoundary.lean"],
+    deps = ["//lean/Temporal/Workflow:update_boundary"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "activation_builder_test",
     srcs = ["ActivationBuilder.lean"],
     deps = ["//lean/Temporal/Workflow:activation_builder"],
@@ -342,6 +349,18 @@ lean_test(
 lean_test(
     name = "workflow_handle_test",
     srcs = ["WorkflowHandle.lean"],
+    deps = ["//lean/Temporal/Client:workflow_handle"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
+    name = "workflow_update_test",
+    srcs = ["WorkflowUpdate.lean"],
     deps = ["//lean/Temporal/Client:workflow_handle"],
     strip_module_prefix = "lean",
     target_compatible_with = select({

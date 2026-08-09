@@ -273,6 +273,17 @@ private def testUnknownEventPolicy : IO Unit := do
     (.unexpectedKnownAttributes 2 9001 1)
     "unknown event carrying a known attribute was accepted"
 
+  let impossibleUpdateRejection := {
+    baseEvent 2 .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED with
+    attributes := some
+      (.workflow_execution_update_rejected_event_attributes {})
+    worker_may_ignore := true
+  }
+  expectError (validateEvents #[workflowStarted 1, impossibleUpdateRejection])
+    (.unexpectedKnownAttributes 2
+      impossibleUpdateRejection.event_type.toInt32 1)
+    "the never-persisted Workflow Update rejection event was accepted"
+
 private def testWorkflowTaskReferences : IO Unit := do
   expectError (validateEvents #[
       workflowStarted 1,

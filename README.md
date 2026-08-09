@@ -31,7 +31,8 @@ resolution, trust anchors, and the certified shared gRPC channel with typed
 unary calls), generated canonical WorkflowService bindings, payload and
 recursive Failure conversion, and typed clients with exact-start ownership.  The
 high-level Client and exact-run Workflow handles cover start, result polling
-across linked runs, Signals, Queries, cancellation, termination, and describe.
+across linked runs, Signals, Queries, Workflow Update start/poll/execute,
+cancellation, termination, and describe.
 
 The Activity Worker owns polling, concurrency backpressure, heartbeat
 liveness, cancellation settlement, registration and dispatch, graceful
@@ -39,11 +40,13 @@ shutdown, and reconnect supervision.  The non-sticky Workflow engine validates
 and chunks complete histories, constructs typed activations, runs a
 deterministic Lean Workflow scheduler, and checks ordered command replay.  Its
 explicit state machines cover Activities, Timers, Child Workflows, external
-operations, markers, and terminal lifecycles.  The public Workflow layer
-provides deterministic time, suspension, typed operation handles, Signals,
-Queries, generic marker/Search Attribute/Memo commands, and replay-safe side
-effects.  The same engine is available through an offline replayer and a live
-Workflow Task handler adapter.
+operations, markers, and terminal lifecycles; its canonical protocol boundary
+covers synchronous Workflow Update admission, rejection, and completion.  The
+public Workflow layer provides deterministic time, suspension, typed operation
+handles, Signals, Queries, synchronous read-only Update handlers, generic
+marker/Search Attribute/Memo commands, and replay-safe side effects.  The same
+engine is available through an offline replayer and a live Workflow Task
+handler adapter.
 
 ## Error taxonomy
 

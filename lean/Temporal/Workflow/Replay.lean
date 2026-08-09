@@ -31,6 +31,7 @@ inductive CommandKind where
   | recordMarker
   | upsertSearchAttributes
   | modifyWorkflowProperties
+  | protocolMessage
 deriving BEq, DecidableEq, Repr
 
 def kindOfIntent : Intent → CommandKind
@@ -48,6 +49,7 @@ def kindOfIntent : Intent → CommandKind
   | .recordMarker _ => .recordMarker
   | .upsertSearchAttributes _ => .upsertSearchAttributes
   | .modifyWorkflowProperties _ => .modifyWorkflowProperties
+  | .protocolMessage _ => .protocolMessage
 
 def kindOfEvent? (eventType : Int32) : Option CommandKind :=
   if eventType == Temporal.Proto.eventActivityTaskScheduled.toInt32 then
@@ -83,6 +85,11 @@ def kindOfEvent? (eventType : Int32) : Option CommandKind :=
     some .upsertSearchAttributes
   else if eventType == Temporal.Proto.eventWorkflowPropertiesModified.toInt32 then
     some .modifyWorkflowProperties
+  else if eventType ==
+      _root_.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED.toInt32 ||
+      eventType ==
+        _root_.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED.toInt32 then
+    some .protocolMessage
   else
     none
 
@@ -238,6 +245,31 @@ private def identityFieldMismatch?
       match event.attributes with
       | some (.workflow_properties_modified_event_attributes _) => none
       | _ => some "attributes"
+  | .protocolMessage expected =>
+      match expected.expectedEvent, event.attributes with
+      | .updateAccepted protocolInstanceId requestMessageId sequencingEventId,
+          some (.workflow_execution_update_accepted_event_attributes actual) =>
+          if protocolInstanceId != actual.protocol_instance_id then
+            some "protocol_instance_id"
+          else if requestMessageId != actual.accepted_request_message_id then
+            some "accepted_request_message_id"
+          else if sequencingEventId !=
+              actual.accepted_request_sequencing_event_id then
+            some "accepted_request_sequencing_event_id"
+          else
+            none
+      | .updateCompleted updateId,
+          some (.workflow_execution_update_completed_event_attributes actual) => do
+          match actual.«meta» with
+          | some metadata =>
+              if updateId != metadata.update_id then
+                some "update_id"
+              else if !(actual.outcome.bind (·.value)).isSome then
+                some "outcome"
+              else
+                none
+          | none => some "meta"
+      | _, _ => some "attributes"
 
 private def originatingCompletionId?
     (kind : CommandKind) (event : Event) : Option Int64 :=
@@ -281,11 +313,44 @@ private def originatingCompletionId?
   | .modifyWorkflowProperties,
       some (.workflow_properties_modified_event_attributes value) =>
       some value.workflow_task_completed_event_id
+  | .protocolMessage, _ => none
   | _, _ => none
 
 private structure Cursor where
   commandIndex : Nat := 0
   matched : Array Match := #[]
+  acceptedUpdates : Array (String × Int64) := #[]
+
+private def advanceUpdateProtocol
+    (cursor : Cursor) (event : Event) (expected : Intent) :
+    Except Error (Array (String × Int64)) :=
+  match expected with
+  | .protocolMessage protocol =>
+      match protocol.expectedEvent, event.attributes with
+      | .updateAccepted updateId _ _,
+          some (.workflow_execution_update_accepted_event_attributes _) =>
+          if cursor.acceptedUpdates.any (fun entry => entry.1 == updateId) then
+            throw (.operationIdentityMismatch event.event_id
+              cursor.commandIndex .protocolMessage "protocol_instance_id")
+          else
+            pure (cursor.acceptedUpdates.push (updateId, event.event_id))
+      | .updateCompleted updateId,
+          some (.workflow_execution_update_completed_event_attributes actual) =>
+          let accepted? := cursor.acceptedUpdates.find?
+            (fun entry => entry.1 == updateId)
+          match accepted? with
+          | none =>
+              throw (.operationIdentityMismatch event.event_id
+                cursor.commandIndex .protocolMessage "accepted_event_id")
+          | some accepted =>
+              if actual.accepted_event_id != accepted.2 then
+                throw (Error.operationIdentityMismatch event.event_id
+                  cursor.commandIndex .protocolMessage "accepted_event_id")
+              else
+                pure (cursor.acceptedUpdates.filter fun entry =>
+                  entry.1 != updateId)
+      | _, _ => pure cursor.acceptedUpdates
+  | _ => pure cursor.acceptedUpdates
 
 private def consumeEvent
     (commands : Array Intent)
@@ -306,11 +371,13 @@ private def consumeEvent
     else
       throw (.operationIdentityMismatch event.event_id cursor.commandIndex
         actualKind field)
-  let some actualCompletionId := originatingCompletionId? actualKind event
-    | throw (.malformedRecordedCommand event.event_id actualKind)
-  unless actualCompletionId == workflowTaskCompletedEventId do
-    throw (.workflowTaskCompletionMismatch event.event_id cursor.commandIndex
-      workflowTaskCompletedEventId actualCompletionId)
+  if actualKind != .protocolMessage then
+    let some actualCompletionId := originatingCompletionId? actualKind event
+      | throw (.malformedRecordedCommand event.event_id actualKind)
+    unless actualCompletionId == workflowTaskCompletedEventId do
+      throw (.workflowTaskCompletionMismatch event.event_id cursor.commandIndex
+        workflowTaskCompletedEventId actualCompletionId)
+  let acceptedUpdates ← advanceUpdateProtocol cursor event expected
   pure {
     commandIndex := cursor.commandIndex + 1
     matched := cursor.matched.push {
@@ -318,6 +385,7 @@ private def consumeEvent
       eventId := event.event_id
       kind := actualKind
     }
+    acceptedUpdates
   }
 
 /--

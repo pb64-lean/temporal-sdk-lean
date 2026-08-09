@@ -396,12 +396,26 @@ end External
 inductive RegistrationError where
   | inputDecode (error : Payloads.Error)
   | query (detail : String)
+  | update (detail : String)
 deriving Repr
 
 abbrev QueryHandler :=
   Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
     Activation.WorkflowQuery →
     Except String Activation.QueryOutcome
+
+abbrev UpdateHandlerResult := Deterministic.UpdateHandlerResult
+
+/--
+A synchronous Update handler over the settled deterministic Workflow snapshot.
+Every invocation rejects or completes in the activation that delivered it;
+retained accept-now/complete-later handlers require the future asynchronous
+Update state machine and are deliberately not exposed by this API.
+-/
+abbrev UpdateHandler :=
+  Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+    Activation.WorkflowUpdate →
+    Except String UpdateHandlerResult
 
 /-!
 A codec-backed workflow registration. The input codec decodes the workflow-start
@@ -412,6 +426,7 @@ structure Registered (Input Result : Type) where
   resultCodec : Payloads.Codec Result
   workflow : Input → Workflow Result
   query : Option QueryHandler := none
+  update : Option UpdateHandler := none
   sideEffectProvider : SideEffect.Provider := SideEffect.Provider.pure
   schedulerConfig : Scheduler.Config := {}
   maxLocalTurns : Nat := 100
@@ -443,10 +458,19 @@ def definition
         pure (.continueAsNew attributes)
   query := registered.query.map fun handler scheduler query =>
     handler scheduler query |>.mapError RegistrationError.query
+  update := registered.update.map fun handler scheduler update =>
+    handler scheduler update
+      |>.mapError RegistrationError.update
   queryFailure := fun
     | .query detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow query failed: {repr error}"
+    | .update detail => Payloads.failureOf detail
+  updateFailure := fun
+    | .update detail => Payloads.failureOf detail
+    | .inputDecode error =>
+        Payloads.failureOf s!"Workflow update failed: {repr error}"
+    | .query detail => Payloads.failureOf detail
   schedulerConfig := registered.schedulerConfig
   maxLocalTurns := registered.maxLocalTurns
 }

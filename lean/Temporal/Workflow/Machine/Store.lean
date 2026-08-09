@@ -1,3 +1,4 @@
+import Temporal.Identifiers
 import Temporal.Workflow.EventJobs
 import Temporal.Workflow.Machine.Activity
 import Temporal.Workflow.Machine.Child
@@ -78,6 +79,7 @@ structure Store where
   externalCancels : Array CancelEntry
   terminal : Terminal.State
   commandPlan : Array PlannedCommand
+  outboundMessages : Array Command.ProtocolMessage
   pendingJobs : Array Activation.Job
   lastHistoryEventId : Option Activation.EventId
   lastWorkflowTaskCompletedEventId : Option Activation.EventId
@@ -89,6 +91,7 @@ structure Allocation where
 structure Finalization where
   store : Store
   commands : Array Command.Intent
+  messages : Array Command.ProtocolMessage
 
 structure JobDrain where
   store : Store
@@ -125,6 +128,7 @@ def empty : Store := {
   externalCancels := #[]
   terminal := .open
   commandPlan := #[]
+  outboundMessages := #[]
   pendingJobs := #[]
   lastHistoryEventId := none
   lastWorkflowTaskCompletedEventId := none
@@ -487,6 +491,63 @@ def emitImmediate
   | .error error => throw (.command error)
   pure { store with commandPlan := store.commandPlan.push (.ready intent) }
 
+/--
+Append one canonical protocol message and, for durable lifecycle transitions,
+reserve its correlated protocol command. Protocol commands are inserted before
+an already-selected terminal command because Temporal requires the terminal
+command to remain last in the completion.
+-/
+private def insertProtocolCommand
+    (planned : PlannedCommand) : List PlannedCommand → List PlannedCommand
+  | [] => [planned]
+  | current :: rest =>
+      match current with
+      | .ready intent =>
+          if (Terminal.TerminalIntent.ofCommand? intent).isSome then
+            planned :: current :: rest
+          else
+            current :: insertProtocolCommand planned rest
+      | _ => current :: insertProtocolCommand planned rest
+
+def emitProtocol
+    (store : Store) (effect : Command.ProtocolEffect) : Except Error Store := do
+  if effect.envelope.id.isEmpty then
+    throw (.command (.missingIdentity .protocolMessageId))
+  unless Temporal.Identifiers.isSafeNonBlank effect.envelope.id do
+    throw (.command (.invalidIdentity .protocolMessageId effect.envelope.id))
+  if effect.envelope.protocol_instance_id.isEmpty then
+    throw (.command (.missingIdentity .protocolInstanceId))
+  unless Temporal.Identifiers.isSafeNonBlank
+      effect.envelope.protocol_instance_id do
+    throw (.command (.invalidIdentity .protocolInstanceId
+      effect.envelope.protocol_instance_id))
+  if store.outboundMessages.any (·.id == effect.envelope.id) then
+    throw (.command (.invalidIdentity .protocolMessageId effect.envelope.id))
+  let commandPlan ← match effect.intent with
+    | none => pure store.commandPlan
+    | some protocol =>
+        unless protocol.attributes.message_id == effect.envelope.id do
+          throw (.command (.invalidIdentity .protocolMessageId
+            protocol.attributes.message_id))
+        let expectedProtocolInstanceId := match protocol.expectedEvent with
+          | .updateAccepted protocolInstanceId _ _ => protocolInstanceId
+          | .updateCompleted updateId => updateId
+        unless expectedProtocolInstanceId ==
+            effect.envelope.protocol_instance_id do
+          throw (.command (.invalidIdentity .protocolInstanceId
+            expectedProtocolInstanceId))
+        let intent := Command.Intent.protocolMessage protocol
+        match Command.validate intent with
+        | .ok () =>
+            pure <| insertProtocolCommand (.ready intent)
+              store.commandPlan.toList |>.toArray
+        | .error error => throw (.command error)
+  pure {
+    store with
+    commandPlan
+    outboundMessages := store.outboundMessages.push effect.envelope
+  }
+
 /-!
 ## Deferred command-plan materialization
 -/
@@ -619,8 +680,14 @@ def finalizeCommands (store : Store) : Except Error Finalization := do
         if commands.isEmpty then pure terminal
         else throw .terminalAlreadyFinalized
   pure {
-    store := { store with terminal := terminal, commandPlan := #[] }
+    store := {
+      store with
+      terminal := terminal
+      commandPlan := #[]
+      outboundMessages := #[]
+    }
     commands := commands
+    messages := store.outboundMessages
   }
 
 /-- Drain all local and History-derived jobs without changing their order. -/
@@ -987,6 +1054,11 @@ private def isImmediateCommandEvent (eventType : EventType) : Bool :=
     eventType == Temporal.Proto.eventUpsertWorkflowSearchAttributes ||
     eventType == Temporal.Proto.eventWorkflowPropertiesModified
 
+private def isUpdateProtocolEvent (eventType : EventType) : Bool :=
+  eventType == .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED ||
+    eventType == .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED ||
+    eventType == .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED
+
 private def routeImmediateCommand
     (store : Store) (event : Event) : Except Error Store :=
   match event.event_type, event.attributes with
@@ -1025,6 +1097,8 @@ private def applyOneEvent (store : Store) (event : Event) : Except Error Store :
     pure store
   else if isImmediateCommandEvent event.event_type then
     routeImmediateCommand store event
+  else if isUpdateProtocolEvent event.event_type then
+    pure store
   else if event.worker_may_ignore then
     pure store
   else

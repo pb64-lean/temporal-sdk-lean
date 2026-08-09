@@ -45,6 +45,29 @@ abbrev UpsertSearchAttributes :=
   _root_.temporal.api.command.v1.UpsertWorkflowSearchAttributesCommandAttributes
 abbrev ModifyWorkflowPropertiesAttributes :=
   _root_.temporal.api.command.v1.ModifyWorkflowPropertiesCommandAttributes
+abbrev ProtocolMessageCommandAttributes :=
+  _root_.temporal.api.command.v1.ProtocolMessageCommandAttributes
+abbrev ProtocolMessage := _root_.temporal.api.protocol.v1.Message
+
+/-- The durable event expected from one outbound protocol-message command. -/
+inductive ProtocolEvent where
+  | updateAccepted
+      (protocolInstanceId requestMessageId : String) (sequencingEventId : Int64)
+  | updateCompleted (updateId : String)
+deriving BEq, DecidableEq, Repr
+
+/-- A protocol command plus the semantic event it must match during replay. -/
+structure ProtocolIntent where
+  attributes : ProtocolMessageCommandAttributes
+  expectedEvent : ProtocolEvent
+
+/--
+One outbound protocol message. Rejections are message-only; acceptance and
+completion also carry a command that makes their lifecycle transition durable.
+-/
+structure ProtocolEffect where
+  envelope : ProtocolMessage
+  intent : Option ProtocolIntent := none
 
 /-- An identity whose exact value participates in command/event correlation. -/
 inductive Identity where
@@ -58,12 +81,15 @@ inductive Identity where
   | temporalNamespace
   | runId
   | markerName
+  | protocolMessageId
+  | protocolInstanceId
 deriving BEq, DecidableEq, Repr
 
 inductive Error where
   | missingIdentity (identity : Identity)
   | invalidIdentity (identity : Identity) (value : String)
   | invalidScheduledEventId (value : Int64)
+  | invalidProtocolSequencingEventId (value : Int64)
   | missingFailure
   | wireEncoding
 deriving BEq, DecidableEq, Repr
@@ -89,6 +115,7 @@ inductive Intent where
   | recordMarker (attributes : RecordMarkerAttributes)
   | upsertSearchAttributes (attributes : UpsertSearchAttributes)
   | modifyWorkflowProperties (attributes : ModifyWorkflowPropertiesAttributes)
+  | protocolMessage (intent : ProtocolIntent)
 
 private def requireIdentity
     (identity : Identity) (value : String) : Except Error Unit := do
@@ -188,6 +215,16 @@ def validate : Intent → Except Error Unit
   | .recordMarker attributes => requireIdentity .markerName attributes.marker_name
   | .upsertSearchAttributes _ => pure ()
   | .modifyWorkflowProperties _ => pure ()
+  | .protocolMessage intent => do
+      requireIdentity .protocolMessageId intent.attributes.message_id
+      match intent.expectedEvent with
+      | .updateAccepted protocolInstanceId requestMessageId sequencingEventId =>
+          requireIdentity .protocolInstanceId protocolInstanceId
+          requireIdentity .protocolMessageId requestMessageId
+          unless sequencingEventId > 0 do
+            throw (.invalidProtocolSequencingEventId sequencingEventId)
+      | .updateCompleted updateId =>
+          requireIdentity .protocolInstanceId updateId
 
 /--
 Validate and convert one intent to its exact protobuf command envelope.  Every
@@ -262,6 +299,11 @@ def toProto (intent : Intent) : Except Error WireCommand := do
         command_type := Temporal.Proto.commandModifyWorkflowProperties
         attributes := some
           (.modify_workflow_properties_command_attributes attributes)
+      }
+    | .protocolMessage intent => {
+        command_type := Temporal.Proto.commandProtocolMessage
+        attributes := some
+          (.protocol_message_command_attributes intent.attributes)
       }
 
 /-- Validate and serialize one intent using the pinned protobuf encoder. -/

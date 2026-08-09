@@ -102,6 +102,7 @@ deriving BEq, DecidableEq, Repr
 inductive UnsupportedJobKind where
   | startWorkflow
   | queryWorkflow
+  | updateWorkflow
 deriving BEq, DecidableEq, Repr
 
 /-- A language driver rejection which must fail the Workflow Task, not the Workflow. -/
@@ -855,6 +856,7 @@ private def ingestOne
   match job.variant with
   | .startWorkflow _ => throw (.unsupportedJob .startWorkflow)
   | .queryWorkflow _ => throw (.unsupportedJob .queryWorkflow)
+  | .updateWorkflow _ => throw (.unsupportedJob .updateWorkflow)
   | .signalWorkflow signal => pure (ingestSignal scheduler signal)
   | .cancelWorkflow cancellation =>
       ingestCancellation scheduler cancellation

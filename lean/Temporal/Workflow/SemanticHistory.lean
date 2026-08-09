@@ -93,6 +93,9 @@ private def isSupportedEventType : EventType → Bool
   | .EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED
   | .EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_SIGNALED
   | .EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED
   | .EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED => true
   | _ => false
 
@@ -176,8 +179,6 @@ private def attributesMatchEventType (event : Event) : Bool :=
       some (.upsert_workflow_search_attributes_event_attributes _) => true
   | .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
       some (.workflow_execution_update_accepted_event_attributes _) => true
-  | .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED,
-      some (.workflow_execution_update_rejected_event_attributes _) => true
   | .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED,
       some (.workflow_execution_update_completed_event_attributes _) => true
   | .EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED_EXTERNALLY,

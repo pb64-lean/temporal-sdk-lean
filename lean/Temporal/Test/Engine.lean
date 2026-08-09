@@ -445,6 +445,253 @@ private def testReplayQueryMisuse : IO Unit := do
   | .error error => fail s!"replay query-result error changed: {repr error}"
   | .ok _ => fail "a replay activation returned a query result"
 
+private abbrev WireUpdateRequest :=
+  _root_.temporal.api.update.v1.Request
+
+private def updatePayloads (value : UInt8) : Activation.Payloads := {
+  payloads := #[{ data := bytes #[value] }]
+}
+
+private def updateRequest (updateId : String) : WireUpdateRequest := {
+  «meta» := some {
+    update_id := updateId
+    identity := "client-1"
+  }
+  input := some {
+    name := "set-status"
+    args := some (updatePayloads 0x41)
+  }
+  request_id := s!"{updateId}-request"
+}
+
+private def updateAdmitted (eventId : Int64) (updateId : String) : Event := {
+  event eventId .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED with
+  attributes := some (.workflow_execution_update_admitted_event_attributes {
+    request := some (updateRequest updateId)
+  })
+}
+
+private def updateAccepted
+    (eventId sequencingEventId : Int64)
+    (messageId updateId : String) : Event := {
+  event eventId .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED with
+  attributes := some (.workflow_execution_update_accepted_event_attributes {
+    protocol_instance_id := updateId
+    accepted_request_message_id := messageId
+    accepted_request_sequencing_event_id := sequencingEventId
+    accepted_request := some (updateRequest updateId)
+  })
+}
+
+private def updateCompleted
+    (eventId acceptedEventId : Int64) (updateId : String) : Event := {
+  event eventId .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED with
+  attributes := some (.workflow_execution_update_completed_event_attributes {
+    «meta» := some {
+      update_id := updateId
+      identity := "client-1"
+    }
+    accepted_event_id := acceptedEventId
+    outcome := some {
+      value := some (.success (updatePayloads 0x52))
+    }
+  })
+}
+
+private structure UpdateReplayState where
+  reconstructed : Bool := false
+  interleaved : Bool := false
+  currentActivations : Nat := 0
+
+private def updateReplayFrontend : Frontend UpdateReplayState String := {
+  initial := {}
+  activate := fun state store activation => do
+    if activation.metadata.replaying then
+      unless activation.jobs.size == 3 do
+        throw "Update replay activation job count changed"
+      let some startJob := activation.jobs[0]?
+        | throw "Update replay activation omitted Workflow start"
+      match startJob.variant with
+      | .startWorkflow _ => pure ()
+      | _ => throw "Workflow start was not first during Update replay"
+      let some updateJob := activation.jobs[1]?
+        | throw "Update replay activation omitted the reconstructed request"
+      let update ← match updateJob.variant with
+        | .updateWorkflow update => pure update
+        | _ => throw "reconstructed Update was not sequenced before the Signal"
+      unless updateJob.sourceEventId.map (·.toInt64) == some 1 &&
+          update.replayAccepted &&
+          update.requestMessageId == "request-1" &&
+          update.protocolInstanceId == "update-1" &&
+          update.sequencingEventId.toInt64 == 1 &&
+          update.request.input.map (·.name) == some "set-status" do
+        throw "reconstructed Update lost its canonical request correlation"
+      let some signalJob := activation.jobs[2]?
+        | throw "Update replay activation omitted the later Signal"
+      match signalJob.variant with
+      | .signalWorkflow signal =>
+          unless signalJob.sourceEventId.map (·.toInt64) == some 2 &&
+              signal.name == "notice" do
+            throw "later Signal changed during Update replay"
+      | _ => throw "later Signal was not ordered after the reconstructed Update"
+      pure {
+        state := { state with reconstructed := true, interleaved := true }
+        store
+        updateResults := #[
+          { update, response := .accept },
+          { update, response := .completeSuccess (updatePayloads 0x52) }
+        ]
+      }
+    else
+      unless activation.jobs.isEmpty do
+        throw "current activation redelivered replay-only work"
+      pure {
+        state := {
+          state with currentActivations := state.currentActivations + 1
+        }
+        store
+      }
+}
+
+private def testReplayUpdateProtocolSettlement : IO Unit := do
+  let history := #[
+    workflowStarted,
+    workflowSignaled 2,
+    workflowTaskScheduled 3,
+    workflowTaskStarted 4 3,
+    workflowTaskCompleted 5 3 4,
+    updateAccepted 6 1 "request-1" "update-1",
+    updateCompleted 7 6 "update-1",
+    workflowTaskScheduled 8,
+    workflowTaskStarted 9 8
+  ]
+  let result ← getOk "non-sticky Update replay failed" <|
+    Engine.run "payments" updateReplayFrontend (task history 4 9)
+  expect (result.activationCount == 2 &&
+      result.finalState.reconstructed &&
+      result.finalState.interleaved &&
+      result.finalState.currentActivations == 1)
+    "Update replay did not reconstruct exactly one ordered replay activation"
+  expect (result.matchedCommands.map (·.commandIndex) == #[0, 1] &&
+      result.matchedCommands.map (·.eventId) == #[6, 7] &&
+      result.matchedCommands.map (·.kind) ==
+        #[.protocolMessage, .protocolMessage])
+    "Update acceptance and completion did not replay-match their History events"
+  expect (result.completion.intents.isEmpty &&
+      result.completion.commands.isEmpty &&
+      result.completion.messages.isEmpty)
+    "the current completion resent replay-only Update protocol output"
+
+private def admittedUpdateFrontend : Frontend Bool String := {
+  initial := false
+  activate := fun _ store activation => do
+    if activation.metadata.replaying then
+      throw "durable Update admission was incorrectly classified as replay"
+    unless activation.jobs.size == 2 do
+      throw "durable Update admission activation job count changed"
+    let some startJob := activation.jobs[0]?
+      | throw "durable Update admission omitted Workflow start"
+    match startJob.variant with
+    | .startWorkflow _ => pure ()
+    | _ => throw "Workflow start was not first for durable Update admission"
+    let some updateJob := activation.jobs[1]?
+      | throw "durable Update admission omitted its synthesized Update job"
+    let update ← match updateJob.variant with
+      | .updateWorkflow update => pure update
+      | _ => throw "durable Update admission produced the wrong job family"
+    unless updateJob.sourceEventId.map (·.toInt64) == some 2 &&
+        update.requestMessageId == "update-live/request" &&
+        update.protocolInstanceId == "update-live" &&
+        update.sequencingEventId.toInt64 == 2 &&
+        !update.replayAccepted &&
+        update.request.request_id == "update-live-request" &&
+        update.request.input.map (·.name) == some "set-status" do
+      throw "durable Update admission lost canonical request correlation"
+    let store ← fromStore "current Update terminal selection failed" <|
+      Machine.Store.selectTerminal store (.completeWorkflow {})
+    pure {
+      state := true
+      store
+      updateResults := #[
+        { update, response := .accept },
+        { update, response := .completeSuccess (updatePayloads 0x52) }
+      ]
+    }
+}
+
+private def testCurrentAdmittedUpdateSettlement : IO Unit := do
+  let history := #[
+    workflowStarted,
+    updateAdmitted 2 "update-live",
+    workflowTaskScheduled 3,
+    workflowTaskStarted 4 3
+  ]
+  let result ← getOk "current durable Update admission failed" <|
+    Engine.run "payments" admittedUpdateFrontend (task history 0 4)
+  expect (result.activationCount == 1 && result.finalState)
+    "current durable Update admission did not reach exactly one activation"
+  expect (result.completion.intents.map Replay.kindOfIntent ==
+      #[.protocolMessage, .protocolMessage, .completeWorkflow] &&
+      result.completion.commands.map (·.command_type) == #[
+        Temporal.Proto.commandProtocolMessage,
+        Temporal.Proto.commandProtocolMessage,
+        Temporal.Proto.commandCompleteWorkflowExecution
+      ] &&
+      result.completion.messages.size == 2)
+    "current Update protocol commands did not precede the terminal command"
+
+  let some acceptanceMessage := result.completion.messages[0]?
+    | fail "current Update omitted its acceptance message"
+  let some completionMessage := result.completion.messages[1]?
+    | fail "current Update omitted its completion message"
+  expect (acceptanceMessage.id == "update-live/request/accept" &&
+      completionMessage.id == "update-live/request/complete" &&
+      acceptanceMessage.protocol_instance_id == "update-live" &&
+      completionMessage.protocol_instance_id == "update-live")
+    "current Update protocol envelopes lost their lifecycle correlation"
+
+  let some acceptanceBody := acceptanceMessage.body
+    | fail "current Update acceptance omitted its Any body"
+  expect (acceptanceBody.type_url == UpdateBoundary.acceptanceTypeUrl)
+    "current Update acceptance used the wrong canonical Any type"
+  let acceptance ← match
+      _root_.temporal.api.update.v1.Acceptance.decode acceptanceBody.value with
+    | .ok acceptance => pure acceptance
+    | .error _ => fail "current Update acceptance body did not decode"
+  expect (acceptance.accepted_request_message_id ==
+      "update-live/request" &&
+      acceptance.accepted_request_sequencing_event_id == 2 &&
+      (acceptance.accepted_request.bind (·.«meta»)).map
+        (·.update_id) == some "update-live")
+    "current Update acceptance did not echo its admitted request"
+
+  let some completionBody := completionMessage.body
+    | fail "current Update completion omitted its Any body"
+  expect (completionBody.type_url == UpdateBoundary.responseTypeUrl)
+    "current Update completion used the wrong canonical Any type"
+  let response ← match
+      _root_.temporal.api.update.v1.Response.decode completionBody.value with
+    | .ok response => pure response
+    | .error _ => fail "current Update completion body did not decode"
+  expect (response.«meta».map (·.update_id) == some "update-live")
+    "current Update completion lost its Update ID"
+  let some outcome := response.outcome
+    | fail "current Update completion omitted its Outcome"
+  match outcome.value with
+  | some (.success payloads) =>
+      expect (payloads.payloads[0]?.map (·.data) == some (bytes #[0x52]))
+        "current Update completion changed its result payload"
+  | _ => fail "current Update completion used the wrong Outcome variant"
+
+  for index in [0:result.completion.messages.size] do
+    let command := result.completion.commands[index]!
+    let envelope := result.completion.messages[index]!
+    match command.attributes with
+    | some (.protocol_message_command_attributes attributes) =>
+        expect (attributes.message_id == envelope.id)
+          "current Update protocol command did not reference its message"
+    | _ => fail "current Update command used the wrong attributes"
+
 private def mutatingQueryFrontend
     (emitIntent forceCreateNewWorkflowTask : Bool) :
     Frontend Unit String := {
@@ -581,6 +828,8 @@ def runTests : IO Unit := do
   testTypedMachineHistoryFailure
   testLocalJobQuiescenceAndElision
   testReplayQueryMisuse
+  testReplayUpdateProtocolSettlement
+  testCurrentAdmittedUpdateSettlement
   testDirectQueryMutationIsRejected
   testFailedPhysicalAttemptIsFolded
   testTerminalFinalization

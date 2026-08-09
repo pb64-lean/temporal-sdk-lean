@@ -52,6 +52,7 @@ lean_library(
         "//lean/Temporal/Workflow:task_failure",
         "//lean/Temporal/Workflow:terminal_machine",
         "//lean/Temporal/Workflow:timer_machine",
+        "//lean/Temporal/Workflow:update_boundary",
         "//lean/Temporal/Transport:call",
         "//lean/Temporal/Transport:channel",
         "//lean/Temporal/Transport:channel_lease",

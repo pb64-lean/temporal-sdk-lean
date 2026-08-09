@@ -38,6 +38,12 @@ abbrev signalWorkflowExecutionMethod : Grpc.MethodName :=
 abbrev queryWorkflowMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.QueryWorkflowMethod
 
+abbrev updateWorkflowExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.UpdateWorkflowExecutionMethod
+
+abbrev pollWorkflowExecutionUpdateMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.PollWorkflowExecutionUpdateMethod
+
 abbrev getWorkflowExecutionHistoryMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.GetWorkflowExecutionHistoryMethod
 
@@ -64,6 +70,21 @@ abbrev queryRejectConditionNotOpen :=
 
 abbrev queryRejectConditionNotCompletedCleanly :=
   _root_.temporal.api.enums.v1.QueryRejectCondition.QUERY_REJECT_CONDITION_NOT_COMPLETED_CLEANLY
+
+abbrev UpdateLifecycleStage :=
+  _root_.temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage
+
+abbrev updateLifecycleStageUnspecified : UpdateLifecycleStage :=
+  .UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_UNSPECIFIED
+
+abbrev updateLifecycleStageAdmitted : UpdateLifecycleStage :=
+  .UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED
+
+abbrev updateLifecycleStageAccepted : UpdateLifecycleStage :=
+  .UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED
+
+abbrev updateLifecycleStageCompleted : UpdateLifecycleStage :=
+  .UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED
 
 abbrev workflowIdReuseAllowDuplicate :=
   _root_.temporal.api.enums.v1.WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE

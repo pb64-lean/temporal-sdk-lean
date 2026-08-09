@@ -22,6 +22,12 @@ namespace Temporal.Workflow.Deterministic
 
 open Temporal.Workflow
 
+/-- Terminal result of a synchronous Workflow Update handler. -/
+inductive UpdateHandlerResult where
+  | reject (failure : Activation.Failure)
+  | completeSuccess (result : Activation.Payloads := {})
+  | completeFailure (failure : Activation.Failure)
+
 abbrev Store := Machine.Store.Store
 
 /-- Persistent deterministic frontend state reconstructed by non-sticky replay. -/
@@ -44,8 +50,17 @@ structure Definition (Program Result DefinitionError : Type) where
   query : Option
     (Scheduler.Scheduler Program Result → Activation.WorkflowQuery →
       Except DefinitionError Activation.QueryOutcome) := none
+  /--
+  Synchronous Update handler over the settled deterministic snapshot. Every
+  invocation rejects or completes in the activation which delivered it.
+  -/
+  update : Option
+    (Scheduler.Scheduler Program Result → Activation.WorkflowUpdate →
+      Except DefinitionError UpdateHandlerResult) := none
   queryFailure : DefinitionError → Activation.Failure :=
     fun _ => Payloads.failureOf "Workflow query handler failed"
+  updateFailure : DefinitionError → Activation.Failure :=
+    fun _ => Payloads.failureOf "Workflow update handler failed"
   schedulerConfig : Scheduler.Config := {}
   maxLocalTurns : Nat := 100
 
@@ -67,6 +82,7 @@ private structure ClassifiedJobs where
   start : Option Activation.WorkflowStart := none
   schedulerJobs : Array Activation.Job := #[]
   queries : Array Activation.WorkflowQuery := #[]
+  updates : Array Activation.WorkflowUpdate := #[]
 
 private def classifyOne
     (classified : ClassifiedJobs) (job : Activation.Job) :
@@ -78,7 +94,9 @@ private def classifyOne
       else
         pure { classified with start := some start }
   | .queryWorkflow query =>
-      pure { classified with queries := classified.queries.push query }
+    pure { classified with queries := classified.queries.push query }
+  | .updateWorkflow update =>
+    pure { classified with updates := classified.updates.push update }
   | _ =>
       pure {
         classified with
@@ -183,6 +201,34 @@ private def answerQueries
     Except (Error DefinitionError) (Array Activation.QueryResult) :=
   queries.mapM (answerQuery definition scheduler)
 
+private def responseSequence
+    (response : UpdateHandlerResult) : Array Activation.UpdateResponse :=
+  match response with
+  | .reject failure => #[.reject failure]
+  | .completeSuccess result => #[.accept, .completeSuccess result]
+  | .completeFailure failure => #[.accept, .completeFailure failure]
+
+private def answerUpdate
+    (definition : Definition Program Result DefinitionError)
+    (scheduler : Scheduler.Scheduler Program Result)
+    (update : Activation.WorkflowUpdate) : Array Activation.UpdateResult :=
+  let response := match definition.update with
+    | none => UpdateHandlerResult.reject <|
+        Payloads.failureOf s!"No Workflow update handler is registered for '{update.request.input.map (·.name) |>.getD ""}'"
+    | some handler =>
+        match handler scheduler update with
+        | .ok response => response
+        | .error error => .reject (definition.updateFailure error)
+  (responseSequence response).map fun response => { update, response }
+
+private def answerUpdates
+    (definition : Definition Program Result DefinitionError)
+    (scheduler : Scheduler.Scheduler Program Result)
+    (updates : Array Activation.WorkflowUpdate) :
+    Array Activation.UpdateResult :=
+  updates.foldl
+    (fun results update => results ++ answerUpdate definition scheduler update) #[]
+
 private def selectTerminal
     (definition : Definition Program Result DefinitionError)
     (alreadySelected : Bool)
@@ -224,6 +270,7 @@ private def activate
   let classified ← classifyJobs activation.jobs
   if activation.metadata.workflowTaskStartedEventId.isNone then
     unless !classified.start.isSome && classified.schedulerJobs.isEmpty &&
+        classified.updates.isEmpty &&
         activation.sideEffects.isEmpty do
       throw (.invalidQuerySnapshotActivation classified.start.isSome
         classified.schedulerJobs.size activation.sideEffects.size)
@@ -255,6 +302,8 @@ private def activate
         settled.scheduler.nextSideEffectValue)
   let queryResults ← answerQueries definition settled.scheduler
     classified.queries
+  let updateResults := answerUpdates definition settled.scheduler
+    classified.updates
   let (store, terminalSelected) ← selectTerminal definition
     state.terminalSelected settled.store settled.outcome
   let forceCreateNewWorkflowTask := match settled.outcome with
@@ -267,6 +316,7 @@ private def activate
     }
     store
     queryResults
+    updateResults
     forceCreateNewWorkflowTask
   }
 

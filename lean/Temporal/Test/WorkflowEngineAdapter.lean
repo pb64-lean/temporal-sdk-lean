@@ -69,6 +69,39 @@ private def payloads (value : UInt8) : Activation.Payloads := {
   payloads := #[{ data := ByteArray.mk #[value] }]
 }
 
+private def updateRequest (updateId : String) :
+    _root_.temporal.api.update.v1.Request := {
+  «meta» := some {
+    update_id := updateId
+    identity := "client-1"
+  }
+  input := some {
+    name := "set-status"
+    args := some (payloads 0x31)
+  }
+  request_id := s!"{updateId}-request"
+}
+
+private def updateFrontend : Engine.Frontend Unit String := {
+  initial := ()
+  activate := fun _ store activation => do
+    let mut update? : Option Activation.WorkflowUpdate := none
+    for job in activation.jobs do
+      match job.variant with
+      | .updateWorkflow update => update? := some update
+      | _ => pure ()
+    let some update := update?
+      | throw "Update activation omitted its protocol request"
+    pure {
+      state := ()
+      store
+      updateResults := #[
+        { update, response := .accept },
+        { update, response := .completeSuccess (payloads 0x42) }
+      ]
+    }
+}
+
 private def legacyFrontend
     (outcome : Activation.QueryOutcome) : Engine.Frontend Unit String := {
   initial := ()
@@ -104,9 +137,48 @@ private def testSuccessfulAdaptation : IO Unit := do
   }
   match ← installed.handle currentTask with
   | .ok reply =>
-      unless reply.commands.isEmpty && reply.queryResults.isEmpty do
+      unless reply.commands.isEmpty && reply.messages.isEmpty &&
+          reply.queryResults.isEmpty do
         fail "empty Engine completion changed at the Worker seam"
   | .error _ => fail "valid Engine task failed"
+
+private def testProtocolMessageAdaptation : IO Unit := do
+  let request := updateRequest "update-1"
+  let body ← match _root_.temporal.api.update.v1.Request.encode request with
+    | .ok body => pure body
+    | .error _ => fail "Update request did not encode"
+  let task := {
+    currentTask with
+    messages := #[{
+      id := "request-1"
+      protocol_instance_id := "update-1"
+      sequencing_id := some (.event_id 1)
+      body := some {
+        type_url := "type.googleapis.com/temporal.api.update.v1.Request"
+        value := body
+      }
+    }]
+  }
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := updateFrontend
+  }
+  match ← installed.handle task with
+  | .error _ =>
+      fail "valid Update task failed at the Worker adapter"
+  | .ok reply =>
+      let expectedIds := #["request-1/accept", "request-1/complete"]
+      unless reply.messages.map (·.id) == expectedIds do
+        fail "Engine protocol messages changed at the Worker seam"
+      let commandMessageIds := reply.commands.map fun command =>
+        match command.attributes with
+        | some (.protocol_message_command_attributes attributes) =>
+            attributes.message_id
+        | _ => ""
+      unless commandMessageIds == expectedIds do
+        fail "Engine protocol commands changed at the Worker seam"
+      unless reply.queryResults.isEmpty && reply.legacyQueryResult.isNone do
+        fail "Update output leaked into query reply fields"
 
 private def testTypedFailureAdaptation : IO Unit := do
   let installed := Temporal.Worker.WorkflowEngine.handler {
@@ -130,7 +202,8 @@ private def testLegacyQueryAdaptation : IO Unit := do
   }
   match ← answered.handle legacyTask with
   | .ok reply =>
-      unless reply.commands.isEmpty && reply.queryResults.isEmpty &&
+      unless reply.commands.isEmpty && reply.messages.isEmpty &&
+          reply.queryResults.isEmpty &&
           !reply.forceCreateNewWorkflowTask do
         fail "legacy query leaked into Workflow Task completion output"
       let some result := reply.legacyQueryResult
@@ -177,6 +250,7 @@ private def testLegacyQueryAdaptation : IO Unit := do
 
 def run : IO Unit := do
   testSuccessfulAdaptation
+  testProtocolMessageAdaptation
   testTypedFailureAdaptation
   testLegacyQueryAdaptation
   IO.println "Temporal live Workflow Engine adapter tests passed"

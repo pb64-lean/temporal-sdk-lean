@@ -11,9 +11,8 @@ namespace identity and then delegates every compound exact-start attempt to
 the existing generation-scoped service owner.
 
 The façade owns start and result retrieval, while the exact-run handles it
-returns also provide typed lifecycle interactions and Query operations.
-Update requires an additional protocol and correlation surface and does not
-belong to this slice.
+returns also provide typed lifecycle interactions, Query operations, and
+correlated Workflow Update start/poll/execute operations.
 -/
 
 namespace Temporal.Client

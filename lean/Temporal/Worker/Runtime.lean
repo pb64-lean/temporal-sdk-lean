@@ -1,3 +1,4 @@
+import Temporal.Identifiers
 import Temporal.Payloads
 import Temporal.Worker.Capabilities
 import Temporal.Worker.Connection
@@ -31,6 +32,7 @@ abbrev ClientError := Temporal.WorkerClient.Error
 abbrev WorkflowTask := Temporal.WorkerClient.PollWorkflowResponse
 abbrev ActivityTask := Temporal.WorkerClient.PollActivityResponse
 abbrev Command := _root_.temporal.api.command.v1.Command
+abbrev ProtocolMessage := _root_.temporal.api.protocol.v1.Message
 abbrev Payloads := _root_.temporal.api.common.v1.Payloads
 abbrev Failure := _root_.temporal.api.failure.v1.Failure
 abbrev WorkflowExecution :=
@@ -93,6 +95,7 @@ end Error
 
 structure WorkflowReply where
   commands : Array Command
+  messages : Array ProtocolMessage := #[]
   /-- Results for keyed queries delivered in this exact Workflow Task. -/
   queryResults :
     Std.HashMap String _root_.temporal.api.query.v1.WorkflowQueryResult := {}
@@ -1328,6 +1331,9 @@ private def activityPollRequest
   identity := runtime.identity
 }
 
+private def safeProtocolIdentity (value : String) : Bool :=
+  Temporal.Identifiers.isSafeNonBlank value
+
 private def validCommand (command : Command) : Bool :=
   match command.attributes with
   | some (.schedule_activity_task_command_attributes attributes) =>
@@ -1363,10 +1369,352 @@ private def validCommand (command : Command) : Bool :=
         Temporal.Proto.commandUpsertWorkflowSearchAttributes
   | some (.modify_workflow_properties_command_attributes _) =>
       command.command_type == Temporal.Proto.commandModifyWorkflowProperties
+  | some (.protocol_message_command_attributes attributes) =>
+      command.command_type == Temporal.Proto.commandProtocolMessage &&
+        safeProtocolIdentity attributes.message_id
   | _ => false
 
-private def unsupportedWorkflowTask (task : WorkflowTask) : Bool :=
-  !task.messages.isEmpty
+private def updateAcceptanceTypeUrl : String :=
+  "type.googleapis.com/temporal.api.update.v1.Acceptance"
+
+private def updateRequestTypeUrl : String :=
+  "type.googleapis.com/temporal.api.update.v1.Request"
+
+private def updateRejectionTypeUrl : String :=
+  "type.googleapis.com/temporal.api.update.v1.Rejection"
+
+private def updateResponseTypeUrl : String :=
+  "type.googleapis.com/temporal.api.update.v1.Response"
+
+private def validUpdateRequest
+    (protocolInstanceId : String)
+    (request : Option _root_.temporal.api.update.v1.Request) : Bool :=
+  match request with
+  | some request =>
+      match request.«meta», request.input with
+      | some metadata, some input =>
+          safeProtocolIdentity metadata.update_id &&
+            metadata.update_id == protocolInstanceId &&
+            safeProtocolIdentity input.name
+      | _, _ => false
+  | none => false
+
+private structure InboundUpdate where
+  messageId : String
+  protocolInstanceId : String
+  sequencingEventId : Int64
+  request : _root_.temporal.api.update.v1.Request
+
+private def inboundUpdate?
+    (startedEventId : Int64) (envelope : ProtocolMessage) :
+    Option InboundUpdate := do
+  if !safeProtocolIdentity envelope.id ||
+      !safeProtocolIdentity envelope.protocol_instance_id then
+    none
+  else
+    let sequencingEventId ← match envelope.sequencing_id with
+      | some (.event_id eventId) => some eventId
+      | _ => none
+    if sequencingEventId <= 0 ||
+        (startedEventId > 0 && sequencingEventId > startedEventId) then
+      none
+    else
+      let body ← envelope.body
+      if body.type_url != updateRequestTypeUrl then
+        none
+      else
+        match _root_.temporal.api.update.v1.Request.decode body.value with
+        | .error _ => none
+        | .ok request =>
+            if validUpdateRequest envelope.protocol_instance_id
+                (some request) then
+              some {
+                messageId := envelope.id
+                protocolInstanceId := envelope.protocol_instance_id
+                sequencingEventId
+                request
+              }
+            else
+              none
+
+private def admittedUpdate? (event :
+    _root_.temporal.api.history.v1.HistoryEvent) : Option InboundUpdate := do
+  let some (.workflow_execution_update_admitted_event_attributes attributes) :=
+      event.attributes
+    | none
+  let request ← attributes.request
+  let metadata ← request.«meta»
+  if event.event_id <= 0 ||
+      !validUpdateRequest metadata.update_id (some request) then
+    none
+  else
+    some {
+      messageId := s!"{metadata.update_id}/request"
+      protocolInstanceId := metadata.update_id
+      sequencingEventId := event.event_id
+      request
+    }
+
+private def sameUpdateRequest
+    (left right : _root_.temporal.api.update.v1.Request) : Bool :=
+  match _root_.temporal.api.update.v1.Request.encode left,
+      _root_.temporal.api.update.v1.Request.encode right with
+  | .ok left, .ok right => left == right
+  | _, _ => false
+
+private def admitsUpdate
+    (inbound : InboundUpdate) (envelope : ProtocolMessage) : Bool :=
+  if envelope.protocol_instance_id != inbound.protocolInstanceId then
+    false
+  else
+    match envelope.body with
+    | none => false
+    | some body =>
+        if body.type_url == updateAcceptanceTypeUrl then
+          match _root_.temporal.api.update.v1.Acceptance.decode body.value with
+          | .ok acceptance =>
+              acceptance.accepted_request_message_id == inbound.messageId &&
+                acceptance.accepted_request_sequencing_event_id ==
+                  inbound.sequencingEventId &&
+                match acceptance.accepted_request with
+                | some request => sameUpdateRequest request inbound.request
+                | none => false
+          | .error _ => false
+        else if body.type_url == updateRejectionTypeUrl then
+          match _root_.temporal.api.update.v1.Rejection.decode body.value with
+          | .ok rejection =>
+              rejection.rejected_request_message_id == inbound.messageId &&
+                rejection.rejected_request_sequencing_event_id ==
+                  inbound.sequencingEventId &&
+                match rejection.rejected_request with
+                | some request => sameUpdateRequest request inbound.request
+                | none => false
+          | .error _ => false
+        else
+          false
+
+private def isUpdateAdmission (envelope : ProtocolMessage) : Bool :=
+  match envelope.body with
+  | some body =>
+      body.type_url == updateAcceptanceTypeUrl ||
+        body.type_url == updateRejectionTypeUrl
+  | none => false
+
+private def updateAcceptanceId? (envelope : ProtocolMessage) : Option String :=
+  if envelope.body.any (·.type_url == updateAcceptanceTypeUrl) then
+    some envelope.protocol_instance_id
+  else
+    none
+
+private def updateCompletionId? (envelope : ProtocolMessage) : Option String :=
+  if envelope.body.any (·.type_url == updateResponseTypeUrl) then
+    some envelope.protocol_instance_id
+  else
+    none
+
+private structure RecordedUpdateAcceptance where
+  updateId : String
+  eventId : Int64
+
+private structure RecordedUpdateCompletion where
+  updateId : String
+  acceptedEventId : Int64
+  eventId : Int64
+
+private def recordedUpdateAcceptance? (event :
+    _root_.temporal.api.history.v1.HistoryEvent) :
+    Option RecordedUpdateAcceptance :=
+  match event.attributes with
+  | some (.workflow_execution_update_accepted_event_attributes attributes) =>
+      if event.event_id > 0 &&
+          safeProtocolIdentity attributes.protocol_instance_id &&
+          safeProtocolIdentity attributes.accepted_request_message_id &&
+          attributes.accepted_request_sequencing_event_id > 0 &&
+          validUpdateRequest attributes.protocol_instance_id
+            attributes.accepted_request then
+        some {
+          updateId := attributes.protocol_instance_id
+          eventId := event.event_id
+        }
+      else
+        none
+  | _ => none
+
+private def recordedUpdateCompletion? (event :
+    _root_.temporal.api.history.v1.HistoryEvent) :
+    Option RecordedUpdateCompletion := do
+  let some (.workflow_execution_update_completed_event_attributes attributes) :=
+      event.attributes
+    | none
+  let metadata ← attributes.«meta»
+  if safeProtocolIdentity metadata.update_id &&
+      attributes.accepted_event_id > 0 && event.event_id > 0 &&
+      (attributes.outcome.bind (·.value)).isSome then
+    some {
+      updateId := metadata.update_id
+      acceptedEventId := attributes.accepted_event_id
+      eventId := event.event_id
+    }
+  else
+    none
+
+private inductive ProtocolCommandPolicy where
+  | forbidden
+  | required
+
+/--
+Classify one canonical outgoing Update message and reject malformed envelopes.
+Rejections do not create History and therefore carry no protocol command;
+acceptance and completion do, so each must be referenced by one command.
+-/
+private def protocolCommandPolicy?
+    (envelope : ProtocolMessage) : Option ProtocolCommandPolicy :=
+  if !safeProtocolIdentity envelope.id ||
+      !safeProtocolIdentity envelope.protocol_instance_id then
+    none
+  else
+    match envelope.body with
+    | none => none
+    | some body =>
+        if body.type_url == updateRejectionTypeUrl then
+          match _root_.temporal.api.update.v1.Rejection.decode body.value with
+          | .ok rejection =>
+              if safeProtocolIdentity rejection.rejected_request_message_id &&
+                  rejection.rejected_request_sequencing_event_id > 0 &&
+                  validUpdateRequest envelope.protocol_instance_id
+                    rejection.rejected_request &&
+                  rejection.failure.isSome then
+                some .forbidden
+              else
+                none
+          | .error _ => none
+        else if body.type_url == updateAcceptanceTypeUrl then
+          match _root_.temporal.api.update.v1.Acceptance.decode body.value with
+          | .ok acceptance =>
+              if safeProtocolIdentity acceptance.accepted_request_message_id &&
+                  acceptance.accepted_request_sequencing_event_id > 0 &&
+                  validUpdateRequest envelope.protocol_instance_id
+                    acceptance.accepted_request then
+                some .required
+              else
+                none
+          | .error _ => none
+        else if body.type_url == updateResponseTypeUrl then
+          match _root_.temporal.api.update.v1.Response.decode body.value with
+          | .ok response =>
+              match response.«meta», response.outcome with
+              | some metadata, some outcome =>
+                  if safeProtocolIdentity metadata.update_id &&
+                      metadata.update_id == envelope.protocol_instance_id &&
+                      outcome.value.isSome then
+                    some .required
+                  else
+                    none
+              | _, _ => none
+          | .error _ => none
+        else
+          none
+
+private def protocolCommandMessageIds
+    (commands : Array Command) : Array String :=
+  commands.foldl (fun messageIds command =>
+    match command.attributes with
+    | some (.protocol_message_command_attributes attributes) =>
+        messageIds.push attributes.message_id
+      | _ => messageIds) #[]
+
+private def validUpdateCommandLifecycle
+    (messages : Array ProtocolMessage) :
+    List String → List String → Bool
+  | _, [] => true
+  | openUpdates, messageId :: rest =>
+      match messages.find? (fun envelope => envelope.id == messageId) with
+      | none => false
+      | some envelope =>
+          match updateAcceptanceId? envelope, updateCompletionId? envelope with
+          | some updateId, none =>
+              validUpdateCommandLifecycle messages
+                (updateId :: openUpdates) rest
+          | none, some updateId =>
+              if openUpdates.contains updateId then
+                validUpdateCommandLifecycle messages
+                  (openUpdates.erase updateId) rest
+              else
+                false
+          | _, _ => false
+
+private def validRecordedUpdateLifecycle
+    (acceptances : Array RecordedUpdateAcceptance)
+    (completions : Array RecordedUpdateCompletion) : Bool :=
+  let acceptanceIds := acceptances.map (·.updateId)
+  let completionIds := completions.map (·.updateId)
+  acceptanceIds.eraseDups.size == acceptanceIds.size &&
+    completionIds.eraseDups.size == completionIds.size &&
+    completions.all fun completion =>
+      (acceptances.filter fun acceptance =>
+        acceptance.updateId == completion.updateId &&
+          acceptance.eventId == completion.acceptedEventId &&
+          acceptance.eventId < completion.eventId).size == 1
+
+/--
+Validate the one-to-one protocol command/message relationship before the task
+token can cross the completion boundary. Unknown message bodies, duplicate IDs,
+or an orphaned command/message all fail the Workflow Task lease locally.
+-/
+private def validProtocolMessageCorrelation
+    (task : WorkflowTask) (reply : WorkflowReply) : Bool :=
+  let messageIds := reply.messages.map (·.id)
+  let commandIds := protocolCommandMessageIds reply.commands
+  let liveInbound := task.messages.filterMap
+    (inboundUpdate? task.started_event_id)
+  let currentAdmittedEvents := task.history.map (·.events) |>.getD #[]
+    |>.filter fun event =>
+      event.event_id > task.previous_started_event_id &&
+        (task.started_event_id <= 0 || event.event_id <= task.started_event_id) &&
+        event.event_type ==
+          .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED
+  let durableInbound := currentAdmittedEvents.filterMap admittedUpdate?
+  let inbound := liveInbound ++ durableInbound
+  let inboundMessageIds := inbound.map (·.messageId)
+  let inboundProtocolIds := inbound.map (·.protocolInstanceId)
+  let historyEvents := task.history.map (·.events) |>.getD #[]
+  let recordedAcceptanceEvents := historyEvents.filter fun event =>
+    event.event_type == .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
+  let recordedCompletionEvents := historyEvents.filter fun event =>
+    event.event_type == .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED
+  let recordedAcceptances :=
+    recordedAcceptanceEvents.filterMap recordedUpdateAcceptance?
+  let recordedCompletions :=
+    recordedCompletionEvents.filterMap recordedUpdateCompletion?
+  let openRecordedUpdates := recordedAcceptances.filterMap fun acceptance =>
+    if recordedCompletions.any (fun completion =>
+        completion.updateId == acceptance.updateId &&
+          completion.acceptedEventId == acceptance.eventId) then
+      none
+    else
+      some acceptance.updateId
+  liveInbound.size == task.messages.size &&
+    durableInbound.size == currentAdmittedEvents.size &&
+    recordedAcceptances.size == recordedAcceptanceEvents.size &&
+    recordedCompletions.size == recordedCompletionEvents.size &&
+    validRecordedUpdateLifecycle recordedAcceptances recordedCompletions &&
+    inboundMessageIds.eraseDups.size == inboundMessageIds.size &&
+    inboundProtocolIds.eraseDups.size == inboundProtocolIds.size &&
+    inbound.all (fun request =>
+      (reply.messages.filter (admitsUpdate request)).size == 1) &&
+    reply.messages.all (fun envelope =>
+      !isUpdateAdmission envelope ||
+        (inbound.filter fun request => admitsUpdate request envelope).size == 1) &&
+    messageIds.eraseDups.size == messageIds.size &&
+    commandIds.eraseDups.size == commandIds.size &&
+    commandIds.all (fun messageId => messageIds.contains messageId) &&
+    validUpdateCommandLifecycle reply.messages openRecordedUpdates.toList
+      commandIds.toList &&
+    reply.messages.all fun envelope =>
+      match protocolCommandPolicy? envelope with
+      | some .forbidden => !commandIds.contains envelope.id
+      | some .required => commandIds.contains envelope.id
+      | none => false
 
 private def queryResultTypeAnswered :
     _root_.temporal.api.enums.v1.QueryResultType :=
@@ -1400,7 +1748,7 @@ private def validQueryResults
       validWorkflowQueryResult result)
 
 private def validLegacyQueryReply (reply : WorkflowReply) : Bool :=
-  reply.commands.isEmpty && reply.queryResults.isEmpty &&
+  reply.commands.isEmpty && reply.messages.isEmpty && reply.queryResults.isEmpty &&
     !reply.forceCreateNewWorkflowTask &&
     match reply.legacyQueryResult with
     | some result => validWorkflowQueryResult result
@@ -1551,6 +1899,7 @@ private def completeWorkflowLease
       runtime.service.completeWorkflowTask {
         task_token := task.task_token
         commands := reply.commands
+        messages := reply.messages
         identity := runtime.identity
         return_new_workflow_task := false
         force_create_new_workflow_task := reply.forceCreateNewWorkflowTask
@@ -1926,13 +2275,6 @@ private partial def workflowLoop
           | .ok () =>
               return ← workflowLoop runtime signals activities readiness .clear
           | .error cleanup => return .error cleanup
-      if unsupportedWorkflowTask task then
-        let primary := Error.localFailure .workflowHandler
-          "Temporal protocol-message tasks are not installed"
-        match ← failTaskLease runtime task resourceId primary.detail with
-        | .ok () =>
-            return ← workflowLoop runtime signals activities readiness .clear
-        | .error cleanup => return .error cleanup
       match Temporal.Workflow.QueryBoundary.extract task with
       | .error queryError =>
           let detail := s!"Temporal delivered invalid query work: {repr queryError}"
@@ -1954,6 +2296,13 @@ private partial def workflowLoop
             | .error cleanup => return .error cleanup
       if !reply.commands.all validCommand then
         let detail := "workflow handler emitted an unsupported command"
+        match ← failTaskLease runtime task resourceId detail with
+        | .ok () =>
+            return ← workflowLoop runtime signals activities readiness .clear
+        | .error cleanup => return .error cleanup
+      if !validProtocolMessageCorrelation task reply then
+        let detail :=
+          "workflow handler emitted invalid protocol message correlation"
         match ← failTaskLease runtime task resourceId detail with
         | .ok () =>
             return ← workflowLoop runtime signals activities readiness .clear

@@ -44,6 +44,7 @@ inductive Action where
       (seq : OperationSeq)
       (attributes : Command.RequestCancelExternalWorkflowAttributes)
   | emitImmediate (intent : Command.Intent)
+  | emitProtocol (effect : Command.ProtocolEffect)
   | selectTerminal (intent : Command.Intent)
 
 inductive Error where
@@ -88,6 +89,7 @@ def apply (store : Store) : Action → Except Error Store
       acceptAllocation .externalCancellation seq
         (Machine.Store.createExternalCancel store attributes)
   | .emitImmediate intent => fromStore (Machine.Store.emitImmediate store intent)
+  | .emitProtocol effect => fromStore (Machine.Store.emitProtocol store effect)
   | .selectTerminal intent => fromStore (Machine.Store.selectTerminal store intent)
 
 private def applyList (store : Store) : List Action → Except Error Store

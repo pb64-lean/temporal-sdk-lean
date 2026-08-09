@@ -158,6 +158,19 @@ structure WorkflowQuery where
   arguments : Option Payloads := none
   headers : Option Header := none
 
+/--
+One Workflow Update request delivered through Temporal's protocol-message
+channel.  The original canonical request is retained because acceptance or
+rejection must echo the same decoded message at the protobuf boundary.
+-/
+structure WorkflowUpdate where
+  requestMessageId : String
+  protocolInstanceId : String
+  sequencingEventId : EventId
+  request : _root_.temporal.api.update.v1.Request
+  /-- True when replay reconstructed this request from its accepted event. -/
+  replayAccepted : Bool := false
+
 inductive ActivityResolution where
   | completed (result : Option Payloads := none)
   | failed (failure : Failure)
@@ -219,6 +232,7 @@ inductive JobVariant where
   | signalWorkflow (signal : WorkflowSignal)
   | cancelWorkflow (cancellation : WorkflowCancellation)
   | queryWorkflow (query : WorkflowQuery)
+  | updateWorkflow (update : WorkflowUpdate)
   | resolveActivity (resolution : ResolveActivity)
   | resolveTimer (resolution : ResolveTimer)
   | resolveChildStart (resolution : ResolveChildStart)
@@ -309,6 +323,21 @@ structure QueryResult where
   id : QueryId
   outcome : QueryOutcome
 
+/-- One deterministic language response in the Workflow Update lifecycle. -/
+inductive UpdateResponse where
+  | accept
+  | reject (failure : Failure)
+  | completeSuccess (result : Payloads := {})
+  | completeFailure (failure : Failure)
+
+/--
+An Update response retains the exact delivered request so protocol correlation
+does not depend on mutable Worker state or map iteration order.
+-/
+structure UpdateResult where
+  update : WorkflowUpdate
+  response : UpdateResponse
+
 /--
 A successful deterministic frontend turn. `Command` is intentionally a type
 parameter: the future high-level Workflow command module can instantiate this
@@ -317,6 +346,7 @@ shell without being imported by the activation boundary.
 structure SuccessfulCompletion (Command : Type) where
   commands : Array Command := #[]
   queryResults : Array QueryResult := #[]
+  updateResults : Array UpdateResult := #[]
 
 namespace SuccessfulCompletion
 
@@ -325,6 +355,7 @@ def mapCommands
     (map : Command → MappedCommand) : SuccessfulCompletion MappedCommand := {
   commands := completion.commands.map map
   queryResults := completion.queryResults
+  updateResults := completion.updateResults
 }
 
 end SuccessfulCompletion

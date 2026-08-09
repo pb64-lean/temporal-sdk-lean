@@ -259,6 +259,91 @@ private def testImmediateCommandFamilies : IO Unit := do
       | _ => false)
     "marker-name drift was accepted"
 
+private def protocolIntent
+    (messageId : String) (expectedEvent : ProtocolEvent) : Intent :=
+  .protocolMessage {
+    attributes := { message_id := messageId }
+    expectedEvent
+  }
+
+private def updateAccepted
+    (eventId sequencingEventId : Int64)
+    (requestMessageId updateId : String) : Event := {
+  event eventId .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED with
+  attributes := some (.workflow_execution_update_accepted_event_attributes {
+    protocol_instance_id := updateId
+    accepted_request_message_id := requestMessageId
+    accepted_request_sequencing_event_id := sequencingEventId
+  })
+}
+
+private def updateCompleted
+    (eventId acceptedEventId : Int64) (updateId : String) : Event := {
+  event eventId .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED with
+  attributes := some (.workflow_execution_update_completed_event_attributes {
+    «meta» := some { update_id := updateId }
+    accepted_event_id := acceptedEventId
+    outcome := some { value := some (.success {}) }
+  })
+}
+
+private def testUpdateProtocolCorrelation : IO Unit := do
+  let intents := #[
+    protocolIntent "request-1/accept"
+      (.updateAccepted "update-1" "request-1" 3),
+    protocolIntent "request-1/complete" (.updateCompleted "update-1")
+  ]
+  let matched ← match matchRecordedCommands intents 4 #[
+      updateAccepted 5 3 "request-1" "update-1",
+      updateCompleted 6 5 "update-1"
+    ] with
+    | .ok matched => pure matched
+    | .error error => fail s!"Update protocol replay failed: {repr error}"
+  expect (matched.map (·.kind) == #[.protocolMessage, .protocolMessage])
+    "Update protocol events did not retain their command family"
+  expectError (matchRecordedCommands intents 4 #[
+      updateAccepted 5 2 "request-1" "update-1",
+      updateCompleted 6 5 "update-1"
+    ])
+    (fun
+      | .operationIdentityMismatch 5 0 .protocolMessage
+          "accepted_request_sequencing_event_id" => true
+      | _ => false)
+    "Update acceptance sequencing drift was accepted"
+  expectError (matchRecordedCommands intents 4 #[
+      updateAccepted 5 3 "request-1" "update-1",
+      updateCompleted 6 5 "different-update"
+    ])
+    (fun
+      | .operationIdentityMismatch 6 1 .protocolMessage "update_id" => true
+      | _ => false)
+    "Update completion correlation drift was accepted"
+  expectError (matchRecordedCommands intents 4 #[
+      updateAccepted 5 3 "request-1" "update-1",
+      updateCompleted 6 4 "update-1"
+    ])
+    (fun
+      | .operationIdentityMismatch 6 1 .protocolMessage
+          "accepted_event_id" => true
+      | _ => false)
+    "Update completion accepted-event drift was accepted"
+  let missingOutcome := {
+    event 6 .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED with
+    attributes := some
+      (.workflow_execution_update_completed_event_attributes {
+        «meta» := some { update_id := "update-1" }
+        accepted_event_id := 5
+      })
+  }
+  expectError (matchRecordedCommands intents 4 #[
+      updateAccepted 5 3 "request-1" "update-1",
+      missingOutcome
+    ])
+    (fun
+      | .operationIdentityMismatch 6 1 .protocolMessage "outcome" => true
+      | _ => false)
+    "Update completion without an Outcome was accepted"
+
 def run : IO Unit := do
   testOrderedMatchingAndCompatibleDrift
   testKindAndOrderMismatch
@@ -267,6 +352,7 @@ def run : IO Unit := do
   testExternalControlIdentity
   testChildCommandIdentity
   testImmediateCommandFamilies
+  testUpdateProtocolCorrelation
   IO.println "Temporal Workflow replay command-matching tests passed"
 
 end Temporal.Test.Replay

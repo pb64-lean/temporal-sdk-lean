@@ -47,6 +47,7 @@ import Temporal.Workflow.SemanticHistory
 import Temporal.Workflow.SideEffect
 import Temporal.Workflow.TaskChunk
 import Temporal.Workflow.TaskFailure
+import Temporal.Workflow.UpdateBoundary
 
 /-!
 # Temporal
@@ -57,4 +58,6 @@ cancellation utilities, endpoint refinement, DNS resolution and trust-anchor
 loading, and the certified shared gRPC channel with typed unary calls —
 together with generated canonical Temporal WorkflowService bindings, Worker
 runtime, and the language-neutral non-sticky Workflow replay foundation.
+The Workflow boundary includes canonical protocol-message Update delivery and
+synchronous acceptance, rejection, and completion handling.
 -/

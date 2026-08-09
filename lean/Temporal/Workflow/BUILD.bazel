@@ -73,6 +73,18 @@ lean_library(
 )
 
 lean_library(
+    name = "update_boundary",
+    srcs = ["UpdateBoundary.lean"],
+    deps = [
+        ":activation",
+        ":command",
+        "//lean/Temporal:identifiers",
+        "//lean/Temporal:payloads",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "command",
     srcs = ["Command.lean"],
     deps = [
@@ -173,6 +185,7 @@ lean_library(
         ":external_machine",
         ":terminal_machine",
         ":timer_machine",
+        "//lean/Temporal:identifiers",
     ],
     strip_module_prefix = "lean",
 )
@@ -189,6 +202,7 @@ lean_library(
         ":semantic_history",
         ":side_effect",
         ":task_chunk",
+        ":update_boundary",
     ],
     strip_module_prefix = "lean",
 )

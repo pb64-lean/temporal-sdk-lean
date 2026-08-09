@@ -9,6 +9,8 @@ private abbrev ActivitySnapshot :=
   Temporal.Worker.Runtime.ActivitySupervisorSnapshot
 private abbrev WorkflowQueryResult :=
   _root_.temporal.api.query.v1.WorkflowQueryResult
+private abbrev ProtocolMessage := _root_.temporal.api.protocol.v1.Message
+private abbrev UpdateRequest := _root_.temporal.api.update.v1.Request
 private abbrev Failure := _root_.temporal.api.failure.v1.Failure
 
 private def fail (detail : String) : IO α :=
@@ -103,6 +105,105 @@ private def completeCommand :
     Temporal.Proto.commandCompleteWorkflowExecution
   attributes := some (.complete_workflow_execution_command_attributes {
     result := some { payloads := #[] }
+  })
+}
+
+private def encodedBody {ε : Type}
+    (context : String) (encoded : Except ε ByteArray) : IO ByteArray :=
+  match encoded with
+  | .ok bytes => pure bytes
+  | .error _ => fail s!"{context} did not encode"
+
+private def updateRequest (updateId : String) : UpdateRequest := {
+  «meta» := some {
+    update_id := updateId
+    identity := "client-1"
+  }
+  input := some {
+    name := "set-status"
+    args := some { payloads := #[] }
+  }
+  request_id := s!"{updateId}-request"
+}
+
+private def updateRequestMessage
+    (messageId updateId : String) (sequencingEventId : Int64 := 1) :
+    IO ProtocolMessage := do
+  let body ← encodedBody "Update request" <|
+    _root_.temporal.api.update.v1.Request.encode (updateRequest updateId)
+  pure {
+    id := messageId
+    protocol_instance_id := updateId
+    sequencing_id := some (.event_id sequencingEventId)
+    body := some {
+      type_url := "type.googleapis.com/temporal.api.update.v1.Request"
+      value := body
+    }
+  }
+
+private def updateAcceptanceMessage
+    (messageId requestMessageId updateId : String)
+    (sequencingEventId : Int64 := 1) : IO ProtocolMessage := do
+  let body ← encodedBody "Update acceptance" <|
+    _root_.temporal.api.update.v1.Acceptance.encode {
+      accepted_request_message_id := requestMessageId
+      accepted_request_sequencing_event_id := sequencingEventId
+      accepted_request := some (updateRequest updateId)
+    }
+  pure {
+    id := messageId
+    protocol_instance_id := updateId
+    body := some {
+      type_url := "type.googleapis.com/temporal.api.update.v1.Acceptance"
+      value := body
+    }
+  }
+
+private def updateRejectionMessage
+    (messageId requestMessageId updateId : String)
+    (sequencingEventId : Int64 := 1) : IO ProtocolMessage := do
+  let body ← encodedBody "Update rejection" <|
+    _root_.temporal.api.update.v1.Rejection.encode {
+      rejected_request_message_id := requestMessageId
+      rejected_request_sequencing_event_id := sequencingEventId
+      rejected_request := some (updateRequest updateId)
+      failure := some { «message» := "Update rejected" }
+    }
+  pure {
+    id := messageId
+    protocol_instance_id := updateId
+    body := some {
+      type_url := "type.googleapis.com/temporal.api.update.v1.Rejection"
+      value := body
+    }
+  }
+
+private def updateResponseMessage
+    (messageId updateId : String) : IO ProtocolMessage := do
+  let body ← encodedBody "Update response" <|
+    _root_.temporal.api.update.v1.Response.encode {
+      «meta» := some {
+        update_id := updateId
+        identity := "client-1"
+      }
+      outcome := some {
+        value := some (.success { payloads := #[] })
+      }
+    }
+  pure {
+    id := messageId
+    protocol_instance_id := updateId
+    body := some {
+      type_url := "type.googleapis.com/temporal.api.update.v1.Response"
+      value := body
+    }
+  }
+
+private def protocolCommand (messageId : String) :
+    _root_.temporal.api.command.v1.Command := {
+  command_type := Temporal.Proto.commandProtocolMessage
+  attributes := some (.protocol_message_command_attributes {
+    message_id := messageId
   })
 }
 
@@ -488,6 +589,219 @@ private def testKeyedQueriesReachWorkflowCompletion : IO Unit := do
     | fail "failed keyed query was omitted"
   expectEq ((failure.failure.map (·.«message»)).getD "") "query failed"
     "failed keyed query lost its structured Failure"
+
+private def testProtocolMessagesReachWorkflowCompletion : IO Unit := do
+  let acceptedRequest ← updateRequestMessage "request-accepted" "update-accepted"
+  let rejectedRequest ← updateRequestMessage "request-rejected" "update-rejected"
+  let acceptance ← updateAcceptanceMessage "request-accepted/accept"
+    acceptedRequest.id acceptedRequest.protocol_instance_id
+  let response ← updateResponseMessage "request-accepted/complete"
+    acceptedRequest.protocol_instance_id
+  let rejection ← updateRejectionMessage "request-rejected/reject"
+    rejectedRequest.id rejectedRequest.protocol_instance_id
+  let outgoingMessages := #[acceptance, response, rejection]
+  let outgoingCommands := #[
+    protocolCommand acceptance.id,
+    protocolCommand response.id
+  ]
+  let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityCalls ← IO.mkRef (0 : Nat)
+  let delivered ← IO.mkRef false
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+  let exact := {
+    workflowTask with
+    task_token := ByteArray.mk #[0xe1, 0x00, 0xff, 0xe2]
+    messages := #[acceptedRequest, rejectedRequest]
+  }
+  let pollWorkflow := fun cancellation _ => do
+    if !(← delivered.get) then
+      delivered.set true
+      awaitSignal activityEntered
+      pure (.ok (some exact))
+    else
+      workflowRepoll.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService pollWorkflow
+    (blockingActivityPoll activityEntered activityExited activityCalls)
+  let service : Service := {
+    base with
+    completeWorkflowTask := fun request => do
+      completedRequests.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok {})
+  }
+  let protocolHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    workflow := fun task => do
+      expectEq (task.messages.map (·.id))
+        #[acceptedRequest.id, rejectedRequest.id]
+        "protocol messages changed before Workflow dispatch"
+      pure (.ok {
+        commands := outgoingCommands
+        messages := outgoingMessages
+      })
+  }
+  let owner ← match ← (runtime service protocolHandlers).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"protocol-message worker failed to start: {repr error}"
+  awaitSignal settled
+  awaitSignal workflowRepoll
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"protocol-message worker failed: {repr error}"
+  awaitSignal activityExited
+  let requests ← completedRequests.get
+  expectEq requests.size 1
+    "protocol-message Workflow Task was not completed exactly once"
+  let request := requests[0]!
+  expectEq (request.messages.map (·.id))
+    (outgoingMessages.map (·.id))
+    "Workflow completion changed outgoing protocol-message order or IDs"
+  expect ((request.messages.map fun envelope => envelope.body.map (·.value)) ==
+    (outgoingMessages.map fun envelope => envelope.body.map (·.value)))
+    "Workflow completion changed outgoing protocol-message bodies"
+  let commandMessageIds := request.commands.map fun command =>
+    match command.attributes with
+    | some (.protocol_message_command_attributes attributes) =>
+        attributes.message_id
+    | _ => ""
+  expectEq commandMessageIds #[acceptance.id, response.id]
+    "Workflow completion changed protocol command correlation"
+
+private def testDurableUpdateProtocolShapesReachWorkflowCompletion : IO Unit := do
+  let updateId := "update-durable"
+  let requestMessageId := s!"{updateId}/request"
+  let acceptance ← updateAcceptanceMessage "update-durable/accept"
+    requestMessageId updateId 5
+  let response ← updateResponseMessage "update-durable/complete" updateId
+  let admittedEvent : _root_.temporal.api.history.v1.HistoryEvent := {
+    event_id := 5
+    event_type := .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED
+    attributes := some (.workflow_execution_update_admitted_event_attributes {
+      request := some (updateRequest updateId)
+    })
+  }
+  let acceptedEvent : _root_.temporal.api.history.v1.HistoryEvent := {
+    event_id := 9
+    event_type := .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
+    attributes := some (.workflow_execution_update_accepted_event_attributes {
+      protocol_instance_id := updateId
+      accepted_request_message_id := requestMessageId
+      accepted_request_sequencing_event_id := 5
+      accepted_request := some (updateRequest updateId)
+    })
+  }
+  let admittedTask := {
+    workflowTask with
+    task_token := ByteArray.mk #[0xe3, 0x00, 0xff, 0xe4]
+    started_event_id := 7
+    previous_started_event_id := 3
+    history := some { events := #[
+      {
+        event_id := 1
+        event_type := Temporal.Proto.eventWorkflowExecutionStarted
+      },
+      admittedEvent
+    ] }
+  }
+  let completionTask := {
+    workflowTask with
+    task_token := ByteArray.mk #[0xe5, 0x00, 0xff, 0xe6]
+    started_event_id := 11
+    previous_started_event_id := 7
+    history := some { events := #[
+      {
+        event_id := 1
+        event_type := Temporal.Proto.eventWorkflowExecutionStarted
+      },
+      admittedEvent,
+      acceptedEvent
+    ] }
+  }
+  let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityCalls ← IO.mkRef (0 : Nat)
+  let workflowCalls ← IO.mkRef (0 : Nat)
+  let workflowRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+  let pollWorkflow := fun cancellation _ => do
+    let call ← workflowCalls.modifyGet fun value => (value, value + 1)
+    if call == 0 then
+      awaitSignal activityEntered
+      pure (.ok (some admittedTask))
+    else if call == 1 then
+      pure (.ok (some completionTask))
+    else
+      workflowRepoll.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService pollWorkflow
+    (blockingActivityPoll activityEntered activityExited activityCalls)
+  let service : Service := {
+    base with
+    completeWorkflowTask := fun request => do
+      completedRequests.modify (·.push request)
+      if (← completedRequests.get).size == 2 then
+        settled.resolve (some ())
+      pure (.ok {})
+  }
+  let protocolHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    workflow := fun task => do
+      expect task.messages.isEmpty
+        "durable Update protocol shape unexpectedly required task.messages"
+      if task.task_token == admittedTask.task_token then
+        pure (.ok {
+          commands := #[protocolCommand acceptance.id]
+          messages := #[acceptance]
+        })
+      else if task.task_token == completionTask.task_token then
+        pure (.ok {
+          commands := #[protocolCommand response.id]
+          messages := #[response]
+        })
+      else
+        pure (.error "unexpected durable Update Workflow Task")
+  }
+  let owner ← match ← (runtime service protocolHandlers).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"durable-update worker failed to start: {repr error}"
+  awaitSignal settled
+  awaitSignal workflowRepoll
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"durable-update worker failed: {repr error}"
+  awaitSignal activityExited
+  let requests ← completedRequests.get
+  expectEq requests.size 2
+    "durable Update protocol shapes were not both completed"
+  expect (requests[0]!.task_token == admittedTask.task_token &&
+      requests[0]!.messages.map (·.id) == #[acceptance.id])
+    "durable Update admission did not preserve its Acceptance"
+  expect (requests[1]!.task_token == completionTask.task_token &&
+      requests[1]!.messages.map (·.id) == #[response.id])
+    "accepted Update completion did not preserve its Response"
+  let commandMessageIds := requests.map fun request =>
+    request.commands.map fun command =>
+      match command.attributes with
+      | some (.protocol_message_command_attributes attributes) =>
+          attributes.message_id
+      | _ => ""
+  expectEq commandMessageIds #[#[acceptance.id], #[response.id]]
+    "durable Update protocol shapes changed command correlation"
 
 private def testAdditionalActivityTypeDispatch : IO Unit := do
   let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -1159,6 +1473,25 @@ private def testLegacyQuerySettlesThroughDirectRpc : IO Unit := do
     Temporal.Proto.queryResultTypeFailed.toInt32
     (expectedFailureMessage := some "query failed")
 
+  let leakedMessage ← updateRejectionMessage "legacy-request/reject"
+    "legacy-request" "legacy-update"
+  let isolationFailure :=
+    "workflow handler emitted invalid protocol message correlation"
+  runLegacyQuerySettlementCase "protocol-output"
+    (ByteArray.mk #[0xd5, 0x00, 0xff, 0xd6])
+    (.ok {
+      commands := #[]
+      messages := #[leakedMessage]
+      legacyQueryResult := some {
+        result_type := .QUERY_RESULT_TYPE_ANSWERED
+        answer := some { payloads := #[{ data := ByteArray.mk #[0x42] }] }
+      }
+    })
+    Temporal.Proto.queryResultTypeFailed.toInt32
+    (expectedFailureMessage := some isolationFailure)
+    (expectedCause :=
+      Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure.toInt32)
+
   let nondeterminism ← match
       Temporal.Workflow.TaskFailure.nondeterminism
         "legacy query replay was nondeterministic" with
@@ -1166,7 +1499,7 @@ private def testLegacyQuerySettlesThroughDirectRpc : IO Unit := do
     | .error error =>
         fail s!"could not construct legacy-query failure: {repr error}"
   runLegacyQuerySettlementCase "engine-error"
-    (ByteArray.mk #[0xd5, 0x00, 0xff, 0xd6])
+    (ByteArray.mk #[0xd7, 0x00, 0xff, 0xd8])
     (.error (.taskFailure nondeterminism))
     Temporal.Proto.queryResultTypeFailed.toInt32
     (expectedFailureMessage :=
@@ -1270,6 +1603,30 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
     | .ok failure => pure failure
     | .error error =>
         fail s!"could not construct a typed nondeterminism failure: {repr error}"
+  let acceptance ← updateAcceptanceMessage "correlation-request/accept"
+    "correlation-request" "correlation-update"
+  let rejection ← updateRejectionMessage "rejection-request/reject"
+    "rejection-request" "rejection-update"
+  let response ← updateResponseMessage "correlation-request/complete"
+    "correlation-update"
+  let incoming ← updateRequestMessage "incoming-request" "incoming-update"
+  let correlationIncoming ← updateRequestMessage
+    "correlation-request" "correlation-update"
+  let malformedIncoming : ProtocolMessage := {
+    incoming with
+    body := some {
+      type_url := "type.googleapis.com/temporal.api.update.v1.Request"
+      value := ByteArray.mk #[0xff, 0xff]
+    }
+  }
+  let malformedAcceptance : ProtocolMessage := {
+    acceptance with
+    id := "malformed-request/accept"
+    body := some {
+      type_url := "type.googleapis.com/temporal.api.update.v1.Acceptance"
+      value := ByteArray.mk #[0xff, 0xff]
+    }
+  }
   let invalidKeyedQuery := {
     workflowTask with
     task_token := ByteArray.mk #[0xa2, 0x00, 0xff, 0xa3]
@@ -1292,17 +1649,253 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       _root_.temporal.api.command.v1.Command := {
     command_type := .«Unknown.Value» 999
   }
+  let recordedAcceptance : _root_.temporal.api.history.v1.HistoryEvent := {
+    event_id := 5
+    event_type := .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
+    attributes := some (.workflow_execution_update_accepted_event_attributes {
+      protocol_instance_id := "correlation-update"
+      accepted_request_message_id := "correlation-request"
+      accepted_request_sequencing_event_id := 1
+      accepted_request := some (updateRequest "correlation-update")
+    })
+  }
+  let malformedRecordedAcceptance :
+      _root_.temporal.api.history.v1.HistoryEvent := {
+    event_id := 5
+    event_type := .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
+    attributes := some (.workflow_execution_update_accepted_event_attributes {
+      protocol_instance_id := "correlation-update"
+      accepted_request_message_id := "correlation-request"
+      accepted_request_sequencing_event_id := 1
+    })
+  }
+  let wronglyLinkedCompletion :
+      _root_.temporal.api.history.v1.HistoryEvent := {
+    event_id := 6
+    event_type := .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED
+    attributes := some (.workflow_execution_update_completed_event_attributes {
+      «meta» := some { update_id := "correlation-update" }
+      accepted_event_id := 4
+      outcome := some { value := some (.success {}) }
+    })
+  }
   let scenarios : Array TaskLocalWorkflowFailureCase := #[
     {
-      name := "protocol-message work"
+      name := "Update request without admission response"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0x90, 0x00, 0xff, 0x91]
+        messages := #[incoming]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok { commands := #[] })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "malformed inbound Update request"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0x92, 0x00, 0xff, 0x93]
+        messages := #[malformedIncoming]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok { commands := #[] })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "Update admission response correlation mismatch"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0x94, 0x00, 0xff, 0x95]
+        messages := #[incoming]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[protocolCommand acceptance.id]
+          messages := #[acceptance]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "Update lifecycle without an inbound request"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0x96, 0x00, 0xff, 0x97]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[
+            protocolCommand acceptance.id,
+            protocolCommand response.id
+          ]
+          messages := #[acceptance, response]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "Update completion command before acceptance"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0x98, 0x00, 0xff, 0x99]
+        messages := #[correlationIncoming]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[
+            protocolCommand response.id,
+            protocolCommand acceptance.id
+          ]
+          messages := #[acceptance, response]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "Update completion with wrong accepted Event ID"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0x9a, 0x00, 0xff, 0x9b]
+        previous_started_event_id := 3
+        started_event_id := 7
+        history := some { events := #[
+          {
+            event_id := 1
+            event_type := Temporal.Proto.eventWorkflowExecutionStarted
+          },
+          recordedAcceptance,
+          wronglyLinkedCompletion
+        ] }
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok { commands := #[] })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "Update completion after malformed recorded acceptance"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0x9c, 0x00, 0xff, 0x9d]
+        previous_started_event_id := 3
+        started_event_id := 7
+        history := some { events := #[
+          {
+            event_id := 1
+            event_type := Temporal.Proto.eventWorkflowExecutionStarted
+          },
+          malformedRecordedAcceptance
+        ] }
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[protocolCommand response.id]
+          messages := #[response]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "orphaned protocol command"
       badTask := {
         workflowTask with
         task_token := ByteArray.mk #[0xa0, 0x00, 0xff, 0xa1]
-        messages := #[{ id := "update-1" }]
       }
       badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
-        fun _ => pure (.ok { commands := #[completeCommand] })
-      expectedHandlerCalls := 1
+        fun _ => pure (.ok {
+          commands := #[protocolCommand acceptance.id]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "acceptance without protocol command"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xa2, 0x00, 0xff, 0xa3]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[]
+          messages := #[acceptance]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "completion without protocol command"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xa4, 0x00, 0xff, 0xa5]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[]
+          messages := #[response]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "completion without recorded acceptance"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xa5, 0x00, 0xff, 0xa6]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[protocolCommand response.id]
+          messages := #[response]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "rejection with protocol command"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xa6, 0x00, 0xff, 0xa7]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[protocolCommand rejection.id]
+          messages := #[rejection]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "duplicate protocol message ID"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xa8, 0x00, 0xff, 0xa9]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[]
+          messages := #[rejection, rejection]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "duplicate protocol command"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xaa, 0x00, 0xff, 0xab]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[
+            protocolCommand acceptance.id,
+            protocolCommand acceptance.id
+          ]
+          messages := #[acceptance]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "malformed protocol message body"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xac, 0x00, 0xff, 0xad]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[protocolCommand malformedAcceptance.id]
+          messages := #[malformedAcceptance]
+        })
+      expectedHandlerCalls := 2
     },
     {
       name := "invalid keyed-query work"
@@ -4168,6 +4761,8 @@ def main : IO Unit := do
   testActivitySupervisorSnapshotRejectsInvalidOwnership
   testAdditionalWorkflowTypeDispatch
   testKeyedQueriesReachWorkflowCompletion
+  testProtocolMessagesReachWorkflowCompletion
+  testDurableUpdateProtocolShapesReachWorkflowCompletion
   testAdditionalActivityTypeDispatch
   testUnsupportedWorkflowTypesSettleExactTokens
   testActivityOnlyWorkerDispatchesUngatedActivities

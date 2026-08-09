@@ -283,6 +283,136 @@ private def timeRegistration : Registered String String := {
       throw "unsupported query"
 }
 
+private def updateWorkflow (_ : Unit) : Workflow Unit :=
+  Workflow.quiesce
+
+private def updateRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := updateWorkflow
+  update := some fun _ update => do
+    let some input := update.request.input
+      | throw "Workflow update input is missing"
+    unless input.name == "set-status" do
+      throw s!"unsupported Workflow update '{input.name}'"
+    let arguments := input.args.getD { payloads := #[] }
+    let status ← stringCodec.decode arguments
+      |>.mapError fun error => s!"invalid Workflow update input: {repr error}"
+    pure (.completeSuccess (stringCodec.encode s!"updated:{status}"))
+}
+
+private def updateActivation
+    (name : String := "set-status") : IO Activation.WorkflowActivation := do
+  let some startEventId := Activation.EventId.ofInt64? 1
+    | fail "valid Workflow start Event ID was rejected"
+  let some sequencingEventId := Activation.EventId.ofInt64? 2
+    | fail "valid Update sequencing Event ID was rejected"
+  let some timestamp := Activation.WorkflowTimestamp.ofParts?
+      1_700_000_123 456
+    | fail "valid Workflow timestamp was rejected"
+  let request : _root_.temporal.api.update.v1.Request := {
+    «meta» := some {
+      update_id := "update-1"
+      identity := "client-1"
+    }
+    input := some {
+      name
+      args := some (stringCodec.encode "ready")
+    }
+    request_id := "request-1"
+  }
+  let update : Activation.WorkflowUpdate := {
+    requestMessageId := "request-message-1"
+    protocolInstanceId := "update-1"
+    sequencingEventId
+    request
+  }
+  let jobs : Array Activation.Job := #[
+    {
+      sourceEventId := some startEventId
+      variant := .startWorkflow {
+        originalExecutionRunId := "run-1"
+        firstExecutionRunId := "run-1"
+        attempt := 1
+      }
+    },
+    {
+      sourceEventId := some sequencingEventId
+      variant := .updateWorkflow update
+    }
+  ]
+  let metadata : Activation.Metadata := {
+    temporalNamespace := "payments"
+    workflowId := "workflow-1"
+    runId := "run-1"
+    workflowType := "PublicWorkflow"
+    workflowTaskStartedEventId := some sequencingEventId
+    timestamp
+    replaying := false
+    historyLength := 2
+  }
+  let some activation := Activation.WorkflowActivation.create? metadata jobs
+    | fail "ordered public Update activation was rejected"
+  pure activation
+
+private def assertUpdateCorrelation
+    (result : Activation.UpdateResult) (detail : String) : IO Unit := do
+  expect (result.update.requestMessageId == "request-message-1" &&
+      result.update.protocolInstanceId == "update-1" &&
+      result.update.sequencingEventId.toInt64 == 2 &&
+      result.update.request.request_id == "request-1" &&
+      result.update.request.«meta».map (·.update_id) == some "update-1")
+    detail
+
+private def activateUpdate
+    (name : String := "set-status") :
+    IO (Engine.FrontendTurn
+      (Deterministic.State Internal.Program Internal.ResultEnvelope)) := do
+  let activation ← updateActivation name
+  let frontend := updateRegistration.frontend
+  match frontend.activate frontend.initial Machine.Store.empty activation with
+  | .ok turn => pure turn
+  | .error error => fail s!"public Workflow Update activation failed: {repr error}"
+
+private def testSynchronousWorkflowUpdate : IO Unit := do
+  let turn ← activateUpdate
+  expect (turn.updateResults.size == 2)
+    "completed public Workflow Update did not emit accept then complete"
+  let some accepted := turn.updateResults[0]?
+    | fail "public Workflow Update omitted acceptance"
+  assertUpdateCorrelation accepted
+    "public Workflow Update acceptance lost request correlation"
+  match accepted.response with
+  | .accept => pure ()
+  | _ => fail "public Workflow Update did not accept before completion"
+  let some completed := turn.updateResults[1]?
+    | fail "public Workflow Update omitted completion"
+  assertUpdateCorrelation completed
+    "public Workflow Update completion lost request correlation"
+  match completed.response with
+  | .completeSuccess payloads =>
+      let value ← match stringCodec.decode payloads with
+        | .ok value => pure value
+        | .error error =>
+            fail s!"public Workflow Update result was invalid: {repr error}"
+      expect (value == "updated:ready")
+        "public Workflow Update changed its codec-backed result"
+  | _ => fail "public Workflow Update did not complete successfully"
+
+  let rejected ← activateUpdate "unsupported"
+  expect (rejected.updateResults.size == 1)
+    "failed public Workflow Update emitted more than one response"
+  let some rejection := rejected.updateResults[0]?
+    | fail "failed public Workflow Update omitted its rejection"
+  assertUpdateCorrelation rejection
+    "public Workflow Update rejection lost request correlation"
+  match rejection.response with
+  | .reject failure =>
+      expect (failure.«message» ==
+          "unsupported Workflow update 'unsupported'")
+        "public Workflow Update handler error changed its rejection failure"
+  | _ => fail "public Workflow Update handler error was not rejected"
+
 private def timeTask : Engine.WorkflowTask :=
   let queries := (Std.HashMap.emptyWithCapacity 2)
     |>.insert "time-request" { query_type := "logical-time" }
@@ -713,6 +843,7 @@ private def testFiberTaskProcessingErrors : IO Unit := do
 def runTests : IO Unit := do
   testOperationOrdering
   testImmediateCommandValidation
+  testSynchronousWorkflowUpdate
   testCodecsTimeAndEventWaits
   testTypedOperationWaits
   testChildStartAndResultWaits

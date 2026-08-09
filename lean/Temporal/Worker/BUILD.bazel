@@ -63,6 +63,7 @@ lean_library(
         ":capabilities",
         ":connection",
         ":liveness",
+        "//lean/Temporal:identifiers",
         "//lean/Temporal:payloads",
         "//lean/Temporal/Workflow:query_boundary",
         "//lean/Temporal/Workflow:task_failure",

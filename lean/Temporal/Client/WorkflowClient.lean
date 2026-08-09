@@ -40,6 +40,14 @@ abbrev QueryRequest :=
   _root_.temporal.api.workflowservice.v1.QueryWorkflowRequest
 abbrev QueryResponse :=
   _root_.temporal.api.workflowservice.v1.QueryWorkflowResponse
+abbrev UpdateRequest :=
+  _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest
+abbrev UpdateResponse :=
+  _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse
+abbrev PollUpdateRequest :=
+  _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest
+abbrev PollUpdateResponse :=
+  _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateResponse
 abbrev HistoryRequest :=
   _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest
 abbrev HistoryResponse :=
@@ -67,6 +75,23 @@ def peerStatus? : Error → Option Grpc.Status
   | _ => none
 
 end Error
+
+/-- Update-specific validation layered over the established transport client. -/
+inductive UpdateError where
+  | client (error : Error)
+  | invalidRequest
+  | invalidResponse
+  | invalidStage (stage : Int32)
+  | referenceMismatch
+deriving Repr
+
+namespace UpdateError
+
+def peerStatus? : UpdateError → Option Grpc.Status
+  | .client error => error.peerStatus?
+  | _ => none
+
+end UpdateError
 
 structure Execution where
   workflowId : String
@@ -122,6 +147,58 @@ structure Description where
   status : Int32
   requestIds : List (String × RequestIdEvidence) := []
 deriving BEq, Repr
+
+/-- A validated, exact-run reference to one Workflow Update. -/
+structure UpdateReference where
+  execution : Execution
+  updateId : String
+deriving BEq, Repr
+
+/-- Server-observed Workflow Update lifecycle stage. -/
+inductive UpdateStage where
+  | unspecified
+  | admitted
+  | accepted
+  | completed
+deriving BEq, DecidableEq, Repr
+
+namespace UpdateStage
+
+def toWire : UpdateStage →
+    _root_.temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage
+  | .unspecified => Temporal.Proto.updateLifecycleStageUnspecified
+  | .admitted => Temporal.Proto.updateLifecycleStageAdmitted
+  | .accepted => Temporal.Proto.updateLifecycleStageAccepted
+  | .completed => Temporal.Proto.updateLifecycleStageCompleted
+
+private def ofWire
+    (stage :
+      _root_.temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage) :
+    Except UpdateError UpdateStage :=
+  if stage == Temporal.Proto.updateLifecycleStageUnspecified then
+    .ok .unspecified
+  else if stage == Temporal.Proto.updateLifecycleStageAdmitted then
+    .ok .admitted
+  else if stage == Temporal.Proto.updateLifecycleStageAccepted then
+    .ok .accepted
+  else if stage == Temporal.Proto.updateLifecycleStageCompleted then
+    .ok .completed
+  else
+    .error (.invalidStage stage.toInt32)
+
+end UpdateStage
+
+/-- The canonical terminal success-or-failure payload of a Workflow Update. -/
+inductive UpdateOutcome where
+  | succeeded (result : Payloads)
+  | failed (failure : WireFailure)
+
+/-- One validated observation returned by Update or Poll Update. -/
+structure UpdateObservation where
+  reference : UpdateReference
+  stage : UpdateStage
+  /-- Present exactly when `stage` is `completed`. -/
+  outcome : Option UpdateOutcome
 
 /-- Validated wire-level outcome of one exact Workflow Query RPC. -/
 inductive QueryOutcome where
@@ -502,6 +579,140 @@ def query
   | none, some rejection => pure (.ok (.rejected rejection.status.toInt32))
   | _, _ => pure (.error .invalidQueryResponse)
 
+/-- Relative bound for one server-side Workflow Update wait. -/
+def updateDeadline : Temporal.Transport.RpcDeadline :=
+  (Temporal.Transport.RpcDeadline.ofSeconds? 70).getD
+    Temporal.Transport.RpcDeadline.default
+
+private def updateReferenceOf?
+    (reference : Option _root_.temporal.api.update.v1.UpdateRef) :
+    Option UpdateReference := do
+  let reference ← reference
+  let execution ← reference.workflow_execution
+  if execution.workflow_id.isEmpty || execution.run_id.isEmpty ||
+      reference.update_id.isEmpty then
+    none
+  else
+    some {
+      execution := {
+        workflowId := execution.workflow_id
+        runId := execution.run_id
+      }
+      updateId := reference.update_id
+    }
+
+private def validUpdateWaitPolicy
+    (policy : Option _root_.temporal.api.update.v1.WaitPolicy) : Bool :=
+  match policy with
+  | none => true
+  | some policy =>
+      policy.lifecycle_stage == Temporal.Proto.updateLifecycleStageAdmitted ||
+        policy.lifecycle_stage == Temporal.Proto.updateLifecycleStageAccepted ||
+        policy.lifecycle_stage == Temporal.Proto.updateLifecycleStageCompleted
+
+private def updateRequestReference
+    (request : UpdateRequest) : Except UpdateError UpdateReference := do
+  let some execution := request.workflow_execution
+    | throw .invalidRequest
+  let some update := request.request
+    | throw .invalidRequest
+  let some metadata := update.meta
+    | throw .invalidRequest
+  let some input := update.input
+    | throw .invalidRequest
+  if request.«namespace».isEmpty || !validUpdateWaitPolicy request.wait_policy ||
+      execution.workflow_id.isEmpty ||
+      execution.run_id.isEmpty || metadata.update_id.isEmpty ||
+      metadata.identity.isEmpty || input.name.isEmpty then
+    throw .invalidRequest
+  pure {
+    execution := {
+      workflowId := execution.workflow_id
+      runId := execution.run_id
+    }
+    updateId := metadata.update_id
+  }
+
+private def pollUpdateRequestReference
+    (request : PollUpdateRequest) : Except UpdateError UpdateReference := do
+  if request.«namespace».isEmpty || request.identity.isEmpty ||
+      !validUpdateWaitPolicy request.wait_policy then
+    throw .invalidRequest
+  let some reference := updateReferenceOf? request.update_ref
+    | throw .invalidRequest
+  pure reference
+
+private def updateOutcomeOf
+    (outcome : _root_.temporal.api.update.v1.Outcome) :
+    Except UpdateError UpdateOutcome :=
+  match outcome.value with
+  | some (.success result) => .ok (.succeeded result)
+  | some (.failure failure) => .ok (.failed failure)
+  | none => .error .invalidResponse
+
+private def validateUpdateObservation
+    (expected : UpdateReference)
+    (reference : Option _root_.temporal.api.update.v1.UpdateRef)
+    (wireStage :
+      _root_.temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage)
+    (wireOutcome : Option _root_.temporal.api.update.v1.Outcome) :
+    Except UpdateError UpdateObservation := do
+  let some reference := updateReferenceOf? reference
+    | throw .invalidResponse
+  unless reference == expected do
+    throw .referenceMismatch
+  let stage ← UpdateStage.ofWire wireStage
+  let outcome ← wireOutcome.mapM updateOutcomeOf
+  if (stage == .completed) != outcome.isSome then
+    throw .invalidResponse
+  pure { reference, stage, outcome }
+
+/--
+Issue one Workflow Update against an exact run. The caller's cancellation owns
+the complete server wait, and the returned Update reference must match the
+request's exact run and Update ID before it can escape this boundary.
+-/
+def updateWorkflowExecution
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : UpdateRequest) :
+    IO (Except UpdateError UpdateObservation) := do
+  let expected ← match updateRequestReference request with
+    | .ok reference => pure reference
+    | .error error => return .error error
+  let response ← match ← invoke client
+      Temporal.Proto.updateWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse.decode
+      (some updateDeadline) (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error (.client error)
+  pure <| validateUpdateObservation expected response.update_ref response.stage
+    response.outcome
+
+/--
+Poll one previously-issued Workflow Update. Both request and response retain
+the exact Workflow run and Update ID; a server response cannot silently retarget
+the typed Update handle.
+-/
+def pollWorkflowExecutionUpdate
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : PollUpdateRequest) :
+    IO (Except UpdateError UpdateObservation) := do
+  let expected ← match pollUpdateRequestReference request with
+    | .ok reference => pure reference
+    | .error error => return .error error
+  let response ← match ← invoke client
+      Temporal.Proto.pollWorkflowExecutionUpdateMethod
+      _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest.encode
+      _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateResponse.decode
+      (some updateDeadline) (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error (.client error)
+  pure <| validateUpdateObservation expected response.update_ref response.stage
+    response.outcome
+
 def closeEventDeadline : Temporal.Transport.RpcDeadline :=
   (Temporal.Transport.RpcDeadline.ofSeconds? 70).getD
     Temporal.Transport.RpcDeadline.default
@@ -735,6 +946,14 @@ structure Service where
     Temporal.Cancellation →
       QueryRequest → IO (Except Error QueryOutcome) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  updateWorkflowExecution :
+    Temporal.Cancellation →
+      UpdateRequest → IO (Except UpdateError UpdateObservation) :=
+      fun _ _ => pure (.error (.client (.transport .channelClosed)))
+  pollWorkflowExecutionUpdate :
+    Temporal.Cancellation →
+      PollUpdateRequest → IO (Except UpdateError UpdateObservation) :=
+      fun _ _ => pure (.error (.client (.transport .channelClosed)))
   getClosePage :
     Temporal.Cancellation →
       HistoryRequest → IO (Except Error ClosePage)
@@ -750,6 +969,9 @@ def Client.service (client : Client) : Service := {
   terminate := WorkflowClient.terminate client
   signal := WorkflowClient.signal client
   query := WorkflowClient.query client
+  updateWorkflowExecution := WorkflowClient.updateWorkflowExecution client
+  pollWorkflowExecutionUpdate :=
+    WorkflowClient.pollWorkflowExecutionUpdate client
   getClosePage := WorkflowClient.getClosePage client
 }
 

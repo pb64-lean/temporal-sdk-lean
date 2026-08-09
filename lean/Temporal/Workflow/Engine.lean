@@ -6,6 +6,7 @@ import Temporal.Workflow.Replay
 import Temporal.Workflow.SemanticHistory
 import Temporal.Workflow.SideEffect
 import Temporal.Workflow.TaskChunk
+import Temporal.Workflow.UpdateBoundary
 
 /-!
 # Pure non-sticky Workflow engine
@@ -38,6 +39,7 @@ structure FrontendTurn (State : Type) where
   state : State
   store : MachineStore
   queryResults : Array Activation.QueryResult := #[]
+  updateResults : Array Activation.UpdateResult := #[]
   /-- Request an immediate follow-up task for current execution only. -/
   forceCreateNewWorkflowTask : Bool := false
 
@@ -57,6 +59,7 @@ structure ValidatedCompletion where
   /-- Effective typed intents, retained for diagnostics and conformance tests. -/
   intents : Array Command.Intent
   commands : Array WireCommand
+  messages : Array Command.ProtocolMessage
   queryResults : WireQueryResultMap
   /-- Legacy queries require their separate response RPC. -/
   legacyQueryResult : Option WireQueryResult
@@ -98,6 +101,8 @@ inductive Error (FrontendError : Type) where
       (intentCount : Nat) (forceCreateNewWorkflowTask : Bool)
   | queryDelivery (error : QueryBoundary.Error)
   | queryCompletion (error : QueryBoundary.Error)
+  | updateDelivery (error : UpdateBoundary.Error)
+  | updateCompletion (error : UpdateBoundary.Error)
   | commandEncoding (error : Command.Error)
 deriving Repr
 
@@ -108,6 +113,7 @@ private structure Cursor (State : Type) where
   matchedCommands : Array Replay.Match := #[]
   activationCount : Nat := 0
   currentQueryResults : Option (Array Activation.QueryResult) := none
+  currentMessages : Option (Array Command.ProtocolMessage) := none
   forceCreateNewWorkflowTask : Bool := false
   nextRecordedSideEffectSequence : Nat := 1
 
@@ -195,10 +201,29 @@ private def matchPendingTail
     matchedCommands := cursor.matchedCommands ++ matched
   }
 
+private def insertUpdateJob
+    (updateJob : Activation.Job) : List Activation.Job → List Activation.Job
+  | [] => [updateJob]
+  | job :: rest =>
+      match updateJob.sourceEventId, job.sourceEventId with
+      | some updateEventId, some eventId =>
+          if updateEventId.toInt64 < eventId.toInt64 then
+            updateJob :: job :: rest
+          else
+            job :: insertUpdateJob updateJob rest
+      | _, _ => job :: insertUpdateJob updateJob rest
+
+/-- Insert protocol jobs after their sequencing event without reordering jobs. -/
+private def mergeUpdateJobs
+    (jobs updates : Array Activation.Job) : Array Activation.Job :=
+  updates.foldl
+    (fun jobs update => (insertUpdateJob update jobs.toList).toArray) jobs
+
 private def applyChunk
     (temporalNamespace : String)
     (task : WorkflowTask)
     (delivery : QueryBoundary.Delivery)
+    (updateDelivery : UpdateBoundary.Delivery)
     (frontend : Frontend State FrontendError)
     (cursor : Cursor State)
     (chunk : TaskChunk.Chunk)
@@ -211,7 +236,8 @@ private def applyChunk
   let drained := Machine.Store.drainJobs store
   let current := !chunk.replayActivation
   let jobs :=
-    if current then drained.jobs ++ delivery.jobs else drained.jobs
+    mergeUpdateJobs drained.jobs updateDelivery.jobs ++
+      (if current then delivery.jobs else #[])
   let activation ← match ActivationBuilder.build temporalNamespace task chunk
       jobs sideEffects with
     | .ok activation => pure activation
@@ -222,7 +248,15 @@ private def applyChunk
   if !current && !turn.queryResults.isEmpty then
     throw (.replayQueryResults (startedEventId chunk)
       turn.queryResults.size)
-  let frontendDrain := Machine.Store.drainJobs turn.store
+  let encodedUpdates ← match UpdateBoundary.encodeCompletion updateDelivery
+      turn.updateResults with
+    | .ok encoded => pure encoded
+    | .error error => throw (.updateCompletion error)
+  let store ← encodedUpdates.effects.foldlM (fun store effect =>
+    match Machine.Store.emitProtocol store effect with
+    | .ok store => pure store
+    | .error error => throw (.machineFinalization error)) turn.store
+  let frontendDrain := Machine.Store.drainJobs store
   unless frontendDrain.jobs.isEmpty do
     throw (.undrainedFrontendJobs (startedEventId chunk)
       frontendDrain.jobs.size)
@@ -241,6 +275,8 @@ private def applyChunk
     activationCount := cursor.activationCount + 1
     currentQueryResults :=
       if current then some turn.queryResults else cursor.currentQueryResults
+    currentMessages :=
+      if current then some finalized.messages else cursor.currentMessages
     forceCreateNewWorkflowTask :=
       if current then turn.forceCreateNewWorkflowTask
       else cursor.forceCreateNewWorkflowTask
@@ -290,8 +326,20 @@ private def applyChunks
         cursor with
         nextRecordedSideEffectSequence := indexed.nextSequence
       }
-      let cursor ← applyChunk temporalNamespace task delivery frontend cursor
-        chunk indexed.markers
+      let updateDelivery ←
+        if chunk.replayActivation then
+          let some nextChunk := following.head?
+            | throw (.missingReplayLookahead (startedEventId chunk))
+          match UpdateBoundary.fromFollowingEvents nextChunk.events
+              chunk.events with
+          | .ok delivery => pure delivery
+          | .error error => throw (.updateDelivery error)
+        else
+          match UpdateBoundary.extract task chunk.events with
+          | .ok delivery => pure delivery
+          | .error error => throw (.updateDelivery error)
+      let cursor ← applyChunk temporalNamespace task delivery updateDelivery
+        frontend cursor chunk indexed.markers
       applyChunks temporalNamespace task delivery frontend following cursor
 
 private partial def applyQueryReplayChunks
@@ -311,8 +359,12 @@ private partial def applyQueryReplayChunks
         cursor with
         nextRecordedSideEffectSequence := indexed.nextSequence
       }
-      let cursor ← applyChunk temporalNamespace task delivery frontend cursor
-        chunk indexed.markers
+      let updateDelivery ← match UpdateBoundary.fromFollowingEvents lookahead
+          chunk.events with
+        | .ok delivery => pure delivery
+        | .error error => throw (.updateDelivery error)
+      let cursor ← applyChunk temporalNamespace task delivery updateDelivery
+        frontend cursor chunk indexed.markers
       applyQueryReplayChunks temporalNamespace task delivery frontend tail
         following cursor
 
@@ -386,7 +438,8 @@ private def runQuerySnapshot
   let finalDrain := Machine.Store.drainJobs finalized.store
   unless finalDrain.jobs.isEmpty do
     throw (.jobsAfterFinalization 0 finalDrain.jobs.size)
-  unless finalized.commands.isEmpty && !turn.forceCreateNewWorkflowTask do
+  unless finalized.commands.isEmpty && finalized.messages.isEmpty &&
+      turn.updateResults.isEmpty && !turn.forceCreateNewWorkflowTask do
     throw (.querySnapshotMutation finalized.commands.size
       turn.forceCreateNewWorkflowTask)
   let successful : Activation.SuccessfulCompletion Command.Intent := {
@@ -402,6 +455,7 @@ private def runQuerySnapshot
     completion := {
       intents := #[]
       commands := #[]
+      messages := #[]
       queryResults := encodedQueries.queryResults
       legacyQueryResult := encodedQueries.legacyResult
       forceCreateNewWorkflowTask := false
@@ -447,9 +501,12 @@ def run
     | throw .missingCurrentChunk
   let some queryResults := cursor.currentQueryResults
     | throw .missingCurrentChunk
+  let some messages := cursor.currentMessages
+    | throw .missingCurrentChunk
   let successful : Activation.SuccessfulCompletion Command.Intent := {
     commands := intents
     queryResults
+    updateResults := #[]
   }
   let encodedQueries ← match QueryBoundary.encodeCompletion delivery
       successful with
@@ -464,6 +521,7 @@ def run
     completion := {
       intents
       commands
+      messages
       queryResults := encodedQueries.queryResults
       legacyQueryResult := encodedQueries.legacyResult
       forceCreateNewWorkflowTask := cursor.forceCreateNewWorkflowTask
