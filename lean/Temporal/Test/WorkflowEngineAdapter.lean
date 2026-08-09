@@ -69,6 +69,64 @@ private def payloads (value : UInt8) : Activation.Payloads := {
   payloads := #[{ data := ByteArray.mk #[value] }]
 }
 
+private def unitCodec : Temporal.Payloads.Codec Unit := {
+  encode := fun _ => { payloads := #[] }
+  decode := fun payloads =>
+    if payloads.payloads.isEmpty then pure ()
+    else throw (.payloadCount "workflow input" 0 payloads.payloads.size)
+}
+
+private def stringCodec : Temporal.Payloads.Codec String := {
+  encode := fun value => { payloads := #[Temporal.Payloads.stringPayload value] }
+  decode := fun payloads => do
+    unless payloads.payloads.size == 1 do
+      throw (.payloadCount "workflow input" 1 payloads.payloads.size)
+    Temporal.Payloads.stringAt payloads.payloads 0 "workflow input"
+}
+
+private def registeredTask
+    (workflowType : String)
+    (input : Option Activation.Payloads := none) : History.WorkflowTask := {
+  currentTask with
+  workflow_type := some { name := workflowType }
+  history := some { events := #[
+    {
+      event 1 Temporal.Proto.eventWorkflowExecutionStarted with
+      attributes := some (.workflow_execution_started_event_attributes {
+        input
+        attempt := 1
+      })
+    },
+    {
+      event 2 Temporal.Proto.eventWorkflowTaskScheduled with
+      attributes := some (.workflow_task_scheduled_event_attributes {
+        attempt := 1
+      })
+    },
+    {
+      event 3 Temporal.Proto.eventWorkflowTaskStarted with
+      event_time := some { seconds := 1_700_000_000 }
+      attributes := some (.workflow_task_started_event_attributes {
+        scheduled_event_id := 2
+      })
+    }
+  ] }
+}
+
+private def alphaRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fun _ => Workflow.pure "alpha-output"
+}
+
+private def betaRegistration : Registered String Unit := {
+  inputCodec := stringCodec
+  resultCodec := unitCodec
+  workflow := fun input =>
+    if input == "beta-input" then Workflow.pure ()
+    else Workflow.failMessage "BetaWorkflow received the wrong input"
+}
+
 private def updateRequest (updateId : String) :
     _root_.temporal.api.update.v1.Request := {
   «meta» := some {
@@ -276,12 +334,145 @@ private def testLegacyQueryAdaptation : IO Unit := do
   | .error _ => fail "legacy Engine error changed its Worker failure seam"
   | .ok _ => fail "legacy Engine error produced a direct-query success"
 
+private def completionResult?
+    (reply : Temporal.Worker.Runtime.WorkflowReply) :
+    Option Activation.Payloads := do
+  let command ← reply.commands[0]?
+  match command.attributes with
+  | some (.complete_workflow_execution_command_attributes attributes) =>
+      attributes.result
+  | _ => none
+
+private def testTypedWorkflowRegistry : IO Unit := do
+  unless (Temporal.Worker.WorkflowEngine.Registry.create? "").isNone &&
+      (Temporal.Worker.WorkflowEngine.Registry.create? "   ").isNone &&
+      (Temporal.Worker.WorkflowEngine.Registry.create? "bad\nnamespace").isNone do
+    fail "the Workflow registry admitted an unsafe namespace"
+  let some empty := Temporal.Worker.WorkflowEngine.Registry.create? "default"
+    | fail "a safe Workflow registry namespace was rejected"
+  unless (empty.register? "" alphaRegistration).isNone &&
+      (empty.register? "   " alphaRegistration).isNone &&
+      (empty.register? "bad\nworkflow" alphaRegistration).isNone do
+    fail "the Workflow registry admitted an unsafe type name"
+  let some alpha := empty.register? "AlphaWorkflow" alphaRegistration
+    | fail "the first typed Workflow registration was rejected"
+  unless (alpha.register? "AlphaWorkflow" betaRegistration).isNone do
+    fail "the Workflow registry admitted a duplicate type name"
+  let some registry := alpha.register? "BetaWorkflow" betaRegistration
+    | fail "the heterogeneous Workflow registration was rejected"
+  unless registry.names == #["AlphaWorkflow", "BetaWorkflow"] do
+    fail "the Workflow registry changed deterministic registration order"
+  unless (empty.workflowOnlyHandlersForNamespace? "default").isNone do
+    fail "an empty Workflow registry assembled a Workflow poller"
+  unless (registry.workflowOnlyHandlersForNamespace? "other").isNone &&
+      (registry.handlersForNamespace? "other"
+        Temporal.Worker.Runtime.Registry.empty).isNone do
+    fail "Workflow registry assembly admitted a different runtime namespace"
+  let some assembled :=
+      registry.workflowOnlyHandlersForNamespace? "default"
+    | fail "the Workflow registry rejected its authoritative namespace"
+  unless assembled.pollerMode == .workflowOnly &&
+      assembled.supportedWorkflowTypes ==
+        some #["AlphaWorkflow", "BetaWorkflow"] do
+    fail "Workflow runtime admission was not derived from registry names"
+  let some combined := registry.handlersForNamespace? "default"
+      Temporal.Worker.Runtime.Registry.empty
+    | fail "combined Workflow registry assembly was rejected"
+  unless combined.pollerMode == .workflowAndActivity &&
+      combined.supportedWorkflowTypes.isNone do
+    fail "combined registration coupled Activity routing to Workflow types"
+
+  match ← assembled.workflow
+      (registeredTask "AlphaWorkflow") with
+  | .error _ =>
+      fail "AlphaWorkflow registry dispatch failed"
+  | .ok reply =>
+      let some result := completionResult? reply
+        | fail "AlphaWorkflow omitted its typed completion result"
+      match stringCodec.decode result with
+      | .ok "alpha-output" => pure ()
+      | .ok other => fail s!"AlphaWorkflow produced '{other}'"
+      | .error error =>
+          fail s!"AlphaWorkflow result did not use its String codec: {repr error}"
+
+  match ← assembled.workflow
+      (registeredTask "BetaWorkflow" (some (stringCodec.encode "beta-input"))) with
+  | .error _ =>
+      fail "BetaWorkflow registry dispatch failed"
+  | .ok reply =>
+      let some result := completionResult? reply
+        | fail "BetaWorkflow omitted its typed completion result"
+      match unitCodec.decode result with
+      | .ok () => pure ()
+      | .error error =>
+          fail s!"BetaWorkflow result did not use its Unit codec: {repr error}"
+
+private def countingHandler
+    (calls : IO.Ref Nat) : Temporal.Worker.Runtime.WorkflowTaskHandler := {
+  handle := fun _ => do
+    calls.modify (· + 1)
+    pure (.ok { commands := #[] })
+}
+
+private def testWorkflowRegistryExactInvocation : IO Unit := do
+  let alphaCalls ← IO.mkRef 0
+  let betaCalls ← IO.mkRef 0
+  let some empty := Temporal.Worker.WorkflowEngine.Registry.create? "default"
+    | fail "a safe probe registry namespace was rejected"
+  let some alpha := empty.registerOpaqueHandler? "AlphaWorkflow"
+      (countingHandler alphaCalls)
+    | fail "the first probe handler registration was rejected"
+  let some registry := alpha.registerOpaqueHandler? "BetaWorkflow"
+      (countingHandler betaCalls)
+    | fail "the second probe handler registration was rejected"
+  let some assembled :=
+      registry.workflowOnlyHandlersForNamespace? "default"
+    | fail "the probe registry rejected its authoritative namespace"
+
+  for malformed in #[
+      { currentTask with workflow_type := none },
+      { currentTask with workflow_type := some { name := "" } },
+      { currentTask with workflow_type := some { name := "   " } }
+    ] do
+    match ← assembled.workflow malformed with
+    | .error (.message _) => pure ()
+    | .error _ => fail "malformed Workflow type changed its failure channel"
+    | .ok _ => fail "malformed Workflow type fabricated a completion"
+  unless (← alphaCalls.get) == 0 && (← betaCalls.get) == 0 do
+    fail "malformed Workflow dispatch invoked a registered handler"
+
+  match ← assembled.workflow
+      (registeredTask "UnknownWorkflow") with
+  | .error (.message detail) =>
+      unless detail.contains "UnknownWorkflow" do
+        fail "unknown Workflow dispatch lost its safe type diagnostic"
+  | .error _ => fail "unknown Workflow dispatch changed its failure channel"
+  | .ok _ => fail "unknown Workflow dispatch fabricated a completion"
+  unless (← alphaCalls.get) == 0 && (← betaCalls.get) == 0 do
+    fail "unknown Workflow dispatch invoked a registered handler"
+
+  match ← assembled.workflow
+      (registeredTask "AlphaWorkflow") with
+  | .ok _ => pure ()
+  | .error _ => fail "exact AlphaWorkflow dispatch failed"
+  unless (← alphaCalls.get) == 1 && (← betaCalls.get) == 0 do
+    fail "AlphaWorkflow dispatch invoked the wrong handler"
+
+  match ← assembled.workflow
+      (registeredTask "BetaWorkflow") with
+  | .ok _ => pure ()
+  | .error _ => fail "exact BetaWorkflow dispatch failed"
+  unless (← alphaCalls.get) == 1 && (← betaCalls.get) == 1 do
+    fail "BetaWorkflow dispatch invoked the wrong handler"
+
 def run : IO Unit := do
   testSuccessfulAdaptation
   testProtocolMessageAdaptation
   testPatchCapabilityAdaptation
   testTypedFailureAdaptation
   testLegacyQueryAdaptation
+  testTypedWorkflowRegistry
+  testWorkflowRegistryExactInvocation
   IO.println "Temporal live Workflow Engine adapter tests passed"
 
 end Temporal.Test.WorkflowEngineAdapter
