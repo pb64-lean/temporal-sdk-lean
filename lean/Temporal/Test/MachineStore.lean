@@ -243,6 +243,8 @@ private inductive CommandKind where
   | startChild
   | signalExternal
   | cancelExternal
+  | acceptUpdate
+  | completeUpdate
   | completeWorkflow
   | failWorkflow
   | other
@@ -254,9 +256,55 @@ private def commandKind : Command.Intent → CommandKind
   | .startChildWorkflow _ => .startChild
   | .signalExternalWorkflow _ => .signalExternal
   | .requestCancelExternalWorkflow _ => .cancelExternal
+  | .protocolMessage protocol =>
+      match protocol.expectedEvent with
+      | .updateAccepted _ _ _ => .acceptUpdate
+      | .updateCompleted _ => .completeUpdate
   | .completeWorkflow _ => .completeWorkflow
   | .failWorkflow _ => .failWorkflow
   | _ => .other
+
+private def acceptanceEffect
+    (protocolInstanceId messageId requestMessageId : String) :
+    Command.ProtocolEffect := {
+  envelope := {
+    id := messageId
+    protocol_instance_id := protocolInstanceId
+  }
+  intent := some {
+    attributes := { message_id := messageId }
+    expectedEvent := .updateAccepted protocolInstanceId requestMessageId 7
+  }
+}
+
+private def completionEffect
+    (protocolInstanceId messageId : String) : Command.ProtocolEffect := {
+  envelope := {
+    id := messageId
+    protocol_instance_id := protocolInstanceId
+  }
+  intent := some {
+    attributes := { message_id := messageId }
+    expectedEvent := .updateCompleted protocolInstanceId
+  }
+}
+
+private def rejectionEffect
+    (protocolInstanceId messageId : String) : Command.ProtocolEffect := {
+  envelope := {
+    id := messageId
+    protocol_instance_id := protocolInstanceId
+  }
+}
+
+private def acceptedUpdateIds
+    (commands : Array Command.Intent) : Array String :=
+  commands.filterMap fun
+    | .protocolMessage protocol =>
+        match protocol.expectedEvent with
+        | .updateAccepted protocolInstanceId _ _ => some protocolInstanceId
+        | .updateCompleted _ => none
+    | _ => none
 
 private def childControl (commands : Array Command.Intent) : IO String := do
   let some command := commands.find? fun
@@ -332,6 +380,142 @@ private def testGlobalSequenceAndCommandOrder : IO Unit := do
       expect (pending.commandIndex == 5)
         "terminal command index did not use effective command order"
   | _ => fail "terminal intent was not retained pending replay"
+
+private def testUpdateAcceptanceReservations : IO Unit := do
+  let activity ← getOk "Activity allocation failed"
+    (createActivity empty .tryCancel activityAttributes)
+  let store ← getOk "Update acceptance reservation failed"
+    (reserveUpdateAcceptance activity.store "update-1")
+  let timer ← getOk "post-admission Timer allocation failed"
+    (createTimer store timerAttributes)
+  let store ← getOk "Update completion reservation failed"
+    (reserveUpdateCompletion timer.store "update-1")
+  let store ← getOk "reserved Update acceptance failed"
+    (emitProtocol store
+      (acceptanceEffect "update-1" "message-1/accept" "message-1"))
+  let store ← getOk "Update completion failed"
+    (emitProtocol store (completionEffect "update-1" "message-1/complete"))
+  let store ← getOk "terminal selection failed"
+    (selectTerminal store (.completeWorkflow {}))
+  let finalized ← getOk "reserved Update finalization failed"
+    (finalizeCommands store)
+  expect (finalized.commands.map commandKind == #[
+      .scheduleActivity, .acceptUpdate, .startTimer, .completeUpdate,
+      .completeWorkflow
+    ]) "Update acceptance moved after handler-emitted commands"
+  expect (finalized.messages.map (·.id) == #[
+      "message-1/accept", "message-1/complete"
+    ]) "Update protocol message order changed"
+
+  let store ← getOk "first Update acceptance reservation failed"
+    (reserveUpdateAcceptance empty "update-a")
+  let store ← getOk "second Update acceptance reservation failed"
+    (reserveUpdateAcceptance store "update-b")
+  let timer ← getOk "post-reservation Timer allocation failed"
+    (createTimer store (timerAttributes "timer-after-updates"))
+  let store ← getOk "second Update acceptance failed"
+    (emitProtocol timer.store
+      (acceptanceEffect "update-b" "message-b/accept" "message-b"))
+  let store ← getOk "first Update acceptance failed"
+    (emitProtocol store
+      (acceptanceEffect "update-a" "message-a/accept" "message-a"))
+  let finalized ← getOk "out-of-order acceptance finalization failed"
+    (finalizeCommands store)
+  expect (finalized.commands.map commandKind == #[
+      .acceptUpdate, .acceptUpdate, .startTimer
+    ]) "out-of-order acceptance emission changed reserved command order"
+  expect (acceptedUpdateIds finalized.commands == #["update-a", "update-b"])
+    "Update acceptances did not fill their matching reservations"
+  expect (finalized.messages.map (·.id) == #[
+      "message-b/accept", "message-a/accept"
+    ]) "outbound Update messages did not retain emission order"
+
+  let store ← getOk "earlier Update completion reservation failed"
+    (reserveUpdateCompletion empty "update-a")
+  let activity ← getOk "intervening Activity allocation failed"
+    (createActivity store .tryCancel
+      (activityAttributes "activity-between-updates"))
+  let store ← getOk "later Update acceptance reservation failed"
+    (reserveUpdateAcceptance activity.store "update-b")
+  let store ← getOk "earlier Update completion failed"
+    (emitProtocol store
+      (completionEffect "update-a" "message-a/complete"))
+  let store ← getOk "later Update acceptance failed"
+    (emitProtocol store
+      (acceptanceEffect "update-b" "message-b/accept" "message-b"))
+  let finalized ← getOk "cross-Update causal finalization failed"
+    (finalizeCommands store)
+  expect (finalized.commands.map commandKind == #[
+      .completeUpdate, .scheduleActivity, .acceptUpdate
+    ]) "later Update acceptance crossed an earlier Update completion"
+  expect (finalized.messages.map (·.id) == #[
+      "message-a/complete", "message-b/accept"
+    ]) "cross-Update protocol message order changed"
+
+private def testUpdateAcceptanceReservationErrors : IO Unit := do
+  expectError
+    (reserveUpdateAcceptance empty "")
+    (.command (.missingIdentity .protocolInstanceId))
+    "empty Update acceptance reservation identity"
+  expectError
+    (reserveUpdateAcceptance empty "   ")
+    (.command (.invalidIdentity .protocolInstanceId "   "))
+    "blank Update acceptance reservation identity"
+
+  let reserved ← getOk "Update acceptance reservation failed"
+    (reserveUpdateAcceptance empty "update-1")
+  expectError
+    (reserveUpdateAcceptance reserved "update-1")
+    (.duplicateUpdateAcceptanceReservation "update-1")
+    "duplicate Update acceptance reservation"
+  expectError
+    (finalizeCommands reserved)
+    (.unresolvedUpdateAcceptanceReservation "update-1")
+    "unresolved Update acceptance reservation"
+
+  let reservedCompletion ← getOk "Update completion reservation failed"
+    (reserveUpdateCompletion empty "update-1")
+  expectError
+    (reserveUpdateCompletion reservedCompletion "update-1")
+    (.duplicateUpdateCompletionReservation "update-1")
+    "duplicate Update completion reservation"
+  expectError
+    (finalizeCommands reservedCompletion)
+    (.unresolvedUpdateCompletionReservation "update-1")
+    "unresolved Update completion reservation"
+
+  let wrong ← getOk "unrelated Update acceptance failed"
+    (emitProtocol reserved
+      (acceptanceEffect "update-2" "message-2/accept" "message-2"))
+  expectError
+    (finalizeCommands wrong)
+    (.unresolvedUpdateAcceptanceReservation "update-1")
+    "foreign Update acceptance filled a reservation"
+
+  let accepted ← getOk "unreserved Update acceptance failed"
+    (emitProtocol empty
+      (acceptanceEffect "update-3" "message-3/accept" "message-3"))
+  let acceptedFinal ← getOk "unreserved acceptance finalization failed"
+    (finalizeCommands accepted)
+  expect (acceptedFinal.commands.map commandKind == #[.acceptUpdate] &&
+      acceptedFinal.messages.map (·.id) == #["message-3/accept"])
+    "unreserved synchronous Update acceptance changed behavior"
+
+  let rejected ← getOk "Update rejection failed"
+    (emitProtocol empty (rejectionEffect "update-4" "message-4/reject"))
+  let rejectedFinal ← getOk "Update rejection finalization failed"
+    (finalizeCommands rejected)
+  expect (rejectedFinal.commands.isEmpty &&
+      rejectedFinal.messages.map (·.id) == #["message-4/reject"])
+    "message-only Update rejection changed behavior"
+
+  let completed ← getOk "Update completion failed"
+    (emitProtocol empty (completionEffect "update-5" "message-5/complete"))
+  let completedFinal ← getOk "Update completion finalization failed"
+    (finalizeCommands completed)
+  expect (completedFinal.commands.map commandKind == #[.completeUpdate] &&
+      completedFinal.messages.map (·.id) == #["message-5/complete"])
+    "Update completion changed behavior"
 
 private def testStartElisionAndLocalJobs : IO Unit := do
   let activity ← getOk "Activity allocation failed"
@@ -671,6 +855,8 @@ private def testMergedHistoryJobOrder : IO Unit := do
 
 def run : IO Unit := do
   testGlobalSequenceAndCommandOrder
+  testUpdateAcceptanceReservations
+  testUpdateAcceptanceReservationErrors
   testStartElisionAndLocalJobs
   testActivityAndTimerRouting
   testChildAndExternalRouting

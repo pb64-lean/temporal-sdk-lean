@@ -122,6 +122,8 @@ private structure Cursor (State : Type) where
   nextRecordedSideEffectSequence : Nat := 1
   patchUpsertsEnabled : Bool := false
   patchIds : Array String := #[]
+  updateLedger : Replay.UpdateLedger := {}
+  updateState : UpdateBoundary.State := UpdateBoundary.State.empty
   currentPatchBaseIds : Option (Array String) := none
   currentIntroducesPatchUpsertFlag : Bool := false
 
@@ -184,14 +186,16 @@ private def matchPending
   let some completedEventId := firstWorkflowTaskCompletedId? chunk
     | throw (.missingWorkflowTaskCompletion
         (firstEventId chunk) (startedEventId chunk))
-  let matched ← match Replay.matchRecordedCommands commands completedEventId
-      chunk.events patchUpsertsEnabled with
+  let matched ← match Replay.matchRecordedCommandsWithLedger
+      cursor.updateLedger commands completedEventId chunk.events
+      patchUpsertsEnabled with
     | .ok matched => pure matched
     | .error error => throw (.commandReplay error)
   pure {
     cursor with
     pendingCommands := none
-    matchedCommands := cursor.matchedCommands ++ matched
+    matchedCommands := cursor.matchedCommands ++ matched.matched
+    updateLedger := matched.updateLedger
   }
 
 private def matchPendingTail
@@ -205,14 +209,16 @@ private def matchPendingTail
   let some completedEventId := firstWorkflowTaskCompletedIdIn? events
     | throw (.missingWorkflowTaskCompletion
         (events[0]?.map (·.event_id) |>.getD 0) 0)
-  let matched ← match Replay.matchRecordedCommands commands completedEventId
-      events patchUpsertsEnabled with
+  let matched ← match Replay.matchRecordedCommandsWithLedger
+      cursor.updateLedger commands completedEventId events
+      patchUpsertsEnabled with
     | .ok matched => pure matched
     | .error error => throw (.commandReplay error)
   pure {
     cursor with
     pendingCommands := none
-    matchedCommands := cursor.matchedCommands ++ matched
+    matchedCommands := cursor.matchedCommands ++ matched.matched
+    updateLedger := matched.updateLedger
   }
 
 private def insertUpdateJob
@@ -336,9 +342,10 @@ private def applyChunk
   if !current && !turn.queryResults.isEmpty then
     throw (.replayQueryResults (startedEventId chunk)
       turn.queryResults.size)
-  let encodedUpdates ← match UpdateBoundary.encodeCompletion updateDelivery
-      turn.updateResults with
-    | .ok encoded => pure encoded
+  let (updateState, encodedUpdates) ← match
+      UpdateBoundary.advance cursor.updateState updateDelivery
+        turn.updateResults with
+    | .ok advanced => pure advanced
     | .error error => throw (.updateCompletion error)
   let store ← encodedUpdates.effects.foldlM (fun store effect =>
     match Machine.Store.emitProtocol store effect with
@@ -382,6 +389,7 @@ private def applyChunk
     currentIntroducesPatchUpsertFlag :=
       if current then patchCompatibilityActive && !cursor.patchUpsertsEnabled
       else cursor.currentIntroducesPatchUpsertFlag
+    updateState
     forceCreateNewWorkflowTask :=
       if current then turn.forceCreateNewWorkflowTask
       else cursor.forceCreateNewWorkflowTask

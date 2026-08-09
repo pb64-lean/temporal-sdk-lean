@@ -119,6 +119,48 @@ private def timerFired
   })
 }
 
+private def protocolIntent
+    (messageId : String) (expectedEvent : ProtocolEvent) : Intent :=
+  .protocolMessage {
+    attributes := { message_id := messageId }
+    expectedEvent
+  }
+
+private def updateRequest (updateId : String) :
+    _root_.temporal.api.update.v1.Request := {
+  «meta» := some {
+    update_id := updateId
+    identity := "replay-client"
+  }
+  input := some {
+    name := "replay-update"
+    args := some { payloads := #[] }
+  }
+  request_id := s!"{updateId}-request"
+}
+
+private def updateAccepted
+    (eventId sequencingEventId : Int64)
+    (requestMessageId updateId : String) : Event := {
+  event eventId .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED with
+  attributes := some (.workflow_execution_update_accepted_event_attributes {
+    protocol_instance_id := updateId
+    accepted_request_message_id := requestMessageId
+    accepted_request_sequencing_event_id := sequencingEventId
+    accepted_request := some (updateRequest updateId)
+  })
+}
+
+private def updateCompleted
+    (eventId acceptedEventId : Int64) (updateId : String) : Event := {
+  event eventId .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED with
+  attributes := some (.workflow_execution_update_completed_event_attributes {
+    «meta» := some { update_id := updateId }
+    accepted_event_id := acceptedEventId
+    outcome := some { value := some (.success {}) }
+  })
+}
+
 private def workflowTerminated (id : Int64) : Event := {
   event id Temporal.Proto.eventWorkflowExecutionTerminated with
   attributes := some (.workflow_execution_terminated_event_attributes {})
@@ -506,6 +548,93 @@ private def testPatchUpsertFlagPersistsAcrossTasks : IO Unit := do
   expect result.outgoingCommands.isEmpty
     "offline patch replay manufactured an outgoing command"
 
+private inductive UpdateReplayTail where
+  | quiet
+  | duplicateProtocolInstance
+  | duplicateRequestMessage
+
+private def updateReplayFrontend (tail : UpdateReplayTail) :
+    Frontend (Array Int64) := {
+  initial := #[]
+  activate := fun state chunk =>
+    let started := endingStartedId chunk
+    match started with
+    | 3 => pure (state.push started, #[
+        protocolIntent "request-1/accept"
+          (.updateAccepted "update-1" "request-1" 3)
+      ])
+    | 7 => pure (state.push started, #[
+        protocolIntent "request-1/complete" (.updateCompleted "update-1")
+      ])
+    | 11 => pure (state.push started, match tail with
+        | .quiet => #[]
+        | .duplicateProtocolInstance => #[
+          protocolIntent "request-2/accept"
+            (.updateAccepted "update-1" "request-2" 11)
+        ]
+        | .duplicateRequestMessage => #[
+          protocolIntent "request-1/reaccept"
+            (.updateAccepted "update-2" "request-1" 11)
+        ])
+    | 15 => pure (state.push started, #[])
+    | _ => throw s!"unexpected Update replay activation at {started}"
+}
+
+private def crossTaskUpdateHistory : Array Event := #[
+  workflowStart,
+  wftScheduled 2,
+  wftStarted 3 2,
+  wftCompleted 4 2 3,
+  updateAccepted 5 3 "request-1" "update-1",
+  wftScheduled 6,
+  wftStarted 7 6,
+  wftCompleted 8 6 7,
+  updateCompleted 9 5 "update-1",
+  wftScheduled 10,
+  wftStarted 11 10
+]
+
+private def testUpdateLedgerPersistsAcrossTasks : IO Unit := do
+  let result ← match run (updateReplayFrontend .quiet)
+      crossTaskUpdateHistory (.currentTask 7) with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"cross-task offline Update replay failed: {repr error}"
+  expect (result.finalState == #[3, 7, 11] && result.activationCount == 3)
+    "cross-task offline Update replay changed activation order"
+  expect (result.matchedCommands.map (·.eventId) == #[5, 9])
+    "offline replayer did not correlate Update completion to prior acceptance"
+  expect result.outgoingCommands.isEmpty
+    "cross-task offline Update replay manufactured an outgoing command"
+
+  let duplicateHistory := crossTaskUpdateHistory ++ #[
+    wftCompleted 12 10 11,
+    updateAccepted 13 11 "request-2" "update-1",
+    wftScheduled 14,
+    wftStarted 15 14
+  ]
+  match run (updateReplayFrontend .duplicateProtocolInstance)
+      duplicateHistory (.currentTask 11) with
+  | .error (.commandReplay (.operationIdentityMismatch 13 0
+      .protocolMessage "protocol_instance_id")) => pure ()
+  | .error error =>
+      fail s!"terminal Update reuse produced the wrong error: {repr error}"
+  | .ok _ => fail "offline replayer reused a terminal Update ID"
+
+  let requestMessageDuplicateHistory := crossTaskUpdateHistory ++ #[
+    wftCompleted 12 10 11,
+    updateAccepted 13 11 "request-1" "update-2",
+    wftScheduled 14,
+    wftStarted 15 14
+  ]
+  match run (updateReplayFrontend .duplicateRequestMessage)
+      requestMessageDuplicateHistory (.currentTask 11) with
+  | .error (.commandReplay (.operationIdentityMismatch 13 0
+      .protocolMessage "accepted_request_message_id")) => pure ()
+  | .error error =>
+      fail s!"terminal request-message reuse error changed: {repr error}"
+  | .ok _ => fail "offline replayer reused a terminal request-message ID"
+
 def runTests : IO Unit := do
   testClosedReplay
   testNondeterminismIsReported
@@ -519,6 +648,7 @@ def runTests : IO Unit := do
   testClosedAndContiguousRequirements
   testAbruptExternalCloseDoesNotActivate
   testPatchUpsertFlagPersistsAcrossTasks
+  testUpdateLedgerPersistsAcrossTasks
   IO.println "Temporal offline Workflow replayer tests passed"
 
 end Temporal.Test.Replayer

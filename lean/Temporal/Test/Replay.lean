@@ -11,9 +11,8 @@ private def fail (detail : String) : IO α :=
 private def expect (condition : Bool) (detail : String) : IO Unit :=
   unless condition do fail detail
 
-private def expectError
-    (result : Except Temporal.Workflow.Replay.Error
-      (Array Temporal.Workflow.Replay.Match))
+private def expectError {α : Type}
+    (result : Except Temporal.Workflow.Replay.Error α)
     (predicate : Temporal.Workflow.Replay.Error → Bool)
     (detail : String) : IO Unit :=
   match result with
@@ -344,6 +343,135 @@ private def testUpdateProtocolCorrelation : IO Unit := do
       | _ => false)
     "Update completion without an Outcome was accepted"
 
+private def testUpdateProtocolCorrelationAcrossTasks : IO Unit := do
+  let acceptanceIntent := protocolIntent "request-1/accept"
+    (.updateAccepted "update-1" "request-1" 3)
+  let completionIntent := protocolIntent "request-1/complete"
+    (.updateCompleted "update-1")
+  let accepted ← match matchRecordedCommandsWithLedger {} #[acceptanceIntent]
+      4 #[updateAccepted 5 3 "request-1" "update-1"] with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"cross-task Update acceptance replay failed: {repr error}"
+  expect (accepted.matched == #[{
+      commandIndex := 0
+      eventId := 5
+      kind := .protocolMessage
+    }]) "cross-task Update acceptance did not match its History event"
+  expect (accepted.updateLedger == {
+      accepted := #[{
+        protocolInstanceId := "update-1"
+        requestMessageId := "request-1"
+        acceptedEventId := 5
+      }]
+    }) "cross-task Update acceptance was not retained"
+
+  let completed ← match matchRecordedCommandsWithLedger
+      accepted.updateLedger #[completionIntent] 9
+      #[updateCompleted 10 5 "update-1"] with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"cross-task Update completion replay failed: {repr error}"
+  expect (completed.matched.map (·.kind) == #[.protocolMessage])
+    "cross-task Update completion did not match its History event"
+  expect completed.updateLedger.accepted.isEmpty
+    "completed cross-task Update remained in the replay ledger"
+  expect (completed.updateLedger.completedProtocolInstanceIds == #["update-1"])
+    "completed cross-task Update did not leave a replay tombstone"
+  expect (completed.updateLedger.completedRequestMessageIds == #["request-1"])
+    "completed cross-task Update did not retain its request-message tombstone"
+
+  let immediate ← match matchRecordedCommandsWithLedger {} #[
+      acceptanceIntent, completionIntent
+    ] 4 #[
+      updateAccepted 5 3 "request-1" "update-1",
+      updateCompleted 6 5 "update-1"
+    ] with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"same-task Update replay failed: {repr error}"
+  expect immediate.updateLedger.accepted.isEmpty
+    "same-task Update replay leaked a completed acceptance"
+  expect (immediate.updateLedger.completedProtocolInstanceIds == #["update-1"])
+    "same-task Update replay did not retain its terminal tombstone"
+  expect (immediate.updateLedger.completedRequestMessageIds == #["request-1"])
+    "same-task Update replay did not retain its request-message tombstone"
+
+  expectError (matchRecordedCommandsWithLedger accepted.updateLedger #[
+      protocolIntent "request-2/accept"
+        (.updateAccepted "update-1" "request-2" 8)
+    ] 9 #[updateAccepted 10 8 "request-2" "update-1"])
+    (fun
+      | .operationIdentityMismatch 10 0 .protocolMessage
+          "protocol_instance_id" => true
+      | _ => false)
+    "duplicate cross-task Update acceptance was accepted"
+  expectError (matchRecordedCommandsWithLedger accepted.updateLedger #[
+      protocolIntent "request-1/reaccept"
+        (.updateAccepted "update-2" "request-1" 8)
+    ] 9 #[updateAccepted 10 8 "request-1" "update-2"])
+    (fun
+      | .operationIdentityMismatch 10 0 .protocolMessage
+          "accepted_request_message_id" => true
+      | _ => false)
+    "active cross-task Update request-message ID was reused"
+  expectError (matchRecordedCommandsWithLedger completed.updateLedger #[
+      protocolIntent "request-2/accept"
+        (.updateAccepted "update-1" "request-2" 8)
+    ] 9 #[updateAccepted 10 8 "request-2" "update-1"])
+    (fun
+      | .operationIdentityMismatch 10 0 .protocolMessage
+          "protocol_instance_id" => true
+      | _ => false)
+    "terminal cross-task Update ID was reused after completion"
+  expectError (matchRecordedCommandsWithLedger completed.updateLedger #[
+      protocolIntent "request-1/reaccept"
+        (.updateAccepted "update-2" "request-1" 8)
+    ] 9 #[updateAccepted 10 8 "request-1" "update-2"])
+    (fun
+      | .operationIdentityMismatch 10 0 .protocolMessage
+          "accepted_request_message_id" => true
+      | _ => false)
+    "terminal cross-task Update request-message ID was reused"
+  let secondAccepted ← match matchRecordedCommandsWithLedger
+      completed.updateLedger #[
+        protocolIntent "request-2/accept"
+          (.updateAccepted "update-2" "request-2" 8)
+      ] 9 #[updateAccepted 10 8 "request-2" "update-2"] with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"a distinct Update erased replay state: {repr error}"
+  expect (secondAccepted.updateLedger.completedProtocolInstanceIds ==
+      #["update-1"])
+    "a later acceptance erased an earlier Update tombstone"
+  expect (secondAccepted.updateLedger.completedRequestMessageIds ==
+      #["request-1"])
+    "a later acceptance erased an earlier request-message tombstone"
+  expectError (matchRecordedCommandsWithLedger secondAccepted.updateLedger #[
+      protocolIntent "request-3/accept"
+        (.updateAccepted "update-1" "request-3" 11)
+    ] 12 #[updateAccepted 13 11 "request-3" "update-1"])
+    (fun
+      | .operationIdentityMismatch 13 0 .protocolMessage
+          "protocol_instance_id" => true
+      | _ => false)
+    "an intervening Update allowed a terminal Update ID to be reused"
+  expectError (matchRecordedCommandsWithLedger {} #[completionIntent] 9 #[
+      updateCompleted 10 5 "update-1"
+    ])
+    (fun
+      | .operationIdentityMismatch 10 0 .protocolMessage
+          "accepted_event_id" => true
+      | _ => false)
+    "Update completion without a retained acceptance was accepted"
+  expectError (matchRecordedCommandsWithLedger accepted.updateLedger
+      #[completionIntent] 9 #[updateCompleted 10 4 "update-1"])
+    (fun
+      | .operationIdentityMismatch 10 0 .protocolMessage
+          "accepted_event_id" => true
+      | _ => false)
+    "cross-task Update completion matched the wrong acceptance event"
+
 def run : IO Unit := do
   testOrderedMatchingAndCompatibleDrift
   testKindAndOrderMismatch
@@ -353,6 +481,7 @@ def run : IO Unit := do
   testChildCommandIdentity
   testImmediateCommandFamilies
   testUpdateProtocolCorrelation
+  testUpdateProtocolCorrelationAcrossTasks
   IO.println "Temporal Workflow replay command-matching tests passed"
 
 end Temporal.Test.Replay

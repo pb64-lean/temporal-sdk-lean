@@ -72,6 +72,7 @@ private structure Cursor (State : Type) where
   matchedCommands : Array Replay.Match := #[]
   terminalEventId : Option Int64 := none
   patchUpsertsEnabled : Bool := false
+  updateLedger : Replay.UpdateLedger := {}
 
 private def matchPending
     (cursor : Cursor State) (chunk : Chunk) : Except Error (Cursor State) := do
@@ -87,14 +88,16 @@ private def matchPending
         pure { cursor with pendingCommands := none }
       else
         throw (.missingWorkflowTaskCompletion (firstEventId chunk))
-  let matched ← match Replay.matchRecordedCommands commands completedEventId
-      chunk.events patchUpsertsEnabled with
-    | .ok matched => pure matched
+  let replayMatch ← match Replay.matchRecordedCommandsWithLedger
+      cursor.updateLedger commands completedEventId chunk.events
+      patchUpsertsEnabled with
+    | .ok result => pure result
     | .error error => throw (.commandReplay error)
   pure {
     cursor with
     pendingCommands := none
-    matchedCommands := cursor.matchedCommands ++ matched
+    matchedCommands := cursor.matchedCommands ++ replayMatch.matched
+    updateLedger := replayMatch.updateLedger
   }
 
 private def applyChunk

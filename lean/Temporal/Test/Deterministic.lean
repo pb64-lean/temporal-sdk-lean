@@ -109,15 +109,20 @@ private def directQueryTask : Engine.WorkflowTask := {
 private inductive Program where
   | begin
   | beginDetached
+  | beginQuiescentCancellation
   | createTimer (seq : Activation.OperationSeq)
   | cancelTimer (seq : Activation.OperationSeq)
   | createDetachedTimer (seq : Activation.OperationSeq)
   | cancelDetachedTimer (seq : Activation.OperationSeq)
+  | createQuiescentTimer (seq : Activation.OperationSeq)
+  | cancelQuiescentTimer (seq : Activation.OperationSeq)
+  | quiesceAfterLocalResolution
   | waitTimer (seq : Activation.OperationSeq)
   | completed (seq : Activation.OperationSeq)
   | failRoot
   | queryCheckpoint
   | completeAfterQuery
+  | completeAfterLocalResolution
 
 private def timerAttributes : Command.StartTimerAttributes := {
   timer_id := "local-timer"
@@ -131,6 +136,8 @@ private def driver :
       .allocateOperation .timer fun seq => .createTimer seq
   | .beginDetached =>
       .allocateOperation .timer fun seq => .createDetachedTimer seq
+  | .beginQuiescentCancellation =>
+      .allocateOperation .timer fun seq => .createQuiescentTimer seq
   | .createTimer seq =>
       .emit (.createTimer seq timerAttributes) (.cancelTimer seq)
   | .cancelTimer seq =>
@@ -139,6 +146,12 @@ private def driver :
       .emit (.createTimer seq timerAttributes) (.cancelDetachedTimer seq)
   | .cancelDetachedTimer seq =>
       .emit (.cancelTimer seq) (.completed seq)
+  | .createQuiescentTimer seq =>
+      .emit (.createTimer seq timerAttributes) (.cancelQuiescentTimer seq)
+  | .cancelQuiescentTimer seq =>
+      .emit (.cancelTimer seq) .quiesceAfterLocalResolution
+  | .quiesceAfterLocalResolution =>
+      .quiesce .completeAfterLocalResolution
   | .waitTimer seq =>
       .waitTimer seq fun resolution =>
         match resolution with
@@ -148,6 +161,7 @@ private def driver :
   | .failRoot => .fail { «message» := "root failed" }
   | .queryCheckpoint => .quiesce .completeAfterQuery
   | .completeAfterQuery => .complete 2
+  | .completeAfterLocalResolution => .complete 3
 
 private def workflowDefinition :
     Definition Program Nat DefinitionError := {
@@ -220,6 +234,26 @@ private def testRootClosureDiscardsUnobservableLocalJobs : IO Unit := do
   match intent with
   | .completeWorkflow _ => pure ()
   | _ => fail "detached local cancellation changed the terminal family"
+
+private def testLocalResolutionDoesNotResumeQuiescence : IO Unit := do
+  let definition := {
+    workflowDefinition with
+    start := fun _ => pure Program.beginQuiescentCancellation
+    terminal := fun _ => pure (.completeWorkflow {})
+    query := none
+  }
+  let result ← getOk "local resolution resumed explicit quiescence" <|
+    Engine.run "payments" definition.frontend currentTask
+  expect (!result.finalState.terminalSelected &&
+      result.completion.intents.isEmpty &&
+      result.completion.commands.isEmpty &&
+      result.completion.forceCreateNewWorkflowTask)
+    "same-turn Timer cancellation advanced the quiesced continuation"
+  let some scheduler := result.finalState.scheduler
+    | fail "local-resolution quiescence lost scheduler state"
+  expect (scheduler.rootExit.isNone && scheduler.readyCount == 0 &&
+      scheduler.quiescent.length == 1)
+    "local resolution did not leave the continuation parked for a later activation"
 
 private def testStartErrorsAndPerQueryFailures : IO Unit := do
   let invalidStart := {
@@ -324,6 +358,7 @@ def runTests : IO Unit := do
   testLocalResolutionReachesOneTerminal
   testLocalTurnBound
   testRootClosureDiscardsUnobservableLocalJobs
+  testLocalResolutionDoesNotResumeQuiescence
   testStartErrorsAndPerQueryFailures
   testRootFailureBecomesTerminalIntent
   testDirectQueryDoesNotResumeQuiescentWorkflow

@@ -43,6 +43,8 @@ inductive PlannedCommand where
   | childStart (seq : Activation.OperationSeq)
   | externalSignal (seq : Activation.OperationSeq)
   | externalCancel (seq : Activation.OperationSeq)
+  | reservedUpdateAcceptance (protocolInstanceId : String)
+  | reservedUpdateCompletion (protocolInstanceId : String)
   | ready (intent : Command.Intent)
 
 structure ActivityEntry where
@@ -112,6 +114,10 @@ inductive Error where
   | notTerminalIntent
   | notImmediateIntent
   | terminalAlreadyFinalized
+  | duplicateUpdateAcceptanceReservation (protocolInstanceId : String)
+  | duplicateUpdateCompletionReservation (protocolInstanceId : String)
+  | unresolvedUpdateAcceptanceReservation (protocolInstanceId : String)
+  | unresolvedUpdateCompletionReservation (protocolInstanceId : String)
   | invalidHistoryEventId (value : Int64)
   | historyEventOutOfOrder (previous actual : Int64)
   | missingWorkflowTaskCompletion (terminalEventId : Int64)
@@ -133,6 +139,58 @@ def empty : Store := {
   lastHistoryEventId := none
   lastWorkflowTaskCompletedEventId := none
 }
+
+/-- Number of positions currently reserved in the deferred command plan. -/
+def commandPlanSize (store : Store) : Nat :=
+  store.commandPlan.size
+
+private def isReservedUpdateAcceptance
+    (protocolInstanceId : String) : PlannedCommand → Bool
+  | .reservedUpdateAcceptance reserved => reserved == protocolInstanceId
+  | _ => false
+
+private def isReservedUpdateCompletion
+    (protocolInstanceId : String) : PlannedCommand → Bool
+  | .reservedUpdateCompletion reserved => reserved == protocolInstanceId
+  | _ => false
+
+private def validateUpdateReservationId
+    (protocolInstanceId : String) : Except Error Unit := do
+  if protocolInstanceId.isEmpty then
+    throw (.command (.missingIdentity .protocolInstanceId))
+  unless Temporal.Identifiers.isSafeNonBlank protocolInstanceId do
+    throw (.command (.invalidIdentity .protocolInstanceId protocolInstanceId))
+
+/--
+Reserve the exact deferred-plan position at which a newly admitted Update must
+be accepted. The matching canonical acceptance effect may be emitted after its
+handler has run; `emitProtocol` replaces this slot instead of appending a later
+command.
+-/
+def reserveUpdateAcceptance
+    (store : Store) (protocolInstanceId : String) : Except Error Store := do
+  validateUpdateReservationId protocolInstanceId
+  if store.commandPlan.any (isReservedUpdateAcceptance protocolInstanceId) then
+    throw (.duplicateUpdateAcceptanceReservation protocolInstanceId)
+  pure { store with
+    commandPlan :=
+      store.commandPlan.push (.reservedUpdateAcceptance protocolInstanceId)
+  }
+
+/--
+Reserve the deferred-plan position at which an accepted Update completed.
+Encoding may occur after the frontend turn; the matching completion effect
+fills this slot without crossing later protocol admissions or commands.
+-/
+def reserveUpdateCompletion
+    (store : Store) (protocolInstanceId : String) : Except Error Store := do
+  validateUpdateReservationId protocolInstanceId
+  if store.commandPlan.any (isReservedUpdateCompletion protocolInstanceId) then
+    throw (.duplicateUpdateCompletionReservation protocolInstanceId)
+  pure { store with
+    commandPlan :=
+      store.commandPlan.push (.reservedUpdateCompletion protocolInstanceId)
+  }
 
 private def findIndexFrom
     (predicate : α → Bool) (index : Nat) : List α → Option Nat
@@ -509,7 +567,23 @@ private def insertProtocolCommand
             current :: insertProtocolCommand planned rest
       | _ => current :: insertProtocolCommand planned rest
 
-def emitProtocol
+private def fillReservedUpdateAcceptance?
+    (protocolInstanceId : String) (planned : PlannedCommand)
+    (commandPlan : Array PlannedCommand) : Option (Array PlannedCommand) := do
+  let index ← findIndex? commandPlan
+    (isReservedUpdateAcceptance protocolInstanceId)
+  some (commandPlan.set! index planned)
+
+private def fillReservedUpdateCompletion?
+    (protocolInstanceId : String) (planned : PlannedCommand)
+    (commandPlan : Array PlannedCommand) : Option (Array PlannedCommand) := do
+  let index ← findIndex? commandPlan
+    (isReservedUpdateCompletion protocolInstanceId)
+  some (commandPlan.set! index planned)
+
+private def emitProtocolUsing
+    (insert : PlannedCommand → Array PlannedCommand →
+      Except Error (Array PlannedCommand))
     (store : Store) (effect : Command.ProtocolEffect) : Except Error Store := do
   if effect.envelope.id.isEmpty then
     throw (.command (.missingIdentity .protocolMessageId))
@@ -538,15 +612,31 @@ def emitProtocol
             expectedProtocolInstanceId))
         let intent := Command.Intent.protocolMessage protocol
         match Command.validate intent with
-        | .ok () =>
-            pure <| insertProtocolCommand (.ready intent)
-              store.commandPlan.toList |>.toArray
         | .error error => throw (.command error)
+        | .ok () =>
+            let planned := PlannedCommand.ready intent
+            match protocol.expectedEvent with
+            | .updateAccepted protocolInstanceId _ _ =>
+                match fillReservedUpdateAcceptance? protocolInstanceId planned
+                    store.commandPlan with
+                | some filled => pure filled
+                | none => insert planned store.commandPlan
+            | .updateCompleted protocolInstanceId =>
+                match fillReservedUpdateCompletion? protocolInstanceId planned
+                    store.commandPlan with
+                | some filled => pure filled
+                | none => insert planned store.commandPlan
   pure {
     store with
     commandPlan
     outboundMessages := store.outboundMessages.push effect.envelope
   }
+
+def emitProtocol
+    (store : Store) (effect : Command.ProtocolEffect) : Except Error Store :=
+  emitProtocolUsing (fun planned commandPlan =>
+    pure <| insertProtocolCommand planned commandPlan.toList |>.toArray)
+    store effect
 
 /-!
 ## Deferred command-plan materialization
@@ -658,6 +748,10 @@ private def materializeOne
   | .childStart seq => materializeChild store seq
   | .externalSignal seq => materializeSignal store seq
   | .externalCancel seq => materializeCancel store seq
+  | .reservedUpdateAcceptance protocolInstanceId =>
+      throw (.unresolvedUpdateAcceptanceReservation protocolInstanceId)
+  | .reservedUpdateCompletion protocolInstanceId =>
+      throw (.unresolvedUpdateCompletionReservation protocolInstanceId)
   | .ready intent => pure (store, #[intent])
 
 private def materializeList

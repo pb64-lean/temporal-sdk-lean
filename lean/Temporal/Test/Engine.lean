@@ -692,6 +692,93 @@ private def testCurrentAdmittedUpdateSettlement : IO Unit := do
           "current Update protocol command did not reference its message"
     | _ => fail "current Update command used the wrong attributes"
 
+private structure RetainedUpdateState where
+  update : Option Activation.WorkflowUpdate := none
+  phase : Nat := 0
+
+private def retainedUpdateFrontend : Frontend RetainedUpdateState String := {
+  initial := {}
+  activate := fun state store activation =>
+    match state.phase with
+    | 0 => do
+        let some updateJob := activation.jobs.find? fun job =>
+            match job.variant with
+            | .updateWorkflow _ => true
+            | _ => false
+          | throw "retained Update admission was not delivered"
+        let update ← match updateJob.variant with
+          | .updateWorkflow update => pure update
+          | _ => throw "retained Update job changed family"
+        pure {
+          state := { update := some update, phase := 1 }
+          store
+          updateResults := #[{ update, response := .accept }]
+        }
+    | 1 => do
+        let some update := state.update
+          | throw "retained Update lost its canonical request"
+        pure {
+          state := { state with phase := 2 }
+          store
+          updateResults := #[{
+            update
+            response := .completeSuccess (updatePayloads 0x52)
+          }]
+        }
+    | _ => pure { state := { state with phase := state.phase + 1 }, store }
+}
+
+private def testRetainedUpdateAcrossWorkflowTasks : IO Unit := do
+  let acceptanceOnlyHistory := #[
+    workflowStarted,
+    updateAdmitted 2 "update-live",
+    workflowTaskScheduled 3,
+    workflowTaskStarted 4 3
+  ]
+  let accepted ← getOk "accept-only Update activation failed" <|
+    Engine.run "payments" retainedUpdateFrontend
+      (task acceptanceOnlyHistory 0 4)
+  expect (accepted.finalState.phase == 1 &&
+      accepted.completion.intents.map Replay.kindOfIntent ==
+        #[.protocolMessage] &&
+      accepted.completion.messages.map (·.id) ==
+        #["update-live/request/accept"])
+    "accept-only Update did not remain open after its first Workflow Task"
+
+  let completionHistory := acceptanceOnlyHistory ++ #[
+    workflowTaskCompleted 5 3 4,
+    updateAccepted 6 2 "update-live/request" "update-live",
+    workflowTaskScheduled 7,
+    workflowTaskStarted 8 7
+  ]
+  let completed ← getOk "later Update completion failed" <|
+    Engine.run "payments" retainedUpdateFrontend
+      (task completionHistory 4 8)
+  expect (completed.finalState.phase == 2 &&
+      completed.matchedCommands.map (·.eventId) == #[6] &&
+      completed.completion.intents.map Replay.kindOfIntent ==
+        #[.protocolMessage] &&
+      completed.completion.messages.map (·.id) ==
+        #["update-live/request/complete"])
+    "later Workflow Task did not complete its retained Update"
+
+  let replayedCompletionHistory := completionHistory ++ #[
+    workflowTaskCompleted 9 7 8,
+    updateCompleted 10 6 "update-live",
+    workflowTaskScheduled 11,
+    workflowTaskStarted 12 11
+  ]
+  let replayed ← getOk "cross-task Update completion replay failed" <|
+    Engine.run "payments" retainedUpdateFrontend
+      (task replayedCompletionHistory 8 12)
+  expect (replayed.finalState.phase == 3 &&
+      replayed.matchedCommands.map (·.eventId) == #[6, 10] &&
+      replayed.matchedCommands.map (·.kind) ==
+        #[.protocolMessage, .protocolMessage] &&
+      replayed.completion.intents.isEmpty &&
+      replayed.completion.messages.isEmpty)
+    "cross-task Update lifecycle did not replay to a quiet current activation"
+
 private def mutatingQueryFrontend
     (emitIntent forceCreateNewWorkflowTask : Bool) :
     Frontend Unit String := {
@@ -830,6 +917,7 @@ def runTests : IO Unit := do
   testReplayQueryMisuse
   testReplayUpdateProtocolSettlement
   testCurrentAdmittedUpdateSettlement
+  testRetainedUpdateAcrossWorkflowTasks
   testDirectQueryMutationIsRejected
   testFailedPhysicalAttemptIsFolded
   testTerminalFinalization

@@ -118,6 +118,31 @@ structure Match where
   kind : CommandKind
 deriving BEq, DecidableEq, Repr
 
+/-- One durable Update acceptance awaiting its completion event. -/
+structure AcceptedUpdate where
+  protocolInstanceId : String
+  requestMessageId : String
+  acceptedEventId : Int64
+deriving BEq, DecidableEq, Repr
+
+/--
+Update protocol correlation retained while replay advances across Workflow
+Tasks. An acceptance is removed only after its completion event matches the
+recorded acceptance event ID. Completed protocol-instance and request-message
+IDs remain as tombstones so History cannot reuse either Update identity.
+-/
+structure UpdateLedger where
+  accepted : Array AcceptedUpdate := #[]
+  completedProtocolInstanceIds : Array String := #[]
+  completedRequestMessageIds : Array String := #[]
+deriving BEq, DecidableEq, Repr
+
+/-- Command matches together with the Update ledger for the next replay task. -/
+structure MatchResult where
+  matched : Array Match
+  updateLedger : UpdateLedger
+deriving BEq, DecidableEq, Repr
+
 private def activityTypeName
     (value : Option _root_.temporal.api.common.v1.ActivityType) : String :=
   value.map (·.name) |>.getD ""
@@ -352,7 +377,7 @@ private def originatingCompletionId?
 private structure Cursor where
   commandIndex : Nat := 0
   matched : Array Match := #[]
-  acceptedUpdates : Array (String × Int64) := #[]
+  updateLedger : UpdateLedger := {}
   maySkipPatchUpsert : Bool := false
 
 private def observeCoreFlags
@@ -387,34 +412,58 @@ private def isPatchVisibilityUpsert (event : Event) : Bool :=
 
 private def advanceUpdateProtocol
     (cursor : Cursor) (event : Event) (expected : Intent) :
-    Except Error (Array (String × Int64)) :=
+    Except Error UpdateLedger :=
   match expected with
   | .protocolMessage protocol =>
       match protocol.expectedEvent, event.attributes with
-      | .updateAccepted updateId _ _,
+      | .updateAccepted updateId requestMessageId _,
           some (.workflow_execution_update_accepted_event_attributes _) =>
-          if cursor.acceptedUpdates.any (fun entry => entry.1 == updateId) then
+          if cursor.updateLedger.accepted.any
+                (fun entry => entry.protocolInstanceId == updateId) ||
+              cursor.updateLedger.completedProtocolInstanceIds.contains
+                updateId then
             throw (.operationIdentityMismatch event.event_id
               cursor.commandIndex .protocolMessage "protocol_instance_id")
+          else if cursor.updateLedger.accepted.any
+                (fun entry => entry.requestMessageId == requestMessageId) ||
+              cursor.updateLedger.completedRequestMessageIds.contains
+                requestMessageId then
+            throw (.operationIdentityMismatch event.event_id
+              cursor.commandIndex .protocolMessage
+                "accepted_request_message_id")
           else
-            pure (cursor.acceptedUpdates.push (updateId, event.event_id))
+            pure { cursor.updateLedger with
+              accepted := cursor.updateLedger.accepted.push {
+                protocolInstanceId := updateId
+                requestMessageId
+                acceptedEventId := event.event_id
+              }
+            }
       | .updateCompleted updateId,
           some (.workflow_execution_update_completed_event_attributes actual) =>
-          let accepted? := cursor.acceptedUpdates.find?
-            (fun entry => entry.1 == updateId)
+          let accepted? := cursor.updateLedger.accepted.find?
+            (fun entry => entry.protocolInstanceId == updateId)
           match accepted? with
           | none =>
               throw (.operationIdentityMismatch event.event_id
                 cursor.commandIndex .protocolMessage "accepted_event_id")
           | some accepted =>
-              if actual.accepted_event_id != accepted.2 then
+              if actual.accepted_event_id != accepted.acceptedEventId then
                 throw (Error.operationIdentityMismatch event.event_id
                   cursor.commandIndex .protocolMessage "accepted_event_id")
               else
-                pure (cursor.acceptedUpdates.filter fun entry =>
-                  entry.1 != updateId)
-      | _, _ => pure cursor.acceptedUpdates
-  | _ => pure cursor.acceptedUpdates
+                pure { cursor.updateLedger with
+                  accepted := cursor.updateLedger.accepted.filter fun entry =>
+                    entry.protocolInstanceId != updateId
+                  completedProtocolInstanceIds :=
+                    cursor.updateLedger.completedProtocolInstanceIds.push
+                      updateId
+                  completedRequestMessageIds :=
+                    cursor.updateLedger.completedRequestMessageIds.push
+                      accepted.requestMessageId
+                }
+      | _, _ => pure cursor.updateLedger
+  | _ => pure cursor.updateLedger
 
 private partial def consumeEvent
     (commands : Array Intent)
@@ -479,7 +528,7 @@ private partial def consumeEvent
           unless actualCompletionId == workflowTaskCompletedEventId do
             throw (.workflowTaskCompletionMismatch event.event_id cursor.commandIndex
               workflowTaskCompletedEventId actualCompletionId)
-        let acceptedUpdates ← advanceUpdateProtocol cursor event expected
+        let updateLedger ← advanceUpdateProtocol cursor event expected
         pure {
           commandIndex := cursor.commandIndex + 1
           matched := cursor.matched.push {
@@ -487,7 +536,7 @@ private partial def consumeEvent
             eventId := event.event_id
             kind := actualKind
           }
-          acceptedUpdates
+          updateLedger
           maySkipPatchUpsert := allowPatchUpserts && patch.isSome
         }
 
@@ -500,8 +549,33 @@ private partial def firstRequiredCommand?
 
 /--
 Match a completed activation's effective commands against every recorded
-command event in the following logical chunk. Non-command lifecycle and input
+command event in the following logical chunk while retaining Update protocol
+correlation from preceding Workflow Tasks. Non-command lifecycle and input
 events are ignored here and routed by operation machines instead.
+-/
+def matchRecordedCommandsWithLedger
+    (updateLedger : UpdateLedger)
+    (commands : Array Intent)
+    (workflowTaskCompletedEventId : Int64)
+    (events : Array Event)
+    (patchUpsertsAlreadyEnabled : Bool := false) :
+    Except Error MatchResult := do
+  let allowPatchUpserts := patchUpsertsAlreadyEnabled ||
+    usesPatchUpsertFlag workflowTaskCompletedEventId events
+  let cursor ← events.foldlM
+    (consumeEvent commands workflowTaskCompletedEventId allowPatchUpserts)
+    { updateLedger := updateLedger }
+  if let some (index, missing) :=
+      firstRequiredCommand? commands cursor.commandIndex then
+    throw (.missingRecordedCommand index (kindOfIntent missing))
+  pure {
+    matched := cursor.matched
+    updateLedger := cursor.updateLedger
+  }
+
+/--
+Match one self-contained command/event sequence. Stateful replay engines should
+use `matchRecordedCommandsWithLedger` and retain its returned Update ledger.
 -/
 def matchRecordedCommands
     (commands : Array Intent)
@@ -509,13 +583,7 @@ def matchRecordedCommands
     (events : Array Event)
     (patchUpsertsAlreadyEnabled : Bool := false) :
     Except Error (Array Match) := do
-  let allowPatchUpserts := patchUpsertsAlreadyEnabled ||
-    usesPatchUpsertFlag workflowTaskCompletedEventId events
-  let cursor ← events.foldlM
-    (consumeEvent commands workflowTaskCompletedEventId allowPatchUpserts) {}
-  if let some (index, missing) :=
-      firstRequiredCommand? commands cursor.commandIndex then
-    throw (.missingRecordedCommand index (kindOfIntent missing))
-  pure cursor.matched
+  pure (← matchRecordedCommandsWithLedger {} commands
+    workflowTaskCompletedEventId events patchUpsertsAlreadyEnabled).matched
 
 end Temporal.Workflow.Replay

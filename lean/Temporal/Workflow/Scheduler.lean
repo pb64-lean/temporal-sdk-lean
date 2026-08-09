@@ -295,6 +295,15 @@ structure FinishedFiber (Result : Type) where
   fiberId : FiberId
   exit : FiberExit Result
 
+/-- A retained fiber result owned by an activation-level protocol handler. -/
+abbrev RetainedFiberExit := FinishedFiber
+
+/-- One member of a retained, protocol-owned fiber lineage. -/
+structure RetainedFiber where
+  fiberId : FiberId
+  rootId : FiberId
+deriving BEq, DecidableEq, Repr
+
 structure ResolutionRecord where
   seq : OperationSeq
   kind : ResolutionKind
@@ -332,6 +341,10 @@ structure Scheduler (Program Result : Type) where
   joinWaiters : List (JoinWaiter Program Result)
   finishedFibers : List (FinishedFiber Result)
   joinedFibers : List FiberId
+  retainedFibers : List RetainedFiber
+  retainedRoots : List FiberId
+  retainedRootExits : List (RetainedFiberExit Result)
+  retainedExits : List (RetainedFiberExit Result)
   resolutions : List ResolutionRecord
   rootExit : Option (FiberExit Result)
 
@@ -364,6 +377,10 @@ def create (root : Program) : Scheduler Program Result :=
     joinWaiters := []
     finishedFibers := []
     joinedFibers := []
+    retainedFibers := []
+    retainedRoots := []
+    retainedRootExits := []
+    retainedExits := []
     resolutions := []
     rootExit := none
   }
@@ -417,6 +434,46 @@ def observePatches
 
 private def containsFiberId (fiberId : FiberId) (ids : List FiberId) : Bool :=
   ids.any (fun current => current == fiberId)
+
+private def removeFiberId (fiberId : FiberId) (ids : List FiberId) : List FiberId :=
+  ids.filter fun current => current != fiberId
+
+private def retainedOwner?
+  (scheduler : Scheduler Program Result) (fiberId : FiberId) :
+    Option FiberId :=
+  (scheduler.retainedFibers.find? fun retained =>
+    retained.fiberId == fiberId).map (fun retained => retained.rootId)
+
+private def removeRetainedFiber
+    (fiberId : FiberId) (retained : List RetainedFiber) :
+    List RetainedFiber :=
+  retained.filter fun current => current.fiberId != fiberId
+
+/--
+Enqueue a protocol-owned fiber whose completion is drained independently of
+ordinary child joins. Admission after root closure still allocates a stable ID,
+but the program is abandoned because no Update work may defer a root terminal.
+-/
+def enqueueRetained
+    (scheduler : Scheduler Program Result) (program : Program) :
+    Scheduler Program Result × FiberId :=
+  let fiberId : FiberId := { value := scheduler.nextFiberValue }
+  if scheduler.rootExit.isSome then
+    ({ scheduler with nextFiberValue := scheduler.nextFiberValue + 1 }, fiberId)
+  else
+    ({ scheduler with
+        nextFiberValue := scheduler.nextFiberValue + 1
+        ready := scheduler.ready ++ [{ id := fiberId, program }]
+        retainedFibers :=
+          scheduler.retainedFibers ++ [{ fiberId, rootId := fiberId }]
+        retainedRoots := scheduler.retainedRoots ++ [fiberId]
+      }, fiberId)
+
+/-- Remove and return retained fiber exits in deterministic completion order. -/
+def drainRetainedExits
+    (scheduler : Scheduler Program Result) :
+    Scheduler Program Result × Array (RetainedFiberExit Result) :=
+  ({ scheduler with retainedExits := [] }, scheduler.retainedExits.toArray)
 
 private def findResolutionFor
     (scheduler : Scheduler Program Result)
@@ -722,6 +779,66 @@ private def registerJoin
           }]
         }
 
+private def finishChildFiber
+    (scheduler : Scheduler Program Result)
+    (fiberId : FiberId)
+    (exit : FiberExit Result) : Scheduler Program Result :=
+  match takeFirstWhere
+      (fun waiter : JoinWaiter Program Result =>
+        waiter.targetFiberId == fiberId)
+      scheduler.joinWaiters with
+  | some (waiter, remaining) =>
+      enqueue {
+        scheduler with
+        joinWaiters := remaining
+        joinedFibers := scheduler.joinedFibers ++ [fiberId]
+      } { id := waiter.waitingFiberId, program := waiter.resume exit }
+  | none => {
+      scheduler with
+      finishedFibers := scheduler.finishedFibers ++ [{ fiberId, exit }]
+    }
+
+/--
+Publish a retained root only after every descendant it spawned has exited.
+This gives Update handlers structured-concurrency semantics: an unjoined child
+remains part of the accepted Update and cannot emit work after its completion.
+-/
+private def finalizeRetainedRoot
+    (scheduler : Scheduler Program Result) (rootId : FiberId) :
+    Scheduler Program Result :=
+  if scheduler.retainedFibers.any (fun retained =>
+      retained.rootId == rootId) then
+    scheduler
+  else
+    match takeFirstWhere
+        (fun finished : RetainedFiberExit Result =>
+          finished.fiberId == rootId)
+        scheduler.retainedRootExits with
+    | none => scheduler
+    | some (finished, remaining) => {
+        scheduler with
+        retainedRoots := removeFiberId rootId scheduler.retainedRoots
+        retainedRootExits := remaining
+        retainedExits := scheduler.retainedExits ++ [finished]
+      }
+
+private def finishRetainedFiber
+    (scheduler : Scheduler Program Result)
+    (fiberId rootId : FiberId)
+    (exit : FiberExit Result) : Scheduler Program Result :=
+  let scheduler := {
+    scheduler with
+    retainedFibers := removeRetainedFiber fiberId scheduler.retainedFibers
+  }
+  if fiberId == rootId then
+    finalizeRetainedRoot {
+      scheduler with
+      retainedRootExits :=
+        scheduler.retainedRootExits ++ [{ fiberId, exit }]
+    } rootId
+  else
+    finalizeRetainedRoot (finishChildFiber scheduler fiberId exit) rootId
+
 private def finishFiber
     (scheduler : Scheduler Program Result)
     (fiberId : FiberId)
@@ -738,23 +855,18 @@ private def finishFiber
       knownOperations := []
       pendingResolutions := []
       joinWaiters := []
+      finishedFibers := []
+      joinedFibers := []
+      retainedFibers := []
+      retainedRoots := []
+      retainedRootExits := []
+      resolutions := []
       rootExit := some exit
     }
   else
-    match takeFirstWhere
-        (fun waiter : JoinWaiter Program Result =>
-          waiter.targetFiberId == fiberId)
-        scheduler.joinWaiters with
-    | some (waiter, remaining) =>
-        enqueue {
-          scheduler with
-          joinWaiters := remaining
-          joinedFibers := scheduler.joinedFibers ++ [fiberId]
-        } { id := waiter.waitingFiberId, program := waiter.resume exit }
-    | none => {
-        scheduler with
-        finishedFibers := scheduler.finishedFibers ++ [{ fiberId, exit }]
-      }
+    match retainedOwner? scheduler fiberId with
+    | some rootId => finishRetainedFiber scheduler fiberId rootId exit
+    | none => finishChildFiber scheduler fiberId exit
 
 private def applyStep
     (scheduler : Scheduler Program Result)
@@ -809,9 +921,14 @@ private def applyStep
       pure (enqueue scheduler { fiber with program := next }, actions)
   | .spawn child resume =>
       let childId : FiberId := { value := scheduler.nextFiberValue }
+      let retainedFibers := match retainedOwner? scheduler fiber.id with
+        | some rootId =>
+            scheduler.retainedFibers ++ [{ fiberId := childId, rootId }]
+        | none => scheduler.retainedFibers
       let scheduler := {
         scheduler with
         nextFiberValue := scheduler.nextFiberValue + 1
+        retainedFibers
         ready := scheduler.ready ++ [
           { id := childId, program := child },
           { id := fiber.id, program := resume childId }
@@ -897,9 +1014,9 @@ private def runLoop
       else
         throw (.stepLimitExceeded limit)
   | fuel + 1, steps, scheduler, actions =>
-      match scheduler.rootExit, scheduler.ready with
-      | some _, _ | none, [] => pure (settledResult scheduler actions steps)
-      | none, fiber :: remaining => do
+      match scheduler.ready with
+      | [] => pure (settledResult scheduler actions steps)
+      | fiber :: remaining => do
           let current := { scheduler with ready := remaining }
           let instruction := driver fiber.id scheduler.workflowTime fiber.program
           let (next, actions) ← applyStep current fiber instruction actions
@@ -949,6 +1066,51 @@ private def ingestList
       let scheduler ← ingestOne scheduler job
       ingestList scheduler rest
 
+/-- One activation's time boundary and fibers quiesced by the prior turn. -/
+structure ActivationBoundary (Program Result : Type) where
+  scheduler : Scheduler Program Result
+  priorQuiescent : List (Fiber Program)
+
+/--
+Begin ordered activation ingestion without waking prior explicit quiescence.
+The caller may process event jobs in phases, then append `priorQuiescent` once
+all jobs have been observed. Fibers which quiesce during those phases remain
+quiescent until the next activation.
+-/
+def beginActivationAt
+    (scheduler : Scheduler Program Result)
+    (timestamp : WorkflowTimestamp) :
+    Except Error (ActivationBoundary Program Result) := do
+  match scheduler.workflowTime with
+  | some previous =>
+      if Activation.WorkflowTimestamp.compare timestamp previous == .lt then
+        throw (.workflowTimeRegression previous timestamp)
+  | none => pure ()
+  pure {
+    scheduler := {
+      scheduler with
+      workflowTime := some timestamp
+      quiescent := []
+    }
+    priorQuiescent := scheduler.quiescent
+  }
+
+/-- Ingest an ordered subset of jobs within an already-open activation. -/
+def ingestActivationJobs
+    (scheduler : Scheduler Program Result)
+    (jobs : Array Activation.Job) : Except Error (Scheduler Program Result) := do
+  if scheduler.rootExit.isSome && !jobs.isEmpty then
+    throw (.jobsAfterRootClosure jobs.size)
+  if !Activation.jobsInEventOrder jobs then
+    throw .unorderedActivationJobs
+  ingestList scheduler jobs.toList
+
+/-- Wake only the fibers which quiesced before the current activation began. -/
+def resumePriorQuiescence
+    (scheduler : Scheduler Program Result)
+    (priorQuiescent : List (Fiber Program)) : Scheduler Program Result :=
+  { scheduler with ready := scheduler.ready ++ priorQuiescent }
+
 /--
 Ingest one activation's ordered jobs.  Jobs wake fibers in input order; fibers
 which explicitly quiesced on the previous turn are appended after those
@@ -959,23 +1121,9 @@ def ingestAt
     (timestamp : WorkflowTimestamp)
     (jobs : Array Activation.Job) :
     Except Error (Scheduler Program Result) := do
-  if scheduler.rootExit.isSome && !jobs.isEmpty then
-    throw (.jobsAfterRootClosure jobs.size)
-  if !Activation.jobsInEventOrder jobs then
-    throw .unorderedActivationJobs
-  match scheduler.workflowTime with
-  | some previous =>
-      if Activation.WorkflowTimestamp.compare timestamp previous == .lt then
-        throw (.workflowTimeRegression previous timestamp)
-  | none => pure ()
-  let priorQuiescent := scheduler.quiescent
-  let scheduler := {
-    scheduler with
-    workflowTime := some timestamp
-    quiescent := []
-  }
-  let scheduler ← ingestList scheduler jobs.toList
-  pure { scheduler with ready := scheduler.ready ++ priorQuiescent }
+  let boundary ← scheduler.beginActivationAt timestamp
+  let scheduler ← boundary.scheduler.ingestActivationJobs jobs
+  pure (scheduler.resumePriorQuiescence boundary.priorQuiescent)
 
 /-- Ingest the public activation boundary directly. -/
 def ingest

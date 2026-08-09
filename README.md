@@ -41,13 +41,15 @@ and chunks complete histories, constructs typed activations, runs a
 deterministic Lean Workflow scheduler, and checks ordered command replay.  Its
 explicit state machines cover Activities, Timers, Child Workflows, external
 operations, markers, and terminal lifecycles; its canonical protocol boundary
-covers synchronous Workflow Update admission, rejection, and completion.  The
-public Workflow layer provides deterministic time, suspension, typed operation
-handles, Signals, Queries, synchronous read-only Update handlers, generic
-marker/Search Attribute/Memo commands, replay-safe side effects, and durable
-`patched`/`deprecatePatch` code-evolution decisions with current and legacy
-Temporal marker compatibility.  The same engine is available through an
-offline replayer and a live Workflow Task handler adapter.
+covers retained Workflow Update admission, rejection, acceptance, and
+completion across Workflow Tasks.  The public Workflow layer provides
+deterministic time, suspension, typed operation handles, Signals, Queries,
+synchronous read-only Updates, asynchronous Update handlers with replay-safe
+validation and ordinary Workflow effects, generic marker/Search Attribute/Memo
+commands, replay-safe side effects, and durable `patched`/`deprecatePatch`
+code-evolution decisions with current and legacy Temporal marker compatibility.
+The same engine is available through an offline replayer and a live Workflow
+Task handler adapter.
 
 Workflow workers require a Temporal server that advertises Workflow Task SDK
 metadata support through `GetSystemInfo`. Worker startup checks that capability

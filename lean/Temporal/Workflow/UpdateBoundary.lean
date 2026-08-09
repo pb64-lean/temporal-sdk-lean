@@ -50,7 +50,7 @@ structure Delivery where
   jobs : Array Activation.Job := #[]
   updates : Array Activation.WorkflowUpdate := #[]
 
-/-- Wire effects emitted by one deterministic Update completion. -/
+/-- Wire effects emitted by one deterministic Update lifecycle transition. -/
 structure Encoded where
   effects : Array Command.ProtocolEffect := #[]
 
@@ -353,26 +353,18 @@ private def encodeOne
       pure (commandEffect envelope
         (.updateCompleted metadata.update_id))
 
-private inductive Stage where
-  | requested
-  | accepted
-  | rejected
-  | completed
-deriving BEq
-
-private structure Entry where
-  update : Activation.WorkflowUpdate
-  stage : Stage := .requested
-
-private def findEntry?
-    (entries : Array Entry) (protocolInstanceId : String) : Option Nat :=
-  entries.findIdx? (·.update.protocolInstanceId == protocolInstanceId)
+private def sameRequest (left right : UpdateRequest) : Bool :=
+  match _root_.temporal.api.update.v1.Request.encode left,
+      _root_.temporal.api.update.v1.Request.encode right with
+  | .ok leftBytes, .ok rightBytes => leftBytes == rightBytes
+  | _, _ => false
 
 private def correlated
     (expected actual : Activation.WorkflowUpdate) : Bool :=
   expected.requestMessageId == actual.requestMessageId &&
     expected.protocolInstanceId == actual.protocolInstanceId &&
-    expected.sequencingEventId == actual.sequencingEventId
+    expected.sequencingEventId == actual.sequencingEventId &&
+    sameRequest expected.request actual.request
 
 private def lifecycleError
     (update : Activation.WorkflowUpdate) (current : Error) : Error :=
@@ -381,39 +373,123 @@ private def lifecycleError
   else
     current
 
+/-- Durable lifecycle phase retained between logical Workflow activations. -/
+inductive Lifecycle where
+  | requested
+  | accepted
+  | rejected
+  | completed
+deriving BEq, DecidableEq, Repr
+
+private structure RetainedEntry where
+  update : Activation.WorkflowUpdate
+  lifecycle : Lifecycle := .requested
+
 /--
-Validate and encode all lifecycle responses for the exact delivered requests.
-Every request must reject or reach acceptance and completion in this
-activation. Later asynchronous completion is deliberately left to the future
-retained Update state machine rather than being guessed at this stateless
-boundary.
+Pure retained Update protocol state. Its private representation preserves the
+canonical request used for admission and keeps terminal entries as tombstones,
+so a later duplicate delivery or response cannot silently begin a new
+lifecycle.
 -/
-def encodeCompletion
-    (delivery : Delivery) (results : Array Activation.UpdateResult) :
-    Except Error Encoded := do
-  let mut entries := delivery.updates.map fun update => ({ update } : Entry)
+structure State where
+  private mk ::
+  private entries : Array RetainedEntry
+
+namespace State
+
+/-- An Update boundary with no admitted protocol instances. -/
+def empty : State :=
+  .mk #[]
+
+/-- Number of protocol instances retained, including terminal tombstones. -/
+def size (state : State) : Nat :=
+  state.entries.size
+
+/-- Retrieve the exact canonical request retained for a protocol instance. -/
+def update?
+    (state : State) (protocolInstanceId : String) :
+    Option Activation.WorkflowUpdate :=
+  state.entries.find? (·.update.protocolInstanceId == protocolInstanceId)
+    |>.map (·.update)
+
+/-- Inspect the retained lifecycle phase for a protocol instance. -/
+def lifecycle?
+    (state : State) (protocolInstanceId : String) : Option Lifecycle :=
+  state.entries.find? (·.update.protocolInstanceId == protocolInstanceId)
+    |>.map (·.lifecycle)
+
+/-- Number of accepted Updates which have not yet completed. -/
+def openCount (state : State) : Nat :=
+  state.entries.foldl (fun count entry =>
+    if entry.lifecycle == .accepted then count + 1 else count) 0
+
+end State
+
+private def findRetainedEntry?
+    (entries : Array RetainedEntry) (protocolInstanceId : String) : Option Nat :=
+  entries.findIdx? (·.update.protocolInstanceId == protocolInstanceId)
+
+private def containsRetainedMessageId
+    (entries : Array RetainedEntry) (messageId : String) : Bool :=
+  entries.any (·.update.requestMessageId == messageId)
+
+private def validateDeliveredUpdate
+    (update : Activation.WorkflowUpdate) : Except Error Unit := do
+  unless safe update.requestMessageId do
+    throw (.invalidMessageId update.requestMessageId)
+  unless safe update.protocolInstanceId do
+    throw (.invalidProtocolInstanceId update.protocolInstanceId)
+  validateRequest update.requestMessageId update.protocolInstanceId update.request
+
+private def retainDelivery
+    (entries : Array RetainedEntry) (delivery : Delivery) :
+    Except Error (Array RetainedEntry) := do
+  let mut entries := entries
+  for update in delivery.updates do
+    validateDeliveredUpdate update
+    if (findRetainedEntry? entries update.protocolInstanceId).isSome then
+      throw (.duplicateProtocolInstanceId update.protocolInstanceId)
+    if containsRetainedMessageId entries update.requestMessageId then
+      throw (.duplicateMessageId update.requestMessageId)
+    entries := entries.push { update }
+  pure entries
+
+/--
+Advance the retained lifecycle by one logical Workflow activation.
+
+Every newly delivered request must be rejected or accepted in this call.
+Acceptance may be followed immediately by completion, or it may remain open
+and complete in a later call whose `Delivery` is empty. Accepted entries may
+also remain idle while unrelated activations run. Terminal entries are
+retained so duplicate admissions and responses remain deterministic errors.
+-/
+def advance
+    (state : State) (delivery : Delivery)
+    (results : Array Activation.UpdateResult) :
+    Except Error (State × Encoded) := do
+  let mut entries ← retainDelivery state.entries delivery
   let mut effects : Array Command.ProtocolEffect := #[]
   for result in results do
-    let some index := findEntry? entries result.update.protocolInstanceId
+    let some index := findRetainedEntry? entries result.update.protocolInstanceId
       | throw (.unsolicitedResult result.update.protocolInstanceId)
     let some entry := entries[index]?
       | throw (.unsolicitedResult result.update.protocolInstanceId)
     unless correlated entry.update result.update do
       throw (lifecycleError entry.update
         (.resultCorrelationMismatch result.update.protocolInstanceId))
-    let nextStage ← match entry.stage, result.response with
-      | .requested, .accept => pure Stage.accepted
+    let nextLifecycle ← match entry.lifecycle, result.response with
+      | .requested, .accept => pure Lifecycle.accepted
       | .requested, .reject _ =>
           if entry.update.replayAccepted then
             throw (.replayRejection result.update.protocolInstanceId)
           else
-            pure Stage.rejected
+            pure Lifecycle.rejected
       | .requested, .completeSuccess _
       | .requested, .completeFailure _ =>
           throw (lifecycleError entry.update
             (.responseBeforeAcceptance result.update.protocolInstanceId))
       | .accepted, .completeSuccess _
-      | .accepted, .completeFailure _ => pure Stage.completed
+      | .accepted, .completeFailure _ => pure Lifecycle.completed
       | .accepted, .reject _ =>
           throw (lifecycleError entry.update
             (.rejectionAfterAcceptance result.update.protocolInstanceId))
@@ -424,14 +500,27 @@ def encodeCompletion
             (.duplicateResponse result.update.protocolInstanceId))
     let effect ← encodeOne result
     effects := effects.push effect
-    entries := entries.set! index { entry with stage := nextStage }
+    entries := entries.set! index { entry with lifecycle := nextLifecycle }
   for entry in entries do
-    if entry.stage == .requested then
+    if entry.lifecycle == .requested then
       throw (lifecycleError entry.update
         (.missingAdmissionResponse entry.update.protocolInstanceId))
-    else if entry.stage == .accepted then
+  pure (.mk entries, { effects })
+
+/--
+Validate and encode all lifecycle responses for the exact delivered requests.
+Every request must reject or reach acceptance and completion in this
+activation. This compatibility wrapper preserves the original stateless
+contract; retained callers use `advance` and thread its returned `State`.
+-/
+def encodeCompletion
+    (delivery : Delivery) (results : Array Activation.UpdateResult) :
+    Except Error Encoded := do
+  let (state, encoded) ← advance State.empty delivery results
+  for entry in state.entries do
+    if entry.lifecycle == .accepted then
       throw (lifecycleError entry.update
         (.acceptedWithoutCompletion entry.update.protocolInstanceId))
-  pure { effects }
+  pure encoded
 
 end Temporal.Workflow.UpdateBoundary

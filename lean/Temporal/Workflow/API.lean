@@ -435,14 +435,41 @@ abbrev UpdateHandlerResult := Deterministic.UpdateHandlerResult
 
 /--
 A synchronous Update handler over the settled deterministic Workflow snapshot.
-Every invocation rejects or completes in the activation that delivered it;
-retained accept-now/complete-later handlers require the future asynchronous
-Update state machine and are deliberately not exposed by this API.
+Every invocation rejects or completes in the activation that delivered it.
+Use `AsyncUpdateHandler` when accepted work needs to suspend.
 -/
 abbrev UpdateHandler :=
   Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
     Activation.WorkflowUpdate →
     Except String UpdateHandlerResult
+
+abbrev UpdateValidation := Deterministic.AsyncUpdateValidation
+
+/--
+Validator and handler for an asynchronous Workflow Update. Validation runs
+only for a live admission. The handler is reconstructed on both live execution
+and replay, then runs in the deterministic scheduler with ordinary Workflow
+effects.
+-/
+structure AsyncUpdateHandler where
+  validate :
+    Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      Activation.WorkflowUpdate → Except String UpdateValidation :=
+    fun _ _ => pure .accept
+  handle :
+    Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      Activation.WorkflowUpdate →
+        Except String (Workflow Activation.Payloads)
+
+namespace AsyncUpdateHandler
+
+/-- Encode the successful result of a typed asynchronous Update Workflow. -/
+def resultWith
+    (codec : Payloads.Codec α) (workflow : Workflow α) :
+    Workflow Activation.Payloads := do
+  pure (codec.encode (← workflow))
+
+end AsyncUpdateHandler
 
 /-!
 A codec-backed workflow registration. The input codec decodes the workflow-start
@@ -454,6 +481,8 @@ structure Registered (Input Result : Type) where
   workflow : Input → Workflow Result
   query : Option QueryHandler := none
   update : Option UpdateHandler := none
+  /-- Retained accept-now/complete-later handler; takes precedence over `update`. -/
+  asyncUpdate : Option AsyncUpdateHandler := none
   sideEffectProvider : SideEffect.Provider := SideEffect.Provider.pure
   schedulerConfig : Scheduler.Config := {}
   maxLocalTurns : Nat := 100
@@ -488,6 +517,21 @@ def definition
   update := registered.update.map fun handler scheduler update =>
     handler scheduler update
       |>.mapError RegistrationError.update
+  asyncUpdate := registered.asyncUpdate.map fun handler => {
+    validate := fun scheduler update =>
+      handler.validate scheduler update
+        |>.mapError RegistrationError.update
+    start := fun scheduler update => do
+      let workflow ← handler.handle scheduler update
+        |>.mapError RegistrationError.update
+      pure {
+        program := workflow.run fun payloads => .done (.value payloads)
+        complete := fun
+          | .value payloads => pure payloads
+          | .terminal _ => throw <| Payloads.failureOf
+              "Workflow Update returned a root-only terminal result"
+      }
+  }
   queryFailure := fun
     | .query detail => Payloads.failureOf detail
     | .inputDecode error =>

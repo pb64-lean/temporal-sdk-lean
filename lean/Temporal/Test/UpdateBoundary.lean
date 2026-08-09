@@ -271,6 +271,94 @@ private def testAcceptanceAndCompletionAreCommandBacked : IO Unit := do
         "Update completion changed its successful result"
   | _ => fail "successful Update completion used the wrong Outcome variant"
 
+private def testRetainedAcceptanceAndLaterCompletion : IO Unit := do
+  let delivery ← singleDelivery
+  let update ← updateAt delivery 0
+  let (accepted, acceptance) ← getOk
+    "retained Update acceptance failed" <|
+    advance State.empty delivery #[{ update, response := .accept }]
+  expect (accepted.size == 1 && accepted.openCount == 1 &&
+      accepted.lifecycle? "update-1" == some .accepted)
+    "retained Update acceptance did not leave one open lifecycle"
+  let some retained := accepted.update? "update-1"
+    | fail "retained Update acceptance lost its canonical request"
+  expect (retained.requestMessageId == "request-1" &&
+      retained.sequencingEventId.toInt64 == 7 &&
+      retained.request.request_id == "update-1-request" &&
+      retained.request.input.map (·.name) == some "set-status")
+    "retained Update acceptance changed its canonical request"
+  expect (acceptance.effects.size == 1)
+    "accept-only activation emitted an unexpected number of effects"
+  let acceptanceEffect ← onlyEffect acceptance 0
+  assertProtocolCommand acceptanceEffect
+    (.updateAccepted "update-1" "request-1" 7)
+  let acceptanceBody ← effectBody acceptanceEffect acceptanceTypeUrl
+  let acceptanceMessage ← getWireOk
+    "retained Update Acceptance Any did not decode" <|
+    _root_.temporal.api.update.v1.Acceptance.decode acceptanceBody.value
+  expect ((acceptanceMessage.accepted_request.bind (·.«meta»)).map
+      (·.update_id) == some "update-1")
+    "retained acceptance did not echo the canonical Update request"
+
+  let (idle, idleEncoded) ← getOk
+    "accepted Update could not remain idle" <|
+    advance accepted ({} : Delivery) #[]
+  expect (idle.openCount == 1 && idleEncoded.effects.isEmpty)
+    "an unrelated activation changed an accepted Update lifecycle"
+
+  let (completed, completion) ← getOk
+    "later Update completion failed" <|
+    advance idle ({} : Delivery) #[{
+      update
+      response := .completeSuccess (payloads 0x62)
+    }]
+  expect (completed.size == 1 && completed.openCount == 0 &&
+      completed.lifecycle? "update-1" == some .completed)
+    "later Update completion did not retain its terminal tombstone"
+  expect (completion.effects.size == 1)
+    "later Update completion emitted an unexpected number of effects"
+  let completionEffect ← onlyEffect completion 0
+  assertProtocolCommand completionEffect (.updateCompleted "update-1")
+  let responseBody ← effectBody completionEffect responseTypeUrl
+  let response ← getWireOk "later Update Response Any did not decode" <|
+    _root_.temporal.api.update.v1.Response.decode responseBody.value
+  expect (response.«meta».map (·.update_id) == some "update-1")
+    "later Update completion lost its retained Update ID"
+  match response.outcome.bind (·.value) with
+  | some (.success result) =>
+      expect (firstPayloadData (some result) == some (bytes #[0x62]))
+        "later Update completion changed its successful result"
+  | _ => fail "later Update completion used the wrong Outcome variant"
+
+private def testRetainedFailureCompletion : IO Unit := do
+  let delivery ← singleDelivery
+  let update ← updateAt delivery 0
+  let (accepted, _) ← getOk "failure-path Update acceptance failed" <|
+    advance State.empty delivery #[{ update, response := .accept }]
+  let failure : Activation.Failure := {
+    «message» := "Update handler failed"
+    source := "lean-sdk"
+  }
+  let (completed, encoded) ← getOk
+    "later failed Update completion failed" <|
+    advance accepted ({} : Delivery) #[{
+      update
+      response := .completeFailure failure
+    }]
+  expect (completed.lifecycle? "update-1" == some .completed &&
+      completed.openCount == 0)
+    "failed Update completion did not close its retained lifecycle"
+  let effect ← onlyEffect encoded 0
+  let body ← effectBody effect responseTypeUrl
+  let response ← getWireOk "failed Update Response Any did not decode" <|
+    _root_.temporal.api.update.v1.Response.decode body.value
+  match response.outcome.bind (·.value) with
+  | some (.failure encodedFailure) =>
+      expect (encodedFailure.«message» == "Update handler failed" &&
+          encodedFailure.source == "lean-sdk")
+        "later failed Update completion changed its canonical Failure"
+  | _ => fail "later failed Update completion used the wrong Outcome variant"
+
 private def acceptedEvent
     (eventId sequencingEventId : Int64)
     (messageId updateId : String) : Event := {
@@ -362,6 +450,22 @@ private def testReplayReconstruction : IO Unit := do
     (.replayLifecycleMismatch "update-1")
     "replay reconstructed Update was allowed to omit its recorded completion"
 
+  let (accepted, acceptance) ← getOk
+    "replay reconstructed Update could not remain accepted" <|
+    advance State.empty delivery #[{ update, response := .accept }]
+  expect (accepted.lifecycle? "update-1" == some .accepted &&
+      accepted.openCount == 1 && acceptance.effects.size == 1)
+    "replay reconstructed accept-only lifecycle was not retained"
+  let (completed, completion) ← getOk
+    "replay reconstructed Update could not complete later" <|
+    advance accepted ({} : Delivery) #[{
+      update
+      response := .completeSuccess (payloads 0x72)
+    }]
+  expect (completed.lifecycle? "update-1" == some .completed &&
+      completed.openCount == 0 && completion.effects.size == 1)
+    "replay reconstructed Update did not retain its later completion"
+
 private def testReplayEqualSequencingPreservesHistoryOrder : IO Unit := do
   let delivery ← getOk "equal-sequencing Update replay reconstruction failed" <|
     fromFollowingEvents #[
@@ -411,15 +515,104 @@ private def testCompletionCorrelationAndLifecycle : IO Unit := do
     (.acceptedWithoutCompletion "update-1")
     "Update acceptance without synchronous completion"
 
+private def testRetainedLifecycleValidation : IO Unit := do
+  let delivery ← singleDelivery
+  let update ← updateAt delivery 0
+  expectError
+    (advance State.empty delivery #[{
+      update
+      response := .completeSuccess (payloads 0x61)
+    }])
+    (.responseBeforeAcceptance "update-1")
+    "retained Update completion before acceptance"
+  expectError
+    (advance State.empty delivery #[])
+    (.missingAdmissionResponse "update-1")
+    "retained Update delivery without an admission response"
+
+  let (accepted, _) ← getOk "validation Update acceptance failed" <|
+    advance State.empty delivery #[{ update, response := .accept }]
+  expectError
+    (advance accepted ({} : Delivery) #[{
+      update
+      response := .reject { «message» := "too late" }
+    }])
+    (.rejectionAfterAcceptance "update-1")
+    "retained Update rejection after acceptance"
+  expectError
+    (advance accepted ({} : Delivery) #[{ update, response := .accept }])
+    (.duplicateResponse "update-1")
+    "retained Update duplicate acceptance"
+  expectError
+    (advance accepted delivery #[])
+    (.duplicateProtocolInstanceId "update-1")
+    "retained Update duplicate admission"
+
+  let changedRequest := {
+    update.request with
+    request_id := "changed-request"
+  }
+  let changed := { update with request := changedRequest }
+  expectError
+    (advance accepted ({} : Delivery) #[{
+      update := changed
+      response := .completeSuccess (payloads 0x62)
+    }])
+    (.resultCorrelationMismatch "update-1")
+    "later Update result with a changed canonical request"
+  let unknown := {
+    update with
+    requestMessageId := "unknown-request"
+    protocolInstanceId := "unknown-update"
+  }
+  expectError
+    (advance accepted ({} : Delivery) #[{
+      update := unknown
+      response := .completeSuccess (payloads 0x63)
+    }])
+    (.unsolicitedResult "unknown-update")
+    "later Update result for an unknown protocol instance"
+
+  let (completed, _) ← getOk "validation Update completion failed" <|
+    advance accepted ({} : Delivery) #[{
+      update
+      response := .completeSuccess (payloads 0x64)
+    }]
+  expectError
+    (advance completed ({} : Delivery) #[{
+      update
+      response := .completeSuccess (payloads 0x65)
+    }])
+    (.duplicateResponse "update-1")
+    "retained Update duplicate completion"
+  expectError
+    (advance completed delivery #[])
+    (.duplicateProtocolInstanceId "update-1")
+    "completed Update duplicate admission"
+
+  let rejection : Activation.Failure := { «message» := "not admitted" }
+  let (rejected, _) ← getOk "validation Update rejection failed" <|
+    advance State.empty delivery #[{ update, response := .reject rejection }]
+  expect (rejected.lifecycle? "update-1" == some .rejected &&
+      rejected.size == 1)
+    "rejected Update did not retain its terminal tombstone"
+  expectError
+    (advance rejected ({} : Delivery) #[{ update, response := .accept }])
+    (.duplicateResponse "update-1")
+    "rejected Update accepted after its terminal response"
+
 def run : IO Unit := do
   testCanonicalExtractionAndOrdering
   testMalformedAndDuplicateExtraction
   testRejectionIsMessageOnly
   testAcceptanceAndCompletionAreCommandBacked
+  testRetainedAcceptanceAndLaterCompletion
+  testRetainedFailureCompletion
   testDurableAdmissionExtraction
   testReplayReconstruction
   testReplayEqualSequencingPreservesHistoryOrder
   testCompletionCorrelationAndLifecycle
+  testRetainedLifecycleValidation
   IO.println "Temporal Workflow Update boundary tests passed"
 
 end Temporal.Test.UpdateBoundary

@@ -97,6 +97,33 @@ private def workflowTaskCompleted
   })
 }
 
+private def markerRecorded
+    (eventId workflowTaskCompletedEventId : Int64)
+    (markerName : String) : Event := {
+  event eventId Temporal.Proto.eventMarkerRecorded with
+  attributes := some (.marker_recorded_event_attributes {
+    marker_name := markerName
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
+private def timerStarted
+    (eventId workflowTaskCompletedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventTimerStarted with
+  attributes := some (.timer_started_event_attributes {
+    timer_id := "timer-1"
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
+private def timerFired (eventId startedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventTimerFired with
+  attributes := some (.timer_fired_event_attributes {
+    timer_id := "timer-1"
+    started_event_id := startedEventId
+  })
+}
+
 private def childInitiated
     (eventId workflowTaskCompletedEventId : Int64)
     (control : String) : Event := {
@@ -218,6 +245,20 @@ private def commandKind : Command.Intent → CommandKind
       .continueAsNew _ => .terminal
   | _ => .other
 
+private inductive UpdateCommandKind where
+  | accepted (protocolInstanceId : String)
+  | completed (protocolInstanceId : String)
+deriving BEq, DecidableEq, Repr
+
+private def updateCommandKind? : Command.Intent → Option UpdateCommandKind
+  | .protocolMessage protocol =>
+      match protocol.expectedEvent with
+      | .updateAccepted protocolInstanceId _ _ =>
+          some (.accepted protocolInstanceId)
+      | .updateCompleted protocolInstanceId =>
+          some (.completed protocolInstanceId)
+  | _ => none
+
 private def orderingWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← Timer.start timerAttributes
   Workflow.recordMarker markerAttributes
@@ -301,8 +342,25 @@ private def updateRegistration : Registered Unit Unit := {
     pure (.completeSuccess (stringCodec.encode s!"updated:{status}"))
 }
 
+private def workflowUpdateRequest
+    (name : String := "set-status")
+    (updateId : String := "update-1")
+    (requestId : String := "request-1") :
+    _root_.temporal.api.update.v1.Request := {
+  «meta» := some {
+    update_id := updateId
+    identity := "client-1"
+  }
+  input := some {
+    name
+    args := some (stringCodec.encode "ready")
+  }
+  request_id := requestId
+}
+
 private def updateActivation
-    (name : String := "set-status") : IO Activation.WorkflowActivation := do
+    (name : String := "set-status")
+    (replayAccepted : Bool := false) : IO Activation.WorkflowActivation := do
   let some startEventId := Activation.EventId.ofInt64? 1
     | fail "valid Workflow start Event ID was rejected"
   let some sequencingEventId := Activation.EventId.ofInt64? 2
@@ -310,22 +368,13 @@ private def updateActivation
   let some timestamp := Activation.WorkflowTimestamp.ofParts?
       1_700_000_123 456
     | fail "valid Workflow timestamp was rejected"
-  let request : _root_.temporal.api.update.v1.Request := {
-    «meta» := some {
-      update_id := "update-1"
-      identity := "client-1"
-    }
-    input := some {
-      name
-      args := some (stringCodec.encode "ready")
-    }
-    request_id := "request-1"
-  }
+  let request := workflowUpdateRequest name
   let update : Activation.WorkflowUpdate := {
     requestMessageId := "request-message-1"
     protocolInstanceId := "update-1"
     sequencingEventId
     request
+    replayAccepted
   }
   let jobs : Array Activation.Job := #[
     {
@@ -353,6 +402,37 @@ private def updateActivation
   }
   let some activation := Activation.WorkflowActivation.create? metadata jobs
     | fail "ordered public Update activation was rejected"
+  pure activation
+
+private def multipleUpdateActivation : IO Activation.WorkflowActivation := do
+  let first ← updateActivation "fail"
+  let some firstJob := first.jobs[1]?
+    | fail "first Update job was missing"
+  let .updateWorkflow firstUpdate := firstJob.variant
+    | fail "first Update job changed kind"
+  let secondRequest := {
+    firstUpdate.request with
+    «meta» := firstUpdate.request.«meta».map fun metadata => {
+      metadata with update_id := "update-2"
+    }
+    input := some {
+      name := "reject"
+      args := some (stringCodec.encode "ignored")
+    }
+    request_id := "request-2"
+  }
+  let secondUpdate : Activation.WorkflowUpdate := {
+    firstUpdate with
+    requestMessageId := "request-message-2"
+    protocolInstanceId := "update-2"
+    request := secondRequest
+  }
+  let jobs := first.jobs.push {
+    sourceEventId := some firstUpdate.sequencingEventId
+    variant := .updateWorkflow secondUpdate
+  }
+  let some activation := Activation.WorkflowActivation.create? first.metadata jobs
+    | fail "ordered multiple-Update activation was rejected"
   pure activation
 
 private def assertUpdateCorrelation
@@ -412,6 +492,544 @@ private def testSynchronousWorkflowUpdate : IO Unit := do
           "unsupported Workflow update 'unsupported'")
         "public Workflow Update handler error changed its rejection failure"
   | _ => fail "public Workflow Update handler error was not rejected"
+
+private def asynchronousUpdateRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    Workflow.recordMarker { marker_name := "before-update" }
+    Workflow.quiesce
+    pure ()
+  query := some fun scheduler query =>
+    if query.name == "update-settled" then
+      let settled := scheduler.retainedRoots.isEmpty
+      pure (.answered (stringCodec.encode <|
+        if settled then "settled" else "pending"))
+    else
+      throw "unsupported query"
+  asyncUpdate := some {
+    validate := fun _ update => do
+      let some input := update.request.input
+        | throw "Workflow update input is missing"
+      if input.name == "reject" then
+        pure (.reject (Payloads.failureOf "Update validator rejected request"))
+      else if input.name == "fail" || input.name == "set-status" then
+        pure .accept
+      else
+        throw s!"unsupported Workflow update '{input.name}'"
+    handle := fun _ update => do
+      let some input := update.request.input
+        | throw "Workflow update input is missing"
+      if input.name == "fail" then
+        pure (Workflow.failMessage "accepted Update failed")
+      else if input.name == "set-status" then
+        pure (AsyncUpdateHandler.resultWith stringCodec do
+          let resolution ← Timer.sleep timerAttributes
+          unless resolution == .fired do
+            Workflow.failMessage "Update Timer did not fire"
+          pure "updated:ready")
+      else if input.name == "reject" then
+        -- Accepted replay skips the current validator and reconstructs the
+        -- handler directly.
+        pure (pure (stringCodec.encode "accepted-on-replay"))
+      else
+        throw s!"unsupported Workflow update '{input.name}'"
+  }
+}
+
+private def followupUpdateActivation : IO Activation.WorkflowActivation := do
+  let some startedEventId := Activation.EventId.ofInt64? 3
+    | fail "valid follow-up Workflow Task Event ID was rejected"
+  let some timestamp := Activation.WorkflowTimestamp.ofParts?
+      1_700_000_124 456
+    | fail "valid follow-up Workflow timestamp was rejected"
+  let jobs : Array Activation.Job := #[
+    {
+      sourceEventId := none
+      variant := .resolveTimer {
+        seq := Activation.OperationSeq.ofNat 1
+        resolution := .fired
+      }
+    },
+    {
+      sourceEventId := none
+      variant := .queryWorkflow {
+        id := .request "settled-query"
+        name := "update-settled"
+      }
+    }
+  ]
+  let metadata : Activation.Metadata := {
+    temporalNamespace := "payments"
+    workflowId := "workflow-1"
+    runId := "run-1"
+    workflowType := "PublicWorkflow"
+    workflowTaskStartedEventId := some startedEventId
+    timestamp
+    replaying := false
+    historyLength := 3
+  }
+  let some activation := Activation.WorkflowActivation.create? metadata jobs
+    | fail "ordered follow-up Update activation was rejected"
+  pure activation
+
+private def completionBeforeAdmissionActivation :
+    IO Activation.WorkflowActivation := do
+  let template ← updateActivation "fail"
+  let some templateJob := template.jobs[1]?
+    | fail "later Update template job was missing"
+  let .updateWorkflow templateUpdate := templateJob.variant
+    | fail "later Update template changed family"
+  let request := {
+    templateUpdate.request with
+    «meta» := templateUpdate.request.«meta».map fun metadata => {
+      metadata with update_id := "update-2"
+    }
+    request_id := "request-2"
+  }
+  let update : Activation.WorkflowUpdate := {
+    templateUpdate with
+    requestMessageId := "request-message-2"
+    protocolInstanceId := "update-2"
+    request
+  }
+  let followup ← followupUpdateActivation
+  let some timerJob := followup.jobs[0]?
+    | fail "earlier Update Timer resolution was missing"
+  let jobs := #[timerJob, {
+    sourceEventId := none
+    variant := .updateWorkflow update
+  }]
+  let some activation := Activation.WorkflowActivation.create?
+      followup.metadata jobs
+    | fail "completion-before-admission activation was rejected"
+  pure activation
+
+private def activateAsyncUpdate
+    (name : String) :
+    IO (Engine.FrontendTurn
+      (Deterministic.State Internal.Program Internal.ResultEnvelope)) := do
+  let activation ← updateActivation name
+  let frontend := asynchronousUpdateRegistration.frontend
+  match frontend.activate frontend.initial Machine.Store.empty activation with
+  | .ok turn => pure turn
+  | .error error =>
+      fail s!"asynchronous Workflow Update activation failed: {repr error}"
+
+private inductive AsyncRootTerminalKind where
+  | complete
+  | fail
+  | cancel
+  | continueAsNew
+
+private def asyncRootTerminalWorkflow :
+    AsyncRootTerminalKind → Unit → Workflow Unit
+  | .complete, _ => pure ()
+  | .fail, _ => Workflow.failMessage "root failed"
+  | .cancel, _ => Workflow.cancel {}
+  | .continueAsNew, _ => Workflow.continueAsNew {}
+
+private def rootTerminalUpdateRegistration
+    (kind : AsyncRootTerminalKind) : Registered Unit Unit := {
+  asynchronousUpdateRegistration with
+  workflow := asyncRootTerminalWorkflow kind
+}
+
+private def expectRootTerminalAbandonsUpdate
+    (kind : AsyncRootTerminalKind) (label : String) : IO Unit := do
+  let activation ← updateActivation "set-status"
+  let frontend := (rootTerminalUpdateRegistration kind).frontend
+  let turn ← match frontend.activate frontend.initial Machine.Store.empty
+      activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"{label} failed: {repr error}"
+  expect (turn.updateResults.size == 1 && turn.state.terminalSelected &&
+      turn.state.pendingUpdates.isEmpty &&
+      Machine.Store.commandPlanSize turn.store == 2)
+    s!"{label} was deferred or lost Update acceptance"
+  let some acceptance := turn.updateResults[0]?
+    | fail s!"{label} omitted Update acceptance"
+  match acceptance.response with
+  | .accept => pure ()
+  | _ => fail s!"{label} changed accepted Update into another response"
+  let some scheduler := turn.state.scheduler
+    | fail s!"{label} lost scheduler state"
+  expect (scheduler.rootExit.isSome && scheduler.retainedFibers.isEmpty &&
+      scheduler.retainedRoots.isEmpty &&
+      scheduler.retainedRootExits.isEmpty &&
+      scheduler.operationWaitCount == 0 && scheduler.knownOperations.isEmpty)
+    s!"{label} retained an accepted Update program or owned wait"
+  let encoded ← match UpdateBoundary.advance UpdateBoundary.State.empty
+      { updates := #[acceptance.update] } turn.updateResults with
+    | .ok (_, encoded) => pure encoded
+    | .error error => fail s!"{label} Update encoding failed: {repr error}"
+  let protocolStore ← encoded.effects.foldlM (fun store effect =>
+    match Machine.Store.emitProtocol store effect with
+    | .ok store => pure store
+    | .error error => fail s!"{label} protocol emission failed: {repr error}")
+    turn.store
+  let finalized ← match Machine.Store.finalizeCommands protocolStore with
+    | .ok finalized => pure finalized
+    | .error error => fail s!"{label} terminal finalization failed: {repr error}"
+  let some terminal := finalized.commands[1]?
+    | fail s!"{label} omitted its terminal command"
+  match kind, terminal with
+  | .complete, .completeWorkflow _
+  | .fail, .failWorkflow _
+  | .cancel, .cancelWorkflow _
+  | .continueAsNew, .continueAsNew _ => pure ()
+  | _, _ => fail s!"{label} selected the wrong terminal command"
+
+private def testAsyncUpdateDoesNotDeferRootTerminal : IO Unit := do
+  expectRootTerminalAbandonsUpdate .complete "root completion"
+  expectRootTerminalAbandonsUpdate .fail "root failure"
+  expectRootTerminalAbandonsUpdate .cancel "root cancellation"
+  expectRootTerminalAbandonsUpdate .continueAsNew "root continue-as-new"
+
+private def testAsynchronousWorkflowUpdate : IO Unit := do
+  let admitted ← activateAsyncUpdate "set-status"
+  expect (admitted.updateResults.size == 1 &&
+      admitted.state.pendingUpdates.length == 1 &&
+      Machine.Store.commandPlanSize admitted.store == 3)
+    "suspending Workflow Update did not remain accepted and pending"
+  let some acceptance := admitted.updateResults[0]?
+    | fail "asynchronous Workflow Update omitted acceptance"
+  match acceptance.response with
+  | .accept => pure ()
+  | _ => fail "asynchronous Workflow Update completed before its Timer fired"
+  let some admittedScheduler := admitted.state.scheduler
+    | fail "asynchronous Workflow Update lost scheduler state"
+  expect (admittedScheduler.rootExit.isNone &&
+      !admitted.state.terminalSelected &&
+      admittedScheduler.retainedRoots.length == 1 &&
+      admittedScheduler.operationWaitCount == 1)
+    "accepted Workflow Update was not retained beside the open root"
+
+  let encoded ← match UpdateBoundary.advance UpdateBoundary.State.empty
+      { updates := #[acceptance.update] } admitted.updateResults with
+    | .ok (_, encoded) => pure encoded
+    | .error error => fail s!"Update acceptance encoding failed: {repr error}"
+  let protocolStore ← encoded.effects.foldlM (fun store effect =>
+    match Machine.Store.emitProtocol store effect with
+    | .ok store => pure store
+    | .error error => fail s!"Update acceptance emission failed: {repr error}")
+    admitted.store
+  let finalized ← match Machine.Store.finalizeCommands protocolStore with
+    | .ok finalized => pure finalized
+    | .error error => fail s!"Update Timer finalization failed: {repr error}"
+  let followup ← followupUpdateActivation
+  let frontend := asynchronousUpdateRegistration.frontend
+  let completed ← match frontend.activate admitted.state finalized.store followup with
+    | .ok turn => pure turn
+    | .error error => fail s!"asynchronous Update completion failed: {repr error}"
+  expect (completed.updateResults.size == 1 &&
+      completed.state.pendingUpdates.isEmpty &&
+      completed.state.terminalSelected)
+    "later activation did not complete exactly one accepted Update"
+  let some completion := completed.updateResults[0]?
+    | fail "later activation omitted the Update completion"
+  match completion.response with
+  | .completeSuccess payloads =>
+      let value ← match stringCodec.decode payloads with
+        | .ok value => pure value
+        | .error error => fail s!"async Update result was invalid: {repr error}"
+      expect (value == "updated:ready")
+        "async Update completion changed its Workflow result"
+  | _ => fail "accepted Update did not complete successfully after its Timer"
+  let some query := completed.queryResults[0]?
+    | fail "Update follow-up activation omitted its query result"
+  match query.outcome with
+  | .answered payloads =>
+      let value ← match stringCodec.decode payloads with
+        | .ok value => pure value
+        | .error error => fail s!"post-Update query was invalid: {repr error}"
+      expect (value == "settled")
+        "query ran before the accepted Update's second scheduler settle"
+  | .failed failure =>
+      fail s!"post-Update query failed: {failure.«message»}"
+
+  let rejected ← activateAsyncUpdate "reject"
+  expect (rejected.updateResults.size == 1 &&
+      rejected.state.pendingUpdates.isEmpty)
+    "pre-accept Update rejection created retained work"
+  let some rejection := rejected.updateResults[0]?
+    | fail "pre-accept Update rejection was missing"
+  match rejection.response with
+  | .reject failure =>
+      expect (failure.«message» == "Update validator rejected request")
+        "pre-accept Update rejection changed its failure"
+  | _ => fail "Update validator rejection was not emitted before acceptance"
+
+  let failed ← activateAsyncUpdate "fail"
+  expect (failed.updateResults.size == 2 &&
+      failed.state.pendingUpdates.isEmpty)
+    "accepted Update failure did not terminate its retained lifecycle"
+  let some failedAcceptance := failed.updateResults[0]?
+    | fail "failed Update omitted acceptance"
+  let some failedCompletion := failed.updateResults[1]?
+    | fail "failed Update omitted completion"
+  match failedAcceptance.response, failedCompletion.response with
+  | .accept, .completeFailure failure =>
+      expect (failure.«message» == "accepted Update failed")
+        "post-accept Workflow failure changed its completion failure"
+  | _, _ => fail "post-accept Workflow failure became rejection or Task failure"
+
+  let replayActivation ← updateActivation "reject" true
+  let frontend := asynchronousUpdateRegistration.frontend
+  let replayRejected ← match frontend.activate frontend.initial
+      Machine.Store.empty replayActivation with
+    | .ok turn => pure turn
+    | .error error => fail s!"replay Update rejection failed: {repr error}"
+  expect (replayRejected.updateResults.size == 2)
+    "accepted replay Update did not skip validation and run its handler"
+  let some replayAcceptance := replayRejected.updateResults[0]?
+    | fail "accepted replay Update omitted reconstructed acceptance"
+  let some replayCompletion := replayRejected.updateResults[1]?
+    | fail "accepted replay Update omitted reconstructed completion"
+  expect replayAcceptance.update.replayAccepted
+    "accepted replay Update lost its replay-admission marker"
+  match replayAcceptance.response, replayCompletion.response with
+  | .accept, .completeSuccess _ => pure ()
+  | _, _ => fail "accepted replay reran validation or lost handler completion"
+
+  let multipleActivation ← multipleUpdateActivation
+  let multiple ← match frontend.activate frontend.initial Machine.Store.empty
+      multipleActivation with
+    | .ok turn => pure turn
+    | .error error => fail s!"multiple Workflow Updates failed: {repr error}"
+  expect (multiple.updateResults.size == 3)
+    "multiple Updates emitted the wrong lifecycle response count"
+  let some firstAdmission := multiple.updateResults[0]?
+    | fail "first Update admission was missing"
+  let some secondAdmission := multiple.updateResults[1]?
+    | fail "second Update admission was missing"
+  let some firstCompletion := multiple.updateResults[2]?
+    | fail "first Update completion was missing"
+  expect (firstAdmission.update.protocolInstanceId == "update-1" &&
+      secondAdmission.update.protocolInstanceId == "update-2" &&
+      firstCompletion.update.protocolInstanceId == "update-1")
+    "multiple Update responses changed deterministic admission/completion order"
+  match firstAdmission.response, secondAdmission.response,
+      firstCompletion.response with
+  | .accept, .reject _, .completeFailure _ => pure ()
+  | _, _, _ =>
+      fail "multiple Updates crossed or collapsed their lifecycle transitions"
+
+private def testUpdateCompletionBeforeLaterAcceptance : IO Unit := do
+  let admitted ← activateAsyncUpdate "set-status"
+  let some acceptance := admitted.updateResults[0]?
+    | fail "earlier Update omitted acceptance"
+  let (updateState, acceptanceEffects) ← match
+      UpdateBoundary.advance UpdateBoundary.State.empty
+        { updates := #[acceptance.update] } admitted.updateResults with
+    | .ok advanced => pure advanced
+    | .error error =>
+        fail s!"earlier Update acceptance encoding failed: {repr error}"
+  let store ← acceptanceEffects.effects.foldlM (fun store effect =>
+    match Machine.Store.emitProtocol store effect with
+    | .ok store => pure store
+    | .error error =>
+        fail s!"earlier Update acceptance emission failed: {repr error}")
+    admitted.store
+  let first ← match Machine.Store.finalizeCommands store with
+    | .ok finalized => pure finalized
+    | .error error => fail s!"earlier Update finalization failed: {repr error}"
+
+  let activation ← completionBeforeAdmissionActivation
+  let frontend := asynchronousUpdateRegistration.frontend
+  let turn ← match frontend.activate admitted.state first.store activation with
+    | .ok turn => pure turn
+    | .error error =>
+        fail s!"completion-before-admission activation failed: {repr error}"
+  let some earlierCompletion := turn.updateResults[0]?
+    | fail "earlier Update completion was missing"
+  let some laterAcceptance := turn.updateResults[1]?
+    | fail "later Update acceptance was missing"
+  match earlierCompletion.response, laterAcceptance.response with
+  | .completeSuccess _, .accept => pure ()
+  | _, _ => fail "cross-Update lifecycle result order changed"
+
+  let (_, encoded) ← match UpdateBoundary.advance updateState
+      { updates := #[laterAcceptance.update] } turn.updateResults with
+    | .ok advanced => pure advanced
+    | .error error =>
+        fail s!"cross-Update lifecycle encoding failed: {repr error}"
+  let store ← encoded.effects.foldlM (fun store effect =>
+    match Machine.Store.emitProtocol store effect with
+    | .ok store => pure store
+    | .error error =>
+        fail s!"cross-Update protocol emission failed: {repr error}") turn.store
+  let finalized ← match Machine.Store.finalizeCommands store with
+    | .ok finalized => pure finalized
+    | .error error =>
+        fail s!"cross-Update command finalization failed: {repr error}"
+  expect (finalized.commands.filterMap updateCommandKind? == #[
+      .completed "update-1", .accepted "update-2"
+    ]) "later acceptance crossed an earlier retained Update completion"
+  expect (finalized.messages.map (·.id) == #[
+      "request-message-1/complete", "request-message-2/accept"
+    ]) "cross-Update messages changed causal result order"
+
+private def updateAdmittedEvent (eventId : Int64) : Event := {
+  event eventId .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED with
+  attributes := some (.workflow_execution_update_admitted_event_attributes {
+    request := some workflowUpdateRequest
+  })
+}
+
+private def updateAcceptedEvent
+    (eventId sequencingEventId : Int64) : Event := {
+  event eventId .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED with
+  attributes := some (.workflow_execution_update_accepted_event_attributes {
+    protocol_instance_id := "update-1"
+    accepted_request_message_id := "update-1/request"
+    accepted_request_sequencing_event_id := sequencingEventId
+    accepted_request := some workflowUpdateRequest
+  })
+}
+
+private def testAsynchronousUpdateEngineReplay : IO Unit := do
+  let admittedHistory := #[
+    workflowStarted,
+    updateAdmittedEvent 2,
+    workflowTaskScheduled 3,
+    workflowTaskStarted 4 3 1_700_000_123
+  ]
+  let admitted ← getOk "Engine async Update admission failed" <|
+    Engine.run "payments" asynchronousUpdateRegistration.frontend
+      (task admittedHistory 4)
+  expect (admitted.completion.intents.map Replay.kindOfIntent == #[
+      .recordMarker, .protocolMessage, .startTimer
+    ])
+    "Update acceptance did not separate pre-admission work from handler work"
+  expect (admitted.completion.messages.map (·.id) ==
+      #["update-1/request/accept"])
+    "Engine async Update admission emitted the wrong protocol message"
+
+  let completionHistory := admittedHistory ++ #[
+    workflowTaskCompleted 5 3 4,
+    markerRecorded 6 5 "before-update",
+    updateAcceptedEvent 7 2,
+    timerStarted 8 5,
+    timerFired 9 8,
+    workflowTaskScheduled 10,
+    workflowTaskStarted 11 10 1_700_000_124
+  ]
+  let currentTask := {
+    task completionHistory 11 with previous_started_event_id := 4
+  }
+  let completed ← getOk "Engine async Update completion failed" <|
+    Engine.run "payments" asynchronousUpdateRegistration.frontend currentTask
+  expect (completed.matchedCommands.map (·.eventId) == #[6, 7, 8] &&
+      completed.matchedCommands.map (·.kind) == #[
+        .recordMarker, .protocolMessage, .startTimer
+      ])
+    "Engine replay changed async Update admission command ordering"
+  expect (completed.completion.intents.map Replay.kindOfIntent == #[
+      .protocolMessage, .completeWorkflow
+    ] && completed.completion.messages.map (·.id) ==
+      #["update-1/request/complete"])
+    "later Timer activation did not complete the Update before the root"
+
+private def orderedUpdateActivation
+    (signalFirst : Bool) : IO Activation.WorkflowActivation := do
+  let some startEventId := Activation.EventId.ofInt64? 1
+    | fail "valid ordered start Event ID was rejected"
+  let signalEventValue : Int64 := if signalFirst then 2 else 3
+  let updateEventValue : Int64 := if signalFirst then 3 else 2
+  let some signalEventId := Activation.EventId.ofInt64? signalEventValue
+    | fail "valid ordered Signal Event ID was rejected"
+  let some updateEventId := Activation.EventId.ofInt64? updateEventValue
+    | fail "valid ordered Update Event ID was rejected"
+  let some taskEventId := Activation.EventId.ofInt64? 4
+    | fail "valid ordered Workflow Task Event ID was rejected"
+  let some timestamp := Activation.WorkflowTimestamp.ofParts?
+      1_700_000_125 456
+    | fail "valid ordered Workflow timestamp was rejected"
+  let start : Activation.Job := {
+    sourceEventId := some startEventId
+    variant := .startWorkflow {
+      originalExecutionRunId := "run-1"
+      firstExecutionRunId := "run-1"
+      attempt := 1
+    }
+  }
+  let signal : Activation.Job := {
+    sourceEventId := some signalEventId
+    variant := .signalWorkflow {
+      name := "before-validation"
+      identity := "sender"
+    }
+  }
+  let update : Activation.Job := {
+    sourceEventId := some updateEventId
+    variant := .updateWorkflow {
+      requestMessageId := "ordered-update/request"
+      protocolInstanceId := "ordered-update"
+      sequencingEventId := updateEventId
+      request := workflowUpdateRequest "set-status" "ordered-update"
+        "ordered-request"
+    }
+  }
+  let jobs := if signalFirst then #[start, signal, update]
+    else #[start, update, signal]
+  let metadata : Activation.Metadata := {
+    temporalNamespace := "payments"
+    workflowId := "workflow-1"
+    runId := "run-1"
+    workflowType := "PublicWorkflow"
+    workflowTaskStartedEventId := some taskEventId
+    timestamp
+    replaying := false
+    historyLength := 4
+  }
+  let some activation := Activation.WorkflowActivation.create? metadata jobs
+    | fail "ordered Signal/Update activation was rejected"
+  pure activation
+
+private def orderedUpdateRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => Workflow.quiesce
+  asyncUpdate := some {
+    validate := fun scheduler _ =>
+      if scheduler.signalBuffer.isEmpty then
+        pure .accept
+      else
+        pure (.reject (Payloads.failureOf "earlier Signal observed"))
+    handle := fun _ _ => pure (pure {})
+  }
+}
+
+private def testUpdateSignalEventOrdering : IO Unit := do
+  let frontend := orderedUpdateRegistration.frontend
+  let updateFirstActivation ← orderedUpdateActivation false
+  let updateFirst ← match frontend.activate frontend.initial
+      Machine.Store.empty updateFirstActivation with
+    | .ok turn => pure turn
+    | .error error => fail s!"Update-first activation failed: {repr error}"
+  expect (updateFirst.updateResults.size == 2)
+    "a later Signal changed the earlier Update validator snapshot"
+  let some firstResponse := updateFirst.updateResults[0]?
+    | fail "Update-first activation omitted acceptance"
+  let some secondResponse := updateFirst.updateResults[1]?
+    | fail "Update-first activation omitted completion"
+  match firstResponse.response, secondResponse.response with
+  | .accept, .completeSuccess _ => pure ()
+  | _, _ => fail "Update-first activation did not accept and complete"
+
+  let signalFirstActivation ← orderedUpdateActivation true
+  let signalFirst ← match frontend.activate frontend.initial
+      Machine.Store.empty signalFirstActivation with
+    | .ok turn => pure turn
+    | .error error => fail s!"Signal-first activation failed: {repr error}"
+  let some rejection := signalFirst.updateResults[0]?
+    | fail "Signal-first activation omitted its Update result"
+  match rejection.response with
+  | .reject failure =>
+      expect (failure.«message» == "earlier Signal observed")
+        "Update validator did not observe the earlier Signal"
+  | _ => fail "Signal-first activation accepted against the wrong snapshot"
 
 private def timeTask : Engine.WorkflowTask :=
   let queries := (Std.HashMap.emptyWithCapacity 2)
@@ -844,6 +1462,11 @@ def runTests : IO Unit := do
   testOperationOrdering
   testImmediateCommandValidation
   testSynchronousWorkflowUpdate
+  testAsynchronousWorkflowUpdate
+  testUpdateCompletionBeforeLaterAcceptance
+  testAsyncUpdateDoesNotDeferRootTerminal
+  testAsynchronousUpdateEngineReplay
+  testUpdateSignalEventOrdering
   testCodecsTimeAndEventWaits
   testTypedOperationWaits
   testChildStartAndResultWaits

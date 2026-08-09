@@ -330,6 +330,91 @@ private def testQuiescenceAndCancellation : IO Unit := do
   expect (cancellation.actions == #["requested"])
     "buffered cancellation did not wake its exact waiter"
 
+private def testRootClosureAbandonsRetainedFiber : IO Unit := do
+  let retainedProgram : Program :=
+    .allocate .timer fun timerSeq =>
+      .timer timerSeq fun resolution =>
+        match resolution with
+        | .fired => .complete "update-completed"
+        | .canceled => .complete "update-canceled"
+  let scheduler : Scheduler Program String :=
+    Scheduler.create (.complete "root-completed")
+  let (scheduler, retainedId) := scheduler.enqueueRetained retainedProgram
+  let completed ← runOk "root closure did not abandon retained work" scheduler
+  expectCompleted completed "root-completed" "root with retained work"
+  expect (retainedId.value == 1 && completed.steps == 1 &&
+      completed.scheduler.retainedFibers.isEmpty &&
+      completed.scheduler.retainedRoots.isEmpty &&
+      completed.scheduler.retainedRootExits.isEmpty &&
+      completed.scheduler.retainedExits.isEmpty &&
+      completed.scheduler.operationWaitCount == 0)
+    "root closure ran or retained its protocol-owned fiber"
+
+private def testRootClosureClearsRetainedWaits : IO Unit := do
+  let root : Program :=
+    .signal "close-root" fun _ => .complete "root"
+  let retained : Program :=
+    .allocate .timer fun timerSeq =>
+      .timer timerSeq fun _ => .complete "retained-root"
+  let scheduler : Scheduler Program String := Scheduler.create root
+  let (scheduler, retainedId) := scheduler.enqueueRetained retained
+  let waiting ← runOk "retained Timer wait was not established" scheduler
+  expect (waiting.scheduler.rootExit.isNone &&
+      waiting.scheduler.retainedRoots == [retainedId] &&
+      waiting.scheduler.operationWaitCount == 1)
+    "open root did not retain its Update Timer wait"
+  let closing ← getOk "root-closing signal was rejected" <|
+    waiting.scheduler.ingestAt (timestamp 52) #[{
+      sourceEventId := none
+      variant := .signalWorkflow { name := "close-root" }
+    }]
+  let completed ← runOk "root did not close over retained Timer" closing
+  expectCompleted completed "root" "root-closing signal"
+  expect (completed.scheduler.retainedFibers.isEmpty &&
+      completed.scheduler.retainedRoots.isEmpty &&
+      completed.scheduler.retainedRootExits.isEmpty &&
+      completed.scheduler.retainedExits.isEmpty &&
+      completed.scheduler.operationWaitCount == 0 &&
+      completed.scheduler.knownOperations.isEmpty)
+    "root closure did not abandon retained ownership and operation waits"
+
+private def testRetainedStructuredConcurrencyWhileRootOpen : IO Unit := do
+  let root : Program :=
+    .signal "finish-root" fun _ => .complete "root"
+  let retained : Program :=
+    .spawn
+      (.signal "finish-update-child" fun _ => .complete "retained-child")
+      (fun _ => .complete "retained-root")
+  let scheduler : Scheduler Program String := Scheduler.create root
+  let (scheduler, retainedId) := scheduler.enqueueRetained retained
+  let waiting ← runOk "retained descendant scheduling failed" scheduler
+  expect (waiting.scheduler.rootExit.isNone &&
+      waiting.scheduler.retainedRoots == [retainedId] &&
+      waiting.scheduler.retainedRootExits.length == 1 &&
+      waiting.scheduler.retainedExits.isEmpty)
+    "unjoined retained descendant did not hold its lineage open"
+  let resumed ← getOk "retained descendant signal was rejected" <|
+    waiting.scheduler.ingestAt (timestamp 53) #[{
+      sourceEventId := none
+      variant := .signalWorkflow { name := "finish-update-child" }
+    }]
+  let updateCompleted ← runOk
+    "retained descendant did not finish its lineage" resumed
+  match updateCompleted.outcome with
+  | .blocked => pure ()
+  | _ => fail "retained Update completion closed the still-open root"
+  let (scheduler, exits) := updateCompleted.scheduler.drainRetainedExits
+  expect (exits.size == 1 && scheduler.retainedFibers.isEmpty &&
+      scheduler.retainedRoots.isEmpty && scheduler.rootExit.isNone)
+    "finished retained lineage leaked ownership or changed root liveness"
+  let closing ← getOk "final root signal was rejected" <|
+    scheduler.ingestAt (timestamp 54) #[{
+      sourceEventId := none
+      variant := .signalWorkflow { name := "finish-root" }
+    }]
+  let completed ← runOk "open root did not complete after Update" closing
+  expectCompleted completed "root" "root after retained Update"
+
 private def testTypedRejections : IO Unit := do
   let operationSeq := seq 70
   let duplicateWait : Program := .spawn
@@ -401,6 +486,9 @@ def run : IO Unit := do
   testAllocatedChildCanAwaitBothPhases
   testResolutionBeforeAwait
   testQuiescenceAndCancellation
+  testRootClosureAbandonsRetainedFiber
+  testRootClosureClearsRetainedWaits
+  testRetainedStructuredConcurrencyWhileRootOpen
   testTypedRejections
   IO.println "Temporal Workflow scheduler tests passed"
 
