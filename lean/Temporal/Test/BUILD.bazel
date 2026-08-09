@@ -26,6 +26,13 @@ lean_test(
 )
 
 lean_test(
+    name = "failure_test",
+    srcs = ["Failure.lean"],
+    deps = ["//lean/Temporal:failure"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "liveness_test",
     srcs = ["Liveness.lean"],
     deps = ["//lean/Temporal/Worker:liveness"],
@@ -42,6 +49,139 @@ lean_test(
         "//:macos": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
+)
+
+lean_test(
+    name = "history_test",
+    srcs = ["History.lean"],
+    deps = ["//lean/Temporal/Workflow:history"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "task_chunk_test",
+    srcs = ["TaskChunk.lean"],
+    deps = ["//lean/Temporal/Workflow:task_chunk"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "semantic_history_test",
+    srcs = ["SemanticHistory.lean"],
+    deps = ["//lean/Temporal/Workflow:semantic_history"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "activation_test",
+    srcs = ["Activation.lean"],
+    deps = ["//lean/Temporal/Workflow:activation"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "scheduler_test",
+    srcs = ["Scheduler.lean"],
+    deps = ["//lean/Temporal/Workflow:scheduler"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "event_jobs_test",
+    srcs = ["EventJobs.lean"],
+    deps = ["//lean/Temporal/Workflow:event_jobs"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "query_boundary_test",
+    srcs = ["QueryBoundary.lean"],
+    deps = ["//lean/Temporal/Workflow:query_boundary"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "activation_builder_test",
+    srcs = ["ActivationBuilder.lean"],
+    deps = ["//lean/Temporal/Workflow:activation_builder"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "workflow_command_test",
+    srcs = ["WorkflowCommand.lean"],
+    deps = ["//lean/Temporal/Workflow:command"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "replay_test",
+    srcs = ["Replay.lean"],
+    deps = ["//lean/Temporal/Workflow:replay"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "replayer_test",
+    srcs = ["Replayer.lean"],
+    deps = ["//lean/Temporal/Workflow:replayer"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "task_failure_test",
+    srcs = ["TaskFailure.lean"],
+    deps = ["//lean/Temporal/Workflow:task_failure"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "timer_machine_test",
+    srcs = ["TimerMachine.lean"],
+    deps = ["//lean/Temporal/Workflow:timer_machine"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "activity_machine_test",
+    srcs = ["ActivityMachine.lean"],
+    deps = ["//lean/Temporal/Workflow:activity_machine"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "child_machine_test",
+    srcs = ["ChildMachine.lean"],
+    deps = ["//lean/Temporal/Workflow:child_machine"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "external_machine_test",
+    srcs = ["ExternalMachine.lean"],
+    deps = ["//lean/Temporal/Workflow:external_machine"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "terminal_machine_test",
+    srcs = ["TerminalMachine.lean"],
+    deps = ["//lean/Temporal/Workflow:terminal_machine"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "machine_store_test",
+    srcs = ["MachineStore.lean"],
+    deps = ["//lean/Temporal/Workflow:machine_store"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "proto_tier3_test",
+    srcs = ["ProtoTier3.lean"],
+    deps = ["//lean/Temporal/Proto:worker_wire"],
+    strip_module_prefix = "lean",
 )
 
 lean_test(

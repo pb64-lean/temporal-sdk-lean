@@ -1,0 +1,445 @@
+import Temporal.Workflow.Replayer
+
+namespace Temporal.Test.Replayer
+
+open Temporal.Workflow.Command
+open Temporal.Workflow.History
+open Temporal.Workflow.Replayer
+open Temporal.Workflow.TaskChunk
+
+private def fail (detail : String) : IO α :=
+  throw (IO.userError detail)
+
+private def expect (condition : Bool) (detail : String) : IO Unit :=
+  unless condition do fail detail
+
+private def event (id : Int64) (eventType : Int32) : Event := {
+  event_id := id
+  event_type := eventType
+}
+
+private def workflowStart : Event := {
+  event 1 Temporal.Proto.eventWorkflowExecutionStarted with
+  workflow_execution_started_event_attributes := some {
+    workflow_type := some { name := "ReplayWorkflow" }
+  }
+}
+
+private def wftScheduled (id : Int64) : Event := {
+  event id Temporal.Proto.eventWorkflowTaskScheduled with
+  workflow_task_scheduled_event_attributes := some {}
+}
+
+private def wftStarted (id scheduled : Int64) : Event := {
+  event id Temporal.Proto.eventWorkflowTaskStarted with
+  workflow_task_started_event_attributes := some { scheduled_event_id := scheduled }
+}
+
+private def wftCompleted
+    (id scheduled started : Int64) : Event := {
+  event id Temporal.Proto.eventWorkflowTaskCompleted with
+  workflow_task_completed_event_attributes := some {
+    scheduled_event_id := scheduled
+    started_event_id := started
+  }
+}
+
+private def wftFailed
+    (id scheduled started : Int64) : Event := {
+  event id Temporal.Proto.eventWorkflowTaskFailed with
+  workflow_task_failed_event_attributes := some {
+    scheduled_event_id := scheduled
+    started_event_id := started
+  }
+}
+
+private def wftTimedOut
+    (id scheduled started : Int64) : Event := {
+  event id Temporal.Proto.eventWorkflowTaskTimedOut with
+  workflow_task_timed_out_event_attributes := some {
+    scheduled_event_id := scheduled
+    started_event_id := started
+  }
+}
+
+private def timerStarted
+    (id workflowTaskCompletedEventId : Int64)
+    (timerId : String := "timer") : Event := {
+  event id Temporal.Proto.eventTimerStarted with
+  timer_started_event_attributes := some {
+    timer_id := timerId
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  }
+}
+
+private def timerFired
+    (id startedEventId : Int64)
+    (timerId : String := "timer") : Event := {
+  event id Temporal.Proto.eventTimerFired with
+  timer_fired_event_attributes := some {
+    timer_id := timerId
+    started_event_id := startedEventId
+  }
+}
+
+private def workflowTerminated (id : Int64) : Event := {
+  event id Temporal.Proto.eventWorkflowExecutionTerminated with
+  workflow_execution_terminated_event_attributes := some {}
+}
+
+private def closedActivityHistory : Array Event := #[
+  workflowStart,
+  wftScheduled 2,
+  wftStarted 3 2,
+  wftCompleted 4 2 3,
+  { event 5 Temporal.Proto.eventActivityTaskScheduled with
+    activity_task_scheduled_event_attributes := some {
+      activity_id := "a"
+      activity_type := some { name := "Activity" }
+      workflow_task_completed_event_id := 4
+    } },
+  { event 6 Temporal.Proto.eventActivityTaskStarted with
+    activity_task_started_event_attributes := some {
+      scheduled_event_id := 5
+    } },
+  { event 7 Temporal.Proto.eventActivityTaskCompleted with
+    activity_task_completed_event_attributes := some {
+      scheduled_event_id := 5
+      started_event_id := 6
+    } },
+  wftScheduled 8,
+  wftStarted 9 8,
+  wftCompleted 10 8 9,
+  { event 11 Temporal.Proto.eventWorkflowExecutionCompleted with
+    workflow_execution_completed_event_attributes := some {
+      workflow_task_completed_event_id := 10
+    } }
+]
+
+private def endingStartedId (chunk : Chunk) : Int64 :=
+  match chunk.ending with
+  | .workflowTask eventId => eventId
+  | .workflowExecution _ => 0
+
+private def happyFrontend : Frontend Nat := {
+  initial := 0
+  activate := fun state chunk =>
+    match endingStartedId chunk with
+    | 3 => pure (state + 1, #[.scheduleActivity {
+        activity_id := "a"
+        activity_type := some { name := "Activity" }
+      }])
+    | 9 => pure (state + 1, #[.completeWorkflow {}])
+    | eventId => throw s!"unexpected activation at {eventId}"
+}
+
+private def testClosedReplay : IO Unit := do
+  let result ← match run happyFrontend closedActivityHistory with
+    | .ok result => pure result
+    | .error error => fail s!"closed replay failed: {repr error}"
+  expect (result.finalState == 2) "frontend state was not retained across replay"
+  expect (result.activationCount == 2) "closed replay activation count changed"
+  expect (result.matchedCommands.map (·.eventId) == #[5, 11])
+    "closed replay did not match both persisted commands"
+  expect result.outgoingCommands.isEmpty
+    "closed replay leaked an outgoing command"
+
+private def testNondeterminismIsReported : IO Unit := do
+  let changed : Frontend Unit := {
+    initial := ()
+    activate := fun state chunk =>
+      if endingStartedId chunk == 3 then
+        pure (state, #[.startTimer {
+          timer_id := "changed"
+          start_to_fire_timeout := some { seconds := 1 }
+        }])
+      else
+        pure (state, #[.completeWorkflow {}])
+  }
+  match run changed closedActivityHistory with
+  | .error (.commandReplay (.commandKindMismatch 5 0
+      .startTimer .scheduleActivity)) => pure ()
+  | .error error => fail s!"nondeterminism classification changed: {repr error}"
+  | .ok _ => fail "changed Workflow decisions replayed successfully"
+
+private def testCurrentTaskReturnsOnlyOutgoingCommands : IO Unit := do
+  let history := #[workflowStart, wftScheduled 2, wftStarted 3 2]
+  let frontend : Frontend Unit := {
+    initial := ()
+    activate := fun state _ => pure (state, #[.startTimer {
+      timer_id := "new"
+      start_to_fire_timeout := some { seconds := 5 }
+    }])
+  }
+  let result ← match run frontend history (.currentTask 0) with
+    | .ok result => pure result
+    | .error error => fail s!"current replay failed: {repr error}"
+  expect (result.activationCount == 1) "current task did not activate exactly once"
+  expect (result.matchedCommands.isEmpty) "current command was treated as replay"
+  expect (result.outgoingCommands.size == 1)
+    "current command was not returned to the Worker"
+  match result.outgoingCommands[0]? with
+  | some (Intent.startTimer attributes) =>
+      expect (attributes.timer_id == "new") "outgoing Timer identity changed"
+  | _ => fail "outgoing command family changed"
+
+private def firstFailedRetryHistory : Array Event := #[
+  workflowStart,
+  wftScheduled 2,
+  wftStarted 3 2,
+  wftFailed 4 2 3,
+  wftScheduled 5,
+  wftStarted 6 5
+]
+
+private def retryFrontend : Frontend Nat := {
+  initial := 0
+  activate := fun state chunk =>
+    if endingStartedId chunk == 6 then
+      pure (state + 1, #[.startTimer {
+        timer_id := "retry-timer"
+        start_to_fire_timeout := some { seconds := 2 }
+      }])
+    else
+      throw s!"failed physical attempt activated at {endingStartedId chunk}"
+}
+
+private def testFirstFailureThenCurrentRetry : IO Unit := do
+  let result ← match run retryFrontend firstFailedRetryHistory
+      (.currentTask 3) with
+    | .ok result => pure result
+    | .error error => fail s!"first failed-attempt replay failed: {repr error}"
+  expect (result.finalState == 1 && result.activationCount == 1)
+    "the first failed attempt activated the frontend"
+  expect result.matchedCommands.isEmpty
+    "the failed attempt tried to match an uncommitted completion"
+  expect (result.outgoingCommands.size == 1)
+    "the current retry did not return its new command"
+
+private def testCommittedCommandsThenFailedRetry : IO Unit := do
+  let history := #[
+    workflowStart,
+    wftScheduled 2,
+    wftStarted 3 2,
+    wftCompleted 4 2 3,
+    timerStarted 5 4,
+    timerFired 6 5,
+    wftScheduled 7,
+    wftStarted 8 7,
+    wftFailed 9 7 8,
+    wftScheduled 10,
+    wftStarted 11 10
+  ]
+  let frontend : Frontend (Array Int64) := {
+    initial := #[]
+    activate := fun activations chunk =>
+      let started := endingStartedId chunk
+      match started with
+      | 3 => pure (activations.push started, #[.startTimer {
+          timer_id := "timer"
+          -- Timer duration is not replay identity.
+          start_to_fire_timeout := some { seconds := 99 }
+        }])
+      | 11 => pure (activations.push started, #[.completeWorkflow {}])
+      | _ => throw s!"failed physical attempt activated at {started}"
+  }
+  let result ← match run frontend history (.currentTask 8) with
+    | .ok result => pure result
+    | .error error => fail s!"failed-retry command replay failed: {repr error}"
+  expect (result.finalState == #[3, 11])
+    "the failed retry changed logical activation order"
+  expect (result.activationCount == 2)
+    "the failed retry created an extra activation"
+  expect (result.matchedCommands.map (·.eventId) == #[5])
+    "the committed Timer command was not matched exactly once"
+  expect (result.outgoingCommands.size == 1)
+    "the current retry did not retain its outgoing close command"
+
+private def testMultipleFailedAttemptsFoldTogether : IO Unit := do
+  let history := #[
+    workflowStart,
+    wftScheduled 2,
+    wftStarted 3 2,
+    wftFailed 4 2 3,
+    wftScheduled 5,
+    wftStarted 6 5,
+    wftTimedOut 7 5 6,
+    wftScheduled 8,
+    wftStarted 9 8,
+    wftFailed 10 8 9,
+    wftScheduled 11,
+    wftStarted 12 11
+  ]
+  let frontend : Frontend (Array Int64) := {
+    initial := #[]
+    activate := fun state chunk =>
+      let started := endingStartedId chunk
+      if started == 12 then
+        pure (state.push started, #[.startTimer { timer_id := "current" }])
+      else
+        throw s!"failed or timed-out attempt activated at {started}"
+  }
+  let result ← match run frontend history (.currentTask 9) with
+    | .ok result => pure result
+    | .error error => fail s!"multi-attempt replay failed: {repr error}"
+  expect (result.finalState == #[12] && result.activationCount == 1)
+    "failed and timed-out attempts were not folded into one activation"
+  expect (result.matchedCommands.isEmpty && result.outgoingCommands.size == 1)
+    "folded failed attempts changed command ownership"
+
+private def testReplayEmptyHeartbeatSequence : IO Unit := do
+  let history := #[
+    workflowStart,
+    wftScheduled 2,
+    wftStarted 3 2,
+    wftCompleted 4 2 3,
+    timerStarted 5 4,
+    timerFired 6 5,
+    wftScheduled 7,
+    wftStarted 8 7,
+    wftCompleted 9 7 8,
+    wftScheduled 10,
+    wftStarted 11 10,
+    wftCompleted 12 10 11,
+    wftScheduled 13,
+    wftStarted 14 13
+  ]
+  let frontend : Frontend (Array Int64) := {
+    initial := #[]
+    activate := fun activations chunk =>
+      let started := endingStartedId chunk
+      match started with
+      | 3 => pure (activations.push started,
+          #[.startTimer { timer_id := "timer" }])
+      | 8 => pure (activations.push started, #[])
+      | 14 => pure (activations.push started,
+          #[.completeWorkflow {}])
+      | _ => throw s!"replay-empty heartbeat activated at {started}"
+  }
+  let result ← match run frontend history (.currentTask 11) with
+    | .ok result => pure result
+    | .error error => fail s!"replay-empty heartbeat failed: {repr error}"
+  expect (result.finalState == #[3, 8, 14])
+    "replay-empty heartbeat introduced an activation"
+  expect (result.activationCount == 3)
+    "replay-empty heartbeat activation count changed"
+  expect (result.matchedCommands.map (·.eventId) == #[5])
+    "heartbeat replay changed committed command matching"
+  expect (result.outgoingCommands.size == 1)
+    "heartbeat replay lost the current command"
+
+private def testAbruptTerminalAfterFailedAttempt : IO Unit := do
+  let noCalls : Frontend Unit := {
+    initial := ()
+    activate := fun _ chunk =>
+      throw s!"failed attempt activated at {endingStartedId chunk}"
+  }
+  let result ← match run noCalls #[
+      workflowStart,
+      wftScheduled 2,
+      wftStarted 3 2,
+      wftFailed 4 2 3,
+      workflowTerminated 5
+    ] with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"failed-attempt abrupt termination failed: {repr error}"
+  expect (result.activationCount == 0)
+    "a failed attempt before abrupt termination activated the frontend"
+  expect (result.matchedCommands.isEmpty && result.outgoingCommands.isEmpty)
+    "abrupt termination manufactured command ownership"
+
+private def testExactPreviousStartedFrontier : IO Unit := do
+  let expectInvalid
+      (history : Array Event) (previous current : Int64)
+      (detail : String) : IO Unit :=
+    match run retryFrontend history (.currentTask previous) with
+    | .error (.invalidOpenFrontier actualPrevious actualCurrent) =>
+        expect (actualPrevious == previous && actualCurrent == current) detail
+    | .error error => fail s!"{detail}: wrong error {repr error}"
+    | .ok _ => fail s!"{detail}: invalid frontier was accepted"
+  expectInvalid firstFailedRetryHistory 0 6
+    "zero frontier skipped a failed physical attempt"
+  expectInvalid firstFailedRetryHistory 4 6
+    "a WorkflowTaskFailed event was accepted as the previous-start frontier"
+
+  let heartbeatHistory := #[
+    workflowStart,
+    wftScheduled 2,
+    wftStarted 3 2,
+    wftCompleted 4 2 3,
+    wftScheduled 5,
+    wftStarted 6 5,
+    wftCompleted 7 5 6,
+    wftScheduled 8,
+    wftStarted 9 8
+  ]
+  let heartbeatFrontend : Frontend Unit := {
+    initial := ()
+    activate := fun state chunk =>
+      if endingStartedId chunk == 9 then pure (state, #[])
+      else throw "folded heartbeat unexpectedly activated"
+  }
+  match run heartbeatFrontend heartbeatHistory (.currentTask 3) with
+  | .error (.invalidOpenFrontier 3 9) => pure ()
+  | .error error => fail s!"stale heartbeat frontier error changed: {repr error}"
+  | .ok _ => fail "a stale heartbeat previous-start frontier was accepted"
+  match run heartbeatFrontend heartbeatHistory (.currentTask 6) with
+  | .ok result =>
+      expect (result.activationCount == 1)
+        "the exact heartbeat frontier changed activation count"
+  | .error error => fail s!"the exact heartbeat frontier failed: {repr error}"
+
+private def testClosedAndContiguousRequirements : IO Unit := do
+  match run happyFrontend #[workflowStart, wftScheduled 2, wftStarted 3 2] with
+  | .error (.historyStillOpen 3) => pure ()
+  | .error error => fail s!"open-history classification changed: {repr error}"
+  | .ok _ => fail "closed replayer accepted an open history"
+  let ignored := {
+    event 3 9001 with
+    worker_may_ignore := true
+  }
+  let noCalls : Frontend Unit := {
+    initial := ()
+    activate := fun _ _ => throw "should not activate"
+  }
+  match run noCalls #[workflowStart, ignored] with
+  | .error (.noncontiguousEventId 2 3) => pure ()
+  | .error error => fail s!"event gap classification changed: {repr error}"
+  | .ok _ => fail "replayer accepted an event ID gap"
+
+private def testAbruptExternalCloseDoesNotActivate : IO Unit := do
+  let terminated := {
+    event 4 Temporal.Proto.eventWorkflowExecutionTerminated with
+    workflow_execution_terminated_event_attributes := some {}
+  }
+  let frontend : Frontend Unit := {
+    initial := ()
+    activate := fun _ _ => throw "abruptly closed attempt was activated"
+  }
+  let result ← match run frontend #[
+      workflowStart, wftScheduled 2, wftStarted 3 2, terminated
+    ] with
+    | .ok result => pure result
+    | .error error => fail s!"abrupt close replay failed: {repr error}"
+  expect (result.activationCount == 0)
+    "abruptly closed Workflow Task became an activation"
+
+def runTests : IO Unit := do
+  testClosedReplay
+  testNondeterminismIsReported
+  testCurrentTaskReturnsOnlyOutgoingCommands
+  testFirstFailureThenCurrentRetry
+  testCommittedCommandsThenFailedRetry
+  testMultipleFailedAttemptsFoldTogether
+  testReplayEmptyHeartbeatSequence
+  testAbruptTerminalAfterFailedAttempt
+  testExactPreviousStartedFrontier
+  testClosedAndContiguousRequirements
+  testAbruptExternalCloseDoesNotActivate
+  IO.println "Temporal offline Workflow replayer tests passed"
+
+end Temporal.Test.Replayer
+
+def main : IO Unit :=
+  Temporal.Test.Replayer.runTests

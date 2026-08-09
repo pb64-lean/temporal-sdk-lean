@@ -353,6 +353,87 @@ private def testAdditionalWorkflowTypeDispatch : IO Unit := do
   expect (requests[0]!.task_token == exact.task_token)
     "admitted Report workflow completion changed the opaque task token"
 
+private def testKeyedQueriesReachWorkflowCompletion : IO Unit := do
+  let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityCalls ← IO.mkRef (0 : Nat)
+  let delivered ← IO.mkRef false
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+  let queryTask := {
+    workflowTask with
+    queries := ({} : Std.HashMap String
+      _root_.temporal.api.query.v1.WorkflowQuery)
+      |>.insert "query-b" { query_type := "status" }
+      |>.insert "query-a" { query_type := "summary" }
+  }
+  let pollWorkflow := fun cancellation _ => do
+    if !(← delivered.get) then
+      delivered.set true
+      awaitSignal activityEntered
+      pure (.ok (some queryTask))
+    else
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService pollWorkflow
+    (blockingActivityPoll activityEntered activityExited activityCalls)
+  let service : Service := {
+    base with
+    completeWorkflowTask := fun request => do
+      completedRequests.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok {})
+  }
+  let queryHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    workflow := fun task => do
+      expectEq task.queries.size 2
+        "keyed queries were removed before Workflow dispatch"
+      let results := ({} : Std.HashMap String
+        _root_.temporal.api.query.v1.WorkflowQueryResult)
+        |>.insert "query-a" {
+          result_type := 1
+          answer := some { payloads := #[] }
+        }
+        |>.insert "query-b" {
+          result_type := 2
+          failure := some { «message» := "query failed" }
+        }
+      pure (.ok {
+        commands := #[]
+        queryResults := results
+        forceCreateNewWorkflowTask := true
+      })
+  }
+  let owner ← match ← (runtime service queryHandlers).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"keyed-query worker failed to start: {repr error}"
+  awaitSignal settled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"keyed-query worker failed: {repr error}"
+  awaitSignal activityExited
+  let requests ← completedRequests.get
+  expectEq requests.size 1
+    "keyed-query Workflow Task was not completed exactly once"
+  let request := requests[0]!
+  expect request.force_create_new_workflow_task
+    "Workflow follow-up request was not preserved"
+  expectEq request.query_results.size 2
+    "keyed query results were dropped from Workflow completion"
+  let some answer := request.query_results.get? "query-a"
+    | fail "answered keyed query was omitted"
+  expectEq answer.result_type 1
+    "answered keyed query changed its result type"
+  let some failure := request.query_results.get? "query-b"
+    | fail "failed keyed query was omitted"
+  expectEq ((failure.failure.map (·.«message»)).getD "") "query failed"
+    "failed keyed query lost its structured Failure"
+
 private def testAdditionalActivityTypeDispatch : IO Unit := do
   let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let workflowExited : IO.Promise (Option Unit) ← IO.Promise.new
@@ -419,22 +500,34 @@ private def testUnsupportedWorkflowTypesSettleExactTokens : IO Unit := do
     let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
     let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
     let activityCalls ← IO.mkRef (0 : Nat)
-    let delivered ← IO.mkRef false
+    let workflowCalls ← IO.mkRef (0 : Nat)
+    let workflowRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+    let completed : IO.Promise (Option Unit) ← IO.Promise.new
     let handlerCalls ← IO.mkRef (0 : Nat)
     let failedRequests ← IO.mkRef
       (#[] : Array
         _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
-    let exact := {
+    let completedRequests ← IO.mkRef
+      (#[] : Array
+        _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+    let bad := {
       workflowTask with
       task_token := ByteArray.mk #[0x81, 0x00, 0xff, 0x82]
       workflow_type := some { name := "UnknownWorkflow" }
     }
+    let good := {
+      workflowTask with
+      task_token := ByteArray.mk #[0x83, 0x00, 0xff, 0x84]
+    }
     let pollWorkflow := fun cancellation _ => do
-      if !(← delivered.get) then
-        delivered.set true
+      let call ← workflowCalls.modifyGet fun value => (value, value + 1)
+      if call == 0 then
         awaitSignal activityEntered
-        pure (.ok (some exact))
+        pure (.ok (some bad))
+      else if call == 1 then
+        pure (.ok (some good))
       else
+        workflowRepoll.resolve (some ())
         Temporal.Cancellation.wait cancellation
         pure (.error cancelled)
     let base := baseService pollWorkflow
@@ -444,6 +537,10 @@ private def testUnsupportedWorkflowTypesSettleExactTokens : IO Unit := do
       failWorkflowTask := fun request => do
         failedRequests.modify (·.push request)
         pure (.ok ())
+      completeWorkflowTask := fun request => do
+        completedRequests.modify (·.push request)
+        completed.resolve (some ())
+        pure (.ok {})
     }
     let countingHandlers : Temporal.Worker.Runtime.Handlers := {
       handlers with
@@ -455,22 +552,30 @@ private def testUnsupportedWorkflowTypesSettleExactTokens : IO Unit := do
       | .ok owner => pure owner
       | .error error =>
           fail s!"unsupported workflow worker start failed: {repr error}"
-    match ← owner.await with
-    | .ok () => fail "unsupported workflow type reported clean completion"
+    awaitSignal completed
+    awaitSignal workflowRepoll
+    expectEq (← activityCalls.get) 1
+      "unsupported workflow type released or duplicated the activity poll owner"
+    match ← owner.close with
+    | .ok () => pure ()
     | .error error =>
-        expectEq error.phase .workflowHandler
-          "unsupported workflow type changed failure classification"
+        fail s!"a settled unsupported workflow type killed the worker: {repr error}"
     awaitSignal activityExited
-    expectEq (← handlerCalls.get) 0
-      "unsupported workflow type reached the workflow handler"
+    expectEq (← handlerCalls.get) 1
+      "unsupported workflow admission did not isolate the valid successor"
     let requests ← failedRequests.get
     expectEq requests.size 1
       "unsupported workflow type did not settle its token exactly once"
-    expect (requests[0]!.task_token == exact.task_token)
+    expect (requests[0]!.task_token == bad.task_token)
       "unsupported workflow failure changed the opaque task token"
-    match ← owner.close with
-    | .error _ => pure ()
-    | .ok () => fail "unsupported workflow close lost the worker failure"
+    expectEq requests[0]!.cause
+      Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+      "unsupported workflow type changed its generic Temporal failure cause"
+    let completions ← completedRequests.get
+    expectEq completions.size 1
+      "the valid task after unsupported work was not completed exactly once"
+    expect (completions[0]!.task_token == good.task_token)
+      "the valid task after unsupported work changed its opaque task token"
   do
     let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
     let workflowExited : IO.Promise (Option Unit) ← IO.Promise.new
@@ -856,24 +961,220 @@ private def testHistoryAndImmutableReplyRetry : IO Unit := do
     (← encodeCompletion requests[1]!))
     "workflow completion retry mutated the terminal response"
 
-private def testHandlerFailureFailsLeaseAndStopsPeer : IO Unit := do
+private structure TaskLocalWorkflowFailureCase where
+  name : String
+  badTask : Temporal.WorkerClient.PollWorkflowResponse
+  badHandler : Temporal.Worker.Runtime.WorkflowTaskHandler
+  expectedHandlerCalls : Nat
+  expectedCause : Int32 :=
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+  expectedFailureType : Option String := none
+  expectedNonRetryable : Option Bool := none
+
+private def assertTaskLocalWorkflowFailureContinues
+    (scenario : TaskLocalWorkflowFailureCase) : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
   let activityCalls ← IO.mkRef (0 : Nat)
-  let delivered ← IO.mkRef false
+  let workflowCalls ← IO.mkRef (0 : Nat)
+  let workflowRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let completed : IO.Promise (Option Unit) ← IO.Promise.new
+  let handlerCalls ← IO.mkRef (0 : Nat)
   let failedRequests ← IO.mkRef
     (#[] : Array
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+  let good := {
+    workflowTask with
+    task_token := ByteArray.mk #[0xb0, 0x00, 0xff, 0xb1]
+  }
   let pollWorkflow := fun cancellation _ => do
-    if !(← delivered.get) then
-      delivered.set true
-      pure (.ok (some workflowTask))
+    let call ← workflowCalls.modifyGet fun value => (value, value + 1)
+    if call == 0 then
+      awaitSignal activityEntered
+      pure (.ok (some scenario.badTask))
+    else if call == 1 then
+      pure (.ok (some good))
     else
+      workflowRepoll.resolve (some ())
       Temporal.Cancellation.wait cancellation
-      pure (.error ownerCancelled)
+      pure (.error cancelled)
   let base := baseService pollWorkflow
-    (blockingActivityPoll activityEntered activityExited activityCalls
-      ownerCancelled)
+    (blockingActivityPoll activityEntered activityExited activityCalls)
+  let service : Service := {
+    base with
+    failWorkflowTask := fun request => do
+      failedRequests.modify (·.push request)
+      pure (.ok ())
+    completeWorkflowTask := fun request => do
+      completedRequests.modify (·.push request)
+      completed.resolve (some ())
+      pure (.ok {})
+  }
+  let scenarioHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    workflow := fun task => do
+      handlerCalls.modify (· + 1)
+      if task.task_token == scenario.badTask.task_token then
+        scenario.badHandler.handle task
+      else
+        pure (.ok { commands := #[completeCommand] })
+  }
+  let owner ← match ← (runtime service scenarioHandlers).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"{scenario.name} worker start failed: {repr error}"
+  awaitSignal completed
+  awaitSignal workflowRepoll
+  expectEq (← workflowCalls.get) 3
+    s!"{scenario.name} did not continue through the valid successor"
+  expectEq (← activityCalls.get) 1
+    s!"{scenario.name} released or duplicated the activity poll owner"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"settled {scenario.name} killed the worker: {repr error}"
+  awaitSignal activityExited
+  expectEq (← handlerCalls.get) scenario.expectedHandlerCalls
+    s!"{scenario.name} crossed the wrong workflow-handler boundary"
+  let failures ← failedRequests.get
+  expectEq failures.size 1
+    s!"{scenario.name} did not fail exactly one Workflow Task"
+  expect (failures[0]!.task_token == scenario.badTask.task_token)
+    s!"{scenario.name} changed the failed task's opaque token"
+  expectEq failures[0]!.cause scenario.expectedCause
+    s!"{scenario.name} changed its Temporal failure cause"
+  expectEq (failures[0]!.failure.bind fun failure =>
+      failure.application_failure_info.map (·.«type»))
+    scenario.expectedFailureType
+    s!"{scenario.name} changed its structured failure type"
+  expectEq (failures[0]!.failure.bind fun failure =>
+      failure.application_failure_info.map (·.non_retryable))
+    scenario.expectedNonRetryable
+    s!"{scenario.name} changed its structured retry policy"
+  let completions ← completedRequests.get
+  expectEq completions.size 1
+    s!"the valid task after {scenario.name} was not completed exactly once"
+  expect (completions[0]!.task_token == good.task_token)
+    s!"the valid task after {scenario.name} changed its opaque token"
+
+private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
+  let nondeterminism ← match
+      Temporal.Workflow.TaskFailure.nondeterminism
+        "replayed command does not match History" with
+    | .ok failure => pure failure
+    | .error error =>
+        fail s!"could not construct a typed nondeterminism failure: {repr error}"
+  let legacyQuery := {
+    workflowTask with
+    task_token := ByteArray.mk #[0xa0, 0x00, 0xff, 0xa1]
+    query := some { query_type := "legacy-status" }
+  }
+  let invalidKeyedQuery := {
+    workflowTask with
+    task_token := ByteArray.mk #[0xa2, 0x00, 0xff, 0xa3]
+    queries := ({} : Std.HashMap String
+      _root_.temporal.api.query.v1.WorkflowQuery)
+      |>.insert "" { query_type := "status" }
+  }
+  let missingQueryResult := {
+    workflowTask with
+    task_token := ByteArray.mk #[0xa4, 0x00, 0xff, 0xa5]
+    queries := ({} : Std.HashMap String
+      _root_.temporal.api.query.v1.WorkflowQuery)
+      |>.insert "query-1" { query_type := "status" }
+  }
+  let invalidCommand :
+      _root_.temporal.api.command.v1.Command := {
+    command_type := 999
+  }
+  let scenarios : Array TaskLocalWorkflowFailureCase := #[
+    {
+      name := "legacy-query work"
+      badTask := legacyQuery
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok { commands := #[completeCommand] })
+      expectedHandlerCalls := 1
+    },
+    {
+      name := "invalid keyed-query work"
+      badTask := invalidKeyedQuery
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok { commands := #[completeCommand] })
+      expectedHandlerCalls := 1
+    },
+    {
+      name := "missing keyed-query result"
+      badTask := missingQueryResult
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok { commands := #[] })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "unsupported workflow command"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xa6, 0x00, 0xff, 0xa7]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok { commands := #[invalidCommand] })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "typed workflow nondeterminism"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xa8, 0x00, 0xff, 0xa9]
+      }
+      badHandler :=
+        Temporal.Worker.Runtime.WorkflowTaskHandler.ofTaskFailureCallback
+          fun _ => pure (.error nondeterminism)
+      expectedHandlerCalls := 2
+      expectedCause :=
+        Temporal.Proto.workflowTaskFailedCauseNonDeterministic
+      expectedFailureType := some Temporal.Failure.nondeterminismFailureType
+      expectedNonRetryable := some true
+    }
+  ]
+  for scenario in scenarios do
+    assertTaskLocalWorkflowFailureContinues scenario
+
+private def testHandlerFailureFailsLeaseAndContinues : IO Unit := do
+  let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityCalls ← IO.mkRef (0 : Nat)
+  let workflowCalls ← IO.mkRef (0 : Nat)
+  let workflowRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let completed : IO.Promise (Option Unit) ← IO.Promise.new
+  let failedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+  let bad := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x21, 0x00, 0xff, 0x22]
+  }
+  let good := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x23, 0x00, 0xff, 0x24]
+  }
+  let pollWorkflow := fun cancellation _ => do
+    let call ← workflowCalls.modifyGet fun value => (value, value + 1)
+    if call == 0 then
+      awaitSignal activityEntered
+      pure (.ok (some bad))
+    else if call == 1 then
+      pure (.ok (some good))
+    else
+      workflowRepoll.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService pollWorkflow
+    (blockingActivityPoll activityEntered activityExited activityCalls)
   let service : Service := {
     base with
     failWorkflowTask := fun request => do
@@ -881,57 +1182,165 @@ private def testHandlerFailureFailsLeaseAndStopsPeer : IO Unit := do
         "workflow failure omitted its exact workflow resource ID"
       failedRequests.modify (·.push request)
       pure (.ok ())
+    completeWorkflowTask := fun request => do
+      completedRequests.modify (·.push request)
+      completed.resolve (some ())
+      pure (.ok {})
   }
+  let legacyHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+    fun task =>
+      if task.task_token == bad.task_token then
+        pure (.error "deterministic replay failed")
+      else
+        pure (.ok { commands := #[completeCommand] })
   let failingHandlers : Temporal.Worker.Runtime.Handlers := {
-    handlers with
-    -- Hold the workflow failure until the peer poll has acquired its exact
-    -- cancellation capability. Without this gate the fail-fast supervisor is
-    -- allowed to stop the activity owner before it ever enters the poll, so a
-    -- test waiting for `activityEntered` has a scheduler-dependent deadlock.
-    workflow := fun _ => do
-      awaitSignal activityEntered
-      pure (.error "deterministic replay failed")
+    handlers with workflow := legacyHandler.handle
   }
   let owner ← match ← (runtime service failingHandlers).start with
     | .ok owner => pure owner
     | .error error => fail s!"failure worker start failed: {repr error}"
-  awaitSignal activityEntered
-  match ← owner.await with
-  | .ok () => fail "handler failure reported clean worker completion"
+  awaitSignal completed
+  awaitSignal workflowRepoll
+  expectEq (← activityCalls.get) 1
+    "handler failure released or duplicated the peer activity poll owner"
+  match ← owner.close with
+  | .ok () => pure ()
   | .error error =>
-      expectEq error.phase .workflowHandler
-        "handler failure changed supervisor classification"
+      fail s!"a settled handler failure killed the worker: {repr error}"
   awaitSignal activityExited
   let failures ← failedRequests.get
   expectEq failures.size 1
     "handler failure did not fail its task token exactly once"
+  expect (failures[0]!.task_token == bad.task_token)
+    "handler failure changed the opaque task token"
+  expectEq failures[0]!.cause
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "handler failure changed its generic Temporal failure cause"
   expectEq (failures[0]!.failure.map (·.«message»))
     (some "deterministic replay failed")
     "handler failure changed its safe Temporal failure"
-  match ← owner.close with
-  | .error error =>
-      expectEq error.phase .workflowHandler
-        "repeated join lost the original worker failure"
-  | .ok () => fail "failed worker close reported success"
+  let completions ← completedRequests.get
+  expectEq completions.size 1
+    "the valid task after a handler failure was not completed exactly once"
+  expect (completions[0]!.task_token == good.task_token)
+    "the valid task after a handler failure changed its opaque task token"
 
-private def testMalformedWorkflowTaskSettlesExactToken : IO Unit := do
+private def testWorkflowFailureSettlementFailureStaysFatal : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
   let activityCalls ← IO.mkRef (0 : Nat)
-  let delivered ← IO.mkRef false
+  let workflowCalls ← IO.mkRef (0 : Nat)
+  let handlerCalls ← IO.mkRef (0 : Nat)
   let failedRequests ← IO.mkRef
     (#[] : Array
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+  let bad := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x25, 0x00, 0xff, 0x26]
+  }
+  let good := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x27, 0x00, 0xff, 0x28]
+  }
+  let pollWorkflow := fun _ _ => do
+    let call ← workflowCalls.modifyGet fun value => (value, value + 1)
+    if call == 0 then
+      awaitSignal activityEntered
+      pure (.ok (some bad))
+    else
+      pure (.ok (some good))
+  let base := baseService pollWorkflow
+    (blockingActivityPoll activityEntered activityExited activityCalls
+      ownerCancelled)
+  let service : Service := {
+    base with
+    failWorkflowTask := fun request => do
+      failedRequests.modify (·.push request)
+      pure (.error (.transport (.rpc
+        (Grpc.Status.error .permissionDenied
+          "workflow failure settlement denied"))))
+    completeWorkflowTask := fun request => do
+      completedRequests.modify (·.push request)
+      pure (.ok {})
+  }
+  let legacyHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+    fun _ => do
+      handlerCalls.modify (· + 1)
+      pure (.error "task-local handler failure")
+  let failingHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with workflow := legacyHandler.handle
+  }
+  let owner ← match ← (runtime service failingHandlers).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"workflow-settlement failure worker start failed: {repr error}"
+  match ← owner.await with
+  | .ok () => fail "a rejected Workflow Task failure settlement was ignored"
+  | .error error =>
+      expectEq error.phase .workflowResponse
+        "a rejected Workflow Task failure changed its fatal phase"
+      match error.client with
+      | some (.transport (.rpc status)) =>
+          expectEq status.code .permissionDenied
+            "a rejected Workflow Task failure lost its transport status"
+      | other =>
+          fail s!"a rejected Workflow Task failure changed provenance: {repr other}"
+  awaitSignal activityExited
+  expectEq (← workflowCalls.get) 1
+    "a rejected Workflow Task failure allowed a successor poll"
+  expectEq (← activityCalls.get) 1
+    "a rejected Workflow Task failure duplicated the peer poll owner"
+  expectEq (← handlerCalls.get) 1
+    "a rejected Workflow Task failure reran the handler"
+  let failures ← failedRequests.get
+  expectEq failures.size 1
+    "a rejected Workflow Task failure was retried or repeated"
+  expect (failures[0]!.task_token == bad.task_token)
+    "a rejected Workflow Task failure changed its opaque task token"
+  expectEq failures[0]!.cause
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "a rejected legacy handler failure changed its generic cause"
+  expectEq (← completedRequests.get).size 0
+    "a successor completed after its failed lease settlement killed the worker"
+  match ← owner.close with
+  | .error error =>
+      expectEq error.phase .workflowResponse
+        "close lost the Workflow Task settlement failure"
+  | .ok () => fail "a worker with rejected failure settlement closed cleanly"
+
+private def testMalformedWorkflowTaskSettlesAndContinues : IO Unit := do
+  let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityCalls ← IO.mkRef (0 : Nat)
+  let workflowCalls ← IO.mkRef (0 : Nat)
+  let workflowRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let completed : IO.Promise (Option Unit) ← IO.Promise.new
+  let failedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
   let token := ByteArray.mk #[0x00, 0xff, 0x00, 0x31]
+  let good := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x00, 0xff, 0x00, 0x32]
+  }
   let pollWorkflow := fun cancellation _ => do
-    if !(← delivered.get) then
-      delivered.set true
+    let call ← workflowCalls.modifyGet fun value => (value, value + 1)
+    if call == 0 then
       awaitSignal activityEntered
       pure (.ok (some {
         task_token := token
         workflow_execution := some { workflow_id := workflowResourceId }
       }))
+    else if call == 1 then
+      pure (.ok (some good))
     else
+      workflowRepoll.resolve (some ())
       Temporal.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
@@ -943,24 +1352,36 @@ private def testMalformedWorkflowTaskSettlesExactToken : IO Unit := do
         "malformed workflow settlement omitted its resource ID"
       failedRequests.modify (·.push request)
       pure (.ok ())
+    completeWorkflowTask := fun request => do
+      completedRequests.modify (·.push request)
+      completed.resolve (some ())
+      pure (.ok {})
   }
   let owner ← match ← (runtime service).start with
     | .ok owner => pure owner
     | .error error => fail s!"malformed workflow worker start failed: {repr error}"
-  match ← owner.await with
-  | .ok () => fail "malformed workflow task reported clean completion"
+  awaitSignal completed
+  awaitSignal workflowRepoll
+  expectEq (← activityCalls.get) 1
+    "malformed workflow task released or duplicated the activity poll owner"
+  match ← owner.close with
+  | .ok () => pure ()
   | .error error =>
-      expectEq error.phase .workflowPoll
-        "malformed workflow task changed failure phase"
+      fail s!"a settled malformed workflow task killed the worker: {repr error}"
   awaitSignal activityExited
   let requests ← failedRequests.get
   expectEq requests.size 1
     "malformed workflow task was not settled exactly once"
   expect (requests[0]!.task_token == token)
     "malformed workflow settlement changed the opaque task token"
-  match ← owner.close with
-  | .error _ => pure ()
-  | .ok () => fail "malformed workflow owner close lost the failure"
+  expectEq requests[0]!.cause
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "malformed workflow task changed its generic Temporal failure cause"
+  let completions ← completedRequests.get
+  expectEq completions.size 1
+    "the valid task after malformed work was not completed exactly once"
+  expect (completions[0]!.task_token == good.task_token)
+    "the valid task after malformed work changed its opaque task token"
 
 private def testMalformedActivityTaskSettlesExactToken : IO Unit := do
   let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -1187,25 +1608,37 @@ private def testRejectedCanceledSettlementIsAbandonedNonfatally : IO Unit := do
   expect (recorded[0]!.contains "abandoned-cancel")
     "the canceled abandonment report lost its exact activity context"
 
-private def testHistoryFailureSettlesExactWorkflowToken : IO Unit := do
+private def testHistoryFailureSettlesAndContinues : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
   let activityCalls ← IO.mkRef (0 : Nat)
-  let delivered ← IO.mkRef false
+  let workflowCalls ← IO.mkRef (0 : Nat)
+  let workflowRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let completed : IO.Promise (Option Unit) ← IO.Promise.new
   let handlerCalls ← IO.mkRef (0 : Nat)
   let failedRequests ← IO.mkRef
     (#[] : Array
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
   let token := ByteArray.mk #[0x51, 0x00, 0xff, 0x52]
+  let good := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x53, 0x00, 0xff, 0x54]
+  }
   let continuation := ByteArray.mk #[0x00, 0x19]
   let pollWorkflow := fun cancellation _ => do
-    if !(← delivered.get) then
-      delivered.set true
+    let call ← workflowCalls.modifyGet fun value => (value, value + 1)
+    if call == 0 then
       awaitSignal activityEntered
       pure (.ok (some {
         (workflowTask continuation) with task_token := token
       }))
+    else if call == 1 then
+      pure (.ok (some good))
     else
+      workflowRepoll.resolve (some ())
       Temporal.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
@@ -1222,6 +1655,10 @@ private def testHistoryFailureSettlesExactWorkflowToken : IO Unit := do
         "history-failure settlement omitted its workflow resource ID"
       failedRequests.modify (·.push request)
       pure (.ok ())
+    completeWorkflowTask := fun request => do
+      completedRequests.modify (·.push request)
+      completed.resolve (some ())
+      pure (.ok {})
   }
   let testHandlers : Temporal.Worker.Runtime.Handlers := {
     handlers with
@@ -1232,22 +1669,30 @@ private def testHistoryFailureSettlesExactWorkflowToken : IO Unit := do
   let owner ← match ← (runtime service testHandlers).start with
     | .ok owner => pure owner
     | .error error => fail s!"history failure worker start failed: {repr error}"
-  match ← owner.await with
-  | .ok () => fail "history failure reported clean completion"
+  awaitSignal completed
+  awaitSignal workflowRepoll
+  expectEq (← activityCalls.get) 1
+    "history failure released or duplicated the activity poll owner"
+  match ← owner.close with
+  | .ok () => pure ()
   | .error error =>
-      expectEq error.phase .workflowHistory
-        "history failure changed supervisor classification"
+      fail s!"a settled history failure killed the worker: {repr error}"
   awaitSignal activityExited
-  expectEq (← handlerCalls.get) 0
-    "partial history reached the workflow handler"
+  expectEq (← handlerCalls.get) 1
+    "partial history reached the handler or blocked the valid successor"
   let requests ← failedRequests.get
   expectEq requests.size 1
     "history failure did not settle its workflow token exactly once"
   expect (requests[0]!.task_token == token)
     "history failure settlement changed the opaque task token"
-  match ← owner.close with
-  | .error _ => pure ()
-  | .ok () => fail "history failure owner close lost the failure"
+  expectEq requests[0]!.cause
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "history failure changed its generic Temporal failure cause"
+  let completions ← completedRequests.get
+  expectEq completions.size 1
+    "the valid task after history failure was not completed exactly once"
+  expect (completions[0]!.task_token == good.task_token)
+    "the valid task after history failure changed its opaque task token"
 
 private def testEagerActivityTasksAreOwnedAndSettled : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -2434,43 +2879,57 @@ private def testTransportPollFailureRebuildsGenerationAndContinuesPolling :
   expectEq (← unscopedCalls.get) 0
     "a rebuilt-generation call escaped to the unscoped service"
 
-/--
-Fail-closed boundary: a protocol violation (a malformed workflow task) is not
-transport liveness, so the worker still fails exactly as before — no rebuild,
-no backoff, and the failure stays visible through await/close.
--/
-private def testNonTransportWorkerFailureStaysFatalWithoutRebuild :
+/-- A settled task-local failure continues inside the same generation. -/
+private def testTaskLocalWorkflowFailureContinuesWithoutRebuild :
     IO Unit := do
   let expectedNamespaceIdentity :=
     "00000000-0000-0000-0000-0000000000ce"
   let generationRuns ← IO.mkRef (0 : Nat)
   let sleeps ← IO.mkRef (0 : Nat)
   let reports ← IO.mkRef (0 : Nat)
-  let delivered ← IO.mkRef false
+  let workflowCalls ← IO.mkRef (0 : Nat)
+  let workflowRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityCalls ← IO.mkRef (0 : Nat)
+  let completed : IO.Promise (Option Unit) ← IO.Promise.new
   let failedRequests ← IO.mkRef
     (#[] : Array
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
   let token := ByteArray.mk #[0x99, 0x00, 0xff, 0x9a]
+  let good := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x9b, 0x00, 0xff, 0x9c]
+  }
   let base := baseService
     (fun cancellation _ => do
-      if !(← delivered.get) then
-        delivered.set true
+      let call ← workflowCalls.modifyGet fun value => (value, value + 1)
+      if call == 0 then
+        awaitSignal activityEntered
         pure (.ok (some {
           task_token := token
           workflow_execution := some { workflow_id := workflowResourceId }
         }))
+      else if call == 1 then
+        pure (.ok (some good))
       else
+        workflowRepoll.resolve (some ())
         Temporal.Cancellation.wait cancellation
-        pure (.error ownerCancelled))
-    (fun cancellation _ => do
-      Temporal.Cancellation.wait cancellation
-      pure (.error ownerCancelled))
+        pure (.error cancelled))
+    (blockingActivityPoll activityEntered activityExited activityCalls)
   let service : Service := {
     base with
     namespaceIdentity := fun _ => pure (.ok expectedNamespaceIdentity)
     failWorkflowTask := fun request => do
       failedRequests.modify (·.push request)
       pure (.ok ())
+    completeWorkflowTask := fun request => do
+      completedRequests.modify (·.push request)
+      completed.resolve (some ())
+      pure (.ok {})
   }
   let effects : Temporal.Worker.Runtime.Effects := {
     sleepMs := fun _ => sleeps.modify (· + 1)
@@ -2486,29 +2945,34 @@ private def testNonTransportWorkerFailureStaysFatalWithoutRebuild :
   let owner ← match ← configured.start with
     | .ok owner => pure owner
     | .error error => fail s!"protocol-failure worker start failed: {repr error}"
-  match ← owner.await with
-  | .ok () => fail "a malformed workflow task reported clean completion"
-  | .error error =>
-      expectEq error.phase .workflowPoll
-        "a malformed workflow task changed its failure phase"
-      expect error.client.isNone
-        "a malformed workflow task gained transport provenance"
+  awaitSignal completed
+  awaitSignal workflowRepoll
   expectEq (← generationRuns.get) 1
-    "a non-transport worker failure rebuilt the connection generation"
+    "a settled task-local failure rebuilt the connection generation"
   expectEq (← sleeps.get) 0
-    "a non-transport worker failure entered the reconnect delay"
+    "a settled task-local failure entered the reconnect delay"
   expectEq (← reports.get) 0
-    "a non-transport worker failure reported a reconnect"
+    "a settled task-local failure reported a reconnect"
+  expectEq (← activityCalls.get) 1
+    "a settled task-local failure released or duplicated the activity poll owner"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"a settled task-local failure killed its generation: {repr error}"
+  awaitSignal activityExited
   let failures ← failedRequests.get
   expectEq failures.size 1
     "the malformed workflow task was not settled exactly once"
   expect (failures[0]!.task_token == token)
     "the malformed workflow settlement changed the opaque task token"
-  match ← owner.close with
-  | .error error =>
-      expectEq error.phase .workflowPoll
-        "close lost the original non-transport worker failure"
-  | .ok () => fail "a fatally failed worker close reported success"
+  expectEq failures[0]!.cause
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "the malformed workflow task changed its generic Temporal failure cause"
+  let completions ← completedRequests.get
+  expectEq completions.size 1
+    "the valid successor was not completed exactly once"
+  expect (completions[0]!.task_token == good.task_token)
+    "the valid successor changed its opaque task token"
 
 /--
 Fail-closed boundary on the rebuild path: a rebuilt generation whose
@@ -3266,6 +3730,7 @@ private def testRegistryUnknownTypeSettlesExactTokenThroughRuntime :
 def main : IO Unit := do
   testActivitySupervisorSnapshotRejectsInvalidOwnership
   testAdditionalWorkflowTypeDispatch
+  testKeyedQueriesReachWorkflowCompletion
   testAdditionalActivityTypeDispatch
   testUnsupportedWorkflowTypesSettleExactTokens
   testActivityOnlyWorkerDispatchesUngatedActivities
@@ -3273,12 +3738,14 @@ def main : IO Unit := do
   testCloseCancelsAndJoinsBothExactPolls
   testRejectedClaimDrainsPublishedOwner
   testHistoryAndImmutableReplyRetry
-  testHandlerFailureFailsLeaseAndStopsPeer
-  testMalformedWorkflowTaskSettlesExactToken
+  testWorkflowTaskLocalValidationFailuresContinue
+  testHandlerFailureFailsLeaseAndContinues
+  testWorkflowFailureSettlementFailureStaysFatal
+  testMalformedWorkflowTaskSettlesAndContinues
   testMalformedActivityTaskSettlesExactToken
   testRejectedActivitySettlementIsAbandonedNonfatally
   testRejectedCanceledSettlementIsAbandonedNonfatally
-  testHistoryFailureSettlesExactWorkflowToken
+  testHistoryFailureSettlesAndContinues
   testEagerActivityTasksAreOwnedAndSettled
   testEagerFailureDoesNotAbandonLaterToken
   testOrdinaryActivityRepollsWhileBodyBlocksAndCloseJoins
@@ -3294,7 +3761,7 @@ def main : IO Unit := do
   testLocalPollDeadlineStreaksAreIndependent
   testRetirementClassPollFailureSelectsFreshGeneration
   testTransportPollFailureRebuildsGenerationAndContinuesPolling
-  testNonTransportWorkerFailureStaysFatalWithoutRebuild
+  testTaskLocalWorkflowFailureContinuesWithoutRebuild
   testRebuiltGenerationNamespaceMismatchStaysFatal
   testNamespaceIdentityIsResolvedInternallyAndPinned
   testCloseDuringReconnectDelayStopsRebuilding

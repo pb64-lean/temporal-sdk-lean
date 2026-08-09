@@ -1,0 +1,339 @@
+import Temporal.Workflow.Scheduler
+
+namespace Temporal.Test.WorkflowScheduler
+
+open Temporal.Workflow
+open Temporal.Workflow.Scheduler
+
+private def fail (detail : String) : IO α :=
+  throw (IO.userError detail)
+
+private def expect (condition : Bool) (detail : String) : IO Unit :=
+  unless condition do fail detail
+
+private def getOk (detail : String) : Except Error α → IO α
+  | .ok value => pure value
+  | .error error => fail s!"{detail}: {repr error}"
+
+private def expectError
+    (actual : Except Error α) (expected : Error) (detail : String) : IO Unit :=
+  match actual with
+  | .error error =>
+      unless error == expected do
+        fail s!"{detail}: expected {repr expected}, got {repr error}"
+  | .ok _ => fail s!"{detail}: operation unexpectedly succeeded"
+
+private def seq (value : Nat) : Activation.OperationSeq :=
+  Activation.OperationSeq.ofNat value
+
+private def timestamp (seconds : Int64) : Activation.WorkflowTimestamp :=
+  (Activation.WorkflowTimestamp.ofParts? seconds 0).getD
+    (panic! "invalid test timestamp")
+
+private def eventId (value : Int64) : Activation.EventId :=
+  (Activation.EventId.ofInt64? value).getD
+    (panic! "invalid test Event ID")
+
+/-! A tiny declarative frontend used only to exercise the generic boundary. -/
+private inductive Program where
+  | emit (action : String) (next : Program)
+  | track
+      (kind : OperationKind) (seq : Activation.OperationSeq) (next : Program)
+  | spawn (child : Program) (resume : FiberId → Program)
+  | yieldNow (next : Program)
+  | join (fiberId : FiberId) (resume : FiberExit String → Program)
+  | signal (name : String) (resume : Activation.WorkflowSignal → Program)
+  | cancellation (resume : Activation.WorkflowCancellation → Program)
+  | activity
+      (seq : Activation.OperationSeq)
+      (resume : Activation.ActivityResolution → Program)
+  | timer
+      (seq : Activation.OperationSeq)
+      (resume : Activation.TimerResolution → Program)
+  | childStart
+      (seq : Activation.OperationSeq)
+      (resume : Activation.ChildStartResolution → Program)
+  | childResult
+      (seq : Activation.OperationSeq)
+      (resume : Activation.ChildResolution → Program)
+  | quiesce (next : Program)
+  | complete (result : String)
+  | spin
+
+private def driver
+    (_ : FiberId) (_ : Option Activation.WorkflowTimestamp) :
+    Program → Step Program String String
+  | .emit action next => .emit action next
+  | .track kind operationSeq next =>
+      .trackOperation kind operationSeq next
+  | .spawn child resume => .spawn child resume
+  | .yieldNow next => .yieldNow next
+  | .join fiberId resume => .join fiberId resume
+  | .signal name resume => .waitSignal name resume
+  | .cancellation resume => .waitCancellation resume
+  | .activity operationSeq resume => .waitActivity operationSeq resume
+  | .timer operationSeq resume => .waitTimer operationSeq resume
+  | .childStart operationSeq resume => .waitChildStart operationSeq resume
+  | .childResult operationSeq resume => .waitChildResult operationSeq resume
+  | .quiesce next => .quiesce next
+  | .complete result => .complete result
+  | .spin => .yieldNow .spin
+
+private def runOk
+    (detail : String) (scheduler : Scheduler Program String) :
+    IO (RunResult Program String String) :=
+  getOk detail (scheduler.run driver)
+
+private def expectCompleted
+    (result : RunResult Program String String) (expected : String)
+    (detail : String) : IO Unit :=
+  match result.outcome with
+  | .completed (.completed actual) =>
+      expect (actual == expected) s!"{detail}: wrong root result"
+  | _ => fail s!"{detail}: root did not complete successfully"
+
+private def signalJob (identity : String) : Activation.Job := {
+  sourceEventId := none
+  variant := .signalWorkflow { name := "go", identity }
+}
+
+private def testFifoFibersAndJoin : IO Unit := do
+  let root : Program := .spawn
+    (.emit "child-1" (.yieldNow (.emit "child-2" (.complete "child"))))
+    (fun childId =>
+      .emit s!"root-saw-{childId.value}" <|
+        .join childId (fun exit =>
+          match exit with
+          | .completed value => .emit s!"joined-{value}" (.complete "root")
+          | .failed _ => .complete "unexpected-failure"))
+  let first ← runOk "first FIFO run failed" (Scheduler.create root)
+  let second ← runOk "second FIFO run failed" (Scheduler.create root)
+  let expected := #["child-1", "root-saw-1", "child-2", "joined-child"]
+  expect (first.actions == expected) "FIFO run emitted the wrong action order"
+  expect (second.actions == first.actions && second.steps == first.steps)
+    "repeating the same interleaving changed the schedule"
+  expectCompleted first "root" "FIFO run"
+
+private def testSignalBuffering : IO Unit := do
+  let root : Program :=
+    .signal "go" (fun first =>
+      .emit first.identity <| .signal "go" (fun second =>
+        .emit second.identity (.complete "signals")))
+  let scheduler : Scheduler Program String := Scheduler.create root
+  let scheduler ← getOk "prebuffering signals failed" <|
+    scheduler.ingestAt (timestamp 10) #[signalJob "first", signalJob "second"]
+  expect (scheduler.signalBufferCount == 2)
+    "signals arriving before waits were not buffered"
+  let result ← runOk "buffered signal run failed" scheduler
+  expect (result.actions == #["first", "second"])
+    "signal buffering was not FIFO"
+  expectCompleted result "signals" "buffered signal run"
+
+private def testExactOperationRouting : IO Unit := do
+  let activitySeq := seq 10
+  let timerSeq := seq 11
+  let root : Program := .spawn
+    (.timer timerSeq (fun resolution =>
+      match resolution with
+      | .fired => .emit "timer" (.complete "child")
+      | .canceled => .complete "wrong-timer-resolution"))
+    (fun childId =>
+      .activity activitySeq (fun resolution =>
+        match resolution with
+        | .completed _ =>
+            .emit "activity" <| .join childId (fun _ =>
+              .emit "joined" (.complete "routed"))
+        | _ => .complete "wrong-activity-resolution"))
+  let blocked ← runOk "operation waits failed" (Scheduler.create root)
+  match blocked.outcome with
+  | .blocked => pure ()
+  | _ => fail "operation wait run did not block"
+  let scheduler ← getOk "operation resolution ingestion failed" <|
+    blocked.scheduler.ingestAt (timestamp 20) #[
+      {
+        sourceEventId := none
+        variant := .resolveActivity {
+          seq := activitySeq
+          resolution := .completed none
+        }
+      },
+      {
+        sourceEventId := none
+        variant := .resolveTimer { seq := timerSeq, resolution := .fired }
+      }
+    ]
+  let result ← runOk "routed operation run failed" scheduler
+  expect (result.actions == #["activity", "timer", "joined"])
+    "typed operation resolutions woke the wrong fibers or changed job order"
+  expectCompleted result "routed" "typed operation run"
+
+private def testChildPhasesShareSequence : IO Unit := do
+  let childSeq := seq 30
+  let root : Program :=
+    .track .childStart childSeq <| .track .childResult childSeq <|
+      .quiesce <| .childStart childSeq (fun resolution =>
+        match resolution with
+        | .started runId => .emit s!"started-{runId}" <|
+            .childResult childSeq (fun result =>
+              match result with
+              | .completed _ =>
+                  .emit "child-completed" (.complete "child-phases")
+              | _ => .complete "wrong-child-result")
+        | _ => .complete "wrong-child-start")
+  let tracked ← runOk "child operation tracking failed" (Scheduler.create root)
+  match tracked.outcome with
+  | .quiescent => pure ()
+  | _ => fail "tracked child operation did not quiesce"
+  let buffered ← getOk "same-activation child resolutions failed" <|
+    tracked.scheduler.ingestAt (timestamp 40) #[
+      {
+        sourceEventId := none
+        variant := .resolveChildStart {
+          seq := childSeq
+          resolution := .started "run-2"
+        }
+      },
+      {
+        sourceEventId := none
+        variant := .resolveChild {
+          seq := childSeq
+          resolution := .completed none
+        }
+      }
+    ]
+  let completed ← runOk "buffered child phase consumption failed" buffered
+  expect (completed.actions == #["started-run-2", "child-completed"])
+    "sequential waits did not consume both buffered child phases"
+  expectCompleted completed "child-phases" "child phase run"
+  let sameTime ← getOk "equal Workflow timestamp was rejected" <|
+    completed.scheduler.ingestAt (timestamp 40) #[]
+  expectError
+    (sameTime.ingestAt (timestamp 39) #[])
+    (.workflowTimeRegression (timestamp 40) (timestamp 39))
+    "Workflow time regression"
+  expectError
+    (completed.scheduler.ingestAt (timestamp 40) #[signalJob "late"])
+    (.jobsAfterRootClosure 1)
+    "job after root closure"
+
+private def testResolutionBeforeAwait : IO Unit := do
+  let activitySeq := seq 31
+  let root : Program := .track .activity activitySeq <| .quiesce <|
+    .activity activitySeq (fun resolution =>
+      match resolution with
+      | .completed _ => .emit "activity-ready" (.complete "pre-resolved")
+      | _ => .complete "wrong-pre-resolution")
+  let tracked ← runOk "Activity tracking failed" (Scheduler.create root)
+  let buffered ← getOk "pre-await Activity resolution was rejected" <|
+    tracked.scheduler.ingestAt (timestamp 41) #[{
+      sourceEventId := none
+      variant := .resolveActivity {
+        seq := activitySeq
+        resolution := .completed none
+      }
+    }]
+  let completed ← runOk "pre-resolved Activity wait failed" buffered
+  expect (completed.actions == #["activity-ready"])
+    "Activity result buffered before await was not consumed"
+  expectCompleted completed "pre-resolved" "pre-resolved Activity"
+
+private def testQuiescenceAndCancellation : IO Unit := do
+  let quiescent ← runOk "quiescent run failed" <|
+    Scheduler.create (.quiesce (.complete "next-activation"))
+  match quiescent.outcome with
+  | .quiescent => pure ()
+  | _ => fail "explicit quiescence reported the wrong outcome"
+  let resumed ← getOk "quiescent activation failed" <|
+    quiescent.scheduler.ingestAt (timestamp 50) #[]
+  let completed ← runOk "quiescent fiber did not resume" resumed
+  expectCompleted completed "next-activation" "quiescent run"
+
+  let cancellationRoot : Program := .cancellation (fun cancellation =>
+    .emit cancellation.reason (.complete "canceled"))
+  let cancellationScheduler : Scheduler Program String :=
+    Scheduler.create cancellationRoot
+  let cancellationScheduler ← getOk "cancellation buffering failed" <|
+    cancellationScheduler.ingestAt (timestamp 51) #[{
+      sourceEventId := none
+      variant := .cancelWorkflow { reason := "requested" }
+    }]
+  let cancellation ← runOk "cancellation delivery failed" cancellationScheduler
+  expect (cancellation.actions == #["requested"])
+    "buffered cancellation did not wake its exact waiter"
+
+private def testTypedRejections : IO Unit := do
+  let operationSeq := seq 70
+  let duplicateWait : Program := .spawn
+    (.timer operationSeq (fun _ => .complete "child"))
+    (fun _ => .timer operationSeq (fun _ => .complete "root"))
+  expectError
+    ((Scheduler.create duplicateWait : Scheduler Program String).run driver)
+    (.duplicateWaitRegistration (.operation .timer operationSeq))
+    "duplicate wait registration"
+
+  let timerRoot : Program := .timer operationSeq (fun _ =>
+    .quiesce (.complete "timer"))
+  let timerBlocked ← runOk "timer wait failed" (Scheduler.create timerRoot)
+  let firedJob : Activation.Job := {
+    sourceEventId := none
+    variant := .resolveTimer { seq := operationSeq, resolution := .fired }
+  }
+  let fired ← getOk "timer resolution failed" <|
+    timerBlocked.scheduler.ingestAt (timestamp 60) #[firedJob]
+  expectError
+    (fired.ingestAt (timestamp 60) #[firedJob])
+    (.duplicateResolution operationSeq .timerFired)
+    "duplicate operation resolution"
+  expectError
+    (fired.ingestAt (timestamp 60) #[{
+      sourceEventId := none
+      variant := .resolveTimer { seq := operationSeq, resolution := .canceled }
+    }])
+    (.conflictingResolution operationSeq .timerFired .timerCanceled)
+    "conflicting operation resolution"
+
+  let unknownSeq := seq 99
+  expectError
+    ((Scheduler.create (.complete "unused") : Scheduler Program String).ingestAt
+      (timestamp 61) #[{
+        sourceEventId := none
+        variant := .resolveTimer { seq := unknownSeq, resolution := .fired }
+      }])
+    (.unknownOperationResolution unknownSeq .timerFired)
+    "unknown operation resolution"
+
+  expectError
+    ((Scheduler.create (.complete "unused") : Scheduler Program String).ingestAt
+      (timestamp 62) #[
+        {
+          sourceEventId := some (eventId 2)
+          variant := .signalWorkflow { name := "go" }
+        },
+        {
+          sourceEventId := some (eventId 1)
+          variant := .signalWorkflow { name := "go" }
+        }
+      ])
+    .unorderedActivationJobs
+    "unordered activation jobs"
+
+  expectError
+    ((Scheduler.create .spin : Scheduler Program String).run driver
+      { maxSteps := 4 })
+    (.stepLimitExceeded 4)
+    "non-yielding activation stall"
+
+def run : IO Unit := do
+  testFifoFibersAndJoin
+  testSignalBuffering
+  testExactOperationRouting
+  testChildPhasesShareSequence
+  testResolutionBeforeAwait
+  testQuiescenceAndCancellation
+  testTypedRejections
+  IO.println "Temporal Workflow scheduler tests passed"
+
+end Temporal.Test.WorkflowScheduler
+
+def main : IO Unit :=
+  Temporal.Test.WorkflowScheduler.run

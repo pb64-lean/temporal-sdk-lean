@@ -1,5 +1,6 @@
 import Temporal.Json
 import Temporal.Cancellation
+import Temporal.Failure
 import Temporal.Identifiers
 import Temporal.Net.Native
 import Temporal.Net.Posix
@@ -19,6 +20,24 @@ import Temporal.Worker.Client
 import Temporal.Worker.Liveness
 import Temporal.Worker.Connection
 import Temporal.Worker.Runtime
+import Temporal.Workflow.Activation
+import Temporal.Workflow.ActivationBuilder
+import Temporal.Workflow.Command
+import Temporal.Workflow.EventJobs
+import Temporal.Workflow.History
+import Temporal.Workflow.Machine.Activity
+import Temporal.Workflow.Machine.Child
+import Temporal.Workflow.Machine.External
+import Temporal.Workflow.Machine.Store
+import Temporal.Workflow.Machine.Terminal
+import Temporal.Workflow.Machine.Timer
+import Temporal.Workflow.QueryBoundary
+import Temporal.Workflow.Replay
+import Temporal.Workflow.Replayer
+import Temporal.Workflow.Scheduler
+import Temporal.Workflow.SemanticHistory
+import Temporal.Workflow.TaskChunk
+import Temporal.Workflow.TaskFailure
 
 /-!
 # Temporal
@@ -27,5 +46,6 @@ Root module for the Temporal SDK for Lean.  The current surface is the
 service-client transport foundation — strict JSON parsing, bounded
 cancellation utilities, endpoint refinement, DNS resolution and trust-anchor
 loading, and the certified shared gRPC channel with typed unary calls —
-together with the hand-pinned Temporal WorkflowService wire subsets.
+together with the hand-pinned Temporal WorkflowService wire subsets, Worker
+runtime, and the language-neutral non-sticky Workflow replay foundation.
 -/

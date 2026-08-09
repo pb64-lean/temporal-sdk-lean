@@ -23,6 +23,16 @@ lean_library(
 )
 
 lean_library(
+    name = "failure",
+    srcs = ["Failure.lean"],
+    deps = [
+        ":identifiers",
+        "//lean/Temporal/Proto:wire",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "payloads",
     srcs = ["Payloads.lean"],
     deps = [

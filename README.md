@@ -19,7 +19,7 @@ Lake provides a project model for Lean language servers and editor tooling.
 The Bazel build provisions its Lean toolchain through the build rules' Nix
 integration, so `nix` must be available on the host.  Dependencies
 (`rules_lean`, `rules_lean_grpc`, the protobuf runtime modules, and
-`tls13-lean`) are currently resolved from sibling checkouts next to this
+`tls13-lean`) are currently resolved from local source checkouts next to this
 repository via `local_path_override` in `MODULE.bazel`; this is a
 development configuration, and a standalone clone will not build until those
 modules are published or vendored.
@@ -34,9 +34,13 @@ conversion (the JSON/null payload envelopes and the typed codec seam), and the
 activity worker runtime: the dual poll loops, the proof-carrying activity
 ownership supervisor, activity heartbeat liveness with the exact cancellation
 settlement contract, the activity registry/router, and reconnect supervision
-of worker connection generations with exponential backoff.  The workflow
-replay engine is not yet implemented; the runtime exposes the workflow-task
-handler seam it will implement.
+of worker connection generations with exponential backoff.  The non-sticky
+Workflow foundation validates and chunks complete histories, constructs typed
+activations, checks ordered command replay, and models Activity, Timer, Child
+Workflow, external-operation, and terminal lifecycles with explicit state
+machines.  An offline replayer and keyed-query completion boundary exercise
+that layer.  The deterministic Lean Workflow frontend and its live
+workflow-task-handler adapter are still under development.
 
 ## Error taxonomy
 
@@ -55,5 +59,7 @@ wraps as `Temporal.WorkerClient.Error`.  The running worker reports
 `Temporal.Worker.Runtime.Error` (phase plus optional client error), activity
 payload decoding reports `Temporal.Payloads.Error`, activity bodies fail
 with `Temporal.Payloads.ActivityError`, and the heartbeat supervisor reports
-`Temporal.Worker.Liveness.Error`.
-
+`Temporal.Worker.Liveness.Error`.  Recursive Temporal failure conversion and
+its resource/provenance checks report `Temporal.Failure.Error`; individual
+Workflow history, replay, command, activation, query, and operation-machine
+boundaries retain their own typed error channels.

@@ -1,0 +1,340 @@
+import Temporal.Proto.Wire
+
+/-!
+# Workflow activation boundary
+
+This module defines the language-neutral boundary between Workflow-history
+interpretation and a deterministic language frontend.  An activation is an
+ordered collection of jobs at one logical Workflow Task.  A frontend consumes
+that activation and returns a completion parameterized by its command type;
+the command encoder can therefore live in a later module without introducing
+an import cycle here.
+
+The types in this module do not own task tokens, transport resources, Worker
+lifecycle state, or host-clock access.
+-/
+
+namespace Temporal.Workflow.Activation
+
+abbrev Payloads := _root_.temporal.api.common.v1.Payloads
+abbrev Header := _root_.temporal.api.common.v1.Header
+abbrev Failure := _root_.temporal.api.failure.v1.Failure
+abbrev WorkflowExecution :=
+  _root_.temporal.api.common.v1.WorkflowExecution
+
+/-!
+## Stable identifiers and Workflow time
+-/
+
+/--
+A frontend-assigned operation sequence.  It deliberately has no coercion to
+`EventId`: operation sequences identify language futures, while Event IDs
+identify durable records in Temporal history.
+-/
+structure OperationSeq where
+  value : Nat
+deriving BEq, DecidableEq, Repr
+
+namespace OperationSeq
+
+def ofNat (value : Nat) : OperationSeq :=
+  { value }
+
+end OperationSeq
+
+/-- A positive Event History identifier. -/
+structure EventId where
+  private mk ::
+  value : Int64
+deriving BEq, DecidableEq, Repr
+
+namespace EventId
+
+instance : Inhabited EventId where
+  default := .mk 1
+
+def ofInt64? (value : Int64) : Option EventId :=
+  if value > 0 then some (.mk value) else none
+
+def toInt64 (eventId : EventId) : Int64 :=
+  eventId.value
+
+instance : LT EventId where
+  lt left right := left.value < right.value
+
+instance : LE EventId where
+  le left right := left.value ≤ right.value
+
+end EventId
+
+/--
+Deterministic Workflow time in the protobuf `Timestamp` domain.  Keeping the
+seconds/nanoseconds pair avoids platform-dependent host-time conversions.
+-/
+structure WorkflowTimestamp where
+  private mk ::
+  seconds : Int64
+  nanos : Int32
+deriving BEq, DecidableEq, Repr
+
+namespace WorkflowTimestamp
+
+/-- Minimum seconds accepted by `google.protobuf.Timestamp` (year 0001). -/
+def minimumSeconds : Int64 := -62135596800
+
+/-- Maximum seconds accepted by `google.protobuf.Timestamp` (year 9999). -/
+def maximumSeconds : Int64 := 253402300799
+
+instance : Inhabited WorkflowTimestamp where
+  default := .mk 0 0
+
+def ofParts? (seconds : Int64) (nanos : Int32) : Option WorkflowTimestamp :=
+  if seconds < minimumSeconds || seconds > maximumSeconds ||
+      nanos < 0 || nanos ≥ 1_000_000_000 then
+    none
+  else
+    some (.mk seconds nanos)
+
+def ofProto?
+    (timestamp : _root_.google.protobuf.Timestamp) :
+    Option WorkflowTimestamp :=
+  ofParts? timestamp.seconds timestamp.nanos
+
+def compare (left right : WorkflowTimestamp) : Ordering :=
+  if left.seconds < right.seconds then
+    .lt
+  else if left.seconds > right.seconds then
+    .gt
+  else if left.nanos < right.nanos then
+    .lt
+  else if left.nanos > right.nanos then
+    .gt
+  else
+    .eq
+
+instance : Ord WorkflowTimestamp where
+  compare := WorkflowTimestamp.compare
+
+end WorkflowTimestamp
+
+/-!
+## History- and task-originated jobs
+-/
+
+structure WorkflowStart where
+  arguments : Option Payloads := none
+  headers : Option Header := none
+  originalExecutionRunId : String
+  firstExecutionRunId : String
+  continuedExecutionRunId : String := ""
+  attempt : Nat
+
+structure WorkflowSignal where
+  name : String
+  arguments : Option Payloads := none
+  headers : Option Header := none
+  identity : String := ""
+  externalExecution : Option WorkflowExecution := none
+
+structure WorkflowCancellation where
+  reason : String := ""
+  identity : String := ""
+  externalExecution : Option WorkflowExecution := none
+
+/-- Legacy queries have no request ID in the poll response. -/
+inductive QueryId where
+  | legacy
+  | request (value : String)
+deriving BEq, DecidableEq, Repr
+
+structure WorkflowQuery where
+  id : QueryId
+  name : String
+  arguments : Option Payloads := none
+  headers : Option Header := none
+
+inductive ActivityResolution where
+  | completed (result : Option Payloads := none)
+  | failed (failure : Failure)
+  | timedOut (failure : Failure)
+  | canceled (failure : Failure)
+
+structure ResolveActivity where
+  seq : OperationSeq
+  resolution : ActivityResolution
+
+inductive TimerResolution where
+  | fired
+  /-- Used for a locally observed cancellation; server cancellation events
+  normally only confirm the command already reflected by the frontend. -/
+  | canceled
+deriving BEq, DecidableEq, Repr
+
+structure ResolveTimer where
+  seq : OperationSeq
+  resolution : TimerResolution
+deriving Repr
+
+inductive ChildStartResolution where
+  | started (runId : String)
+  | failed (failure : Failure)
+  | canceled (failure : Failure)
+
+structure ResolveChildStart where
+  seq : OperationSeq
+  resolution : ChildStartResolution
+
+inductive ChildResolution where
+  | completed (result : Option Payloads := none)
+  | failed (failure : Failure)
+  | timedOut (failure : Failure)
+  | canceled (failure : Failure)
+  | terminated (failure : Failure)
+
+structure ResolveChild where
+  seq : OperationSeq
+  resolution : ChildResolution
+
+inductive ExternalResolution where
+  | succeeded
+  | failed (failure : Failure)
+  /-- Cancellation before an external command is sent is resolved locally. -/
+  | canceled (failure : Failure)
+
+structure ResolveExternalSignal where
+  seq : OperationSeq
+  resolution : ExternalResolution
+
+structure ResolveExternalCancellation where
+  seq : OperationSeq
+  resolution : ExternalResolution
+
+inductive JobVariant where
+  | startWorkflow (start : WorkflowStart)
+  | signalWorkflow (signal : WorkflowSignal)
+  | cancelWorkflow (cancellation : WorkflowCancellation)
+  | queryWorkflow (query : WorkflowQuery)
+  | resolveActivity (resolution : ResolveActivity)
+  | resolveTimer (resolution : ResolveTimer)
+  | resolveChildStart (resolution : ResolveChildStart)
+  | resolveChild (resolution : ResolveChild)
+  | resolveExternalSignal (resolution : ResolveExternalSignal)
+  | resolveExternalCancellation
+      (resolution : ResolveExternalCancellation)
+
+/--
+One frontend job. `sourceEventId = none` is reserved for ancillary work such
+as Queries and machine resolutions that happen locally without a History
+Event.  The activation constructor verifies that all present IDs remain in
+nondecreasing history order; it never reorders jobs.
+-/
+structure Job where
+  sourceEventId : Option EventId
+  variant : JobVariant
+
+/-!
+## Activation metadata and ordering invariant
+-/
+
+structure Metadata where
+  temporalNamespace : String
+  workflowId : String
+  runId : String
+  workflowType : String
+  workflowTaskStartedEventId : Option EventId
+  timestamp : WorkflowTimestamp
+  replaying : Bool
+  workflowTaskAttempt : Nat := 1
+  historyLength : Nat := 0
+deriving Repr
+
+private def orderedFrom : Option EventId → List Job → Bool
+  | _, [] => true
+  | previous, job :: rest =>
+      match job.sourceEventId with
+      | none => orderedFrom previous rest
+      | some current =>
+          match previous with
+          | some prior =>
+              decide (prior.value ≤ current.value) &&
+                orderedFrom (some current) rest
+          | none => orderedFrom (some current) rest
+
+def jobsInEventOrder (jobs : Array Job) : Bool :=
+  orderedFrom none jobs.toList
+
+structure WorkflowActivation where
+  private mk ::
+  metadata : Metadata
+  jobs : Array Job
+
+namespace WorkflowActivation
+
+/--
+Build an activation without sorting its jobs. `none` means the producer
+attempted to cross a durable History ordering boundary.
+-/
+def create? (metadata : Metadata) (jobs : Array Job) :
+    Option WorkflowActivation :=
+  if jobsInEventOrder jobs then some (.mk metadata jobs) else none
+
+def appendJobs?
+    (activation : WorkflowActivation) (jobs : Array Job) :
+    Option WorkflowActivation :=
+  create? activation.metadata (activation.jobs ++ jobs)
+
+end WorkflowActivation
+
+/-!
+## Frontend completion shell
+-/
+
+inductive QueryOutcome where
+  | answered (result : Option Payloads := none)
+  | failed (failure : Failure)
+
+structure QueryResult where
+  id : QueryId
+  outcome : QueryOutcome
+
+/--
+A successful deterministic frontend turn. `Command` is intentionally a type
+parameter: the future high-level Workflow command module can instantiate this
+shell without being imported by the activation boundary.
+-/
+structure SuccessfulCompletion (Command : Type) where
+  commands : Array Command := #[]
+  queryResults : Array QueryResult := #[]
+
+namespace SuccessfulCompletion
+
+def mapCommands
+    (completion : SuccessfulCompletion Command)
+    (map : Command → MappedCommand) : SuccessfulCompletion MappedCommand := {
+  commands := completion.commands.map map
+  queryResults := completion.queryResults
+}
+
+end SuccessfulCompletion
+
+/--
+An activation failure fails the Workflow Task.  An intentional Workflow
+application failure is instead represented by the future `failWorkflow`
+command in a successful completion.
+-/
+inductive Completion (Command : Type) where
+  | successful (completion : SuccessfulCompletion Command)
+  | failed (failure : Failure)
+
+namespace Completion
+
+def mapCommands
+    (completion : Completion Command)
+    (map : Command → MappedCommand) : Completion MappedCommand :=
+  match completion with
+  | .successful result => .successful (result.mapCommands map)
+  | .failed failure => .failed failure
+
+end Completion
+
+end Temporal.Workflow.Activation

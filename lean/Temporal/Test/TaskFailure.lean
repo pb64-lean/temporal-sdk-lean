@@ -1,0 +1,83 @@
+import Temporal.Workflow.TaskFailure
+
+namespace Temporal.Test.TaskFailure
+
+open Temporal.Workflow.TaskFailure
+
+private def fail (detail : String) : IO α :=
+  throw (IO.userError detail)
+
+private def expectEq [BEq α] [Repr α]
+    (actual expected : α) (detail : String) : IO Unit :=
+  unless actual == expected do
+    fail s!"{detail}: expected {repr expected}, got {repr actual}"
+
+private def expectTask
+    (actual : Except Temporal.Failure.Error TaskFailure)
+    (kind : Kind) (cause : Int32) (typeName : String) : IO TaskFailure := do
+  let task ← match actual with
+    | .ok task => pure task
+    | .error error => fail s!"Task failure construction failed: {repr error}"
+  expectEq task.kind kind "Task failure kind changed"
+  expectEq task.cause cause "Workflow Task failure cause changed"
+  expectEq (task.failure.application_failure_info.map (·.«type»))
+    (some typeName) "structured Task failure type changed"
+  pure task
+
+private def testKindsAndCauses : IO Unit := do
+  let _ ← expectTask (handler "handler failed") .handler
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    Temporal.Failure.handlerFailureType
+  let _ ← expectTask (nondeterminism "command mismatch") .nondeterminism
+    Temporal.Proto.workflowTaskFailedCauseNonDeterministic
+    Temporal.Failure.nondeterminismFailureType
+  let _ ← expectTask (malformedHistory "bad references") .malformedHistory
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "MalformedWorkflowHistoryError"
+  let _ ← expectTask (unsupportedFeature "new marker") .unsupportedFeature
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "UnsupportedWorkflowFeatureError"
+
+private def testReplayClassification : IO Unit := do
+  let mismatch ← expectTask (ofReplayerError (.commandReplay
+      (.commandKindMismatch 5 0 .startTimer .scheduleActivity)))
+    .nondeterminism Temporal.Proto.workflowTaskFailedCauseNonDeterministic
+    Temporal.Failure.nondeterminismFailureType
+  expectEq (mismatch.failure.application_failure_info.map
+      (fun info => info.non_retryable))
+    (some true) "nondeterminism became retryable"
+  let _ ← expectTask (ofReplayerError (.commandReplay
+      (.unsupportedRecordedCommand 8 Temporal.Proto.eventMarkerRecorded)))
+    .unsupportedFeature
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "UnsupportedWorkflowFeatureError"
+  let _ ← expectTask (ofReplayerError (.commandReplay
+      (.malformedRecordedCommand 5 .startTimer)))
+    .malformedHistory
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "MalformedWorkflowHistoryError"
+  let _ ← expectTask (ofReplayerError (.frontendFailure 3 "panic"))
+    .handler Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    Temporal.Failure.handlerFailureType
+
+private def testDetailBound : IO Unit := do
+  let detail := String.ofList (List.replicate
+    (maximumDetailBytes + 128) 'x')
+  let task ← expectTask (handler detail) .handler
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    Temporal.Failure.handlerFailureType
+  if task.detail.toUTF8.size > maximumDetailBytes then
+    fail "Task failure detail exceeded its bound"
+  unless task.detail.contains "truncated" do
+    fail "Task failure truncation was not explicit"
+
+def run : IO Unit := do
+  testKindsAndCauses
+  testReplayClassification
+  testDetailBound
+  IO.println "Temporal Workflow Task failure tests passed"
+
+end Temporal.Test.TaskFailure
+
+def main : IO Unit :=
+  Temporal.Test.TaskFailure.run

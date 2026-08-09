@@ -1,0 +1,175 @@
+"""Deterministic Workflow engine targets."""
+
+load("@rules_lean//lean:defs.bzl", "lean_library")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_library(
+    name = "history",
+    srcs = ["History.lean"],
+    deps = ["//lean/Temporal/Proto:worker_wire"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "task_chunk",
+    srcs = ["TaskChunk.lean"],
+    deps = [":history"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "semantic_history",
+    srcs = ["SemanticHistory.lean"],
+    deps = ["//lean/Temporal/Proto:wire"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "activation",
+    srcs = ["Activation.lean"],
+    deps = ["//lean/Temporal/Proto:wire"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "scheduler",
+    srcs = ["Scheduler.lean"],
+    deps = [":activation"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "event_jobs",
+    srcs = ["EventJobs.lean"],
+    deps = [
+        ":activation",
+        ":history",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "activation_builder",
+    srcs = ["ActivationBuilder.lean"],
+    deps = [
+        ":activation",
+        ":history",
+        ":task_chunk",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "query_boundary",
+    srcs = ["QueryBoundary.lean"],
+    deps = [
+        ":activation",
+        "//lean/Temporal:identifiers",
+        "//lean/Temporal/Proto:worker_wire",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "command",
+    srcs = ["Command.lean"],
+    deps = [
+        "//lean/Temporal:identifiers",
+        "//lean/Temporal/Proto:worker_wire",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "replay",
+    srcs = ["Replay.lean"],
+    deps = [":command"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "replayer",
+    srcs = ["Replayer.lean"],
+    deps = [
+        ":replay",
+        ":semantic_history",
+        ":task_chunk",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "task_failure",
+    srcs = ["TaskFailure.lean"],
+    deps = [
+        ":replayer",
+        "//lean/Temporal:failure",
+        "//lean/Temporal/Proto:worker_wire",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "timer_machine",
+    srcs = ["Machine/Timer.lean"],
+    deps = [
+        ":activation",
+        ":command",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "activity_machine",
+    srcs = ["Machine/Activity.lean"],
+    deps = [
+        ":activation",
+        ":command",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "child_machine",
+    srcs = ["Machine/Child.lean"],
+    deps = [
+        ":activation",
+        ":command",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "external_machine",
+    srcs = ["Machine/External.lean"],
+    deps = [
+        ":activation",
+        ":command",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "terminal_machine",
+    srcs = ["Machine/Terminal.lean"],
+    deps = [
+        ":command",
+        "//lean/Temporal/Proto:wire",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "machine_store",
+    srcs = ["Machine/Store.lean"],
+    deps = [
+        ":activity_machine",
+        ":child_machine",
+        ":event_jobs",
+        ":external_machine",
+        ":terminal_machine",
+        ":timer_machine",
+    ],
+    strip_module_prefix = "lean",
+)

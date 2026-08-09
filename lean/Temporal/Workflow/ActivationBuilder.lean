@@ -1,0 +1,131 @@
+import Temporal.Workflow.Activation
+import Temporal.Workflow.History
+import Temporal.Workflow.TaskChunk
+
+/-!
+# Workflow activation construction
+
+This module is the validated boundary from one logical Workflow Task chunk to
+the language-neutral activation envelope. Operation machines provide their
+jobs separately; construction preserves that event order and never consults
+the host clock.
+-/
+
+namespace Temporal.Workflow.ActivationBuilder
+
+open Temporal.Workflow.Activation
+open Temporal.Workflow.TaskChunk
+
+abbrev WorkflowTask := Temporal.Workflow.History.WorkflowTask
+abbrev Event := Temporal.Workflow.History.Event
+
+inductive IdentityField where
+  | temporalNamespace
+  | workflowId
+  | runId
+  | workflowType
+deriving BEq, DecidableEq, Repr
+
+inductive Error where
+  | terminalChunk (eventId : Int64)
+  | missingIdentity (field : IdentityField)
+  | missingHistory
+  | missingStartedEvent (eventId : Int64)
+  | malformedStartedEvent (eventId : Int64)
+  | missingScheduledEvent (eventId : Int64)
+  | malformedScheduledEvent (eventId : Int64)
+  | invalidStartedTimestamp (eventId : Int64)
+  | jobOutsideChunk (eventId : Int64)
+  | unorderedJobs
+deriving BEq, DecidableEq, Repr
+
+private def requireIdentity
+    (field : IdentityField) (value : String) : Except Error String := do
+  if value.isEmpty then throw (.missingIdentity field)
+  pure value
+
+private def findEvent? (eventId : Int64) (events : Array Event) : Option Event :=
+  events.find? (fun event => event.event_id == eventId)
+
+private def outsideJobEventId?
+    (events : Array Event) (jobs : Array Job) : Option Int64 :=
+  jobs.findSome? fun job =>
+    match job.sourceEventId with
+    | none => none
+    | some eventId =>
+        let value := eventId.toInt64
+        if (findEvent? value events).isSome then none else some value
+
+private structure Boundary where
+  startedEventId : EventId
+  timestamp : WorkflowTimestamp
+  attempt : Nat
+
+private def boundary (chunk : Chunk) : Except Error Boundary := do
+  let startedEventIdValue ← match chunk.ending with
+    | .workflowTask eventId => pure eventId
+    | .workflowExecution eventId => throw (.terminalChunk eventId)
+  let some startedEvent := findEvent? startedEventIdValue chunk.events
+    | throw (.missingStartedEvent startedEventIdValue)
+  unless startedEvent.event_type == Temporal.Proto.eventWorkflowTaskStarted do
+    throw (.malformedStartedEvent startedEventIdValue)
+  let some startedAttributes :=
+      startedEvent.workflow_task_started_event_attributes
+    | throw (.malformedStartedEvent startedEventIdValue)
+  let some startedEventId := EventId.ofInt64? startedEventIdValue
+    | throw (.malformedStartedEvent startedEventIdValue)
+  let some timestampProto := startedEvent.event_time
+    | throw (.invalidStartedTimestamp startedEventIdValue)
+  let some timestamp := WorkflowTimestamp.ofProto? timestampProto
+    | throw (.invalidStartedTimestamp startedEventIdValue)
+  let scheduledEventId := startedAttributes.scheduled_event_id
+  let some scheduledEvent := findEvent? scheduledEventId chunk.events
+    | throw (.missingScheduledEvent scheduledEventId)
+  unless scheduledEvent.event_type ==
+      Temporal.Proto.eventWorkflowTaskScheduled do
+    throw (.malformedScheduledEvent scheduledEventId)
+  let some scheduledAttributes :=
+      scheduledEvent.workflow_task_scheduled_event_attributes
+    | throw (.malformedScheduledEvent scheduledEventId)
+  let attempt := scheduledAttributes.attempt.toNatClampNeg
+  pure {
+    startedEventId
+    timestamp
+    attempt := if attempt == 0 then 1 else attempt
+  }
+
+/-- Build one activation from validated poll identity and logical boundary. -/
+def build
+    (temporalNamespace : String)
+    (task : WorkflowTask)
+    (chunk : Chunk)
+    (jobs : Array Job) : Except Error WorkflowActivation := do
+  let temporalNamespace ← requireIdentity .temporalNamespace temporalNamespace
+  let some execution := task.workflow_execution
+    | throw (.missingIdentity .workflowId)
+  let workflowId ← requireIdentity .workflowId execution.workflow_id
+  let runId ← requireIdentity .runId execution.run_id
+  let some workflowTypeProto := task.workflow_type
+    | throw (.missingIdentity .workflowType)
+  let workflowType ← requireIdentity .workflowType workflowTypeProto.name
+  let some history := task.history
+    | throw .missingHistory
+  let boundary ← boundary chunk
+  if let some eventId := outsideJobEventId? chunk.events jobs then
+    throw (.jobOutsideChunk eventId)
+  let metadata : Metadata := {
+    temporalNamespace
+    workflowId
+    runId
+    workflowType
+    workflowTaskStartedEventId := some boundary.startedEventId
+    timestamp := boundary.timestamp
+    replaying := chunk.replayActivation
+    workflowTaskAttempt := boundary.attempt
+    historyLength := history.events.size
+  }
+  match WorkflowActivation.create? metadata jobs with
+  | some activation => pure activation
+  | none => throw .unorderedJobs
+
+end Temporal.Workflow.ActivationBuilder

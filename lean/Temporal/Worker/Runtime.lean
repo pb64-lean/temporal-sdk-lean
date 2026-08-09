@@ -1,6 +1,8 @@
 import Temporal.Payloads
 import Temporal.Worker.Connection
 import Temporal.Worker.Liveness
+import Temporal.Workflow.QueryBoundary
+import Temporal.Workflow.TaskFailure
 import Std.Sync.Mutex
 
 /-!
@@ -16,7 +18,9 @@ Production runs the worker beneath a supervised connection generation: a
 transport-liveness failure (a dead or unprovable connection) retires the
 poisoned generation and rebuilds a fresh one with bounded backoff, matching
 the Java Temporal SDK's poller, which retries transport failures indefinitely
-and never terminates the process. All other failures stay fail-closed.
+and never terminates the process. Successfully settled task-local processing
+failures keep polling on that healthy generation; ownership, response
+settlement, configuration, and supervisor failures stay fail-closed.
 -/
 
 namespace Temporal.Worker.Runtime
@@ -88,6 +92,25 @@ end Error
 
 structure WorkflowReply where
   commands : Array Command
+  /-- Results for keyed queries delivered in this exact Workflow Task. -/
+  queryResults :
+    Std.HashMap String _root_.temporal.api.query.v1.WorkflowQueryResult := {}
+  /-- Request an immediate follow-up task, used by long local operations. -/
+  forceCreateNewWorkflowTask : Bool := false
+
+/--
+The two failure forms accepted at the live workflow-handler seam. String
+callbacks retain the original generic worker-failure behavior, while replay
+engines can preserve an already classified, structured Workflow Task failure.
+-/
+inductive WorkflowHandlerError where
+  | message (detail : String)
+  | taskFailure (failure : Temporal.Workflow.TaskFailure.TaskFailure)
+
+instance : Coe String WorkflowHandlerError := ⟨WorkflowHandlerError.message⟩
+
+instance : Coe Temporal.Workflow.TaskFailure.TaskFailure WorkflowHandlerError :=
+  ⟨WorkflowHandlerError.taskFailure⟩
 
 inductive ActivityReply where
   | completed (result : Option Payloads := none)
@@ -117,7 +140,7 @@ structure Handlers where
   outside `types` fails its task lease instead of executing.
   -/
   supportedWorkflowTypes : Option (Array String) := none
-  workflow : WorkflowTask → IO (Except String WorkflowReply)
+  workflow : WorkflowTask → IO (Except WorkflowHandlerError WorkflowReply)
   activity : ActivityContext → IO (Except String ActivityReply)
 
 /-!
@@ -126,21 +149,37 @@ structure Handlers where
 The runtime owns polling, complete history pagination, command validation, and
 the task-completion/failure mechanics.  A `WorkflowTaskHandler` is only the
 deterministic interpretation step: given one workflow task whose history is
-already complete, produce the commands for its completion or a failure detail
-that fails the task lease.  The SDK's replay engine will implement this
-interface; until then `ofCallback` adapts a caller-supplied interpretation.
+already complete, produce the commands for its completion or a classified
+failure that fails the task lease. The SDK's replay engine can preserve typed
+failures through `ofTaskFailureCallback`; `ofCallback` retains the original
+string-error callback surface.
 -/
 
 structure WorkflowTaskHandler where
-  handle : WorkflowTask → IO (Except String WorkflowReply)
+  handle : WorkflowTask → IO (Except WorkflowHandlerError WorkflowReply)
 
 namespace WorkflowTaskHandler
 
-/-- Pass-through handler over a raw interpretation callback. -/
+/-- Adapt a string-error callback to the generic handler-failure channel. -/
 def ofCallback
     (callback : WorkflowTask → IO (Except String WorkflowReply)) :
-    WorkflowTaskHandler :=
-  { handle := callback }
+    WorkflowTaskHandler := {
+  handle := fun task => do
+    match ← callback task with
+    | .ok reply => pure (.ok reply)
+    | .error detail => pure (.error (.message detail))
+}
+
+/-- Adapt a replay/engine callback that already classifies task failures. -/
+def ofTaskFailureCallback
+    (callback : WorkflowTask → IO
+      (Except Temporal.Workflow.TaskFailure.TaskFailure WorkflowReply)) :
+    WorkflowTaskHandler := {
+  handle := fun task => do
+    match ← callback task with
+    | .ok reply => pure (.ok reply)
+    | .error failure => pure (.error (.taskFailure failure))
+}
 
 end WorkflowTaskHandler
 
@@ -1033,27 +1072,67 @@ private def activityPollRequest
   identity := runtime.identity
 }
 
+private def present (value : Option α) : Nat :=
+  if value.isSome then 1 else 0
+
+private def commandAttributeCount (command : Command) : Nat :=
+  present command.schedule_activity_task_command_attributes +
+    present command.request_cancel_activity_task_command_attributes +
+    present command.start_timer_command_attributes +
+    present command.cancel_timer_command_attributes +
+    present command.complete_workflow_execution_command_attributes +
+    present command.fail_workflow_execution_command_attributes +
+    present command.cancel_workflow_execution_command_attributes +
+    present command.continue_as_new_workflow_execution_command_attributes +
+    present command.start_child_workflow_execution_command_attributes +
+    present command.signal_external_workflow_execution_command_attributes +
+    present
+      command.request_cancel_external_workflow_execution_command_attributes
+
 private def validCommand (command : Command) : Bool :=
-  if command.command_type ==
-      Temporal.Proto.commandScheduleActivityTask then
-    command.schedule_activity_task_command_attributes.isSome
-  else if command.command_type ==
-      Temporal.Proto.commandRequestCancelActivityTask then
-    command.request_cancel_activity_task_command_attributes.isSome
-  else if command.command_type ==
-      Temporal.Proto.commandCompleteWorkflowExecution then
-    command.complete_workflow_execution_command_attributes.isSome
-  else if command.command_type ==
-      Temporal.Proto.commandFailWorkflowExecution then
-    command.fail_workflow_execution_command_attributes.isSome
-  else if command.command_type ==
-      Temporal.Proto.commandCancelWorkflowExecution then
-    command.cancel_workflow_execution_command_attributes.isSome
-  else
-    false
+  commandAttributeCount command == 1 &&
+    if command.command_type ==
+        Temporal.Proto.commandScheduleActivityTask then
+      command.schedule_activity_task_command_attributes.isSome
+    else if command.command_type ==
+        Temporal.Proto.commandRequestCancelActivityTask then
+      command.request_cancel_activity_task_command_attributes.isSome
+    else if command.command_type == Temporal.Proto.commandStartTimer then
+      command.start_timer_command_attributes.isSome
+    else if command.command_type == Temporal.Proto.commandCancelTimer then
+      command.cancel_timer_command_attributes.isSome
+    else if command.command_type ==
+        Temporal.Proto.commandCompleteWorkflowExecution then
+      command.complete_workflow_execution_command_attributes.isSome
+    else if command.command_type ==
+        Temporal.Proto.commandFailWorkflowExecution then
+      command.fail_workflow_execution_command_attributes.isSome
+    else if command.command_type ==
+        Temporal.Proto.commandCancelWorkflowExecution then
+      command.cancel_workflow_execution_command_attributes.isSome
+    else if command.command_type ==
+        Temporal.Proto.commandContinueAsNewWorkflowExecution then
+      command.continue_as_new_workflow_execution_command_attributes.isSome
+    else if command.command_type ==
+        Temporal.Proto.commandStartChildWorkflowExecution then
+      command.start_child_workflow_execution_command_attributes.isSome
+    else if command.command_type ==
+        Temporal.Proto.commandSignalExternalWorkflowExecution then
+      command.signal_external_workflow_execution_command_attributes.isSome
+    else if command.command_type ==
+        Temporal.Proto.commandRequestCancelExternalWorkflowExecution then
+      command.request_cancel_external_workflow_execution_command_attributes.isSome
+    else
+      false
 
 private def unsupportedWorkflowTask (task : WorkflowTask) : Bool :=
-  task.query.isSome || !task.queries.isEmpty || !task.messages.isEmpty
+  task.query.isSome || !task.messages.isEmpty
+
+private def validQueryResults
+    (task : WorkflowTask) (reply : WorkflowReply) : Bool :=
+  task.queries.size == reply.queryResults.size &&
+    task.queries.toArray.all fun (requestId, _) =>
+      reply.queryResults.contains requestId
 
 private def workflowResourceId?
     (execution : Option WorkflowExecution) : Option String :=
@@ -1063,19 +1142,34 @@ private def workflowResourceId?
 
 private def failWorkflowLease
     (runtime : Runtime) (task : WorkflowTask)
-    (resourceId detail : String) :
+    (resourceId : String) (cause : Int32) (failure : Failure) :
     IO (Except Error Unit) :=
   replyWithRetry runtime .workflowResponse
     "could not fail the Temporal workflow task" 2 <|
     runtime.service.failWorkflowTask {
       task_token := task.task_token
-      cause :=
-        Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
-      failure := some { «message» := detail }
+      cause
+      failure := some failure
       identity := runtime.identity
       «namespace» := runtime.temporalNamespace
       resource_id := resourceId
     }
+
+private def failGenericWorkflowLease
+    (runtime : Runtime) (task : WorkflowTask)
+    (resourceId detail : String) :
+    IO (Except Error Unit) :=
+  failWorkflowLease runtime task resourceId
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    { «message» := detail }
+
+private def failWorkflowHandlerLease
+    (runtime : Runtime) (task : WorkflowTask) (resourceId : String) :
+    WorkflowHandlerError → IO (Except Error Unit)
+  | .message detail =>
+      failGenericWorkflowLease runtime task resourceId detail
+  | .taskFailure failure =>
+      failWorkflowLease runtime task resourceId failure.cause failure.failure
 
 private def appendHistory
     (prior : Array _root_.temporal.api.history.v1.HistoryEvent)
@@ -1134,6 +1228,8 @@ private def completeWorkflowLease
         commands := reply.commands
         identity := runtime.identity
         return_new_workflow_task := false
+        force_create_new_workflow_task := reply.forceCreateNewWorkflowTask
+        query_results := reply.queryResults
         «namespace» := runtime.temporalNamespace
         resource_id := resourceId
       } with
@@ -1486,45 +1582,65 @@ private partial def workflowLoop
       if task.workflow_type.isNone || task.history.isNone then
         let primary := Error.localFailure .workflowPoll
           "Temporal returned a malformed workflow task"
-        match ← failWorkflowLease runtime task resourceId primary.detail with
-        | .ok () => return .error primary
+        match ← failGenericWorkflowLease runtime task resourceId primary.detail with
+        | .ok () =>
+            return ← workflowLoop runtime signals activities readiness .clear
         | .error cleanup => return .error cleanup
       let initialEvents := task.history.map (·.events) |>.getD #[]
       let task ← match ← fetchHistoryPages runtime signals task initialEvents
           task.next_page_token 0 with
         | .ok task => pure task
         | .error error =>
-            match ← failWorkflowLease runtime task resourceId error.detail with
-            | .ok () => return .error error
+            match ← failGenericWorkflowLease runtime task resourceId error.detail with
+            | .ok () =>
+                return ← workflowLoop runtime signals activities readiness .clear
             | .error cleanup => return .error cleanup
       let workflowType := task.workflow_type.map (·.name) |>.getD ""
       if let some admitted := runtime.handlers.supportedWorkflowTypes then
         if !admitted.contains workflowType then
           let detail := "Temporal delivered an unsupported workflow type"
-          match ← failWorkflowLease runtime task resourceId detail with
-          | .ok () => return .error (.localFailure .workflowHandler detail)
+          match ← failGenericWorkflowLease runtime task resourceId detail with
+          | .ok () =>
+              return ← workflowLoop runtime signals activities readiness .clear
           | .error cleanup => return .error cleanup
       if unsupportedWorkflowTask task then
         let primary := Error.localFailure .workflowHandler
-          "Temporal query or protocol-message tasks are not installed"
-        match ← failWorkflowLease runtime task resourceId primary.detail with
-        | .ok () => return .error primary
+          "Temporal legacy-query or protocol-message tasks are not installed"
+        match ← failGenericWorkflowLease runtime task resourceId primary.detail with
+        | .ok () =>
+            return ← workflowLoop runtime signals activities readiness .clear
         | .error cleanup => return .error cleanup
+      match Temporal.Workflow.QueryBoundary.extract task with
+      | .error queryError =>
+          let detail := s!"Temporal delivered invalid query work: {repr queryError}"
+          match ← failGenericWorkflowLease runtime task resourceId detail with
+          | .ok () =>
+              return ← workflowLoop runtime signals activities readiness .clear
+          | .error cleanup => return .error cleanup
+      | .ok _ => pure ()
       let replyResult ← try
         runtime.handlers.workflow task
       catch _ =>
         pure (.error "workflow handler threw unexpectedly")
       let reply ← match replyResult with
         | .ok reply => pure reply
-        | .error detail =>
-            let primary := Error.localFailure .workflowHandler detail
-            match ← failWorkflowLease runtime task resourceId detail with
-            | .ok () => return .error primary
+        | .error handlerError =>
+            match ← failWorkflowHandlerLease runtime task resourceId handlerError with
+            | .ok () =>
+                return ← workflowLoop runtime signals activities readiness .clear
             | .error cleanup => return .error cleanup
       if !reply.commands.all validCommand then
         let detail := "workflow handler emitted an unsupported command"
-        match ← failWorkflowLease runtime task resourceId detail with
-        | .ok () => return .error (.localFailure .workflowHandler detail)
+        match ← failGenericWorkflowLease runtime task resourceId detail with
+        | .ok () =>
+            return ← workflowLoop runtime signals activities readiness .clear
+        | .error cleanup => return .error cleanup
+      if !validQueryResults task reply then
+        let detail :=
+          "workflow handler did not answer exactly the delivered keyed queries"
+        match ← failGenericWorkflowLease runtime task resourceId detail with
+        | .ok () =>
+            return ← workflowLoop runtime signals activities readiness .clear
         | .error cleanup => return .error cleanup
       match ← completeWorkflowLease runtime task resourceId reply with
       | .ok eagerTasks =>

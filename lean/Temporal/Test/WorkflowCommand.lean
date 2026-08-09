@@ -1,0 +1,284 @@
+import Temporal.Workflow.Command
+
+namespace Temporal.Test.WorkflowCommand
+
+open Temporal.Workflow.Command
+
+private def fail (detail : String) : IO α :=
+  throw (IO.userError detail)
+
+private def expect (condition : Bool) (detail : String) : IO Unit :=
+  unless condition do fail detail
+
+private def expectError
+    (actual : Except Error α) (expected : Error) (detail : String) : IO Unit :=
+  match actual with
+  | .error error =>
+      unless error == expected do
+        fail s!"{detail}: expected {repr expected}, got {repr error}"
+  | .ok _ => fail s!"{detail}: invalid intent was accepted"
+
+private def bytes (values : Array UInt8) : ByteArray :=
+  ByteArray.mk values
+
+private def attributeCount (command : WireCommand) : Nat :=
+  #[
+    command.schedule_activity_task_command_attributes.isSome,
+    command.start_timer_command_attributes.isSome,
+    command.complete_workflow_execution_command_attributes.isSome,
+    command.fail_workflow_execution_command_attributes.isSome,
+    command.request_cancel_activity_task_command_attributes.isSome,
+    command.cancel_timer_command_attributes.isSome,
+    command.cancel_workflow_execution_command_attributes.isSome,
+    command.request_cancel_external_workflow_execution_command_attributes.isSome,
+    command.record_marker_command_attributes.isSome,
+    command.continue_as_new_workflow_execution_command_attributes.isSome,
+    command.start_child_workflow_execution_command_attributes.isSome,
+    command.signal_external_workflow_execution_command_attributes.isSome,
+    command.upsert_workflow_search_attributes_command_attributes.isSome,
+    command.protocol_message_command_attributes.isSome,
+    command.modify_workflow_properties_command_attributes.isSome
+  ].foldl (fun count present => count + if present then 1 else 0) 0
+
+private structure Case where
+  label : String
+  intent : Intent
+  commandType : Int32
+  expected : ByteArray
+
+private def cases : Array Case := #[
+  {
+    label := "schedule activity"
+    intent := .scheduleActivity {
+      activity_id := "a"
+      activity_type := some { name := "A" }
+    }
+    commandType := Temporal.Proto.commandScheduleActivityTask
+    expected := bytes #[
+      0x08, 0x01,
+      0x12, 0x08, 0x0a, 0x01, 0x61, 0x12, 0x03, 0x0a, 0x01, 0x41
+    ]
+  },
+  {
+    label := "request activity cancellation"
+    intent := .requestCancelActivity { scheduled_event_id := 7 }
+    commandType := Temporal.Proto.commandRequestCancelActivityTask
+    expected := bytes #[0x08, 0x02, 0x32, 0x02, 0x08, 0x07]
+  },
+  {
+    label := "start timer"
+    intent := .startTimer { timer_id := "t" }
+    commandType := Temporal.Proto.commandStartTimer
+    expected := bytes #[0x08, 0x03, 0x1a, 0x03, 0x0a, 0x01, 0x74]
+  },
+  {
+    label := "cancel timer"
+    intent := .cancelTimer { timer_id := "t" }
+    commandType := Temporal.Proto.commandCancelTimer
+    expected := bytes #[0x08, 0x06, 0x3a, 0x03, 0x0a, 0x01, 0x74]
+  },
+  {
+    label := "complete workflow"
+    intent := .completeWorkflow { result := some { payloads := #[] } }
+    commandType := Temporal.Proto.commandCompleteWorkflowExecution
+    expected := bytes #[0x08, 0x04, 0x22, 0x02, 0x0a, 0x00]
+  },
+  {
+    label := "fail workflow"
+    intent := .failWorkflow {
+      failure := some { «message» := "x" }
+    }
+    commandType := Temporal.Proto.commandFailWorkflowExecution
+    expected := bytes #[
+      0x08, 0x05, 0x2a, 0x05, 0x0a, 0x03, 0x0a, 0x01, 0x78
+    ]
+  },
+  {
+    label := "cancel workflow"
+    intent := .cancelWorkflow { details := some { payloads := #[] } }
+    commandType := Temporal.Proto.commandCancelWorkflowExecution
+    expected := bytes #[0x08, 0x07, 0x42, 0x02, 0x0a, 0x00]
+  },
+  {
+    label := "continue as new"
+    intent := .continueAsNew {
+      workflow_type := some { name := "W" }
+    }
+    commandType := Temporal.Proto.commandContinueAsNewWorkflowExecution
+    expected := bytes #[
+      0x08, 0x0a, 0x5a, 0x05, 0x0a, 0x03, 0x0a, 0x01, 0x57
+    ]
+  },
+  {
+    label := "start child workflow"
+    intent := .startChildWorkflow {
+      workflow_id := "c"
+      workflow_type := some { name := "C" }
+    }
+    commandType := Temporal.Proto.commandStartChildWorkflowExecution
+    expected := bytes #[
+      0x08, 0x0b,
+      0x62, 0x08, 0x12, 0x01, 0x63, 0x1a, 0x03, 0x0a, 0x01, 0x43
+    ]
+  },
+  {
+    label := "signal external workflow"
+    intent := .signalExternalWorkflow {
+      execution := some { workflow_id := "w" }
+      signal_name := "s"
+    }
+    commandType := Temporal.Proto.commandSignalExternalWorkflowExecution
+    expected := bytes #[
+      0x08, 0x0c,
+      0x6a, 0x08, 0x12, 0x03, 0x0a, 0x01, 0x77, 0x1a, 0x01, 0x73
+    ]
+  },
+  {
+    label := "request external cancellation"
+    intent := .requestCancelExternalWorkflow {
+      workflow_id := "w"
+      reason := "r"
+    }
+    commandType :=
+      Temporal.Proto.commandRequestCancelExternalWorkflowExecution
+    expected := bytes #[
+      0x08, 0x08,
+      0x4a, 0x06, 0x12, 0x01, 0x77, 0x32, 0x01, 0x72
+    ]
+  }
+]
+
+private def testExactCommands : IO Unit := do
+  for test in cases do
+    let command ← match toProto test.intent with
+      | .ok command => pure command
+      | .error error =>
+          fail s!"{test.label} validation failed: {repr error}"
+    expect (command.command_type == test.commandType)
+      s!"{test.label} used the wrong command type"
+    expect (attributeCount command == 1)
+      s!"{test.label} did not populate exactly one attribute"
+    let encoded ← match encode test.intent with
+      | .ok encoded => pure encoded
+      | .error error => fail s!"{test.label} did not encode: {repr error}"
+    expect (encoded == test.expected)
+      s!"{test.label} did not preserve its exact attribute on the wire"
+
+private def testOrderedBatch : IO Unit := do
+  let intents := cases.map (·.intent)
+  let commands ← match toProtoArray intents with
+    | .ok commands => pure commands
+    | .error error => fail s!"valid command batch failed: {repr error}"
+  expect (commands.size == cases.size) "command batch changed size"
+  for (command, test) in commands.zip cases do
+    expect (command.command_type == test.commandType)
+      "command batch changed deterministic order"
+
+private def testStableIdentityValidation : IO Unit := do
+  expectError
+    (toProto (.scheduleActivity {
+      activity_type := some { name := "A" }
+    }))
+    (.missingIdentity .activityId)
+    "activity ID"
+  expectError
+    (toProto (.scheduleActivity {
+      activity_id := "a"
+    }))
+    (.missingIdentity .activityType)
+    "activity type"
+  expectError
+    (toProto (.scheduleActivity {
+      activity_id := "a"
+      activity_type := some { name := "\n" }
+    }))
+    (.invalidIdentity .activityType "\n")
+    "unsafe activity type"
+  expectError
+    (toProto (.scheduleActivity {
+      activity_id := "a"
+      activity_type := some { name := "A" }
+      task_queue := some {}
+    }))
+    (.missingIdentity .taskQueue)
+    "explicit empty task queue"
+  expectError
+    (toProto (.requestCancelActivity {}))
+    (.invalidScheduledEventId 0)
+    "zero activity scheduled event ID"
+  expectError
+    (toProto (.requestCancelActivity { scheduled_event_id := -1 }))
+    (.invalidScheduledEventId (-1))
+    "negative activity scheduled event ID"
+  expectError
+    (toProto (.startTimer {}))
+    (.missingIdentity .timerId)
+    "start timer ID"
+  expectError
+    (toProto (.cancelTimer { timer_id := " " }))
+    (.invalidIdentity .timerId " ")
+    "cancel timer ID"
+  expectError
+    (toProto (.failWorkflow {}))
+    .missingFailure
+    "workflow failure"
+  expectError
+    (toProto (.continueAsNew {
+      workflow_type := some {}
+    }))
+    (.missingIdentity .workflowType)
+    "continue-as-new workflow type"
+  expectError
+    (toProto (.startChildWorkflow {
+      workflow_type := some { name := "C" }
+    }))
+    (.missingIdentity .workflowId)
+    "child workflow ID"
+  expectError
+    (toProto (.startChildWorkflow {
+      workflow_id := "c"
+    }))
+    (.missingIdentity .workflowType)
+    "child workflow type"
+  expectError
+    (toProto (.signalExternalWorkflow {
+      signal_name := "s"
+    }))
+    (.missingIdentity .workflowId)
+    "external signal execution"
+  expectError
+    (toProto (.signalExternalWorkflow {
+      execution := some { workflow_id := "w" }
+    }))
+    (.missingIdentity .signalName)
+    "external signal name"
+  expectError
+    (toProto (.signalExternalWorkflow {
+      «namespace» := " "
+      execution := some { workflow_id := "w" }
+      signal_name := "s"
+    }))
+    (.invalidIdentity .temporalNamespace " ")
+    "external signal namespace"
+  expectError
+    (toProto (.requestCancelExternalWorkflow {}))
+    (.missingIdentity .workflowId)
+    "external cancellation workflow ID"
+  expectError
+    (toProto (.requestCancelExternalWorkflow {
+      workflow_id := "w"
+      run_id := "\u007f"
+    }))
+    (.invalidIdentity .runId "\u007f")
+    "external cancellation run ID"
+
+def main : IO Unit := do
+  testExactCommands
+  testOrderedBatch
+  testStableIdentityValidation
+  IO.println "Temporal Workflow command tests passed"
+
+end Temporal.Test.WorkflowCommand
+
+def main : IO Unit :=
+  Temporal.Test.WorkflowCommand.main

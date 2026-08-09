@@ -1,0 +1,1003 @@
+import Temporal.Workflow.EventJobs
+import Temporal.Workflow.Machine.Activity
+import Temporal.Workflow.Machine.Child
+import Temporal.Workflow.Machine.External
+import Temporal.Workflow.Machine.Terminal
+import Temporal.Workflow.Machine.Timer
+
+/-!
+# Deterministic Workflow operation store
+
+The store owns every retained operation machine for one Workflow execution.
+Language calls allocate one global operation sequence and append placeholders
+to an explicit command plan.  Initial commands are materialized only when the
+completion is finalized, allowing same-activation cancellation to remove a
+buffered Activity, Timer, Child Workflow, or external Signal without changing
+the order of any surviving command.
+
+History routing uses command identities for initiating events and durable
+scheduled/initiated references thereafter.  Machines remain retained after
+resolution so duplicate and late events are still checked.
+-/
+
+namespace Temporal.Workflow.Machine.Store
+
+open Temporal.Workflow
+
+abbrev Event := _root_.temporal.api.history.v1.HistoryEvent
+
+inductive OperationKind where
+  | activity
+  | timer
+  | child
+  | externalSignal
+  | externalCancel
+deriving BEq, DecidableEq, Repr
+
+/-- A globally ordered command-plan entry. -/
+inductive PlannedCommand where
+  | activityStart (seq : Activation.OperationSeq)
+  | timerStart (seq : Activation.OperationSeq)
+  | childStart (seq : Activation.OperationSeq)
+  | externalSignal (seq : Activation.OperationSeq)
+  | externalCancel (seq : Activation.OperationSeq)
+  | ready (intent : Command.Intent)
+
+structure ActivityEntry where
+  machine : Activity.Machine
+  activityId : String
+  scheduledEventId : Option Activation.EventId := none
+
+structure TimerEntry where
+  machine : Timer.Machine
+  timerId : String
+  startedEventId : Option Activation.EventId := none
+
+structure ChildEntry where
+  machine : Child.Machine
+  workflowId : String
+
+structure SignalEntry where
+  machine : External.Signal.Machine
+  commandId : String
+
+structure CancelEntry where
+  machine : External.CancelRequest.Machine
+  commandId : String
+  /-- False for the internal cancellation operation owned by a Child machine. -/
+  deliverResolution : Bool := true
+
+structure Store where
+  private mk ::
+  nextOperationSeq : Nat
+  activities : Array ActivityEntry
+  timers : Array TimerEntry
+  children : Array ChildEntry
+  externalSignals : Array SignalEntry
+  externalCancels : Array CancelEntry
+  terminal : Terminal.State
+  commandPlan : Array PlannedCommand
+  pendingJobs : Array Activation.Job
+  lastHistoryEventId : Option Activation.EventId
+  lastWorkflowTaskCompletedEventId : Option Activation.EventId
+
+structure Allocation where
+  store : Store
+  seq : Activation.OperationSeq
+
+structure Finalization where
+  store : Store
+  commands : Array Command.Intent
+
+structure JobDrain where
+  store : Store
+  jobs : Array Activation.Job
+
+inductive Error where
+  | command (error : Command.Error)
+  | activity (error : Activity.Error)
+  | timer (error : Timer.Error)
+  | child (error : Child.Error)
+  | external (error : External.Error)
+  | terminal (error : Terminal.Error)
+  | eventJobs (error : EventJobs.Error)
+  | duplicateStableId (kind : OperationKind) (value : String)
+  | missingOperation (kind : OperationKind) (seq : Activation.OperationSeq)
+  | planStateMismatch (kind : OperationKind) (seq : Activation.OperationSeq)
+  | unexpectedComponentCommand (kind : OperationKind)
+  | notTerminalIntent
+  | terminalAlreadyFinalized
+  | invalidHistoryEventId (value : Int64)
+  | historyEventOutOfOrder (previous actual : Int64)
+  | missingWorkflowTaskCompletion (terminalEventId : Int64)
+  | unroutableKnownMachineEvent (eventId : Int64) (eventType : Int32)
+  | unsupportedSemanticEvent (eventId : Int64) (eventType : Int32)
+deriving BEq, DecidableEq, Repr
+
+def empty : Store := {
+  nextOperationSeq := 1
+  activities := #[]
+  timers := #[]
+  children := #[]
+  externalSignals := #[]
+  externalCancels := #[]
+  terminal := .open
+  commandPlan := #[]
+  pendingJobs := #[]
+  lastHistoryEventId := none
+  lastWorkflowTaskCompletedEventId := none
+}
+
+private def findIndexFrom
+    (predicate : α → Bool) (index : Nat) : List α → Option Nat
+  | [] => none
+  | value :: rest =>
+      if predicate value then some index
+      else findIndexFrom predicate (index + 1) rest
+
+private def findIndex? (values : Array α) (predicate : α → Bool) : Option Nat :=
+  findIndexFrom predicate 0 values.toList
+
+private def appendReady
+    (plan : Array PlannedCommand) (commands : Array Command.Intent) :
+    Array PlannedCommand :=
+  commands.foldl (fun result command => result.push (.ready command)) plan
+
+private def enqueueJobs (store : Store) (jobs : Array Activation.Job) : Store :=
+  { store with pendingJobs := store.pendingJobs ++ jobs }
+
+private def allocate (store : Store) : Store × Activation.OperationSeq :=
+  let seq := Activation.OperationSeq.ofNat store.nextOperationSeq
+  ({ store with nextOperationSeq := store.nextOperationSeq + 1 }, seq)
+
+private def generatedCommandId
+    (kind : String) (seq : Activation.OperationSeq) : String :=
+  s!"temporal-lean-{kind}-{seq.value}"
+
+private def normalizeSignalAttributes
+    (seq : Activation.OperationSeq)
+    (attributes : Command.SignalExternalWorkflowAttributes) :
+    Command.SignalExternalWorkflowAttributes :=
+  if attributes.control.isEmpty then
+    { attributes with control := generatedCommandId "signal" seq }
+  else
+    attributes
+
+private def normalizeCancelAttributes
+    (seq : Activation.OperationSeq)
+    (attributes : Command.RequestCancelExternalWorkflowAttributes) :
+    Command.RequestCancelExternalWorkflowAttributes :=
+  if attributes.control.isEmpty then
+    { attributes with control := generatedCommandId "cancel" seq }
+  else
+    attributes
+
+private def normalizeChildAttributes
+    (seq : Activation.OperationSeq)
+    (attributes : Command.StartChildWorkflowAttributes) :
+    Command.StartChildWorkflowAttributes :=
+  if attributes.control.isEmpty then
+    { attributes with control := generatedCommandId "child" seq }
+  else
+    attributes
+
+private def activityIndexBySeq?
+    (store : Store) (seq : Activation.OperationSeq) : Option Nat :=
+  findIndex? store.activities (fun entry => entry.machine.seq == seq)
+
+private def timerIndexBySeq?
+    (store : Store) (seq : Activation.OperationSeq) : Option Nat :=
+  findIndex? store.timers (fun entry => entry.machine.seq == seq)
+
+private def childIndexBySeq?
+    (store : Store) (seq : Activation.OperationSeq) : Option Nat :=
+  findIndex? store.children (fun entry => entry.machine.seq == seq)
+
+private def signalIndexBySeq?
+    (store : Store) (seq : Activation.OperationSeq) : Option Nat :=
+  findIndex? store.externalSignals (fun entry => entry.machine.seq == seq)
+
+private def cancelIndexBySeq?
+    (store : Store) (seq : Activation.OperationSeq) : Option Nat :=
+  findIndex? store.externalCancels (fun entry => entry.machine.seq == seq)
+
+private def terminalIsOpen (store : Store) : Bool :=
+  match store.terminal with
+  | .open => true
+  | _ => false
+
+/-- Allocate an Activity and reserve its schedule position in API-call order. -/
+def createActivity
+    (store : Store) (policy : Activity.CancellationPolicy)
+    (attributes : Command.ScheduleActivityAttributes) :
+    Except Error Allocation := do
+  if store.activities.any (fun entry =>
+      entry.activityId == attributes.activity_id) then
+    throw (.duplicateStableId .activity attributes.activity_id)
+  let (store, seq) := allocate store
+  let machine ← match Activity.Machine.create seq policy attributes with
+    | .ok machine => pure machine
+    | .error error => throw (.activity error)
+  pure {
+    store := {
+      store with
+      activities := store.activities.push {
+        machine := machine
+        activityId := attributes.activity_id
+      }
+      commandPlan := store.commandPlan.push (.activityStart seq)
+    }
+    seq := seq
+  }
+
+/-- Allocate a Timer and reserve its start position in API-call order. -/
+def createTimer
+    (store : Store) (attributes : Command.StartTimerAttributes) :
+    Except Error Allocation := do
+  if store.timers.any (fun entry => entry.timerId == attributes.timer_id) then
+    throw (.duplicateStableId .timer attributes.timer_id)
+  let (store, seq) := allocate store
+  let machine ← match Timer.create seq attributes with
+    | .ok machine => pure machine
+    | .error error => throw (.timer error)
+  pure {
+    store := {
+      store with
+      timers := store.timers.push {
+        machine := machine
+        timerId := attributes.timer_id
+      }
+      commandPlan := store.commandPlan.push (.timerStart seq)
+    }
+    seq := seq
+  }
+
+/-- Allocate a Child Workflow and reserve its start position. -/
+def createChild
+    (store : Store) (attributes : Command.StartChildWorkflowAttributes) :
+    Except Error Allocation := do
+  if store.children.any (fun entry =>
+      entry.workflowId == attributes.workflow_id) then
+    throw (.duplicateStableId .child attributes.workflow_id)
+  let (store, seq) := allocate store
+  let attributes := normalizeChildAttributes seq attributes
+  let machine ← match Child.create seq attributes with
+    | .ok machine => pure machine
+    | .error error => throw (.child error)
+  pure {
+    store := {
+      store with
+      children := store.children.push {
+        machine := machine
+        workflowId := attributes.workflow_id
+      }
+      commandPlan := store.commandPlan.push (.childStart seq)
+    }
+    seq := seq
+  }
+
+/-- Allocate an external Signal, assigning a deterministic control ID if absent. -/
+def createExternalSignal
+    (store : Store)
+    (attributes : Command.SignalExternalWorkflowAttributes) :
+    Except Error Allocation := do
+  let (store, seq) := allocate store
+  let attributes := normalizeSignalAttributes seq attributes
+  if store.externalSignals.any (fun entry =>
+      entry.commandId == attributes.control) then
+    throw (.duplicateStableId .externalSignal attributes.control)
+  let machine ← match External.Signal.create seq attributes with
+    | .ok machine => pure machine
+    | .error error => throw (.external error)
+  pure {
+    store := {
+      store with
+      externalSignals := store.externalSignals.push {
+        machine := machine
+        commandId := attributes.control
+      }
+      commandPlan := store.commandPlan.push (.externalSignal seq)
+    }
+    seq := seq
+  }
+
+private def addExternalCancel
+    (store : Store)
+    (attributes : Command.RequestCancelExternalWorkflowAttributes)
+    (deliverResolution : Bool) : Except Error Allocation := do
+  let (store, seq) := allocate store
+  let attributes := normalizeCancelAttributes seq attributes
+  if store.externalCancels.any (fun entry =>
+      entry.commandId == attributes.control) then
+    throw (.duplicateStableId .externalCancel attributes.control)
+  let machine ← match External.CancelRequest.create seq attributes with
+    | .ok machine => pure machine
+    | .error error => throw (.external error)
+  pure {
+    store := {
+      store with
+      externalCancels := store.externalCancels.push {
+        machine := machine
+        commandId := attributes.control
+        deliverResolution := deliverResolution
+      }
+      commandPlan := store.commandPlan.push (.externalCancel seq)
+    }
+    seq := seq
+  }
+
+/-- Allocate a user-visible external cancellation request. -/
+def createExternalCancel
+    (store : Store)
+    (attributes : Command.RequestCancelExternalWorkflowAttributes) :
+    Except Error Allocation :=
+  addExternalCancel store attributes true
+
+private def absorbActivityStep
+    (store : Store) (index : Nat) (entry : ActivityEntry)
+    (step : Activity.Step) : Store :=
+  let store := { store with
+    activities := store.activities.set! index { entry with
+      machine := step.machine
+    }
+    commandPlan := appendReady store.commandPlan step.commands
+  }
+  enqueueJobs store step.jobs
+
+private def absorbTimerStep
+    (store : Store) (index : Nat) (entry : TimerEntry)
+    (step : Timer.Transition) : Store :=
+  let store := { store with
+    timers := store.timers.set! index { entry with machine := step.machine }
+    commandPlan := appendReady store.commandPlan step.commands
+  }
+  enqueueJobs store step.jobs
+
+private def absorbChildStep
+    (store : Store) (index : Nat) (entry : ChildEntry)
+    (step : Child.Transition) : Store :=
+  let store := { store with
+    children := store.children.set! index { entry with machine := step.machine }
+    commandPlan := appendReady store.commandPlan step.commands
+  }
+  enqueueJobs store step.jobs
+
+private def absorbSignalStep
+    (store : Store) (index : Nat) (entry : SignalEntry)
+    (step : External.Signal.Step) : Store :=
+  let store := { store with
+    externalSignals := store.externalSignals.set! index {
+      entry with machine := step.machine
+    }
+    commandPlan := appendReady store.commandPlan step.commands
+  }
+  enqueueJobs store step.jobs
+
+private def absorbCancelStep
+    (store : Store) (index : Nat) (entry : CancelEntry)
+    (step : External.CancelRequest.Step) : Store :=
+  let store := { store with
+    externalCancels := store.externalCancels.set! index {
+      entry with machine := step.machine
+    }
+    commandPlan := appendReady store.commandPlan step.commands
+  }
+  if entry.deliverResolution then enqueueJobs store step.jobs else store
+
+/-- Request cancellation of one retained Activity. -/
+def cancelActivity
+    (store : Store) (seq : Activation.OperationSeq)
+    (details : Option Activation.Payloads := none) : Except Error Store := do
+  let some index := activityIndexBySeq? store seq
+    | throw (.missingOperation .activity seq)
+  let some entry := store.activities[index]?
+    | throw (.missingOperation .activity seq)
+  let step ← match entry.machine.requestCancellation details with
+    | .ok step => pure step
+    | .error error => throw (.activity error)
+  pure (absorbActivityStep store index entry step)
+
+/-- Request cancellation of one retained Timer. -/
+def cancelTimer
+    (store : Store) (seq : Activation.OperationSeq) : Except Error Store := do
+  let some index := timerIndexBySeq? store seq
+    | throw (.missingOperation .timer seq)
+  let some entry := store.timers[index]?
+    | throw (.missingOperation .timer seq)
+  let step ← match Timer.cancel entry.machine with
+    | .ok step => pure step
+    | .error error => throw (.timer error)
+  pure (absorbTimerStep store index entry step)
+
+private def addChildCancellationCommands
+    (store : Store) (commands : Array Command.Intent) : Except Error Store :=
+  commands.foldlM (fun store command =>
+    match command with
+    | .requestCancelExternalWorkflow attributes => do
+        let allocation ← addExternalCancel store attributes false
+        pure allocation.store
+    | _ => throw (.unexpectedComponentCommand .child)) store
+
+/--
+Request cancellation of a Child Workflow.  Its child-only external
+cancellation command is represented by an internal, result-suppressed
+External CancelRequest machine so the intermediate events remain routable.
+-/
+def cancelChild
+    (store : Store) (seq : Activation.OperationSeq)
+    (reason : String := "")
+    (details : Option Activation.Payloads := none) : Except Error Store := do
+  let some index := childIndexBySeq? store seq
+    | throw (.missingOperation .child seq)
+  let some entry := store.children[index]?
+    | throw (.missingOperation .child seq)
+  let step ← match Child.cancel entry.machine reason details with
+    | .ok step => pure step
+    | .error error => throw (.child error)
+  let store := { store with
+    children := store.children.set! index { entry with machine := step.machine }
+  }
+  let store := enqueueJobs store step.jobs
+  addChildCancellationCommands store step.commands
+
+/-- Cancel an external Signal while its command is still locally buffered. -/
+def cancelExternalSignal
+    (store : Store) (seq : Activation.OperationSeq) : Except Error Store := do
+  let some index := signalIndexBySeq? store seq
+    | throw (.missingOperation .externalSignal seq)
+  let some entry := store.externalSignals[index]?
+    | throw (.missingOperation .externalSignal seq)
+  let step ← match External.Signal.cancel entry.machine with
+    | .ok step => pure step
+    | .error error => throw (.external error)
+  pure (absorbSignalStep store index entry step)
+
+/-- Reserve one of the four language terminal intents in API-call order. -/
+def selectTerminal
+    (store : Store) (intent : Command.Intent) : Except Error Store := do
+  unless terminalIsOpen store do throw .terminalAlreadyFinalized
+  let some _ := Terminal.TerminalIntent.ofCommand? intent
+    | throw .notTerminalIntent
+  match Command.validate intent with
+  | .ok () => pure ()
+  | .error error => throw (.command error)
+  pure { store with commandPlan := store.commandPlan.push (.ready intent) }
+
+/-!
+## Deferred command-plan materialization
+-/
+
+private def materializeActivity
+    (store : Store) (seq : Activation.OperationSeq) :
+    Except Error (Store × Array Command.Intent) := do
+  let some index := activityIndexBySeq? store seq
+    | throw (.missingOperation .activity seq)
+  let some entry := store.activities[index]?
+    | throw (.missingOperation .activity seq)
+  match entry.machine.state with
+  | .commandPending =>
+      let step ← match entry.machine.sendSchedule with
+        | .ok step => pure step
+        | .error error => throw (.activity error)
+      let store := { store with activities := store.activities.set! index {
+        entry with machine := step.machine
+      } }
+      pure (enqueueJobs store step.jobs, step.commands)
+  | .terminal none => pure (store, #[])
+  | _ => throw (.planStateMismatch .activity seq)
+
+private def materializeTimer
+    (store : Store) (seq : Activation.OperationSeq) :
+    Except Error (Store × Array Command.Intent) := do
+  let some index := timerIndexBySeq? store seq
+    | throw (.missingOperation .timer seq)
+  let some entry := store.timers[index]?
+    | throw (.missingOperation .timer seq)
+  match entry.machine.state with
+  | .created =>
+      let step ← match Timer.prepareStart entry.machine with
+        | .ok step => pure step
+        | .error error => throw (.timer error)
+      let store := { store with timers := store.timers.set! index {
+        entry with machine := step.machine
+      } }
+      pure (enqueueJobs store step.jobs, step.commands)
+  | .canceled => pure (store, #[])
+  | _ => throw (.planStateMismatch .timer seq)
+
+private def materializeChild
+    (store : Store) (seq : Activation.OperationSeq) :
+    Except Error (Store × Array Command.Intent) := do
+  let some index := childIndexBySeq? store seq
+    | throw (.missingOperation .child seq)
+  let some entry := store.children[index]?
+    | throw (.missingOperation .child seq)
+  match entry.machine.state with
+  | .created =>
+      let step ← match Child.prepareStart entry.machine with
+        | .ok step => pure step
+        | .error error => throw (.child error)
+      let store := { store with children := store.children.set! index {
+        entry with machine := step.machine
+      } }
+      pure (enqueueJobs store step.jobs, step.commands)
+  | .canceledBeforeStart => pure (store, #[])
+  | _ => throw (.planStateMismatch .child seq)
+
+private def materializeSignal
+    (store : Store) (seq : Activation.OperationSeq) :
+    Except Error (Store × Array Command.Intent) := do
+  let some index := signalIndexBySeq? store seq
+    | throw (.missingOperation .externalSignal seq)
+  let some entry := store.externalSignals[index]?
+    | throw (.missingOperation .externalSignal seq)
+  match entry.machine.state with
+  | .created =>
+      let step ← match External.Signal.prepare entry.machine with
+        | .ok step => pure step
+        | .error error => throw (.external error)
+      let store := { store with
+        externalSignals := store.externalSignals.set! index {
+          entry with machine := step.machine
+        }
+      }
+      pure (enqueueJobs store step.jobs, step.commands)
+  | .canceled => pure (store, #[])
+  | _ => throw (.planStateMismatch .externalSignal seq)
+
+private def materializeCancel
+    (store : Store) (seq : Activation.OperationSeq) :
+    Except Error (Store × Array Command.Intent) := do
+  let some index := cancelIndexBySeq? store seq
+    | throw (.missingOperation .externalCancel seq)
+  let some entry := store.externalCancels[index]?
+    | throw (.missingOperation .externalCancel seq)
+  match entry.machine.state with
+  | .created =>
+      let step ← match External.CancelRequest.prepare entry.machine with
+        | .ok step => pure step
+        | .error error => throw (.external error)
+      let store := { store with
+        externalCancels := store.externalCancels.set! index {
+          entry with machine := step.machine
+        }
+      }
+      pure (enqueueJobs store step.jobs, step.commands)
+  | _ => throw (.planStateMismatch .externalCancel seq)
+
+private def materializeOne
+    (store : Store) : PlannedCommand →
+    Except Error (Store × Array Command.Intent)
+  | .activityStart seq => materializeActivity store seq
+  | .timerStart seq => materializeTimer store seq
+  | .childStart seq => materializeChild store seq
+  | .externalSignal seq => materializeSignal store seq
+  | .externalCancel seq => materializeCancel store seq
+  | .ready intent => pure (store, #[intent])
+
+private def materializeList
+    (store : Store) (commands : Array Command.Intent) :
+    List PlannedCommand → Except Error (Store × Array Command.Intent)
+  | [] => pure (store, commands)
+  | planned :: rest => do
+      let (store, emitted) ← materializeOne store planned
+      materializeList store (commands ++ emitted) rest
+
+/-- Materialize the surviving plan exactly once, preserving API call order. -/
+def finalizeCommands (store : Store) : Except Error Finalization := do
+  let (store, commands) ← materializeList store #[] store.commandPlan.toList
+  let terminal ← match store.terminal with
+    | .open =>
+        match Terminal.prepare commands with
+        | .ok terminal => pure terminal
+        | .error error => throw (.terminal error)
+    | terminal =>
+        if commands.isEmpty then pure terminal
+        else throw .terminalAlreadyFinalized
+  pure {
+    store := { store with terminal := terminal, commandPlan := #[] }
+    commands := commands
+  }
+
+/-- Drain all local and History-derived jobs without changing their order. -/
+def drainJobs (store : Store) : JobDrain := {
+  store := { store with pendingJobs := #[] }
+  jobs := store.pendingJobs
+}
+
+/-!
+## Ordered History routing
+-/
+
+private def beginEvent (store : Store) (event : Event) : Except Error Store := do
+  let some eventId := Activation.EventId.ofInt64? event.event_id
+    | throw (.invalidHistoryEventId event.event_id)
+  if let some previous := store.lastHistoryEventId then
+    unless previous.toInt64 < event.event_id do
+      throw (.historyEventOutOfOrder previous.toInt64 event.event_id)
+  pure { store with lastHistoryEventId := some eventId }
+
+private def unroutable (event : Event) : Except Error α :=
+  throw (.unroutableKnownMachineEvent event.event_id event.event_type)
+
+private def absorbActivityEvent
+    (store : Store) (index : Nat) (entry : ActivityEntry)
+    (step : Activity.Step) (scheduledEventId : Option Activation.EventId := none) :
+    Store :=
+  let entry := {
+    entry with
+    machine := step.machine
+    scheduledEventId := scheduledEventId.orElse (fun _ => entry.scheduledEventId)
+  }
+  let store := { store with
+    activities := store.activities.set! index entry
+    commandPlan := appendReady store.commandPlan step.commands
+  }
+  enqueueJobs store step.jobs
+
+private def routeActivity (store : Store) (event : Event) : Except Error Store := do
+  if event.event_type == Temporal.Proto.eventActivityTaskScheduled then
+    let some attributes := event.activity_task_scheduled_event_attributes
+      | unroutable event
+    let some index := findIndex? store.activities (fun entry =>
+        entry.activityId == attributes.activity_id)
+      | unroutable event
+    let some entry := store.activities[index]? | unroutable event
+    let step ← match entry.machine.applyScheduled event.event_id attributes with
+      | .ok step => pure step
+      | .error error => throw (.activity error)
+    let some sourceEventId := Activation.EventId.ofInt64? event.event_id
+      | throw (.invalidHistoryEventId event.event_id)
+    pure (absorbActivityEvent store index entry step (some sourceEventId))
+  else
+    let scheduledEventId? :=
+      if event.event_type == Temporal.Proto.eventActivityTaskStarted then
+        event.activity_task_started_event_attributes.map (·.scheduled_event_id)
+      else if event.event_type == Temporal.Proto.eventActivityTaskCompleted then
+        event.activity_task_completed_event_attributes.map (·.scheduled_event_id)
+      else if event.event_type == Temporal.Proto.eventActivityTaskFailed then
+        event.activity_task_failed_event_attributes.map (·.scheduled_event_id)
+      else if event.event_type == Temporal.Proto.eventActivityTaskTimedOut then
+        event.activity_task_timed_out_event_attributes.map (·.scheduled_event_id)
+      else if event.event_type ==
+          Temporal.Proto.eventActivityTaskCancelRequested then
+        event.activity_task_cancel_requested_event_attributes.map
+          (·.scheduled_event_id)
+      else if event.event_type == Temporal.Proto.eventActivityTaskCanceled then
+        event.activity_task_canceled_event_attributes.map (·.scheduled_event_id)
+      else
+        none
+    let some scheduledEventId := scheduledEventId? | unroutable event
+    let some index := findIndex? store.activities (fun entry =>
+        entry.scheduledEventId.map (·.toInt64) == some scheduledEventId)
+      | unroutable event
+    let some entry := store.activities[index]? | unroutable event
+    let step ←
+      if event.event_type == Temporal.Proto.eventActivityTaskStarted then
+        let some attributes := event.activity_task_started_event_attributes
+          | unroutable event
+        match entry.machine.applyStarted event.event_id attributes with
+        | .ok step => pure step
+        | .error error => throw (.activity error)
+      else if event.event_type == Temporal.Proto.eventActivityTaskCompleted then
+        let some attributes := event.activity_task_completed_event_attributes
+          | unroutable event
+        match entry.machine.applyCompleted event.event_id attributes with
+        | .ok step => pure step
+        | .error error => throw (.activity error)
+      else if event.event_type == Temporal.Proto.eventActivityTaskFailed then
+        let some attributes := event.activity_task_failed_event_attributes
+          | unroutable event
+        match entry.machine.applyFailed event.event_id attributes with
+        | .ok step => pure step
+        | .error error => throw (.activity error)
+      else if event.event_type == Temporal.Proto.eventActivityTaskTimedOut then
+        let some attributes := event.activity_task_timed_out_event_attributes
+          | unroutable event
+        match entry.machine.applyTimedOut event.event_id attributes with
+        | .ok step => pure step
+        | .error error => throw (.activity error)
+      else if event.event_type ==
+          Temporal.Proto.eventActivityTaskCancelRequested then
+        let some attributes :=
+            event.activity_task_cancel_requested_event_attributes
+          | unroutable event
+        match entry.machine.applyCancelRequested event.event_id attributes with
+        | .ok step => pure step
+        | .error error => throw (.activity error)
+      else
+        let some attributes := event.activity_task_canceled_event_attributes
+          | unroutable event
+        match entry.machine.applyCanceled event.event_id attributes with
+        | .ok step => pure step
+        | .error error => throw (.activity error)
+    pure (absorbActivityEvent store index entry step)
+
+private def absorbTimerEvent
+    (store : Store) (index : Nat) (entry : TimerEntry)
+    (step : Timer.Transition) (startedEventId : Option Activation.EventId := none) :
+    Store :=
+  let entry := {
+    entry with
+    machine := step.machine
+    startedEventId := startedEventId.orElse (fun _ => entry.startedEventId)
+  }
+  let store := { store with
+    timers := store.timers.set! index entry
+    commandPlan := appendReady store.commandPlan step.commands
+  }
+  enqueueJobs store step.jobs
+
+private def routeTimer (store : Store) (event : Event) : Except Error Store := do
+  let index? :=
+    if event.event_type == Temporal.Proto.eventTimerStarted then
+      event.timer_started_event_attributes.bind fun attributes =>
+        findIndex? store.timers (fun entry =>
+          entry.timerId == attributes.timer_id)
+    else
+      let startedEventId? :=
+        if event.event_type == Temporal.Proto.eventTimerFired then
+          event.timer_fired_event_attributes.map (·.started_event_id)
+        else
+          event.timer_canceled_event_attributes.map (·.started_event_id)
+      startedEventId?.bind fun startedEventId =>
+        findIndex? store.timers (fun entry =>
+          entry.startedEventId.map (·.toInt64) == some startedEventId)
+  let some index := index? | unroutable event
+  let some entry := store.timers[index]? | unroutable event
+  let step ← match Timer.applyEvent entry.machine event with
+    | .ok step => pure step
+    | .error error => throw (.timer error)
+  let startedEventId :=
+    if event.event_type == Temporal.Proto.eventTimerStarted then
+      Activation.EventId.ofInt64? event.event_id
+    else
+      none
+  pure (absorbTimerEvent store index entry step startedEventId)
+
+private def absorbChildEvent
+    (store : Store) (index : Nat) (entry : ChildEntry)
+    (step : Child.Transition) : Store :=
+  let store := { store with
+    children := store.children.set! index { entry with machine := step.machine }
+    commandPlan := appendReady store.commandPlan step.commands
+  }
+  enqueueJobs store step.jobs
+
+private def routeChild (store : Store) (event : Event) : Except Error Store := do
+  let index? :=
+    if event.event_type ==
+        Temporal.Proto.eventStartChildWorkflowExecutionInitiated then
+      event.start_child_workflow_execution_initiated_event_attributes.bind
+        fun attributes => findIndex? store.children (fun entry =>
+          entry.workflowId == attributes.workflow_id)
+    else
+      let initiatedEventId? :=
+        if event.event_type ==
+            Temporal.Proto.eventStartChildWorkflowExecutionFailed then
+          event.start_child_workflow_execution_failed_event_attributes.map
+            (·.initiated_event_id)
+        else if event.event_type ==
+            Temporal.Proto.eventChildWorkflowExecutionStarted then
+          event.child_workflow_execution_started_event_attributes.map
+            (·.initiated_event_id)
+        else if event.event_type ==
+            Temporal.Proto.eventChildWorkflowExecutionCompleted then
+          event.child_workflow_execution_completed_event_attributes.map
+            (·.initiated_event_id)
+        else if event.event_type ==
+            Temporal.Proto.eventChildWorkflowExecutionFailed then
+          event.child_workflow_execution_failed_event_attributes.map
+            (·.initiated_event_id)
+        else if event.event_type ==
+            Temporal.Proto.eventChildWorkflowExecutionTimedOut then
+          event.child_workflow_execution_timed_out_event_attributes.map
+            (·.initiated_event_id)
+        else if event.event_type ==
+            Temporal.Proto.eventChildWorkflowExecutionCanceled then
+          event.child_workflow_execution_canceled_event_attributes.map
+            (·.initiated_event_id)
+        else
+          event.child_workflow_execution_terminated_event_attributes.map
+            (·.initiated_event_id)
+      initiatedEventId?.bind fun initiatedEventId =>
+        findIndex? store.children (fun entry =>
+          entry.machine.initiatedEventId.map (·.toInt64) ==
+            some initiatedEventId)
+  let some index := index? | unroutable event
+  let some entry := store.children[index]? | unroutable event
+  let step ← match Child.applyEvent entry.machine event with
+    | .ok step => pure step
+    | .error error => throw (.child error)
+  pure (absorbChildEvent store index entry step)
+
+private def absorbSignalEvent
+    (store : Store) (index : Nat) (entry : SignalEntry)
+    (step : External.Signal.Step) : Store :=
+  let store := { store with
+    externalSignals := store.externalSignals.set! index {
+      entry with machine := step.machine
+    }
+    commandPlan := appendReady store.commandPlan step.commands
+  }
+  enqueueJobs store step.jobs
+
+private def routeExternalSignal
+    (store : Store) (event : Event) : Except Error Store := do
+  let index? :=
+    if event.event_type ==
+        Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated then
+      event.signal_external_workflow_execution_initiated_event_attributes.bind
+        fun attributes => findIndex? store.externalSignals (fun entry =>
+          entry.commandId == attributes.control)
+    else
+      let initiatedEventId? :=
+        if event.event_type ==
+            Temporal.Proto.eventExternalWorkflowExecutionSignaled then
+          event.external_workflow_execution_signaled_event_attributes.map
+            (·.initiated_event_id)
+        else
+          event.signal_external_workflow_execution_failed_event_attributes.map
+            (·.initiated_event_id)
+      initiatedEventId?.bind fun initiatedEventId =>
+        findIndex? store.externalSignals (fun entry =>
+          entry.machine.initiatedEventId.map (·.toInt64) ==
+            some initiatedEventId)
+  let some index := index? | unroutable event
+  let some entry := store.externalSignals[index]? | unroutable event
+  let step ← match External.Signal.applyEvent entry.machine event with
+    | .ok step => pure step
+    | .error error => throw (.external error)
+  pure (absorbSignalEvent store index entry step)
+
+private def absorbCancelEvent
+    (store : Store) (index : Nat) (entry : CancelEntry)
+    (step : External.CancelRequest.Step) : Store :=
+  let store := { store with
+    externalCancels := store.externalCancels.set! index {
+      entry with machine := step.machine
+    }
+    commandPlan := appendReady store.commandPlan step.commands
+  }
+  if entry.deliverResolution then enqueueJobs store step.jobs else store
+
+private def routeExternalCancel
+    (store : Store) (event : Event) : Except Error Store := do
+  let index? :=
+    if event.event_type ==
+        Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated then
+      event.request_cancel_external_workflow_execution_initiated_event_attributes.bind
+        fun attributes => findIndex? store.externalCancels (fun entry =>
+          entry.commandId == attributes.control)
+    else
+      let initiatedEventId? :=
+        if event.event_type ==
+            Temporal.Proto.eventExternalWorkflowExecutionCancelRequested then
+          event.external_workflow_execution_cancel_requested_event_attributes.map
+            (·.initiated_event_id)
+        else
+          event.request_cancel_external_workflow_execution_failed_event_attributes.map
+            (·.initiated_event_id)
+      initiatedEventId?.bind fun initiatedEventId =>
+        findIndex? store.externalCancels (fun entry =>
+          entry.machine.initiatedEventId.map (·.toInt64) ==
+            some initiatedEventId)
+  let some index := index? | unroutable event
+  let some entry := store.externalCancels[index]? | unroutable event
+  let step ← match External.CancelRequest.applyEvent entry.machine event with
+    | .ok step => pure step
+    | .error error => throw (.external error)
+  pure (absorbCancelEvent store index entry step)
+
+private def routeTerminal (store : Store) (event : Event) : Except Error Store := do
+  let workflowTaskCompletedEventId ← match store.terminal with
+    | .pending _ =>
+        let some eventId := store.lastWorkflowTaskCompletedEventId
+          | throw (.missingWorkflowTaskCompletion event.event_id)
+        pure eventId.toInt64
+    | .open | .closed _ =>
+        pure (store.lastWorkflowTaskCompletedEventId.map (·.toInt64) |>.getD 0)
+  let terminal ← match Terminal.applyEvent workflowTaskCompletedEventId
+      store.terminal event with
+    | .ok terminal => pure terminal
+    | .error error => throw (.terminal error)
+  pure { store with terminal := terminal }
+
+private def isActivityEvent (eventType : Int32) : Bool :=
+  eventType == Temporal.Proto.eventActivityTaskScheduled ||
+    eventType == Temporal.Proto.eventActivityTaskStarted ||
+    eventType == Temporal.Proto.eventActivityTaskCompleted ||
+    eventType == Temporal.Proto.eventActivityTaskFailed ||
+    eventType == Temporal.Proto.eventActivityTaskTimedOut ||
+    eventType == Temporal.Proto.eventActivityTaskCancelRequested ||
+    eventType == Temporal.Proto.eventActivityTaskCanceled
+
+private def isTimerEvent (eventType : Int32) : Bool :=
+  eventType == Temporal.Proto.eventTimerStarted ||
+    eventType == Temporal.Proto.eventTimerFired ||
+    eventType == Temporal.Proto.eventTimerCanceled
+
+private def isChildEvent (eventType : Int32) : Bool :=
+  eventType == Temporal.Proto.eventStartChildWorkflowExecutionInitiated ||
+    eventType == Temporal.Proto.eventStartChildWorkflowExecutionFailed ||
+    eventType == Temporal.Proto.eventChildWorkflowExecutionStarted ||
+    eventType == Temporal.Proto.eventChildWorkflowExecutionCompleted ||
+    eventType == Temporal.Proto.eventChildWorkflowExecutionFailed ||
+    eventType == Temporal.Proto.eventChildWorkflowExecutionTimedOut ||
+    eventType == Temporal.Proto.eventChildWorkflowExecutionCanceled ||
+    eventType == Temporal.Proto.eventChildWorkflowExecutionTerminated
+
+private def isExternalSignalEvent (eventType : Int32) : Bool :=
+  eventType == Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated ||
+    eventType == Temporal.Proto.eventExternalWorkflowExecutionSignaled ||
+    eventType == Temporal.Proto.eventSignalExternalWorkflowExecutionFailed
+
+private def isExternalCancelEvent (eventType : Int32) : Bool :=
+  eventType ==
+      Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated ||
+    eventType == Temporal.Proto.eventExternalWorkflowExecutionCancelRequested ||
+    eventType ==
+      Temporal.Proto.eventRequestCancelExternalWorkflowExecutionFailed
+
+private def isTerminalEvent (eventType : Int32) : Bool :=
+  eventType == Temporal.Proto.eventWorkflowExecutionCompleted ||
+    eventType == Temporal.Proto.eventWorkflowExecutionFailed ||
+    eventType == Temporal.Proto.eventWorkflowExecutionTimedOut ||
+    eventType == Temporal.Proto.eventWorkflowExecutionCanceled ||
+    eventType == Temporal.Proto.eventWorkflowExecutionTerminated ||
+    eventType == Temporal.Proto.eventWorkflowExecutionContinuedAsNew
+
+private def isStructuralEvent (eventType : Int32) : Bool :=
+  eventType == Temporal.Proto.eventWorkflowTaskScheduled ||
+    eventType == Temporal.Proto.eventWorkflowTaskStarted ||
+    eventType == Temporal.Proto.eventWorkflowTaskFailed ||
+    eventType == Temporal.Proto.eventWorkflowTaskTimedOut
+
+private def isKnownUnsupportedSemanticEvent (eventType : Int32) : Bool :=
+  eventType == Temporal.Proto.eventMarkerRecorded ||
+    eventType == Temporal.Proto.eventUpsertWorkflowSearchAttributes ||
+    eventType == Temporal.Proto.eventWorkflowPropertiesModified
+
+private def applyOneEvent (store : Store) (event : Event) : Except Error Store := do
+  let store ← beginEvent store event
+  let directJob? ← match EventJobs.fromEvent event with
+    | .ok job => pure job
+    | .error error => throw (.eventJobs error)
+  if let some job := directJob? then
+    pure (enqueueJobs store #[job])
+  else if event.event_type == Temporal.Proto.eventWorkflowTaskCompleted then
+    let some eventId := Activation.EventId.ofInt64? event.event_id
+      | throw (.invalidHistoryEventId event.event_id)
+    pure { store with lastWorkflowTaskCompletedEventId := some eventId }
+  else if isActivityEvent event.event_type then
+    routeActivity store event
+  else if isTimerEvent event.event_type then
+    routeTimer store event
+  else if isChildEvent event.event_type then
+    routeChild store event
+  else if isExternalSignalEvent event.event_type then
+    routeExternalSignal store event
+  else if isExternalCancelEvent event.event_type then
+    routeExternalCancel store event
+  else if isTerminalEvent event.event_type then
+    routeTerminal store event
+  else if isStructuralEvent event.event_type then
+    pure store
+  else if isKnownUnsupportedSemanticEvent event.event_type then
+    throw (.unsupportedSemanticEvent event.event_id event.event_type)
+  else if event.worker_may_ignore then
+    pure store
+  else
+    throw (.unsupportedSemanticEvent event.event_id event.event_type)
+
+private def applyEventList (store : Store) : List Event → Except Error Store
+  | [] => pure store
+  | event :: rest => do
+      let store ← applyOneEvent store event
+      applyEventList store rest
+
+/-- Route an ordered History slice and enqueue its jobs in exact event order. -/
+def applyEvents (store : Store) (events : Array Event) : Except Error Store :=
+  applyEventList store events.toList
+
+end Temporal.Workflow.Machine.Store

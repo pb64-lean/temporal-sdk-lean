@@ -22,9 +22,8 @@ local_path_override(
     path = "../grpc-lean",
 )
 
-# grpc-lean's protobuf runtime modules are local sibling modules.  Bzlmod
-# ignores transitive overrides, so the root workspace records every member of
-# that dependency graph explicitly.
+# Bzlmod ignores transitive overrides, so a source-checkout build records
+# every locally overridden member of the protobuf dependency graph explicitly.
 bazel_dep(name = "grpc_lean_protobuf", version = "0.1.0")
 local_path_override(
     module_name = "grpc_lean_protobuf",
@@ -63,4 +62,3 @@ register_toolchains(
     "@lean4_toolchain//:all",
     dev_dependency = True,
 )
-

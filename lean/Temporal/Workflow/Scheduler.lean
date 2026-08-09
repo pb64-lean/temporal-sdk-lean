@@ -1,0 +1,868 @@
+import Temporal.Workflow.Activation
+
+/-!
+# Deterministic Workflow fiber scheduler
+
+This module is the pure scheduling boundary between a language frontend and
+Workflow activations.  A frontend supplies one instruction for one fiber at a
+time; the scheduler owns fiber identifiers, FIFO ordering, typed wait routing,
+and Workflow time validation.  It deliberately has no host clock, randomness,
+threads, I/O, Worker state, or command-machine store.
+-/
+
+namespace Temporal.Workflow.Scheduler
+
+abbrev OperationSeq := Activation.OperationSeq
+abbrev WorkflowTimestamp := Activation.WorkflowTimestamp
+
+/-- A scheduler-owned, monotonically allocated fiber identifier. -/
+structure FiberId where
+  value : Nat
+deriving BEq, DecidableEq, Repr
+
+namespace FiberId
+
+def root : FiberId :=
+  { value := 0 }
+
+end FiberId
+
+/-- The durable result of a root or child fiber. -/
+inductive FiberExit (Result : Type) where
+  | completed (result : Result)
+  | failed (failure : Activation.Failure)
+
+/-- Operation families have one global sequence-number namespace. -/
+inductive OperationKind where
+  | activity
+  | timer
+  | childStart
+  | childResult
+  | externalSignal
+  | externalCancellation
+deriving BEq, DecidableEq, Repr
+
+/-- Terminal resolution shape, retained to diagnose repeated history input. -/
+inductive ResolutionKind where
+  | activityCompleted
+  | activityFailed
+  | activityTimedOut
+  | activityCanceled
+  | timerFired
+  | timerCanceled
+  | childStartStarted
+  | childStartFailed
+  | childStartCanceled
+  | childCompleted
+  | childFailed
+  | childTimedOut
+  | childCanceled
+  | childTerminated
+  | externalSignalSucceeded
+  | externalSignalFailed
+  | externalSignalCanceled
+  | externalCancellationSucceeded
+  | externalCancellationFailed
+  | externalCancellationCanceled
+deriving BEq, DecidableEq, Repr
+
+namespace ResolutionKind
+
+def operation : ResolutionKind → OperationKind
+  | .activityCompleted | .activityFailed | .activityTimedOut |
+      .activityCanceled => .activity
+  | .timerFired | .timerCanceled => .timer
+  | .childStartStarted | .childStartFailed | .childStartCanceled =>
+      .childStart
+  | .childCompleted | .childFailed | .childTimedOut | .childCanceled |
+      .childTerminated => .childResult
+  | .externalSignalSucceeded | .externalSignalFailed |
+      .externalSignalCanceled => .externalSignal
+  | .externalCancellationSucceeded | .externalCancellationFailed |
+      .externalCancellationCanceled => .externalCancellation
+
+end ResolutionKind
+
+/-- A stable key for errors involving an already-registered wait. -/
+inductive WaitKey where
+  | cancellation
+  | join (fiberId : FiberId)
+  | operation (kind : OperationKind) (seq : OperationSeq)
+deriving BEq, DecidableEq, Repr
+
+inductive UnsupportedJobKind where
+  | startWorkflow
+  | queryWorkflow
+deriving BEq, DecidableEq, Repr
+
+/-- All scheduler rejections are deterministic data. -/
+inductive Error where
+  | unorderedActivationJobs
+  | workflowTimeRegression
+      (previous : WorkflowTimestamp) (received : WorkflowTimestamp)
+  | jobsAfterRootClosure (count : Nat)
+  | unsupportedJob (kind : UnsupportedJobKind)
+  | duplicateWaitRegistration (key : WaitKey)
+  | conflictingWaitRegistration
+      (seq : OperationSeq) (registered requested : OperationKind)
+  | duplicateResolution (seq : OperationSeq) (kind : ResolutionKind)
+  | conflictingResolution
+      (seq : OperationSeq) (first received : ResolutionKind)
+  | unknownOperationResolution
+      (seq : OperationSeq) (kind : ResolutionKind)
+  | resolutionWaitMismatch
+      (seq : OperationSeq) (expected received : OperationKind)
+  | duplicateWorkflowCancellation
+  | selfJoin (fiberId : FiberId)
+  | unknownFiber (fiberId : FiberId)
+  | stepLimitExceeded (limit : Nat)
+deriving BEq, DecidableEq, Repr
+
+/-!
+## Language-neutral one-step boundary
+-/
+
+/--
+One pure instruction returned by a language frontend.  Each runnable
+instruction consumes one scheduler step.  `emit` is the narrow seam on which a
+later command/machine layer can place its language-neutral actions.
+-/
+inductive Step (Program Action Result : Type) where
+  | emit (action : Action) (next : Program)
+  /-- Declare a future before emitting work which may resolve it. -/
+  | trackOperation
+      (kind : OperationKind) (seq : OperationSeq) (next : Program)
+  | spawn (child : Program) (resume : FiberId → Program)
+  | yieldNow (next : Program)
+  | join (fiberId : FiberId) (resume : FiberExit Result → Program)
+  | waitSignal
+      (name : String) (resume : Activation.WorkflowSignal → Program)
+  | waitCancellation
+      (resume : Activation.WorkflowCancellation → Program)
+  | waitActivity
+      (seq : OperationSeq)
+      (resume : Activation.ActivityResolution → Program)
+  | waitTimer
+      (seq : OperationSeq)
+      (resume : Activation.TimerResolution → Program)
+  | waitChildStart
+      (seq : OperationSeq)
+      (resume : Activation.ChildStartResolution → Program)
+  | waitChildResult
+      (seq : OperationSeq)
+      (resume : Activation.ChildResolution → Program)
+  | waitExternalSignal
+      (seq : OperationSeq)
+      (resume : Activation.ExternalResolution → Program)
+  | waitExternalCancellation
+      (seq : OperationSeq)
+      (resume : Activation.ExternalResolution → Program)
+  /-- Suspend until the next activation, without registering an event wait. -/
+  | quiesce (next : Program)
+  | complete (result : Result)
+  | fail (failure : Activation.Failure)
+
+/-- A frontend is invoked with deterministic Workflow time, never host time. -/
+abbrev Driver (Program Action Result : Type) :=
+  FiberId → Option WorkflowTimestamp → Program → Step Program Action Result
+
+inductive Outcome (Result : Type) where
+  /-- At least one fiber explicitly suspended until the next activation. -/
+  | quiescent
+  /-- Every live fiber is waiting for a typed event or join. -/
+  | blocked
+  | completed (exit : FiberExit Result)
+
+structure Config where
+  maxSteps : Nat := 10_000
+deriving BEq, DecidableEq, Repr
+
+/-!
+## Internal deterministic state
+
+The records are public for transparent testing and embedding, while the
+`Scheduler` constructor remains private so its indexes cannot be forged.
+-/
+
+structure Fiber (Program : Type) where
+  id : FiberId
+  program : Program
+
+inductive OperationResolution where
+  | activity (seq : OperationSeq) (value : Activation.ActivityResolution)
+  | timer (seq : OperationSeq) (value : Activation.TimerResolution)
+  | childStart
+      (seq : OperationSeq) (value : Activation.ChildStartResolution)
+  | childResult (seq : OperationSeq) (value : Activation.ChildResolution)
+  | externalSignal
+      (seq : OperationSeq) (value : Activation.ExternalResolution)
+  | externalCancellation
+      (seq : OperationSeq) (value : Activation.ExternalResolution)
+
+namespace OperationResolution
+
+def seq : OperationResolution → OperationSeq
+  | .activity seq _ | .timer seq _ | .childStart seq _ |
+      .childResult seq _ | .externalSignal seq _ |
+      .externalCancellation seq _ => seq
+
+def kind : OperationResolution → ResolutionKind
+  | .activity _ (.completed _) => .activityCompleted
+  | .activity _ (.failed _) => .activityFailed
+  | .activity _ (.timedOut _) => .activityTimedOut
+  | .activity _ (.canceled _) => .activityCanceled
+  | .timer _ .fired => .timerFired
+  | .timer _ .canceled => .timerCanceled
+  | .childStart _ (.started _) => .childStartStarted
+  | .childStart _ (.failed _) => .childStartFailed
+  | .childStart _ (.canceled _) => .childStartCanceled
+  | .childResult _ (.completed _) => .childCompleted
+  | .childResult _ (.failed _) => .childFailed
+  | .childResult _ (.timedOut _) => .childTimedOut
+  | .childResult _ (.canceled _) => .childCanceled
+  | .childResult _ (.terminated _) => .childTerminated
+  | .externalSignal _ .succeeded => .externalSignalSucceeded
+  | .externalSignal _ (.failed _) => .externalSignalFailed
+  | .externalSignal _ (.canceled _) => .externalSignalCanceled
+  | .externalCancellation _ .succeeded =>
+      .externalCancellationSucceeded
+  | .externalCancellation _ (.failed _) => .externalCancellationFailed
+  | .externalCancellation _ (.canceled _) =>
+      .externalCancellationCanceled
+
+def operation (resolution : OperationResolution) : OperationKind :=
+  resolution.kind.operation
+
+end OperationResolution
+
+structure SignalWaiter (Program : Type) where
+  fiberId : FiberId
+  name : String
+  resume : Activation.WorkflowSignal → Program
+
+structure CancellationWaiter (Program : Type) where
+  fiberId : FiberId
+  resume : Activation.WorkflowCancellation → Program
+
+structure OperationWaiter (Program : Type) where
+  fiberId : FiberId
+  seq : OperationSeq
+  kind : OperationKind
+  resume : OperationResolution → Option Program
+
+structure JoinWaiter (Program Result : Type) where
+  waitingFiberId : FiberId
+  targetFiberId : FiberId
+  resume : FiberExit Result → Program
+
+structure FinishedFiber (Result : Type) where
+  fiberId : FiberId
+  exit : FiberExit Result
+
+structure ResolutionRecord where
+  seq : OperationSeq
+  kind : ResolutionKind
+deriving Repr
+
+structure OperationRegistration where
+  seq : OperationSeq
+  kind : OperationKind
+deriving BEq, DecidableEq, Repr
+
+structure Scheduler (Program Result : Type) where
+  private mk ::
+  ready : List (Fiber Program)
+  quiescent : List (Fiber Program)
+  nextFiberValue : Nat
+  workflowTime : Option WorkflowTimestamp
+  signalWaiters : List (SignalWaiter Program)
+  signalBuffer : List Activation.WorkflowSignal
+  cancellationWaiter : Option (CancellationWaiter Program)
+  cancellationBuffer : Option Activation.WorkflowCancellation
+  cancellationConsumed : Bool
+  operationWaiters : List (OperationWaiter Program)
+  knownOperations : List OperationRegistration
+  pendingResolutions : List OperationResolution
+  joinWaiters : List (JoinWaiter Program Result)
+  finishedFibers : List (FinishedFiber Result)
+  joinedFibers : List FiberId
+  resolutions : List ResolutionRecord
+  rootExit : Option (FiberExit Result)
+
+structure RunResult (Program Action Result : Type) where
+  scheduler : Scheduler Program Result
+  actions : Array Action
+  steps : Nat
+  outcome : Outcome Result
+
+namespace Scheduler
+
+def create (root : Program) : Scheduler Program Result :=
+  {
+    ready := [{ id := FiberId.root, program := root }]
+    quiescent := []
+    nextFiberValue := 1
+    workflowTime := none
+    signalWaiters := []
+    signalBuffer := []
+    cancellationWaiter := none
+    cancellationBuffer := none
+    cancellationConsumed := false
+    operationWaiters := []
+    knownOperations := []
+    pendingResolutions := []
+    joinWaiters := []
+    finishedFibers := []
+    joinedFibers := []
+    resolutions := []
+    rootExit := none
+  }
+
+def readyCount (scheduler : Scheduler Program Result) : Nat :=
+  scheduler.ready.length
+
+def signalBufferCount (scheduler : Scheduler Program Result) : Nat :=
+  scheduler.signalBuffer.length
+
+def operationWaitCount (scheduler : Scheduler Program Result) : Nat :=
+  scheduler.operationWaiters.length
+
+private def enqueue
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program) :
+    Scheduler Program Result :=
+  { scheduler with ready := scheduler.ready ++ [fiber] }
+
+private def takeFirstWhere
+    (predicate : α → Bool) : List α → Option (α × List α)
+  | [] => none
+  | item :: rest =>
+      if predicate item then
+        some (item, rest)
+      else
+        match takeFirstWhere predicate rest with
+        | none => none
+        | some (found, remaining) => some (found, item :: remaining)
+
+private def findWhere (predicate : α → Bool) : List α → Option α
+  | [] => none
+  | item :: rest =>
+      if predicate item then some item else findWhere predicate rest
+
+private def containsFiberId (fiberId : FiberId) (ids : List FiberId) : Bool :=
+  ids.any (fun current => current == fiberId)
+
+private def findResolutionFor
+    (scheduler : Scheduler Program Result)
+    (seq : OperationSeq) (kind : OperationKind) :
+    Option ResolutionRecord :=
+  findWhere
+    (fun record => record.seq == seq && record.kind.operation == kind)
+    scheduler.resolutions
+
+private def findIncompatibleResolution
+    (scheduler : Scheduler Program Result)
+    (seq : OperationSeq) (requested : OperationKind) :
+    Option ResolutionRecord :=
+  findWhere
+    (fun record =>
+      record.seq == seq &&
+        !(record.kind.operation == .childStart && requested == .childResult))
+    scheduler.resolutions
+
+private def findOperationWaiter
+    (scheduler : Scheduler Program Result) (seq : OperationSeq) :
+    Option (OperationWaiter Program) :=
+  findWhere (fun waiter => waiter.seq == seq) scheduler.operationWaiters
+
+private def findKnownOperation
+    (scheduler : Scheduler Program Result)
+    (seq : OperationSeq) (kind : OperationKind) :
+    Option OperationRegistration :=
+  findWhere
+    (fun registration => registration.seq == seq && registration.kind == kind)
+    scheduler.knownOperations
+
+private def findIncompatibleKnownOperation
+    (scheduler : Scheduler Program Result)
+    (seq : OperationSeq) (requested : OperationKind) :
+    Option OperationRegistration :=
+  findWhere
+    (fun registration =>
+      registration.seq == seq && registration.kind != requested &&
+        !(registration.kind == .childStart && requested == .childResult))
+    scheduler.knownOperations
+
+private def removeKnownOperation
+    (scheduler : Scheduler Program Result)
+    (seq : OperationSeq) (kind : OperationKind) :
+    List OperationRegistration :=
+  match takeFirstWhere
+      (fun registration : OperationRegistration =>
+        registration.seq == seq && registration.kind == kind)
+      scheduler.knownOperations with
+  | some (_, remaining) => remaining
+  | none => scheduler.knownOperations
+
+private def trackOperation
+    (scheduler : Scheduler Program Result)
+    (seq : OperationSeq) (kind : OperationKind) :
+    Except Error (Scheduler Program Result) := do
+  if (findKnownOperation scheduler seq kind).isSome ||
+      (findResolutionFor scheduler seq kind).isSome then
+    throw (.duplicateWaitRegistration (.operation kind seq))
+  match findIncompatibleResolution scheduler seq kind with
+  | some record =>
+      throw (.conflictingWaitRegistration seq record.kind.operation kind)
+  | none => pure ()
+  match findIncompatibleKnownOperation scheduler seq kind with
+  | some registration =>
+      throw (.conflictingWaitRegistration seq registration.kind kind)
+  | none => pure ()
+  match findOperationWaiter scheduler seq with
+  | some waiter =>
+      if waiter.kind == kind then
+        throw (.duplicateWaitRegistration (.operation kind seq))
+      else
+        throw (.conflictingWaitRegistration seq waiter.kind kind)
+  | none => pure {
+      scheduler with
+      knownOperations := scheduler.knownOperations ++ [{ seq, kind }]
+    }
+
+private def registerOperation
+    (scheduler : Scheduler Program Result)
+    (fiberId : FiberId)
+    (seq : OperationSeq)
+    (kind : OperationKind)
+    (resume : OperationResolution → Option Program) :
+    Except Error (Scheduler Program Result) := do
+  match findOperationWaiter scheduler seq with
+  | some waiter =>
+      if waiter.kind == kind then
+        throw (.duplicateWaitRegistration (.operation kind seq))
+      else
+        throw (.conflictingWaitRegistration seq waiter.kind kind)
+  | none => pure ()
+  match takeFirstWhere
+      (fun resolution : OperationResolution =>
+        resolution.seq == seq && resolution.operation == kind)
+      scheduler.pendingResolutions with
+  | some (resolution, remaining) =>
+      match resume resolution with
+      | some program =>
+          pure <| enqueue {
+            scheduler with
+            pendingResolutions := remaining
+            knownOperations := removeKnownOperation scheduler seq kind
+          } { id := fiberId, program }
+      | none => throw (.resolutionWaitMismatch seq kind resolution.operation)
+  | none =>
+      match findResolutionFor scheduler seq kind with
+      | some _ =>
+          throw (.duplicateWaitRegistration (.operation kind seq))
+      | none => pure ()
+      match findIncompatibleResolution scheduler seq kind with
+      | some record =>
+          throw (.conflictingWaitRegistration seq record.kind.operation kind)
+      | none => pure ()
+      match findIncompatibleKnownOperation scheduler seq kind with
+      | some registration =>
+          throw (.conflictingWaitRegistration seq registration.kind kind)
+      | none => pure ()
+      let knownOperations :=
+        if (findKnownOperation scheduler seq kind).isSome then
+          scheduler.knownOperations
+        else
+          scheduler.knownOperations ++ [{ seq, kind }]
+      pure {
+        scheduler with
+        knownOperations
+        operationWaiters := scheduler.operationWaiters ++ [{
+          fiberId
+          seq
+          kind
+          resume
+        }]
+      }
+
+private def resolveOperation
+    (scheduler : Scheduler Program Result)
+    (resolution : OperationResolution) :
+    Except Error (Scheduler Program Result) := do
+  let seq := resolution.seq
+  let resolutionKind := resolution.kind
+  match findResolutionFor scheduler seq resolutionKind.operation with
+  | some previous =>
+      if previous.kind == resolutionKind then
+        throw (.duplicateResolution seq resolutionKind)
+      else
+        throw (.conflictingResolution seq previous.kind resolutionKind)
+  | none => pure ()
+  match findIncompatibleResolution scheduler seq resolutionKind.operation with
+  | some previous =>
+      throw (.conflictingResolution seq previous.kind resolutionKind)
+  | none => pure ()
+  match takeFirstWhere
+      (fun waiter : OperationWaiter Program => waiter.seq == seq)
+      scheduler.operationWaiters with
+  | none =>
+      match findKnownOperation scheduler seq resolutionKind.operation with
+      | none => throw (.unknownOperationResolution seq resolutionKind)
+      | some _ => pure {
+          scheduler with
+          knownOperations := removeKnownOperation scheduler seq
+            resolutionKind.operation
+          pendingResolutions := scheduler.pendingResolutions ++ [resolution]
+          resolutions := scheduler.resolutions ++ [{
+            seq
+            kind := resolutionKind
+          }]
+        }
+  | some (waiter, remaining) =>
+      if waiter.kind != resolutionKind.operation then
+        throw (.resolutionWaitMismatch
+          seq waiter.kind resolutionKind.operation)
+      else
+        match waiter.resume resolution with
+        | none =>
+            throw (.resolutionWaitMismatch
+              seq waiter.kind resolutionKind.operation)
+        | some program =>
+            pure <| enqueue {
+              scheduler with
+              operationWaiters := remaining
+              knownOperations := removeKnownOperation scheduler seq
+                resolutionKind.operation
+              resolutions := scheduler.resolutions ++ [{
+                seq
+                kind := resolutionKind
+              }]
+            } { id := waiter.fiberId, program }
+
+private def registerSignal
+    (scheduler : Scheduler Program Result)
+    (fiberId : FiberId)
+    (name : String)
+    (resume : Activation.WorkflowSignal → Program) :
+    Scheduler Program Result :=
+  match takeFirstWhere
+      (fun signal : Activation.WorkflowSignal => signal.name == name)
+      scheduler.signalBuffer with
+  | some (signal, remaining) =>
+      enqueue { scheduler with signalBuffer := remaining }
+        { id := fiberId, program := resume signal }
+  | none => {
+      scheduler with
+      signalWaiters := scheduler.signalWaiters ++ [{ fiberId, name, resume }]
+    }
+
+private def ingestSignal
+    (scheduler : Scheduler Program Result)
+    (signal : Activation.WorkflowSignal) : Scheduler Program Result :=
+  match takeFirstWhere
+      (fun waiter : SignalWaiter Program => waiter.name == signal.name)
+      scheduler.signalWaiters with
+  | some (waiter, remaining) =>
+      enqueue { scheduler with signalWaiters := remaining }
+        { id := waiter.fiberId, program := waiter.resume signal }
+  | none =>
+      { scheduler with signalBuffer := scheduler.signalBuffer ++ [signal] }
+
+private def registerCancellation
+    (scheduler : Scheduler Program Result)
+    (fiberId : FiberId)
+    (resume : Activation.WorkflowCancellation → Program) :
+    Except Error (Scheduler Program Result) :=
+  if scheduler.cancellationConsumed || scheduler.cancellationWaiter.isSome then
+    throw (.duplicateWaitRegistration .cancellation)
+  else
+    match scheduler.cancellationBuffer with
+    | some cancellation =>
+        pure <| enqueue {
+          scheduler with
+          cancellationBuffer := none
+          cancellationConsumed := true
+        } { id := fiberId, program := resume cancellation }
+    | none => pure {
+        scheduler with
+        cancellationWaiter := some { fiberId, resume }
+      }
+
+private def ingestCancellation
+    (scheduler : Scheduler Program Result)
+    (cancellation : Activation.WorkflowCancellation) :
+    Except Error (Scheduler Program Result) :=
+  if scheduler.cancellationConsumed || scheduler.cancellationBuffer.isSome then
+    throw .duplicateWorkflowCancellation
+  else
+    match scheduler.cancellationWaiter with
+    | some waiter =>
+        pure <| enqueue {
+          scheduler with
+          cancellationWaiter := none
+          cancellationConsumed := true
+        } { id := waiter.fiberId, program := waiter.resume cancellation }
+    | none => pure { scheduler with cancellationBuffer := some cancellation }
+
+private def registerJoin
+    (scheduler : Scheduler Program Result)
+    (waitingFiberId targetFiberId : FiberId)
+    (resume : FiberExit Result → Program) :
+    Except Error (Scheduler Program Result) := do
+  if waitingFiberId == targetFiberId then
+    throw (.selfJoin waitingFiberId)
+  if targetFiberId.value >= scheduler.nextFiberValue then
+    throw (.unknownFiber targetFiberId)
+  if containsFiberId targetFiberId scheduler.joinedFibers then
+    throw (.duplicateWaitRegistration (.join targetFiberId))
+  match takeFirstWhere
+      (fun finished : FinishedFiber Result =>
+        finished.fiberId == targetFiberId)
+      scheduler.finishedFibers with
+  | some (finished, remaining) =>
+      pure <| enqueue {
+        scheduler with
+        finishedFibers := remaining
+        joinedFibers := scheduler.joinedFibers ++ [targetFiberId]
+      } { id := waitingFiberId, program := resume finished.exit }
+  | none =>
+      match findWhere
+          (fun waiter : JoinWaiter Program Result =>
+            waiter.targetFiberId == targetFiberId)
+          scheduler.joinWaiters with
+      | some _ =>
+          throw (.duplicateWaitRegistration (.join targetFiberId))
+      | none => pure {
+          scheduler with
+          joinWaiters := scheduler.joinWaiters ++ [{
+            waitingFiberId
+            targetFiberId
+            resume
+          }]
+        }
+
+private def finishFiber
+    (scheduler : Scheduler Program Result)
+    (fiberId : FiberId)
+    (exit : FiberExit Result) : Scheduler Program Result :=
+  if fiberId == FiberId.root then
+    { scheduler with
+      ready := []
+      quiescent := []
+      signalWaiters := []
+      signalBuffer := []
+      cancellationWaiter := none
+      cancellationBuffer := none
+      operationWaiters := []
+      knownOperations := []
+      pendingResolutions := []
+      joinWaiters := []
+      rootExit := some exit
+    }
+  else
+    match takeFirstWhere
+        (fun waiter : JoinWaiter Program Result =>
+          waiter.targetFiberId == fiberId)
+        scheduler.joinWaiters with
+    | some (waiter, remaining) =>
+        enqueue {
+          scheduler with
+          joinWaiters := remaining
+          joinedFibers := scheduler.joinedFibers ++ [fiberId]
+        } { id := waiter.waitingFiberId, program := waiter.resume exit }
+    | none => {
+        scheduler with
+        finishedFibers := scheduler.finishedFibers ++ [{ fiberId, exit }]
+      }
+
+private def applyStep
+    (scheduler : Scheduler Program Result)
+    (fiber : Fiber Program)
+    (instruction : Step Program Action Result)
+    (actions : Array Action) :
+    Except Error (Scheduler Program Result × Array Action) :=
+  match instruction with
+  | .emit action next =>
+      pure (enqueue scheduler { fiber with program := next },
+        actions.push action)
+  | .trackOperation kind seq next => do
+      let scheduler ← trackOperation scheduler seq kind
+      pure (enqueue scheduler { fiber with program := next }, actions)
+  | .spawn child resume =>
+      let childId : FiberId := { value := scheduler.nextFiberValue }
+      let scheduler := {
+        scheduler with
+        nextFiberValue := scheduler.nextFiberValue + 1
+        ready := scheduler.ready ++ [
+          { id := childId, program := child },
+          { id := fiber.id, program := resume childId }
+        ]
+      }
+      pure (scheduler, actions)
+  | .yieldNow next =>
+      pure (enqueue scheduler { fiber with program := next }, actions)
+  | .join target resume => do
+      let scheduler ← registerJoin scheduler fiber.id target resume
+      pure (scheduler, actions)
+  | .waitSignal name resume =>
+      pure (registerSignal scheduler fiber.id name resume, actions)
+  | .waitCancellation resume => do
+      let scheduler ← registerCancellation scheduler fiber.id resume
+      pure (scheduler, actions)
+  | .waitActivity seq resume => do
+      let scheduler ← registerOperation scheduler fiber.id seq .activity
+        (fun resolution => match resolution with
+          | .activity _ value => some (resume value)
+          | _ => none)
+      pure (scheduler, actions)
+  | .waitTimer seq resume => do
+      let scheduler ← registerOperation scheduler fiber.id seq .timer
+        (fun resolution => match resolution with
+          | .timer _ value => some (resume value)
+          | _ => none)
+      pure (scheduler, actions)
+  | .waitChildStart seq resume => do
+      let scheduler ← registerOperation scheduler fiber.id seq .childStart
+        (fun resolution => match resolution with
+          | .childStart _ value => some (resume value)
+          | _ => none)
+      pure (scheduler, actions)
+  | .waitChildResult seq resume => do
+      let scheduler ← registerOperation scheduler fiber.id seq .childResult
+        (fun resolution => match resolution with
+          | .childResult _ value => some (resume value)
+          | _ => none)
+      pure (scheduler, actions)
+  | .waitExternalSignal seq resume => do
+      let scheduler ← registerOperation scheduler fiber.id seq .externalSignal
+        (fun resolution => match resolution with
+          | .externalSignal _ value => some (resume value)
+          | _ => none)
+      pure (scheduler, actions)
+  | .waitExternalCancellation seq resume => do
+      let scheduler ← registerOperation scheduler fiber.id seq
+        .externalCancellation
+        (fun resolution => match resolution with
+          | .externalCancellation _ value => some (resume value)
+          | _ => none)
+      pure (scheduler, actions)
+  | .quiesce next =>
+      pure ({ scheduler with
+        quiescent := scheduler.quiescent ++ [{ fiber with program := next }]
+      }, actions)
+  | .complete result =>
+      pure (finishFiber scheduler fiber.id (.completed result), actions)
+  | .fail failure =>
+      pure (finishFiber scheduler fiber.id (.failed failure), actions)
+
+private def settledResult
+    (scheduler : Scheduler Program Result)
+    (actions : Array Action)
+    (steps : Nat) : RunResult Program Action Result :=
+  let outcome := match scheduler.rootExit with
+    | some exit => Outcome.completed exit
+    | none =>
+        if scheduler.quiescent.isEmpty then Outcome.blocked
+        else Outcome.quiescent
+  { scheduler, actions, steps, outcome }
+
+private def runLoop
+    (driver : Driver Program Action Result)
+    (limit : Nat) :
+    (fuel : Nat) → Nat → Scheduler Program Result → Array Action →
+      Except Error (RunResult Program Action Result)
+  | 0, steps, scheduler, actions =>
+      if scheduler.ready.isEmpty then
+        pure (settledResult scheduler actions steps)
+      else
+        throw (.stepLimitExceeded limit)
+  | fuel + 1, steps, scheduler, actions =>
+      match scheduler.rootExit, scheduler.ready with
+      | some _, _ | none, [] => pure (settledResult scheduler actions steps)
+      | none, fiber :: remaining => do
+          let current := { scheduler with ready := remaining }
+          let instruction := driver fiber.id scheduler.workflowTime fiber.program
+          let (next, actions) ← applyStep current fiber instruction actions
+          runLoop driver limit fuel (steps + 1) next actions
+
+/-- Run until root closure, quiescence, a typed wait, or the step bound. -/
+def run
+    (scheduler : Scheduler Program Result)
+    (driver : Driver Program Action Result)
+    (config : Config := {}) :
+    Except Error (RunResult Program Action Result) :=
+  runLoop driver config.maxSteps config.maxSteps 0 scheduler #[]
+
+private def ingestOne
+    (scheduler : Scheduler Program Result) (job : Activation.Job) :
+    Except Error (Scheduler Program Result) :=
+  match job.variant with
+  | .startWorkflow _ => throw (.unsupportedJob .startWorkflow)
+  | .queryWorkflow _ => throw (.unsupportedJob .queryWorkflow)
+  | .signalWorkflow signal => pure (ingestSignal scheduler signal)
+  | .cancelWorkflow cancellation =>
+      ingestCancellation scheduler cancellation
+  | .resolveActivity resolution =>
+      resolveOperation scheduler
+        (.activity resolution.seq resolution.resolution)
+  | .resolveTimer resolution =>
+      resolveOperation scheduler (.timer resolution.seq resolution.resolution)
+  | .resolveChildStart resolution =>
+      resolveOperation scheduler
+        (.childStart resolution.seq resolution.resolution)
+  | .resolveChild resolution =>
+      resolveOperation scheduler
+        (.childResult resolution.seq resolution.resolution)
+  | .resolveExternalSignal resolution =>
+      resolveOperation scheduler
+        (.externalSignal resolution.seq resolution.resolution)
+  | .resolveExternalCancellation resolution =>
+      resolveOperation scheduler
+        (.externalCancellation resolution.seq resolution.resolution)
+
+private def ingestList
+    (scheduler : Scheduler Program Result) : List Activation.Job →
+    Except Error (Scheduler Program Result)
+  | [] => pure scheduler
+  | job :: rest => do
+      let scheduler ← ingestOne scheduler job
+      ingestList scheduler rest
+
+/--
+Ingest one activation's ordered jobs.  Jobs wake fibers in input order; fibers
+which explicitly quiesced on the previous turn are appended after those
+event-driven wakeups.  Equal Workflow timestamps are accepted.
+-/
+def ingestAt
+    (scheduler : Scheduler Program Result)
+    (timestamp : WorkflowTimestamp)
+    (jobs : Array Activation.Job) :
+    Except Error (Scheduler Program Result) := do
+  if scheduler.rootExit.isSome && !jobs.isEmpty then
+    throw (.jobsAfterRootClosure jobs.size)
+  if !Activation.jobsInEventOrder jobs then
+    throw .unorderedActivationJobs
+  match scheduler.workflowTime with
+  | some previous =>
+      if Activation.WorkflowTimestamp.compare timestamp previous == .lt then
+        throw (.workflowTimeRegression previous timestamp)
+  | none => pure ()
+  let priorQuiescent := scheduler.quiescent
+  let scheduler := {
+    scheduler with
+    workflowTime := some timestamp
+    quiescent := []
+  }
+  let scheduler ← ingestList scheduler jobs.toList
+  pure { scheduler with ready := scheduler.ready ++ priorQuiescent }
+
+/-- Ingest the public activation boundary directly. -/
+def ingest
+    (scheduler : Scheduler Program Result)
+    (activation : Activation.WorkflowActivation) :
+    Except Error (Scheduler Program Result) :=
+  ingestAt scheduler activation.metadata.timestamp activation.jobs
+
+end Scheduler
+
+end Temporal.Workflow.Scheduler
