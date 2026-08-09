@@ -39,6 +39,7 @@ import Temporal.Workflow.Machine.External
 import Temporal.Workflow.Machine.Store
 import Temporal.Workflow.Machine.Terminal
 import Temporal.Workflow.Machine.Timer
+import Temporal.Workflow.Patch
 import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.Replay
 import Temporal.Workflow.Replayer
@@ -59,5 +60,6 @@ loading, and the certified shared gRPC channel with typed unary calls —
 together with generated canonical Temporal WorkflowService bindings, Worker
 runtime, and the language-neutral non-sticky Workflow replay foundation.
 The Workflow boundary includes canonical protocol-message Update delivery and
-synchronous acceptance, rejection, and completion handling.
+synchronous acceptance, rejection, and completion handling, plus durable
+patch/deprecation decisions for replay-compatible Workflow code evolution.
 -/

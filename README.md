@@ -44,9 +44,21 @@ operations, markers, and terminal lifecycles; its canonical protocol boundary
 covers synchronous Workflow Update admission, rejection, and completion.  The
 public Workflow layer provides deterministic time, suspension, typed operation
 handles, Signals, Queries, synchronous read-only Update handlers, generic
-marker/Search Attribute/Memo commands, and replay-safe side effects.  The same
-engine is available through an offline replayer and a live Workflow Task
-handler adapter.
+marker/Search Attribute/Memo commands, replay-safe side effects, and durable
+`patched`/`deprecatePatch` code-evolution decisions with current and legacy
+Temporal marker compatibility.  The same engine is available through an
+offline replayer and a live Workflow Task handler adapter.
+
+Workflow workers require a Temporal server that advertises Workflow Task SDK
+metadata support through `GetSystemInfo`. Worker startup checks that capability
+before polling because replay-safe patching and Search Attribute upserts use
+Core feature flag 2. Activity-only workers do not require this capability.
+
+Workflow patches require a staged rollout: first deploy the guarded branch
+with `patched`; after every relevant execution has advanced through that call,
+deploy `deprecatePatch`; only after histories have advanced through the
+deprecation may the call be removed. Patch IDs are durable history identities:
+choose them uniquely and never reuse an ID for another code change.
 
 ## Error taxonomy
 

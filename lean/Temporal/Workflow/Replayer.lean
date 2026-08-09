@@ -71,9 +71,13 @@ private structure Cursor (State : Type) where
   activationCount : Nat := 0
   matchedCommands : Array Replay.Match := #[]
   terminalEventId : Option Int64 := none
+  patchUpsertsEnabled : Bool := false
 
 private def matchPending
     (cursor : Cursor State) (chunk : Chunk) : Except Error (Cursor State) := do
+  let patchUpsertsEnabled := cursor.patchUpsertsEnabled ||
+    Replay.observesPatchUpsertFlag chunk.events
+  let cursor := { cursor with patchUpsertsEnabled }
   let some commands := cursor.pendingCommands
     | pure cursor
   let some completedEventId := firstWorkflowTaskCompletedId? chunk
@@ -84,7 +88,7 @@ private def matchPending
       else
         throw (.missingWorkflowTaskCompletion (firstEventId chunk))
   let matched ← match Replay.matchRecordedCommands commands completedEventId
-      chunk.events with
+      chunk.events patchUpsertsEnabled with
     | .ok matched => pure matched
     | .error error => throw (.commandReplay error)
   pure {

@@ -1,4 +1,5 @@
 import Temporal.Workflow.Command
+import Temporal.Workflow.Patch
 
 /-!
 # Recorded command matching
@@ -47,6 +48,7 @@ def kindOfIntent : Intent → CommandKind
   | .signalExternalWorkflow _ => .signalExternalWorkflow
   | .requestCancelExternalWorkflow _ => .requestCancelExternalWorkflow
   | .recordMarker _ => .recordMarker
+  | .setPatchMarker _ => .recordMarker
   | .upsertSearchAttributes _ => .upsertSearchAttributes
   | .modifyWorkflowProperties _ => .modifyWorkflowProperties
   | .protocolMessage _ => .protocolMessage
@@ -135,6 +137,25 @@ private def executionMatches
 
 private def optionalTextMatches (expected actual : String) : Bool :=
   expected.isEmpty || expected == actual
+
+private def patchFromIntent? : Intent → Option Patch.Marker
+  | .setPatchMarker attributes => some {
+      id := attributes.id
+      deprecated := attributes.deprecated
+    }
+  | _ => none
+
+private def patchFromEvent?
+    (event : Event) : Except Error (Option Patch.Marker) :=
+  match event.attributes with
+  | some (.marker_recorded_event_attributes attributes) =>
+      if attributes.marker_name != Patch.markerName then
+        pure none
+      else do
+        let some marker := Patch.decodeDetails? attributes.details
+          | throw (.malformedRecordedCommand event.event_id .recordMarker)
+        pure (some marker)
+  | _ => pure none
 
 private def identityFieldMismatch?
     (intent : Intent) (event : Event) : Option String :=
@@ -235,7 +256,19 @@ private def identityFieldMismatch?
       match event.attributes with
       | some (.marker_recorded_event_attributes actual) =>
           if expected.marker_name != actual.marker_name then some "marker_name"
+          else if expected.marker_name == Patch.markerName then
+            some "marker_name"
           else none
+      | _ => some "attributes"
+  | .setPatchMarker expected =>
+      match event.attributes with
+      | some (.marker_recorded_event_attributes actual) =>
+          if actual.marker_name != Patch.markerName then some "marker_name"
+          else
+            match Patch.decodeDetails? actual.details with
+            | some actualPatch =>
+                if expected.id != actualPatch.id then some "patch_id" else none
+            | none => some "attributes"
       | _ => some "attributes"
   | .upsertSearchAttributes _ =>
       match event.attributes with
@@ -320,6 +353,37 @@ private structure Cursor where
   commandIndex : Nat := 0
   matched : Array Match := #[]
   acceptedUpdates : Array (String × Int64) := #[]
+  maySkipPatchUpsert : Bool := false
+
+private def observeCoreFlags
+    (workflowTaskCompletedEventId : Option Int64)
+    (events : Array Event) : Bool :=
+  events.any fun event =>
+    let selected := match workflowTaskCompletedEventId with
+      | some expected => event.event_id == expected
+      | none => true
+    selected &&
+      match event.attributes with
+      | some (.workflow_task_completed_event_attributes attributes) =>
+          attributes.sdk_metadata.any fun metadata =>
+            metadata.core_used_flags.any fun flag => flag == 2
+      | _ => false
+
+private def usesPatchUpsertFlag
+    (workflowTaskCompletedEventId : Int64)
+    (events : Array Event) : Bool :=
+  observeCoreFlags (some workflowTaskCompletedEventId) events
+
+/-- Observe Core's cumulative patch-visibility compatibility flag. -/
+def observesPatchUpsertFlag (events : Array Event) : Bool :=
+  observeCoreFlags none events
+
+private def isPatchVisibilityUpsert (event : Event) : Bool :=
+  match event.attributes with
+  | some (.upsert_workflow_search_attributes_event_attributes attributes) =>
+      attributes.search_attributes.any fun searchAttributes =>
+        searchAttributes.indexed_fields.contains Patch.versionSearchAttributeKey
+  | _ => false
 
 private def advanceUpdateProtocol
     (cursor : Cursor) (event : Event) (expected : Intent) :
@@ -352,41 +416,87 @@ private def advanceUpdateProtocol
       | _, _ => pure cursor.acceptedUpdates
   | _ => pure cursor.acceptedUpdates
 
-private def consumeEvent
+private partial def consumeEvent
     (commands : Array Intent)
     (workflowTaskCompletedEventId : Int64)
+    (allowPatchUpserts : Bool)
     (cursor : Cursor) (event : Event) : Except Error Cursor := do
-  let some actualKind := kindOfEvent? event.event_type.toInt32
-    | pure cursor
-  let some expected := commands[cursor.commandIndex]?
-    | throw (.unexpectedRecordedCommand event.event_id actualKind
-        cursor.commandIndex)
-  let expectedKind := kindOfIntent expected
-  unless expectedKind == actualKind do
-    throw (.commandKindMismatch event.event_id cursor.commandIndex
-      expectedKind actualKind)
-  if let some field := identityFieldMismatch? expected event then
-    if field == "attributes" then
-      throw (.malformedRecordedCommand event.event_id actualKind)
-    else
-      throw (.operationIdentityMismatch event.event_id cursor.commandIndex
-        actualKind field)
-  if actualKind != .protocolMessage then
-    let some actualCompletionId := originatingCompletionId? actualKind event
-      | throw (.malformedRecordedCommand event.event_id actualKind)
+  let maySkipPatchUpsert := cursor.maySkipPatchUpsert
+  let cursor := { cursor with maySkipPatchUpsert := false }
+  if maySkipPatchUpsert && isPatchVisibilityUpsert event then
+    let some actualCompletionId := originatingCompletionId?
+        .upsertSearchAttributes event
+      | throw (.malformedRecordedCommand event.event_id .upsertSearchAttributes)
     unless actualCompletionId == workflowTaskCompletedEventId do
-      throw (.workflowTaskCompletionMismatch event.event_id cursor.commandIndex
-        workflowTaskCompletedEventId actualCompletionId)
-  let acceptedUpdates ← advanceUpdateProtocol cursor event expected
-  pure {
-    commandIndex := cursor.commandIndex + 1
-    matched := cursor.matched.push {
-      commandIndex := cursor.commandIndex
-      eventId := event.event_id
-      kind := actualKind
-    }
-    acceptedUpdates
-  }
+      throw (.workflowTaskCompletionMismatch event.event_id
+        cursor.commandIndex workflowTaskCompletedEventId actualCompletionId)
+    pure cursor
+  else do
+    let some actualKind := kindOfEvent? event.event_type.toInt32
+      | pure cursor
+    let patch ← patchFromEvent? event
+    let expected? := commands[cursor.commandIndex]?
+    if expected?.any (fun expected => patchFromIntent? expected |>.isSome) &&
+        patch.isNone then
+      consumeEvent commands workflowTaskCompletedEventId allowPatchUpserts
+        { cursor with commandIndex := cursor.commandIndex + 1 } event
+    else
+      let ignoreDeprecatedPatch := match patch with
+        | some actualPatch =>
+            let expectedMatches := match expected? with
+              | some expected => match patchFromIntent? expected with
+                | some expectedPatch => expectedPatch.id == actualPatch.id
+                | none => false
+              | none => false
+            actualPatch.deprecated && !expectedMatches
+        | none => false
+      if ignoreDeprecatedPatch then
+        let some actualCompletionId := originatingCompletionId? actualKind event
+          | throw (.malformedRecordedCommand event.event_id actualKind)
+        unless actualCompletionId == workflowTaskCompletedEventId do
+          throw (.workflowTaskCompletionMismatch event.event_id cursor.commandIndex
+            workflowTaskCompletedEventId actualCompletionId)
+        pure { cursor with
+          maySkipPatchUpsert := allowPatchUpserts && patch.isSome
+        }
+      else do
+        let some expected := expected?
+          | throw (.unexpectedRecordedCommand event.event_id actualKind
+              cursor.commandIndex)
+        let expectedKind := kindOfIntent expected
+        unless expectedKind == actualKind do
+          throw (.commandKindMismatch event.event_id cursor.commandIndex
+            expectedKind actualKind)
+        if let some field := identityFieldMismatch? expected event then
+          if field == "attributes" then
+            throw (.malformedRecordedCommand event.event_id actualKind)
+          else
+            throw (.operationIdentityMismatch event.event_id cursor.commandIndex
+              actualKind field)
+        if actualKind != .protocolMessage then
+          let some actualCompletionId := originatingCompletionId? actualKind event
+            | throw (.malformedRecordedCommand event.event_id actualKind)
+          unless actualCompletionId == workflowTaskCompletedEventId do
+            throw (.workflowTaskCompletionMismatch event.event_id cursor.commandIndex
+              workflowTaskCompletedEventId actualCompletionId)
+        let acceptedUpdates ← advanceUpdateProtocol cursor event expected
+        pure {
+          commandIndex := cursor.commandIndex + 1
+          matched := cursor.matched.push {
+            commandIndex := cursor.commandIndex
+            eventId := event.event_id
+            kind := actualKind
+          }
+          acceptedUpdates
+          maySkipPatchUpsert := allowPatchUpserts && patch.isSome
+        }
+
+private partial def firstRequiredCommand?
+    (commands : Array Intent) (index : Nat) : Option (Nat × Intent) :=
+  match commands[index]? with
+  | some (.setPatchMarker _) => firstRequiredCommand? commands (index + 1)
+  | some intent => some (index, intent)
+  | none => none
 
 /--
 Match a completed activation's effective commands against every recorded
@@ -396,11 +506,16 @@ events are ignored here and routed by operation machines instead.
 def matchRecordedCommands
     (commands : Array Intent)
     (workflowTaskCompletedEventId : Int64)
-    (events : Array Event) : Except Error (Array Match) := do
+    (events : Array Event)
+    (patchUpsertsAlreadyEnabled : Bool := false) :
+    Except Error (Array Match) := do
+  let allowPatchUpserts := patchUpsertsAlreadyEnabled ||
+    usesPatchUpsertFlag workflowTaskCompletedEventId events
   let cursor ← events.foldlM
-    (consumeEvent commands workflowTaskCompletedEventId) {}
-  if let some missing := commands[cursor.commandIndex]? then
-    throw (.missingRecordedCommand cursor.commandIndex (kindOfIntent missing))
+    (consumeEvent commands workflowTaskCompletedEventId allowPatchUpserts) {}
+  if let some (index, missing) :=
+      firstRequiredCommand? commands cursor.commandIndex then
+    throw (.missingRecordedCommand index (kindOfIntent missing))
   pure cursor.matched
 
 end Temporal.Workflow.Replay

@@ -26,6 +26,9 @@ abbrev respondWorkflowTaskFailedMethod : Grpc.MethodName :=
 abbrev respondQueryTaskCompletedMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.RespondQueryTaskCompletedMethod
 
+abbrev getSystemInfoMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.GetSystemInfoMethod
+
 abbrev pollActivityTaskQueueMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.PollActivityTaskQueueMethod
 

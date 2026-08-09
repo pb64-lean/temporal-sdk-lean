@@ -143,7 +143,7 @@ private def cases : Array Case := #[
     label := "upsert search attributes"
     intent := .upsertSearchAttributes {}
     commandType := Temporal.Proto.commandUpsertWorkflowSearchAttributes
-    expected := bytes #[0x08, 0x0d, 0x72, 0x00]
+    expected := bytes #[0x08, 0x0d, 0x72, 0x02, 0x0a, 0x00]
   },
   {
     label := "modify workflow properties"

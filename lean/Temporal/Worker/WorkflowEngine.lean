@@ -46,6 +46,7 @@ def handler [Repr FrontendError]
         pure (.ok {
           commands := result.completion.commands
           messages := result.completion.messages
+          coreUsedFlags := result.completion.coreUsedFlags
           queryResults := result.completion.queryResults
           legacyQueryResult := result.completion.legacyQueryResult
           forceCreateNewWorkflowTask :=

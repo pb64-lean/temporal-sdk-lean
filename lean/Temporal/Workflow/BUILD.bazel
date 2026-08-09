@@ -88,6 +88,7 @@ lean_library(
     name = "command",
     srcs = ["Command.lean"],
     deps = [
+        ":patch",
         "//lean/Temporal:identifiers",
         "//lean/Temporal/Proto:worker_wire",
     ],
@@ -97,7 +98,10 @@ lean_library(
 lean_library(
     name = "replay",
     srcs = ["Replay.lean"],
-    deps = [":command"],
+    deps = [
+        ":command",
+        ":patch",
+    ],
     strip_module_prefix = "lean",
 )
 
@@ -197,12 +201,25 @@ lean_library(
         ":activation_builder",
         ":command",
         ":machine_store",
+        ":patch",
         ":query_boundary",
         ":replay",
         ":semantic_history",
         ":side_effect",
         ":task_chunk",
         ":update_boundary",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "patch",
+    srcs = ["Patch.lean"],
+    deps = [
+        ":activation",
+        ":history",
+        "//lean/Temporal:payloads",
+        "//lean/Temporal/Proto:worker_wire",
     ],
     strip_module_prefix = "lean",
 )

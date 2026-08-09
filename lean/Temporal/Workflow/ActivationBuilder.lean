@@ -100,7 +100,8 @@ def build
     (task : WorkflowTask)
     (chunk : Chunk)
     (jobs : Array Job)
-    (sideEffects : Array SideEffectMarker := #[]) :
+    (sideEffects : Array SideEffectMarker := #[])
+    (patches : Array PatchMarker := #[]) :
     Except Error WorkflowActivation := do
   let temporalNamespace ← requireIdentity .temporalNamespace temporalNamespace
   let some execution := task.workflow_execution
@@ -126,7 +127,7 @@ def build
     workflowTaskAttempt := boundary.attempt
     historyLength := history.events.size
   }
-  match WorkflowActivation.create? metadata jobs sideEffects with
+  match WorkflowActivation.create? metadata jobs sideEffects patches with
   | some activation => pure activation
   | none => throw .unorderedJobs
 

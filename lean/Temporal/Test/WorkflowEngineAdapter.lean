@@ -130,6 +130,23 @@ private def frontend : Engine.Frontend Unit String := {
   activate := fun _ store _ => pure { state := (), store }
 }
 
+private def patchFrontend : Engine.Frontend Unit String := {
+  initial := ()
+  activate := fun _ store _ =>
+    match Machine.Store.emitImmediate store (.setPatchMarker {
+        id := "adapter-patch"
+        deprecated := false
+      }) with
+    | .error error => throw s!"patch command failed: {repr error}"
+    | .ok store =>
+      match Machine.Store.emitImmediate store (.setPatchMarker {
+          id := "adapter-patch"
+          deprecated := true
+        }) with
+      | .ok store => pure { state := (), store }
+      | .error error => throw s!"duplicate patch command failed: {repr error}"
+}
+
 private def testSuccessfulAdaptation : IO Unit := do
   let installed := Temporal.Worker.WorkflowEngine.handler {
     temporalNamespace := "default"
@@ -179,6 +196,17 @@ private def testProtocolMessageAdaptation : IO Unit := do
         fail "Engine protocol commands changed at the Worker seam"
       unless reply.queryResults.isEmpty && reply.legacyQueryResult.isNone do
         fail "Update output leaked into query reply fields"
+
+private def testPatchCapabilityAdaptation : IO Unit := do
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := patchFrontend
+  }
+  match ← installed.handle currentTask with
+  | .error _ => fail "valid patch task failed at the Worker adapter"
+  | .ok reply =>
+      unless reply.coreUsedFlags == #[2] && reply.commands.size == 2 do
+        fail "patch deduplication, visibility, or Core flag changed at the Worker seam"
 
 private def testTypedFailureAdaptation : IO Unit := do
   let installed := Temporal.Worker.WorkflowEngine.handler {
@@ -251,6 +279,7 @@ private def testLegacyQueryAdaptation : IO Unit := do
 def run : IO Unit := do
   testSuccessfulAdaptation
   testProtocolMessageAdaptation
+  testPatchCapabilityAdaptation
   testTypedFailureAdaptation
   testLegacyQueryAdaptation
   IO.println "Temporal live Workflow Engine adapter tests passed"

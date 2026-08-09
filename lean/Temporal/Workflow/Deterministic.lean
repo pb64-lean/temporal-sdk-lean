@@ -74,7 +74,7 @@ inductive Error (DefinitionError : Type) where
   | sideEffectLedgerSequenceMismatch (expected actual : Nat)
   | sideEffectLedgerConsumptionMismatch (expectedNext actualNext : Nat)
   | invalidQuerySnapshotActivation
-      (hasWorkflowStart : Bool) (nonQueryJobs sideEffects : Nat)
+      (hasWorkflowStart : Bool) (nonQueryJobs sideEffects patches : Nat)
   | localTurnLimitExceeded (limit : Nat)
 deriving Repr
 
@@ -271,9 +271,10 @@ private def activate
   if activation.metadata.workflowTaskStartedEventId.isNone then
     unless !classified.start.isSome && classified.schedulerJobs.isEmpty &&
         classified.updates.isEmpty &&
-        activation.sideEffects.isEmpty do
+        activation.sideEffects.isEmpty && activation.patches.isEmpty do
       throw (.invalidQuerySnapshotActivation classified.start.isSome
-        classified.schedulerJobs.size activation.sideEffects.size)
+        classified.schedulerJobs.size activation.sideEffects.size
+        activation.patches.size)
     let some scheduler := state.scheduler
       | throw .missingWorkflowStart
     let queryResults ← answerQueries definition scheduler classified.queries
@@ -284,6 +285,7 @@ private def activate
       forceCreateNewWorkflowTask := false
     }
   let scheduler ← initializeScheduler definition state classified.start
+  let scheduler := scheduler.observePatches activation.patches
   let scheduler ← match scheduler.ingestAt activation.metadata.timestamp
       classified.schedulerJobs with
     | .ok scheduler => pure scheduler

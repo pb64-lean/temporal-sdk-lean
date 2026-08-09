@@ -29,6 +29,7 @@ deriving BEq, Repr
 private structure Harness where
   calls : IO.Ref (Array CallShape)
   requests : IO.Ref (Array ByteArray)
+  sdkMetadata : IO.Ref Bool
   workflowResponse : IO.Ref PollWorkflowResponse
   activityResponse : IO.Ref PollActivityResponse
 
@@ -42,6 +43,12 @@ private def encodeResponse
           name := "default"
           id := "00000000-0000-0000-0000-0000000000cc"
         }
+      }).mapError fun _ => .responseDecoding
+  else if method == Temporal.Proto.getSystemInfoMethod then
+    let sdkMetadata ← h.sdkMetadata.get
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.GetSystemInfoResponse.encode {
+        capabilities := some { sdk_metadata := sdkMetadata }
       }).mapError fun _ => .responseDecoding
   else if method == Temporal.Proto.pollWorkflowTaskQueueMethod then
     pure <|
@@ -116,6 +123,7 @@ private def Harness.client (h : Harness) : Client :=
 private def harness : IO Harness := do
   let calls ← IO.mkRef (#[] : Array CallShape)
   let requests ← IO.mkRef (#[] : Array ByteArray)
+  let sdkMetadata ← IO.mkRef true
   let workflowResponse ← IO.mkRef ({
     task_token := ByteArray.mk #[1, 2]
     workflow_execution := some {
@@ -140,7 +148,7 @@ private def harness : IO Harness := do
     input := some { payloads := #[] }
     attempt := 1
   } : PollActivityResponse)
-  pure { calls, requests, workflowResponse, activityResponse }
+  pure { calls, requests, sdkMetadata, workflowResponse, activityResponse }
 
 private def workflowPollRequest : PollWorkflowRequest := {
   «namespace» := "default"
@@ -167,6 +175,26 @@ private def testNamespaceIdentityUsesWorkerInvoker : IO Unit := do
     deadlineSeconds := none
     cancellation := false
   }] "worker namespace evidence did not use the selected invoker"
+
+private def testSdkMetadataCapabilityUsesWorkerInvoker : IO Unit := do
+  let h ← harness
+  match ← sdkMetadataSupported (Harness.client h) with
+  | .ok true => pure ()
+  | .ok false => fail "worker capability probe lost SDK metadata support"
+  | .error error => fail s!"worker capability probe failed: {repr error}"
+  expectEq (← h.calls.get) #[{
+    path := "/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo"
+    deadlineSeconds := none
+    cancellation := false
+  }] "worker capability evidence did not use the selected invoker"
+
+  let unsupported ← harness
+  unsupported.sdkMetadata.set false
+  match ← sdkMetadataSupported (Harness.client unsupported) with
+  | .ok false => pure ()
+  | .ok true => fail "worker capability probe fabricated SDK metadata support"
+  | .error error =>
+      fail s!"unsupported worker capability probe failed: {repr error}"
 
 private def testWorkerMethodsAndOwnership : IO Unit := do
   let h ← harness
@@ -496,6 +524,7 @@ private def testProtocolFieldNumbersAndPeerStatus : IO Unit := do
 
 def main : IO Unit := do
   testNamespaceIdentityUsesWorkerInvoker
+  testSdkMetadataCapabilityUsesWorkerInvoker
   testWorkerMethodsAndOwnership
   testEmptyPollsAndTokenBearingResponses
   testProtocolFieldNumbersAndPeerStatus

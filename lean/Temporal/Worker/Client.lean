@@ -185,6 +185,15 @@ def namespaceIdentity
   else
     pure (.ok info.id)
 
+/-- Probe whether Workflow Task completion SDK metadata is supported. -/
+def sdkMetadataSupported (client : Client) : IO (Except Error Bool) := do
+  let response ← invoke client Temporal.Proto.getSystemInfoMethod
+    _root_.temporal.api.workflowservice.v1.GetSystemInfoRequest.encode
+    _root_.temporal.api.workflowservice.v1.GetSystemInfoResponse.decode
+    none none {}
+  pure (response.map fun response =>
+    response.capabilities.any (fun capabilities => capabilities.sdk_metadata))
+
 def pollDeadline : Temporal.Transport.RpcDeadline :=
   (Temporal.Transport.RpcDeadline.ofSeconds? 70).getD
     Temporal.Transport.RpcDeadline.default
@@ -308,6 +317,11 @@ structure Service where
   namespaceIdentity :
     String → IO (Except Error String) :=
       fun _ => pure (.error (.transport .channelClosed))
+  /--
+  Trusted deterministic-test default. Production `Client.service` replaces it
+  with the same-generation `GetSystemInfo` probe.
+  -/
+  sdkMetadataSupported : IO (Except Error Bool) := pure (.ok true)
   pollWorkflowTask :
     Temporal.Cancellation →
       PollWorkflowRequest →
@@ -333,6 +347,7 @@ structure Service where
 
 def Client.service (client : Client) : Service := {
   namespaceIdentity := WorkerClient.namespaceIdentity client
+  sdkMetadataSupported := WorkerClient.sdkMetadataSupported client
   pollWorkflowTask := WorkerClient.pollWorkflowTask client
   pollActivityTask := WorkerClient.pollActivityTask client
   completeWorkflowTask := WorkerClient.completeWorkflowTask client

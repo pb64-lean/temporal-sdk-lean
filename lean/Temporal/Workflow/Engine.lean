@@ -1,6 +1,7 @@
 import Temporal.Workflow.ActivationBuilder
 import Temporal.Workflow.Command
 import Temporal.Workflow.Machine.Store
+import Temporal.Workflow.Patch
 import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.Replay
 import Temporal.Workflow.SemanticHistory
@@ -64,6 +65,8 @@ structure ValidatedCompletion where
   /-- Legacy queries require their separate response RPC. -/
   legacyQueryResult : Option WireQueryResult
   forceCreateNewWorkflowTask : Bool
+  /-- Core flags first used by the current Workflow Task. -/
+  coreUsedFlags : Array UInt32 := #[]
 
 /-- Pure replay result.  A non-sticky Worker normally discards the final state. -/
 structure Result (State : Type) where
@@ -89,6 +92,7 @@ inductive Error (FrontendError : Type) where
       (chunkFirstEventId previousStartedEventId : Int64)
   | commandReplay (error : Replay.Error)
   | sideEffectLedger (error : SideEffect.Error)
+  | patchLedger (error : Patch.Error)
   | missingReplayLookahead (startedEventId : Int64)
   | machineHistory (error : Machine.Store.Error)
   | activationBuilder (error : ActivationBuilder.Error)
@@ -116,6 +120,10 @@ private structure Cursor (State : Type) where
   currentMessages : Option (Array Command.ProtocolMessage) := none
   forceCreateNewWorkflowTask : Bool := false
   nextRecordedSideEffectSequence : Nat := 1
+  patchUpsertsEnabled : Bool := false
+  patchIds : Array String := #[]
+  currentPatchBaseIds : Option (Array String) := none
+  currentIntroducesPatchUpsertFlag : Bool := false
 
 private def firstEventId (chunk : TaskChunk.Chunk) : Int64 :=
   chunk.events[0]?.map (·.event_id) |>.getD 0
@@ -168,13 +176,16 @@ private def validateChunks
 private def matchPending
     (cursor : Cursor State) (chunk : TaskChunk.Chunk) :
     Except (Error FrontendError) (Cursor State) := do
+  let patchUpsertsEnabled := cursor.patchUpsertsEnabled ||
+    Replay.observesPatchUpsertFlag chunk.events
+  let cursor := { cursor with patchUpsertsEnabled }
   let some commands := cursor.pendingCommands
     | pure cursor
   let some completedEventId := firstWorkflowTaskCompletedId? chunk
     | throw (.missingWorkflowTaskCompletion
         (firstEventId chunk) (startedEventId chunk))
   let matched ← match Replay.matchRecordedCommands commands completedEventId
-      chunk.events with
+      chunk.events patchUpsertsEnabled with
     | .ok matched => pure matched
     | .error error => throw (.commandReplay error)
   pure {
@@ -186,13 +197,16 @@ private def matchPending
 private def matchPendingTail
     (cursor : Cursor State) (events : Array History.Event) :
     Except (Error FrontendError) (Cursor State) := do
+  let patchUpsertsEnabled := cursor.patchUpsertsEnabled ||
+    Replay.observesPatchUpsertFlag events
+  let cursor := { cursor with patchUpsertsEnabled }
   let some commands := cursor.pendingCommands
     | pure cursor
   let some completedEventId := firstWorkflowTaskCompletedIdIn? events
     | throw (.missingWorkflowTaskCompletion
         (events[0]?.map (·.event_id) |>.getD 0) 0)
   let matched ← match Replay.matchRecordedCommands commands completedEventId
-      events with
+      events patchUpsertsEnabled with
     | .ok matched => pure matched
     | .error error => throw (.commandReplay error)
   pure {
@@ -219,6 +233,79 @@ private def mergeUpdateJobs
   updates.foldl
     (fun jobs update => (insertUpdateJob update jobs.toList).toArray) jobs
 
+private def isPatchMarkerIntent : Command.Intent → Bool
+  | .setPatchMarker _ => true
+  | _ => false
+
+private def isSearchAttributesIntent : Command.Intent → Bool
+  | .upsertSearchAttributes _ => true
+  | _ => false
+
+private def sanitizeReservedPatchUpsert : Command.Intent → Command.Intent
+  | .upsertSearchAttributes attributes =>
+      .upsertSearchAttributes (Patch.sanitizeVersionSearchAttribute attributes)
+  | intent => intent
+
+private def recordPatchIds
+    (ids : Array String) (commands : Array Command.Intent) : Array String :=
+  commands.foldl (fun ids command => match command with
+    | .setPatchMarker attributes =>
+        if ids.contains attributes.id then ids else ids.push attributes.id
+    | _ => ids) ids
+
+private structure PatchDedupCursor where
+  commands : Array Command.Intent := #[]
+  patchIds : Array String
+
+private def deduplicatePatchMarkers
+    (existingPatchIds : Array String)
+    (commands : Array Command.Intent) : Array Command.Intent :=
+  let deduplicated := commands.foldl
+    (fun (cursor : PatchDedupCursor) command => match command with
+      | .setPatchMarker attributes =>
+          if cursor.patchIds.contains attributes.id then
+            cursor
+          else
+            {
+              commands := cursor.commands.push command
+              patchIds := cursor.patchIds.push attributes.id
+            }
+      | _ => { cursor with commands := cursor.commands.push command })
+    ({ patchIds := existingPatchIds } : PatchDedupCursor)
+  deduplicated.commands
+
+private structure WireEncodingCursor where
+  commands : Array WireCommand := #[]
+  patchIds : Array String
+
+private def encodeCurrentCommands
+    (intents : Array Command.Intent)
+    (existingPatchIds : Array String) :
+    Except Command.Error (Array WireCommand) := do
+  let encoded ← intents.foldlM (fun (cursor : WireEncodingCursor) intent => do
+    let command ← Command.toProto intent
+    let cursor := { cursor with commands := cursor.commands.push command }
+    match intent with
+    | .setPatchMarker attributes =>
+        let patchIds := if cursor.patchIds.contains attributes.id then
+          cursor.patchIds
+        else
+          cursor.patchIds.push attributes.id
+        let commands := match Patch.visibilityAttributes? patchIds with
+          | none => cursor.commands
+          | some visibility => cursor.commands.push {
+              command_type :=
+                Temporal.Proto.commandUpsertWorkflowSearchAttributes
+              attributes := some
+                (.upsert_workflow_search_attributes_command_attributes
+                  visibility)
+            }
+        pure { commands, patchIds }
+    | _ => pure cursor) ({
+      patchIds := existingPatchIds
+    } : WireEncodingCursor)
+  pure encoded.commands
+
 private def applyChunk
     (temporalNamespace : String)
     (task : WorkflowTask)
@@ -227,7 +314,8 @@ private def applyChunk
     (frontend : Frontend State FrontendError)
     (cursor : Cursor State)
     (chunk : TaskChunk.Chunk)
-    (sideEffects : Array Activation.SideEffectMarker) :
+    (sideEffects : Array Activation.SideEffectMarker)
+    (patches : Array Activation.PatchMarker) :
     Except (Error FrontendError) (Cursor State) := do
   let cursor ← matchPending cursor chunk
   let store ← match Machine.Store.applyEvents cursor.store chunk.events with
@@ -239,7 +327,7 @@ private def applyChunk
     mergeUpdateJobs drained.jobs updateDelivery.jobs ++
       (if current then delivery.jobs else #[])
   let activation ← match ActivationBuilder.build temporalNamespace task chunk
-      jobs sideEffects with
+      jobs sideEffects patches with
     | .ok activation => pure activation
     | .error error => throw (.activationBuilder error)
   let turn ← match frontend.activate cursor.state drained.store activation with
@@ -267,16 +355,33 @@ private def applyChunk
   unless finalDrain.jobs.isEmpty do
     throw (.jobsAfterFinalization (startedEventId chunk)
       finalDrain.jobs.size)
+  let deduplicated := deduplicatePatchMarkers cursor.patchIds finalized.commands
+  let patchCompatibilityActive := cursor.patchUpsertsEnabled ||
+    (current && (deduplicated.any isPatchMarkerIntent ||
+      deduplicated.any isSearchAttributesIntent))
+  let commands := if patchCompatibilityActive then
+    deduplicated.map sanitizeReservedPatchUpsert
+  else
+    deduplicated
+  let patchBaseIds := cursor.patchIds
+  let patchIds := recordPatchIds patchBaseIds commands
   pure {
+    cursor with
     state := turn.state
     store := finalDrain.store
-    pendingCommands := some finalized.commands
+    pendingCommands := some commands
     matchedCommands := cursor.matchedCommands
     activationCount := cursor.activationCount + 1
     currentQueryResults :=
       if current then some turn.queryResults else cursor.currentQueryResults
     currentMessages :=
       if current then some finalized.messages else cursor.currentMessages
+    patchIds
+    currentPatchBaseIds :=
+      if current then some patchBaseIds else cursor.currentPatchBaseIds
+    currentIntroducesPatchUpsertFlag :=
+      if current then patchCompatibilityActive && !cursor.patchUpsertsEnabled
+      else cursor.currentIntroducesPatchUpsertFlag
     forceCreateNewWorkflowTask :=
       if current then turn.forceCreateNewWorkflowTask
       else cursor.forceCreateNewWorkflowTask
@@ -311,6 +416,33 @@ private def replaySideEffectsFromTail
   | .ok indexed => pure indexed
   | .error error => throw (.sideEffectLedger error)
 
+private def replayPatches
+    (chunk : TaskChunk.Chunk)
+    (following : List TaskChunk.Chunk) :
+    Except (Error FrontendError) (Array Activation.PatchMarker) := do
+  if !chunk.replayActivation then
+    pure #[]
+  else
+    let some nextChunk := following.head?
+      | throw (.missingReplayLookahead (startedEventId chunk))
+    let some completedEventId := firstWorkflowTaskCompletedId? nextChunk
+      | throw (.missingWorkflowTaskCompletion
+          (firstEventId nextChunk) (startedEventId nextChunk))
+    match Patch.index completedEventId nextChunk.events with
+    | .ok patches => pure patches
+    | .error error => throw (.patchLedger error)
+
+private def replayPatchesFromTail
+    (chunk : TaskChunk.Chunk)
+    (events : Array History.Event) :
+    Except (Error FrontendError) (Array Activation.PatchMarker) := do
+  let some completedEventId := firstWorkflowTaskCompletedIdIn? events
+    | throw (.missingWorkflowTaskCompletion
+        (events[0]?.map (·.event_id) |>.getD 0) (startedEventId chunk))
+  match Patch.index completedEventId events with
+  | .ok patches => pure patches
+  | .error error => throw (.patchLedger error)
+
 private def applyChunks
     (temporalNamespace : String)
     (task : WorkflowTask)
@@ -326,6 +458,7 @@ private def applyChunks
         cursor with
         nextRecordedSideEffectSequence := indexed.nextSequence
       }
+      let patches ← replayPatches chunk following
       let updateDelivery ←
         if chunk.replayActivation then
           let some nextChunk := following.head?
@@ -339,7 +472,7 @@ private def applyChunks
           | .ok delivery => pure delivery
           | .error error => throw (.updateDelivery error)
       let cursor ← applyChunk temporalNamespace task delivery updateDelivery
-        frontend cursor chunk indexed.markers
+        frontend cursor chunk indexed.markers patches
       applyChunks temporalNamespace task delivery frontend following cursor
 
 private partial def applyQueryReplayChunks
@@ -359,12 +492,13 @@ private partial def applyQueryReplayChunks
         cursor with
         nextRecordedSideEffectSequence := indexed.nextSequence
       }
+      let patches ← replayPatchesFromTail chunk lookahead
       let updateDelivery ← match UpdateBoundary.fromFollowingEvents lookahead
           chunk.events with
         | .ok delivery => pure delivery
         | .error error => throw (.updateDelivery error)
       let cursor ← applyChunk temporalNamespace task delivery updateDelivery
-        frontend cursor chunk indexed.markers
+        frontend cursor chunk indexed.markers patches
       applyQueryReplayChunks temporalNamespace task delivery frontend tail
         following cursor
 
@@ -512,8 +646,10 @@ def run
       successful with
     | .ok encoded => pure encoded
     | .error error => throw (.queryCompletion error)
-  let commands ← match Command.toProtoArray intents with
-    | .ok commands => pure commands
+  let some patchBaseIds := cursor.currentPatchBaseIds
+    | throw .missingCurrentChunk
+  let commands ← match encodeCurrentCommands intents patchBaseIds with
+    | .ok encoded => pure encoded
     | .error error => throw (.commandEncoding error)
   pure {
     finalState := cursor.state
@@ -525,6 +661,11 @@ def run
       queryResults := encodedQueries.queryResults
       legacyQueryResult := encodedQueries.legacyResult
       forceCreateNewWorkflowTask := cursor.forceCreateNewWorkflowTask
+      coreUsedFlags :=
+        if cursor.currentIntroducesPatchUpsertFlag then
+          #[2]
+        else
+          #[]
     }
     activationCount := cursor.activationCount
     matchedCommands := cursor.matchedCommands

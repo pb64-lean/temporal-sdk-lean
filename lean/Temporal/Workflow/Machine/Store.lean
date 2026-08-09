@@ -483,7 +483,7 @@ Timers, children, external operations, and terminal commands.
 def emitImmediate
     (store : Store) (intent : Command.Intent) : Except Error Store := do
   match intent with
-  | .recordMarker _ | .upsertSearchAttributes _
+  | .recordMarker _ | .setPatchMarker _ | .upsertSearchAttributes _
   | .modifyWorkflowProperties _ => pure ()
   | _ => throw .notImmediateIntent
   match Command.validate intent with

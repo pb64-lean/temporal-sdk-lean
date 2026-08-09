@@ -448,6 +448,112 @@ private def baseService
   getHistoryPage := fun _ _ => pure (.ok {})
 }
 
+private def testWorkflowWorkerRequiresSdkMetadataCapability : IO Unit := do
+  let workflowPolls ← IO.mkRef (0 : Nat)
+  let activityPolls ← IO.mkRef (0 : Nat)
+  let service := baseService
+    (fun _ _ => do
+      workflowPolls.modify (· + 1)
+      pure (.ok none))
+    (fun _ _ => do
+      activityPolls.modify (· + 1)
+      pure (.ok none))
+  let configured :=
+    Temporal.Worker.Runtime.Runtime.createForTest service
+      "default" "queue-1" "worker-1" handlers
+      (sdkMetadataSupported := false)
+  match ← configured.start with
+  | .ok owner =>
+      owner.requestClose
+      discard <| owner.close
+      fail "a Workflow worker started without SDK metadata support"
+  | .error error =>
+      expectEq error.phase .configuration
+        "missing SDK metadata support changed its failure phase"
+  expectEq (← workflowPolls.get) 0
+    "capability rejection happened after Workflow polling began"
+  expectEq (← activityPolls.get) 0
+    "capability rejection happened after Activity polling began"
+
+private def testGenerationScopesSdkMetadataCapabilityProbe : IO Unit := do
+  let expectedNamespaceIdentity :=
+    "00000000-0000-0000-0000-0000000000c1"
+  let workflowProbes ← IO.mkRef (0 : Nat)
+  let workflowPolls ← IO.mkRef (0 : Nat)
+  let workflowBase := baseService
+    (fun _ _ => do
+      workflowPolls.modify (· + 1)
+      pure (.ok none))
+    (fun _ _ => pure (.ok none))
+  let workflowService : Service := {
+    workflowBase with
+    namespaceIdentity := fun _ => pure (.ok expectedNamespaceIdentity)
+    sdkMetadataSupported := do
+      workflowProbes.modify (· + 1)
+      pure (.ok false)
+  }
+  let workflowRuntime :=
+    Temporal.Worker.Runtime.Runtime.createForTest workflowService
+      "default" "queue-1" "worker-1" handlers
+      (namespaceIdentity := expectedNamespaceIdentity)
+      (runWorkerGenerationForTest := some fun action => do
+        pure (.ok (← action workflowService)))
+  match ← workflowRuntime.start with
+  | .ok owner =>
+      owner.requestClose
+      discard <| owner.close
+      fail "a generation-scoped Workflow worker skipped its capability gate"
+  | .error error =>
+      expectEq error.phase .configuration
+        "generation capability rejection changed its failure phase"
+  expectEq (← workflowProbes.get) 1
+    "the Workflow generation did not probe SDK metadata exactly once"
+  expectEq (← workflowPolls.get) 0
+    "the Workflow generation polled before its capability proof"
+
+  let activityProbes ← IO.mkRef (0 : Nat)
+  let activityPolls ← IO.mkRef (0 : Nat)
+  let activityBase := baseService
+    (fun _ _ => fail "an Activity-only generation polled Workflow Tasks")
+    (fun cancellation _ => do
+      activityPolls.modify (· + 1)
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled))
+  let activityService : Service := {
+    activityBase with
+    namespaceIdentity := fun _ => pure (.ok expectedNamespaceIdentity)
+    sdkMetadataSupported := do
+      activityProbes.modify (· + 1)
+      pure (.ok false)
+  }
+  let activityHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    pollerMode := .activityOnly
+  }
+  let activityRuntime :=
+    Temporal.Worker.Runtime.Runtime.createForTest activityService
+      "default" "queue-1" "worker-1" activityHandlers
+      (namespaceIdentity := expectedNamespaceIdentity)
+      (sdkMetadataSupported := false)
+      (runWorkerGenerationForTest := some fun action => do
+        pure (.ok (← action activityService)))
+  let owner ← match ← activityRuntime.start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"Activity-only generation required SDK metadata: {repr error}"
+  match ← owner.awaitPollingStarted with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"Activity-only capability test did not begin polling: {repr error}"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"Activity-only capability test did not close: {repr error}"
+  expectEq (← activityProbes.get) 0
+    "an Activity-only generation probed Workflow SDK metadata"
+  expectEq (← activityPolls.get) 1
+    "the Activity-only generation did not enter its Activity poll"
+
 private def testAdditionalWorkflowTypeDispatch : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
@@ -2010,6 +2116,32 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       }
       badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
         fun _ => pure (.ok { commands := #[invalidCommand] })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "unknown outbound Core feature flag"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xae, 0x00, 0xff, 0xaf]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[completeCommand]
+          coreUsedFlags := #[99]
+        })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "duplicate outbound Core feature flag"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xb2, 0x00, 0xff, 0xb3]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok {
+          commands := #[completeCommand]
+          coreUsedFlags := #[2, 2]
+        })
       expectedHandlerCalls := 2
     },
     {
@@ -4759,6 +4891,8 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
 
 def main : IO Unit := do
   testActivitySupervisorSnapshotRejectsInvalidOwnership
+  testWorkflowWorkerRequiresSdkMetadataCapability
+  testGenerationScopesSdkMetadataCapabilityProbe
   testAdditionalWorkflowTypeDispatch
   testKeyedQueriesReachWorkflowCompletion
   testProtocolMessagesReachWorkflowCompletion

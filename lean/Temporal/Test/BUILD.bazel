@@ -227,6 +227,13 @@ lean_test(
 )
 
 lean_test(
+    name = "workflow_patch_test",
+    srcs = ["WorkflowPatch.lean"],
+    deps = ["//lean/Temporal/Workflow:workflow_api"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "workflow_engine_adapter_test",
     srcs = ["WorkflowEngineAdapter.lean"],
     deps = ["//lean/Temporal/Worker:workflow_engine"],

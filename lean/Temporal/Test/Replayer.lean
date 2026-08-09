@@ -49,6 +49,38 @@ private def wftCompleted
   })
 }
 
+private def wftCompletedWithPatchUpserts
+    (id scheduled started : Int64) : Event := {
+  event id Temporal.Proto.eventWorkflowTaskCompleted with
+  attributes := some (.workflow_task_completed_event_attributes {
+    scheduled_event_id := scheduled
+    started_event_id := started
+    sdk_metadata := some { core_used_flags := #[2] }
+  })
+}
+
+private def patchMarker
+    (id workflowTaskCompletedEventId : Int64) (patchId : String) : Event := {
+  event id Temporal.Proto.eventMarkerRecorded with
+  attributes := some (.marker_recorded_event_attributes {
+    marker_name := Temporal.Workflow.Patch.markerName
+    details := (Temporal.Workflow.Patch.markerAttributes patchId false).details
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
+private def patchVisibilityUpsert
+    (id workflowTaskCompletedEventId : Int64) : Event := {
+  event id Temporal.Proto.eventUpsertWorkflowSearchAttributes with
+  attributes := some (.upsert_workflow_search_attributes_event_attributes {
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+    search_attributes := some {
+      indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
+        Temporal.Workflow.Patch.versionSearchAttributeKey {}
+    }
+  })
+}
+
 private def wftFailed
     (id scheduled started : Int64) : Event := {
   event id Temporal.Proto.eventWorkflowTaskFailed with
@@ -432,6 +464,48 @@ private def testAbruptExternalCloseDoesNotActivate : IO Unit := do
   expect (result.activationCount == 0)
     "abruptly closed Workflow Task became an activation"
 
+private def testPatchUpsertFlagPersistsAcrossTasks : IO Unit := do
+  let history := #[
+    workflowStart,
+    wftScheduled 2,
+    wftStarted 3 2,
+    wftCompletedWithPatchUpserts 4 2 3,
+    patchMarker 5 4 "first-change",
+    patchVisibilityUpsert 6 4,
+    wftScheduled 7,
+    wftStarted 8 7,
+    wftCompleted 9 7 8,
+    patchMarker 10 9 "later-change",
+    patchVisibilityUpsert 11 9,
+    wftScheduled 12,
+    wftStarted 13 12
+  ]
+  let frontend : Frontend (Array Int64) := {
+    initial := #[]
+    activate := fun state chunk =>
+      let started := endingStartedId chunk
+      match started with
+      | 3 => pure (state.push started, #[.setPatchMarker {
+          id := "first-change"
+          deprecated := false
+        }])
+      | 8 => pure (state.push started, #[.setPatchMarker {
+          id := "later-change"
+          deprecated := false
+        }])
+      | 13 => pure (state.push started, #[])
+      | _ => throw s!"unexpected patch activation at {started}"
+  }
+  let result ← match run frontend history (.currentTask 8) with
+    | .ok result => pure result
+    | .error error => fail s!"cumulative patch flag replay failed: {repr error}"
+  expect (result.finalState == #[3, 8, 13] && result.activationCount == 3)
+    "cumulative patch replay changed activation order"
+  expect (result.matchedCommands.map (·.eventId) == #[5, 10])
+    "offline replayer did not retain Core's patch-upsert flag"
+  expect result.outgoingCommands.isEmpty
+    "offline patch replay manufactured an outgoing command"
+
 def runTests : IO Unit := do
   testClosedReplay
   testNondeterminismIsReported
@@ -444,6 +518,7 @@ def runTests : IO Unit := do
   testExactPreviousStartedFrontier
   testClosedAndContiguousRequirements
   testAbruptExternalCloseDoesNotActivate
+  testPatchUpsertFlagPersistsAcrossTasks
   IO.println "Temporal offline Workflow replayer tests passed"
 
 end Temporal.Test.Replayer

@@ -138,6 +138,13 @@ private def testEngineClassification : IO Unit := do
     Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     "MalformedWorkflowHistoryError"
 
+  let malformedPatch : Temporal.Workflow.Engine.Error String :=
+    .patchLedger (.malformedDetails 6)
+  let _ ← expectTask (ofEngineError malformedPatch)
+    .malformedHistory
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "MalformedWorkflowHistoryError"
+
 def run : IO Unit := do
   testKindsAndCauses
   testReplayClassification

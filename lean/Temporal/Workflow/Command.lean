@@ -1,5 +1,6 @@
 import Temporal.Identifiers
 import Temporal.Proto.WorkerWire
+import Temporal.Workflow.Patch
 
 /-!
 # Typed Workflow command intents
@@ -69,6 +70,12 @@ structure ProtocolEffect where
   envelope : ProtocolMessage
   intent : Option ProtocolIntent := none
 
+/-- Semantic patch metadata encoded as a `RECORD_MARKER` wire command. -/
+structure SetPatchMarkerAttributes where
+  id : String
+  deprecated : Bool
+deriving BEq, DecidableEq, Repr
+
 /-- An identity whose exact value participates in command/event correlation. -/
 inductive Identity where
   | activityId
@@ -113,6 +120,7 @@ inductive Intent where
   | requestCancelExternalWorkflow
       (attributes : RequestCancelExternalWorkflowAttributes)
   | recordMarker (attributes : RecordMarkerAttributes)
+  | setPatchMarker (attributes : SetPatchMarkerAttributes)
   | upsertSearchAttributes (attributes : UpsertSearchAttributes)
   | modifyWorkflowProperties (attributes : ModifyWorkflowPropertiesAttributes)
   | protocolMessage (intent : ProtocolIntent)
@@ -212,7 +220,11 @@ def validate : Intent → Except Error Unit
       validateSignalExternalWorkflow attributes
   | .requestCancelExternalWorkflow attributes =>
       validateRequestCancelExternalWorkflow attributes
-  | .recordMarker attributes => requireIdentity .markerName attributes.marker_name
+  | .recordMarker attributes => do
+      requireIdentity .markerName attributes.marker_name
+      if attributes.marker_name == Patch.markerName then
+        throw (.invalidIdentity .markerName attributes.marker_name)
+  | .setPatchMarker _ => pure ()
   | .upsertSearchAttributes _ => pure ()
   | .modifyWorkflowProperties _ => pure ()
   | .protocolMessage intent => do
@@ -290,10 +302,18 @@ def toProto (intent : Intent) : Except Error WireCommand := do
         command_type := Temporal.Proto.commandRecordMarker
         attributes := some (.record_marker_command_attributes attributes)
       }
+    | .setPatchMarker attributes => {
+        command_type := Temporal.Proto.commandRecordMarker
+        attributes := some (.record_marker_command_attributes
+          (Patch.markerAttributes attributes.id attributes.deprecated))
+      }
     | .upsertSearchAttributes attributes => {
         command_type := Temporal.Proto.commandUpsertWorkflowSearchAttributes
         attributes := some
-          (.upsert_workflow_search_attributes_command_attributes attributes)
+          (.upsert_workflow_search_attributes_command_attributes {
+            attributes with
+            search_attributes := some (attributes.search_attributes.getD {})
+          })
       }
     | .modifyWorkflowProperties attributes => {
         command_type := Temporal.Proto.commandModifyWorkflowProperties

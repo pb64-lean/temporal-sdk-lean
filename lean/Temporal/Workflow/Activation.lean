@@ -47,6 +47,12 @@ structure SideEffectMarker where
   sequence : Nat
   value : Payloads
 
+/-- One `core_patch` decision recorded by the following History chunk. -/
+structure PatchMarker where
+  id : String
+  deprecated : Bool
+deriving BEq, DecidableEq, Repr
+
 /-- A positive Event History identifier. -/
 structure EventId where
   private mk ::
@@ -287,6 +293,7 @@ structure WorkflowActivation where
   metadata : Metadata
   jobs : Array Job
   sideEffects : Array SideEffectMarker
+  patches : Array PatchMarker := #[]
 
 namespace WorkflowActivation
 
@@ -296,10 +303,11 @@ attempted to cross a durable History ordering boundary.
 -/
 def create?
     (metadata : Metadata) (jobs : Array Job)
-    (sideEffects : Array SideEffectMarker := #[]) :
+    (sideEffects : Array SideEffectMarker := #[])
+    (patches : Array PatchMarker := #[]) :
     Option WorkflowActivation :=
   if jobsInEventOrder jobs then
-    some (.mk metadata jobs sideEffects)
+    some (.mk metadata jobs sideEffects patches)
   else
     none
 
@@ -307,7 +315,7 @@ def appendJobs?
     (activation : WorkflowActivation) (jobs : Array Job) :
     Option WorkflowActivation :=
   create? activation.metadata (activation.jobs ++ jobs)
-    activation.sideEffects
+    activation.sideEffects activation.patches
 
 end WorkflowActivation
 

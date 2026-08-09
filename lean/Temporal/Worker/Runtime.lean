@@ -96,6 +96,8 @@ end Error
 structure WorkflowReply where
   commands : Array Command
   messages : Array ProtocolMessage := #[]
+  /-- Core feature flags first used by this Workflow Task. -/
+  coreUsedFlags : Array UInt32 := #[]
   /-- Results for keyed queries delivered in this exact Workflow Task. -/
   queryResults :
     Std.HashMap String _root_.temporal.api.query.v1.WorkflowQueryResult := {}
@@ -596,6 +598,11 @@ structure Runtime where
   stays fatal.
   -/
   namespaceIdentity : String := ""
+  /--
+  Trusted direct-test seam for durable Core feature-flag negotiation.
+  Production resolves this capability on every retained connection generation.
+  -/
+  sdkMetadataSupported : Bool := true
   /-- Deterministic retained-scope seam; production uses `connection`. -/
   runWorkerGenerationForTest : Option GenerationRunner := none
   /-- True only while the worker is running inside an exact retained scope. -/
@@ -638,9 +645,11 @@ def Runtime.createForTest
     (effects : Effects := {})
     (maxConcurrentActivities : Nat := 512)
     (namespaceIdentity : String := "")
+    (sdkMetadataSupported : Bool := true)
     (runWorkerGenerationForTest : Option GenerationRunner := none) : Runtime := {
   service
   namespaceIdentity
+  sdkMetadataSupported
   runWorkerGenerationForTest
   temporalNamespace
   taskQueue
@@ -1374,6 +1383,9 @@ private def validCommand (command : Command) : Bool :=
         safeProtocolIdentity attributes.message_id
   | _ => false
 
+private def validCoreUsedFlags (flags : Array UInt32) : Bool :=
+  flags.eraseDups.size == flags.size && flags.all (fun flag => flag == 2)
+
 private def updateAcceptanceTypeUrl : String :=
   "type.googleapis.com/temporal.api.update.v1.Acceptance"
 
@@ -1749,7 +1761,7 @@ private def validQueryResults
 
 private def validLegacyQueryReply (reply : WorkflowReply) : Bool :=
   reply.commands.isEmpty && reply.messages.isEmpty && reply.queryResults.isEmpty &&
-    !reply.forceCreateNewWorkflowTask &&
+    reply.coreUsedFlags.isEmpty && !reply.forceCreateNewWorkflowTask &&
     match reply.legacyQueryResult with
     | some result => validWorkflowQueryResult result
     | none => false
@@ -1907,7 +1919,8 @@ private def completeWorkflowLease
         «namespace» := runtime.temporalNamespace
         resource_id := resourceId
         sdk_metadata := some
-          Temporal.Worker.Capabilities.workflowTaskCompletedMetadata
+          (Temporal.Worker.Capabilities.workflowTaskCompletedMetadataWithCoreFlags
+            reply.coreUsedFlags)
       } with
     | .ok response => pure response
     | .error error => return .error error
@@ -2300,6 +2313,12 @@ private partial def workflowLoop
         | .ok () =>
             return ← workflowLoop runtime signals activities readiness .clear
         | .error cleanup => return .error cleanup
+      if !validCoreUsedFlags reply.coreUsedFlags then
+        let detail := "workflow handler emitted invalid Core feature flags"
+        match ← failTaskLease runtime task resourceId detail with
+        | .ok () =>
+            return ← workflowLoop runtime signals activities readiness .clear
+        | .error cleanup => return .error cleanup
       if !validProtocolMessageCorrelation task reply then
         let detail :=
           "workflow handler emitted invalid protocol message correlation"
@@ -2489,6 +2508,8 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       (runtime.exactGeneration &&
         (!Temporal.Identifiers.isSafeNonBlank runtime.namespaceIdentity ||
           256 < runtime.namespaceIdentity.toUTF8.size)) ||
+      (runtime.handlers.pollerMode.pollsWorkflow &&
+        !runtime.sdkMetadataSupported) ||
       runtime.maxConcurrentActivities == 0 then
     return .error (.localFailure .configuration
       "Temporal worker settings are incomplete")
@@ -2645,6 +2666,21 @@ private def resolveNamespaceGeneration
       | none =>
           pinnedIdentity.set (some identity)
           pure (.ok identity)
+
+private def resolveSdkMetadataGeneration
+    (service : Service) : IO (Except Error Unit) := do
+  let observed ← try
+    service.sdkMetadataSupported
+  catch _ =>
+    pure (.error (.transport .actionFailed))
+  match observed with
+  | .error error =>
+      pure (.error (.remote .configuration
+        "could not resolve Temporal SDK-metadata capability" error))
+  | .ok true => pure (.ok ())
+  | .ok false =>
+      pure (.error (.localFailure .configuration
+        "the Temporal server must support Workflow Task SDK metadata"))
 
 private abbrev GenerationOwnerTask :=
   Task (Except IO.Error
@@ -2854,34 +2890,47 @@ private def Runtime.startOnGeneration
               ready.resolve (some (Except.error error))
             pure (Except.error error)
         | .ok namespaceIdentity =>
-            let pinned : Runtime := {
-              runtime with
-              service
-              connection := none
-              runWorkerGenerationForTest := none
-              namespaceIdentity
-              exactGeneration := true
-            }
-            match ← pinned.startPinned with
+            let sdkMetadata ←
+              if runtime.handlers.pollerMode.pollsWorkflow then
+                resolveSdkMetadataGeneration service
+              else
+                pure (.ok ())
+            match sdkMetadata with
             | .error error =>
                 innerResult.set (some (Except.error error))
                 if publishReadiness then
                   ready.resolve (some (Except.error error))
                 pure (Except.error error)
-            | .ok owner =>
-                generationStarted.set true
-                let closeRequested : Bool ← supervision.atomically do
-                  let state : GenerationSupervision ← get
-                  set { state with inner := some owner }
-                  pure state.closing
-                -- A close requested before this publication must still
-                -- reach the fresh generation's pollers.
-                if closeRequested then owner.requestClose
-                if publishReadiness then
-                  ready.resolve (some (Except.ok owner))
-                let result ← owner.await
-                innerResult.set (some result)
-                pure result
+            | .ok () =>
+                let pinned : Runtime := {
+                  runtime with
+                  service
+                  connection := none
+                  runWorkerGenerationForTest := none
+                  namespaceIdentity
+                  sdkMetadataSupported := true
+                  exactGeneration := true
+                }
+                match ← pinned.startPinned with
+                | .error error =>
+                    innerResult.set (some (Except.error error))
+                    if publishReadiness then
+                      ready.resolve (some (Except.error error))
+                    pure (Except.error error)
+                | .ok owner =>
+                    generationStarted.set true
+                    let closeRequested : Bool ← supervision.atomically do
+                      let state : GenerationSupervision ← get
+                      set { state with inner := some owner }
+                      pure state.closing
+                    -- A close requested before this publication must still
+                    -- reach the fresh generation's pollers.
+                    if closeRequested then owner.requestClose
+                    if publishReadiness then
+                      ready.resolve (some (Except.ok owner))
+                    let result ← owner.await
+                    innerResult.set (some result)
+                    pure result
       match generationResult with
       | .ok result => pure (Except.ok result)
       | .error error =>

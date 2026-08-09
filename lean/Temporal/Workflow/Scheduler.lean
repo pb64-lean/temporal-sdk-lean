@@ -140,6 +140,13 @@ deriving BEq, DecidableEq, Repr
 ## Language-neutral one-step boundary
 -/
 
+/-- Result of deterministically memoizing one Workflow patch decision. -/
+structure PatchResolution where
+  enabled : Bool
+  firstInvocation : Bool
+  notified : Bool
+deriving BEq, DecidableEq, Repr
+
 /--
 One pure instruction returned by a language frontend.  Each runnable
 instruction consumes one scheduler step.  `emit` is the narrow seam on which a
@@ -152,6 +159,10 @@ inductive Step (Program Action Result : Type) where
       (family : OperationFamily) (resume : OperationSeq → Program)
   /-- Allocate one deterministic side-effect call-site sequence. -/
   | allocateSideEffect (resume : Nat → Program)
+  /-- Memoize one code-evolution decision for the lifetime of this run. -/
+  | resolvePatch
+      (id : String) (candidate : Bool)
+      (resume : PatchResolution → Program)
   /-- Declare a future before emitting work which may resolve it. -/
   | trackOperation
       (kind : OperationKind) (seq : OperationSeq) (next : Program)
@@ -294,6 +305,12 @@ structure OperationRegistration where
   kind : OperationKind
 deriving BEq, DecidableEq, Repr
 
+/-- One patch result retained across every later Workflow activation. -/
+structure PatchDecision where
+  id : String
+  enabled : Bool
+deriving BEq, DecidableEq, Repr
+
 structure Scheduler (Program Result : Type) where
   private mk ::
   ready : List (Fiber Program)
@@ -301,6 +318,8 @@ structure Scheduler (Program Result : Type) where
   nextFiberValue : Nat
   nextOperationValue : Nat
   nextSideEffectValue : Nat
+  notifiedPatches : List String
+  patchDecisions : List PatchDecision
   workflowTime : Option WorkflowTimestamp
   signalWaiters : List (SignalWaiter Program)
   signalBuffer : List Activation.WorkflowSignal
@@ -331,6 +350,8 @@ def create (root : Program) : Scheduler Program Result :=
     nextFiberValue := 1
     nextOperationValue := 1
     nextSideEffectValue := 1
+    notifiedPatches := []
+    patchDecisions := []
     workflowTime := none
     signalWaiters := []
     signalBuffer := []
@@ -361,6 +382,11 @@ private def enqueue
     Scheduler Program Result :=
   { scheduler with ready := scheduler.ready ++ [fiber] }
 
+private def enqueueFront
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program) :
+    Scheduler Program Result :=
+  { scheduler with ready := fiber :: scheduler.ready }
+
 private def takeFirstWhere
     (predicate : α → Bool) : List α → Option (α × List α)
   | [] => none
@@ -376,6 +402,18 @@ private def findWhere (predicate : α → Bool) : List α → Option α
   | [] => none
   | item :: rest =>
       if predicate item then some item else findWhere predicate rest
+
+/-- Retain every patch marker notification observed anywhere in this run. -/
+def observePatches
+    (scheduler : Scheduler Program Result)
+    (patches : Array Activation.PatchMarker) : Scheduler Program Result :=
+  patches.foldl (fun scheduler patch =>
+    if scheduler.notifiedPatches.any (fun id => id == patch.id) then
+      scheduler
+    else
+      { scheduler with
+        notifiedPatches := scheduler.notifiedPatches ++ [patch.id]
+      }) scheduler
 
 private def containsFiberId (fiberId : FiberId) (ids : List FiberId) : Bool :=
   ids.any (fun current => current == fiberId)
@@ -741,6 +779,31 @@ private def applyStep
         scheduler with nextSideEffectValue := sequence + 1
       }
       pure (enqueue scheduler { fiber with program := resume sequence }, actions)
+  | .resolvePatch id candidate resume =>
+      let notified := scheduler.notifiedPatches.any fun current => current == id
+      match findWhere (fun decision : PatchDecision => decision.id == id)
+          scheduler.patchDecisions with
+      | some decision =>
+          pure (enqueueFront scheduler {
+            fiber with program := resume {
+              enabled := decision.enabled
+              firstInvocation := false
+              notified
+            }
+          }, actions)
+      | none =>
+          let enabled := candidate || notified
+          let scheduler := {
+            scheduler with
+            patchDecisions := scheduler.patchDecisions ++ [{ id, enabled }]
+          }
+          pure (enqueueFront scheduler {
+            fiber with program := resume {
+              enabled
+              firstInvocation := true
+              notified
+            }
+          }, actions)
   | .trackOperation kind seq next => do
       let scheduler ← trackOperation scheduler seq kind
       pure (enqueue scheduler { fiber with program := next }, actions)

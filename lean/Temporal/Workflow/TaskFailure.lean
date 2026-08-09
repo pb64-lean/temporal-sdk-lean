@@ -198,6 +198,7 @@ def ofEngineError [Repr FrontendError]
   | .commandReplay replayError => fromCommandReplayError replayError
   | .machineHistory machineError => fromMachineHistoryError machineError
   | .sideEffectLedger _
+  | .patchLedger _
   | .missingReplayLookahead _ => malformedHistory detail
   | .incompleteHistory _
   | .semanticHistory _

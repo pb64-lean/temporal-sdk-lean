@@ -33,6 +33,9 @@ inductive Program where
       (snapshot : Unit → Activation.Payloads)
       (resume : Activation.Payloads →
         Except Payloads.Error Program)
+  | patch
+      (id : String) (deprecated : Bool)
+      (resume : Bool → Program)
   | now (resume : Activation.WorkflowTimestamp → Program)
   | yieldNow (next : Program)
   | quiesce (next : Program)
@@ -127,6 +130,14 @@ def driver
               | .ok next =>
                   .emit (.emitImmediate (.recordMarker
                     (SideEffect.markerAttributes payloads))) next
+    | .patch id deprecated resume =>
+        .resolvePatch id (!context.replaying) fun resolution =>
+          let next := resume resolution.enabled
+          if resolution.firstInvocation && resolution.enabled &&
+              (!context.replaying || resolution.notified) then
+            .emit (.emitImmediate (.setPatchMarker { id, deprecated })) next
+          else
+            next
     | .now resume =>
         match timestamp with
         | some value => .yieldNow (resume value)
@@ -210,6 +221,22 @@ def sideEffect
   ⟨fun next => .sideEffect
     (fun _ => codec.encode (snapshot ()))
     (fun payloads => (codec.decode payloads).map next)⟩
+
+/--
+Return whether this execution uses `id`.  A new execution records the
+canonical patch marker and returns `true`; replay of history without that
+marker returns `false`.  The first decision is memoized for the entire run.
+-/
+def patched (id : String) : Workflow Bool :=
+  ⟨fun next => .patch id false next⟩
+
+/--
+Mark an established patch as safe to remove.  New executions record a
+deprecated marker, while replay permits histories both with and without it.
+The returned decision has the same memoized semantics as `patched`.
+-/
+def deprecatePatch (id : String) : Workflow Bool :=
+  ⟨fun next => .patch id true next⟩
 
 def recordMarker (attributes : Command.RecordMarkerAttributes) : Workflow Unit :=
   ⟨fun next =>
