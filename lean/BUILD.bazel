@@ -43,6 +43,7 @@ lean_library(
         "//lean/Temporal/Workflow:history",
         "//lean/Temporal/Workflow:machine_store",
         "//lean/Temporal/Workflow:patch",
+        "//lean/Temporal/Workflow:proto_replay",
         "//lean/Temporal/Workflow:query_boundary",
         "//lean/Temporal/Workflow:replay",
         "//lean/Temporal/Workflow:replayer",

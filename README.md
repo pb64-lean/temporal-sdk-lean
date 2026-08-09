@@ -54,9 +54,10 @@ Workflow code can change the live state through deterministic instructions.
 The layer also provides generic marker/Search Attribute/Memo commands,
 replay-safe side effects, and durable `patched`/`deprecatePatch` code-evolution
 decisions with current and legacy Temporal marker compatibility. A live
-Workflow Task handler adapter and a lower-level scripted command-matching
-replayer are available; saved-history replay through the complete production
-engine remains future compatibility work.
+Workflow Task handler adapter, production closed-history replay, and a
+lower-level scripted command-matching replayer are available. Offline replay
+accepts an explicitly bounded canonical protobuf encoding of
+`temporal.api.history.v1.History`; Temporal JSON exports are not decoded.
 
 Workflow workers require a Temporal server that advertises Workflow Task SDK
 metadata support through `GetSystemInfo`. Worker startup checks that capability

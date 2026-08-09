@@ -192,6 +192,23 @@ lean_test(
 )
 
 lean_test(
+    name = "closed_replay_test",
+    srcs = ["ClosedReplay.lean"],
+    deps = ["//lean/Temporal/Workflow:workflow_engine"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "proto_replay_test",
+    srcs = ["ProtoReplay.lean"],
+    deps = [
+        "//lean/Temporal/Proto:history_v1_lean_proto",
+        "//lean/Temporal/Workflow:proto_replay",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "workflow_action_test",
     srcs = ["WorkflowAction.lean"],
     deps = ["//lean/Temporal/Workflow:workflow_action"],
@@ -208,6 +225,13 @@ lean_test(
 lean_test(
     name = "workflow_api_test",
     srcs = ["WorkflowAPI.lean"],
+    deps = ["//lean/Temporal/Workflow:workflow_api"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "registered_replay_test",
+    srcs = ["RegisteredReplay.lean"],
     deps = ["//lean/Temporal/Workflow:workflow_api"],
     strip_module_prefix = "lean",
 )

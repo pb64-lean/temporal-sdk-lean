@@ -40,6 +40,7 @@ import Temporal.Workflow.Machine.Store
 import Temporal.Workflow.Machine.Terminal
 import Temporal.Workflow.Machine.Timer
 import Temporal.Workflow.Patch
+import Temporal.Workflow.ProtoReplay
 import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.Replay
 import Temporal.Workflow.Replayer

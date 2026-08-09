@@ -203,6 +203,7 @@ def ofEngineError [Repr FrontendError]
   | .incompleteHistory _
   | .semanticHistory _
   | .history _
+  | .replayWorkflowTypeMismatch _ _
   | .taskChunk _
   | .missingCurrentChunk
   | .terminalChunk _ _

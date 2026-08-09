@@ -1,5 +1,6 @@
 import Temporal.Payloads
 import Temporal.Workflow.Deterministic
+import Temporal.Workflow.ProtoReplay
 import Temporal.Workflow.SideEffect
 
 namespace Temporal.Workflow
@@ -696,6 +697,32 @@ def frontend
       (Deterministic.Error RegistrationError) :=
   registered.definition.frontend
 
+/-- Replay a closed canonical History through this registered Workflow. -/
+def replayClosed
+    (registered : Registered Input Result)
+    (temporalNamespace : String)
+    (closed : Engine.ClosedHistory) :
+    Except
+      (Engine.Error (Deterministic.Error RegistrationError))
+      (Engine.ClosedResult
+        (Deterministic.State Internal.Program Internal.ResultEnvelope)) :=
+  Engine.replayClosed temporalNamespace registered.frontend closed
+
+/-- Decode and replay a bounded canonical History through this Workflow. -/
+def replayClosedProto
+    (registered : Registered Input Result)
+    (temporalNamespace : String)
+    (execution : Activation.WorkflowExecution)
+    (workflowType : Engine.WireWorkflowType)
+    (encodedHistory : ByteArray)
+    (limits : Engine.ClosedProtoLimits) :
+    Except
+      (Engine.ClosedProtoError (Deterministic.Error RegistrationError))
+      (Engine.ClosedResult
+        (Deterministic.State Internal.Program Internal.ResultEnvelope)) :=
+  Engine.replayClosedProto temporalNamespace registered.frontend execution
+    workflowType encodedHistory limits
+
 end Registered
 
 namespace StatefulRegistered
@@ -770,6 +797,34 @@ def frontend
         (Internal.StatefulProgram Shared) Internal.ResultEnvelope Shared)
       (Deterministic.Error RegistrationError) :=
   registered.definition.frontend
+
+/-- Replay a closed canonical History through this typed-state Workflow. -/
+def replayClosed
+    (registered : StatefulRegistered Input Shared Result)
+    (temporalNamespace : String)
+    (closed : Engine.ClosedHistory) :
+    Except
+      (Engine.Error (Deterministic.Error RegistrationError))
+      (Engine.ClosedResult
+        (Deterministic.StatefulState
+          (Internal.StatefulProgram Shared) Internal.ResultEnvelope Shared)) :=
+  Engine.replayClosed temporalNamespace registered.frontend closed
+
+/-- Decode and replay a bounded canonical History through this Workflow. -/
+def replayClosedProto
+    (registered : StatefulRegistered Input Shared Result)
+    (temporalNamespace : String)
+    (execution : Activation.WorkflowExecution)
+    (workflowType : Engine.WireWorkflowType)
+    (encodedHistory : ByteArray)
+    (limits : Engine.ClosedProtoLimits) :
+    Except
+      (Engine.ClosedProtoError (Deterministic.Error RegistrationError))
+      (Engine.ClosedResult
+        (Deterministic.StatefulState
+          (Internal.StatefulProgram Shared) Internal.ResultEnvelope Shared)) :=
+  Engine.replayClosedProto temporalNamespace registered.frontend execution
+    workflowType encodedHistory limits
 
 end StatefulRegistered
 

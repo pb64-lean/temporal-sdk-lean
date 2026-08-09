@@ -34,6 +34,8 @@ abbrev MachineStore := Machine.Store.Store
 abbrev WireCommand := Command.WireCommand
 abbrev WireQueryResult := QueryBoundary.WireQueryResult
 abbrev WireQueryResultMap := QueryBoundary.WireQueryResultMap
+abbrev WireHistory := History.WireHistory
+abbrev WireWorkflowType := _root_.temporal.api.common.v1.WorkflowType
 
 /-- The deterministic result of one frontend activation. -/
 structure FrontendTurn (State : Type) where
@@ -76,10 +78,31 @@ structure Result (State : Type) where
   activationCount : Nat
   matchedCommands : Array Replay.Match
 
+/--
+Canonical data needed to replay one closed History offline. Exact current-run
+identity does not live in the History message. The supplied canonical Workflow
+type is checked against the Workflow start event before code executes.
+-/
+structure ClosedHistory where
+  execution : Activation.WorkflowExecution
+  workflowType : WireWorkflowType
+  history : WireHistory
+
+/--
+Production-engine result for a closed History; no outgoing completion exists.
+-/
+structure ClosedResult (State : Type) where
+  finalState : State
+  finalStore : MachineStore
+  activationCount : Nat
+  matchedCommands : Array Replay.Match
+  terminalEventId : Int64
+
 inductive Error (FrontendError : Type) where
   | incompleteHistory (continuationBytes : Nat)
   | semanticHistory (error : SemanticHistory.Error)
   | history (error : History.Error)
+  | replayWorkflowTypeMismatch (expected actual : String)
   | taskChunk (error : TaskChunk.Error)
   | missingCurrentChunk
   | terminalChunk (chunkIndex : Nat) (eventId : Int64)
@@ -543,6 +566,54 @@ private def applyQueryTail
     throw (.undrainedFrontendJobs 0 drained.jobs.size)
   pure { cursor with store := drained.store }
 
+/--
+Settle the events after the final replay activation. Closed execution has no
+later activation to receive History-derived jobs, so those jobs are drained
+after the operation machines have validated the complete terminal tail.
+-/
+private def applyClosedTail
+    (cursor : Cursor State) (events : Array History.Event) :
+    Except (Error FrontendError) (Cursor State) := do
+  let cursor ← matchPendingTail cursor events
+  let store ← match Machine.Store.applyEvents cursor.store events with
+  | .ok store => pure store
+  | .error error => throw (.machineHistory error)
+  let drained := Machine.Store.drainJobs store
+  pure { cursor with store := drained.store }
+
+private def validateClosedIdentity
+    (temporalNamespace : String) (closed : ClosedHistory) :
+    Except (Error FrontendError) Unit := do
+  if temporalNamespace.isEmpty then
+    throw (.activationBuilder (.missingIdentity .temporalNamespace))
+  if closed.execution.workflow_id.isEmpty then
+    throw (.activationBuilder (.missingIdentity .workflowId))
+  if closed.execution.run_id.isEmpty then
+    throw (.activationBuilder (.missingIdentity .runId))
+  if closed.workflowType.name.isEmpty then
+    throw (.activationBuilder (.missingIdentity .workflowType))
+
+private def validateClosedWorkflowType
+    (closed : ClosedHistory) : Except (Error FrontendError) Unit := do
+  let some first := closed.history.events[0]?
+    | throw (.semanticHistory .missingWorkflowStart)
+  let some (.workflow_execution_started_event_attributes attributes) :=
+      first.attributes
+    | throw (.semanticHistory
+        (.missingExpectedAttributes first.event_id first.event_type.toInt32))
+  let actual := attributes.workflow_type.map (·.name) |>.getD ""
+  unless actual == closed.workflowType.name do
+    throw (.replayWorkflowTypeMismatch closed.workflowType.name actual)
+
+private def closedTask
+    (closed : ClosedHistory) (previousStartedEventId : Int64) : WorkflowTask := {
+  workflow_execution := some closed.execution
+  workflow_type := some closed.workflowType
+  history := some closed.history
+  previous_started_event_id := previousStartedEventId
+  started_event_id := 0
+}
+
 private def runQuerySnapshot
     (temporalNamespace : String)
     (frontend : Frontend State FrontendError)
@@ -604,6 +675,50 @@ private def runQuerySnapshot
     }
     activationCount := cursor.activationCount + 1
     matchedCommands := cursor.matchedCommands
+  }
+
+/--
+Replay one complete closed History through the same activation builder,
+deterministic frontend, operation machines, ledgers, and command matcher used
+for live non-sticky Workflow Tasks. The terminal tail is validated but cannot
+produce an outgoing completion because the execution is already closed.
+-/
+def replayClosed
+    (temporalNamespace : String)
+    (frontend : Frontend State FrontendError)
+    (closed : ClosedHistory) :
+    Except (Error FrontendError) (ClosedResult State) := do
+  validateClosedIdentity temporalNamespace closed
+  match SemanticHistory.validateEvents closed.history.events with
+  | .ok () => pure ()
+  | .error error => throw (.semanticHistory error)
+  validateClosedWorkflowType closed
+  let snapshot ← match History.normalizeClosed closed.history with
+  | .ok snapshot => pure snapshot
+  | .error error => throw (.history error)
+  let logical ← match TaskChunk.fromQuerySnapshot snapshot with
+  | .ok logical => pure logical
+  | .error error => throw (.taskChunk error)
+  let some terminalEventId := logical.terminalEventId
+    | throw (.history .historyNotClosed)
+  unless logical.activations.isEmpty do
+    validateQuerySnapshotChunks snapshot logical.activations
+  let task := closedTask closed snapshot.previousStartedEventId
+  let delivery ← match QueryBoundary.extract task with
+  | .ok delivery => pure delivery
+  | .error error => throw (.queryDelivery error)
+  let cursor ← applyQueryReplayChunks temporalNamespace task delivery frontend
+    logical.tail logical.activations.toList {
+      state := frontend.initial
+      store := Machine.Store.empty
+    }
+  let cursor ← applyClosedTail cursor logical.tail
+  pure {
+    finalState := cursor.state
+    finalStore := cursor.store
+    activationCount := cursor.activationCount
+    matchedCommands := cursor.matchedCommands
+    terminalEventId
   }
 
 /--

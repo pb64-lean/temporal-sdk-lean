@@ -3,13 +3,14 @@ import Temporal.Workflow.SemanticHistory
 import Temporal.Workflow.TaskChunk
 
 /-!
-# Offline non-sticky Workflow replayer
+# Scripted command-replay harness
 
-This orchestrator runs the same structural validation, logical Workflow Task
-chunking, and ordered command matching used by the live engine.  Its frontend
-is deliberately narrow and state-threaded: production deterministic Lean
-execution and focused scripted conformance tests can share the exact replay
-path without importing Worker transport code.
+This compatibility harness runs structural validation, logical Workflow Task
+chunking, and ordered command matching against a callback that returns raw
+command intents. It is useful for focused matcher tests and intentionally does
+not model operation machines or deterministic Workflow execution. Production
+saved-history replay uses `Engine.replayClosed` or
+`Engine.replayClosedProto`, which run the complete live execution path.
 -/
 
 namespace Temporal.Workflow.Replayer
@@ -169,7 +170,7 @@ private def validateCurrentBoundaries
             throw (.invalidOpenFrontier previousStartedEventId startedEventId)
       validateCurrentBoundaries previousStartedEventId rest
 
-/-- Replay one complete decoded history without any RPC dependency. -/
+/-- Run the scripted matcher against one decoded History without an RPC. -/
 def run
     (frontend : Frontend State)
     (events : Array Event)

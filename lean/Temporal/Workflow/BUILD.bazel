@@ -213,6 +213,16 @@ lean_library(
 )
 
 lean_library(
+    name = "proto_replay",
+    srcs = ["ProtoReplay.lean"],
+    deps = [
+        ":workflow_engine",
+        "//lean/Temporal/Proto:history_v1_lean_proto",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "patch",
     srcs = ["Patch.lean"],
     deps = [
@@ -263,6 +273,7 @@ lean_library(
     srcs = ["API.lean"],
     deps = [
         ":deterministic",
+        ":proto_replay",
         ":side_effect",
         "//lean/Temporal:payloads",
     ],

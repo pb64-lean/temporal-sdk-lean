@@ -21,6 +21,7 @@ the current physical task.
 namespace Temporal.Workflow.History
 
 abbrev Event := _root_.temporal.api.history.v1.HistoryEvent
+abbrev WireHistory := _root_.temporal.api.history.v1.History
 abbrev EventType := _root_.temporal.api.enums.v1.EventType
 abbrev WorkflowTask :=
   _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse
@@ -66,6 +67,7 @@ inductive Error where
   | historyDoesNotEndAtCurrentWorkflowTask
   | previousStartedEventMismatch (expected actual : Int64)
   | querySnapshotNotStable
+  | historyNotClosed
   | eventsAfterWorkflowExecutionEnd (eventId : Int64)
 deriving BEq, DecidableEq, Repr
 
@@ -250,6 +252,12 @@ private partial def consumeQueryEvents
       let cursor ← consumeQueryEvent cursor event
       consumeQueryEvents (expectedEventId + 1) cursor rest
 
+private def normalizeSnapshotEvents
+    (events : Array Event) : Except Error QueryCursor := do
+  if events.isEmpty then
+    throw .emptyHistory
+  consumeQueryEvents 1 {} events.toList
+
 /--
 Validate the full-history shape carried by a direct legacy Query poll. Temporal
 sets `started_event_id` to zero because no Workflow Task lease is open. Running
@@ -260,12 +268,10 @@ the latest successfully completed Workflow Task, not a failed physical attempt.
 def normalizeQuerySnapshot (task : WorkflowTask) : Except Error QuerySnapshot := do
   let some history := task.history
     | throw .missingHistory
-  if history.events.isEmpty then
-    throw .emptyHistory
   unless task.started_event_id == 0 && task.previous_started_event_id >= 0 do
     throw (.invalidReplayFrontier task.previous_started_event_id
       task.started_event_id)
-  let cursor ← consumeQueryEvents 1 {} history.events.toList
+  let cursor ← normalizeSnapshotEvents history.events
   if cursor.terminalEventId.isNone then
     match cursor.boundary with
     | .idle => pure ()
@@ -276,6 +282,21 @@ def normalizeQuerySnapshot (task : WorkflowTask) : Except Error QuerySnapshot :=
   pure {
     events := history.events
     previousStartedEventId := task.previous_started_event_id
+  }
+
+/--
+Validate the structural boundaries of one complete closed History and derive
+the final successfully completed Workflow Task frontier. Exact current
+execution identity lives outside the History message; an offline replayer also
+supplies the Workflow type and checks it against the start event.
+-/
+def normalizeClosed (history : WireHistory) : Except Error QuerySnapshot := do
+  let cursor ← normalizeSnapshotEvents history.events
+  unless cursor.terminalEventId.isSome do
+    throw .historyNotClosed
+  pure {
+    events := history.events
+    previousStartedEventId := cursor.lastCompletedStartedEventId.getD 0
   }
 
 end Temporal.Workflow.History
