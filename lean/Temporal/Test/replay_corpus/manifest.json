@@ -1,0 +1,64 @@
+{
+  "formatVersion": 1,
+  "fixtures": [
+    {
+      "id": "sdk-core-e3f54276-timer",
+      "file": "sdk-core-e3f54276-timer.history.pb.hex",
+      "wireType": "temporal.api.history.v1.History",
+      "encoding": "lowercase-hex-of-protobuf-binary",
+      "decodedBytes": 711,
+      "sourceBinarySha256": "b6640408c3880d5283b38f00de51665b4b16d372f99fdd9747407faade9babfb",
+      "transformation": "Lossless lowercase hexadecimal of the source binary; decoding removes ASCII whitespace only.",
+      "source": {
+        "project": "temporalio/sdk-core",
+        "repositoryUrl": "https://github.com/temporalio/sdk-core",
+        "commit": "e3f54276f971bcc9b6e1d1cf4d0ecbeb853387ae",
+        "commitTimestamp": "2022-01-20T00:32:24Z",
+        "sourcePathAtCommit": "histories/timer_workflow_history.bin",
+        "sourceBlobGitSha": "4b7d5513219c96241dac4826d259d36abe850a6f",
+        "sourceUrl": "https://github.com/temporalio/sdk-core/blob/e3f54276f971bcc9b6e1d1cf4d0ecbeb853387ae/histories/timer_workflow_history.bin",
+        "upstreamTestPath": "tests/integ_tests/workflow_tests/replay.rs",
+        "upstreamTests": [
+          "timer_workflow_replay",
+          "workflow_nondeterministic_replay"
+        ],
+        "license": "MIT",
+        "licenseFile": "LICENSE.txt"
+      },
+      "capture": {
+        "kind": "persisted-upstream-replay-fixture",
+        "producerSdk": "not-recorded-upstream",
+        "serverVersion": "not-recorded-upstream",
+        "method": "not-recorded-upstream"
+      },
+      "workflow": {
+        "type": "timer_workflow_NqA7v+rB",
+        "semantics": "start one one-second Timer with ID 0, await firing, then complete"
+      },
+      "replayEnvelope": {
+        "namespace": "default",
+        "workflowId": "timer_workflow_NqA7v+rB",
+        "runId": "8212ae33-7a76-4bb1-8496-5e0515d2ce1a",
+        "identitySource": "Supplied by this conformance test because the serialized History does not carry the outer current-execution identity."
+      },
+      "expected": {
+        "activationCount": 2,
+        "terminalEventId": 10,
+        "matchedCommandEventIds": [5, 10],
+        "matchedCommandKinds": ["startTimer", "completeWorkflow"]
+      },
+      "evidence": [
+        "persisted binary History decoding",
+        "compatibility with one official SDK Core replay fixture for Timer and terminal commands"
+      ],
+      "notEvidence": [
+        "a same-build live execute-save-replay round trip",
+        "backward compatibility with a released temporal-sdk-lean version",
+        "general language-SDK interoperability",
+        "compatibility with current SDK Core",
+        "compatibility with a specifically identified Temporal server version",
+        "compatibility with a specifically identified producing language SDK"
+      ]
+    }
+  ]
+}

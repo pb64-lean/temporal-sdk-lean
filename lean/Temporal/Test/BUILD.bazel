@@ -237,6 +237,22 @@ lean_test(
 )
 
 lean_test(
+    name = "saved_history_replay_test",
+    srcs = ["SavedHistoryReplay.lean"],
+    data = [
+        "replay_corpus/LICENSE.txt",
+        "replay_corpus/manifest.json",
+        "replay_corpus/sdk-core-e3f54276-timer.history.pb.hex",
+    ],
+    deps = [
+        "//lean/Temporal:json",
+        "//lean/Temporal/Workflow:workflow_api",
+        "@tls13_lean//HaclStar:haclstar",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "workflow_progress_test",
     srcs = ["WorkflowProgress.lean"],
     deps = ["//lean/Temporal/Workflow:workflow_api"],
