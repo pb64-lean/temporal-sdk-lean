@@ -127,6 +127,17 @@ private def betaRegistration : Registered String Unit := {
     else Workflow.failMessage "BetaWorkflow received the wrong input"
 }
 
+private def statefulRegistration : StatefulRegistered String Nat String := {
+  inputCodec := stringCodec
+  resultCodec := stringCodec
+  workflow := fun input => {
+    state := input.length
+    workflow := do
+      let state ← WorkflowState.get
+      pure s!"{input}:{state}"
+  }
+}
+
 private def updateRequest (updateId : String) :
     _root_.temporal.api.update.v1.Request := {
   «meta» := some {
@@ -407,6 +418,38 @@ private def testTypedWorkflowRegistry : IO Unit := do
       | .error error =>
           fail s!"BetaWorkflow result did not use its Unit codec: {repr error}"
 
+private def testStatefulWorkflowRegistry : IO Unit := do
+  let some empty := Temporal.Worker.WorkflowEngine.Registry.create? "default"
+    | fail "a safe stateful Workflow registry namespace was rejected"
+  let some stateless := empty.register? "AlphaWorkflow" alphaRegistration
+    | fail "stateless registration failed beside a stateful definition"
+  unless (stateless.registerStateful? "AlphaWorkflow"
+      statefulRegistration).isNone do
+    fail "stateful registration bypassed cross-kind duplicate detection"
+  let some registry := stateless.registerStateful?
+      "StatefulWorkflow" statefulRegistration
+    | fail "typed-state Workflow registration was rejected"
+  unless registry.names == #["AlphaWorkflow", "StatefulWorkflow"] do
+    fail "stateful registration changed deterministic registry order"
+  let some assembled :=
+      registry.workflowOnlyHandlersForNamespace? "default"
+    | fail "mixed stateless/stateful Workflow registry did not assemble"
+  unless assembled.supportedWorkflowTypes ==
+      some #["AlphaWorkflow", "StatefulWorkflow"] do
+    fail "stateful Workflow type was omitted from Worker admission"
+  match ← assembled.workflow
+      (registeredTask "StatefulWorkflow"
+        (some (stringCodec.encode "typed"))) with
+  | .error _ => fail "stateful Workflow registry dispatch failed"
+  | .ok reply =>
+      let some result := completionResult? reply
+        | fail "stateful Workflow omitted its typed completion result"
+      match stringCodec.decode result with
+      | .ok "typed:5" => pure ()
+      | .ok other => fail s!"stateful Workflow produced '{other}'"
+      | .error error =>
+          fail s!"stateful Workflow result did not use its codec: {repr error}"
+
 private def countingHandler
     (calls : IO.Ref Nat) : Temporal.Worker.Runtime.WorkflowTaskHandler := {
   handle := fun _ => do
@@ -472,6 +515,7 @@ def run : IO Unit := do
   testTypedFailureAdaptation
   testLegacyQueryAdaptation
   testTypedWorkflowRegistry
+  testStatefulWorkflowRegistry
   testWorkflowRegistryExactInvocation
   IO.println "Temporal live Workflow Engine adapter tests passed"
 

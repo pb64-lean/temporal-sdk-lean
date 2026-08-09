@@ -152,7 +152,7 @@ One pure instruction returned by a language frontend.  Each runnable
 instruction consumes one scheduler step.  `emit` is the narrow seam on which a
 later command/machine layer can place its language-neutral actions.
 -/
-inductive Step (Program Action Result : Type) where
+inductive StatefulStep (Program Action Result Shared : Type) where
   | emit (action : Action) (next : Program)
   /-- Allocate and declare a future before emitting its machine action. -/
   | allocateOperation
@@ -168,6 +168,8 @@ inductive Step (Program Action Result : Type) where
       (kind : OperationKind) (seq : OperationSeq) (next : Program)
   | spawn (child : Program) (resume : FiberId → Program)
   | yieldNow (next : Program)
+  /-- Atomically transform typed Workflow state and resume with its result. -/
+  | modifyState (transition : Shared → Shared × Program)
   | join (fiberId : FiberId) (resume : FiberExit Result → Program)
   | waitSignal
       (name : String) (resume : Activation.WorkflowSignal → Program)
@@ -198,9 +200,130 @@ inductive Step (Program Action Result : Type) where
   /-- Reject this Workflow Task without selecting an application terminal. -/
   | abort (abort : DriverAbort)
 
+/-- The original stateless instruction boundary. -/
+inductive Step (Program Action Result : Type) where
+  | emit (action : Action) (next : Program)
+  | allocateOperation
+      (family : OperationFamily) (resume : OperationSeq → Program)
+  | allocateSideEffect (resume : Nat → Program)
+  | resolvePatch
+      (id : String) (candidate : Bool)
+      (resume : PatchResolution → Program)
+  | trackOperation
+      (kind : OperationKind) (seq : OperationSeq) (next : Program)
+  | spawn (child : Program) (resume : FiberId → Program)
+  | yieldNow (next : Program)
+  | join (fiberId : FiberId) (resume : FiberExit Result → Program)
+  | waitSignal
+      (name : String) (resume : Activation.WorkflowSignal → Program)
+  | waitCancellation
+      (resume : Activation.WorkflowCancellation → Program)
+  | waitActivity
+      (seq : OperationSeq)
+      (resume : Activation.ActivityResolution → Program)
+  | waitTimer
+      (seq : OperationSeq)
+      (resume : Activation.TimerResolution → Program)
+  | waitChildStart
+      (seq : OperationSeq)
+      (resume : Activation.ChildStartResolution → Program)
+  | waitChildResult
+      (seq : OperationSeq)
+      (resume : Activation.ChildResolution → Program)
+  | waitExternalSignal
+      (seq : OperationSeq)
+      (resume : Activation.ExternalResolution → Program)
+  | waitExternalCancellation
+      (seq : OperationSeq)
+      (resume : Activation.ExternalResolution → Program)
+  | quiesce (next : Program)
+  | complete (result : Result)
+  | fail (failure : Activation.Failure)
+  | abort (abort : DriverAbort)
+
+namespace Step
+
+/-- Lift a legacy instruction into a typed-state scheduler without mutation. -/
+def toStateful
+    (step : Step Program Action Result) :
+    StatefulStep Program Action Result Shared :=
+  match step with
+  | .emit action next => .emit action next
+  | .allocateOperation family resume => .allocateOperation family resume
+  | .allocateSideEffect resume => .allocateSideEffect resume
+  | .resolvePatch id candidate resume => .resolvePatch id candidate resume
+  | .trackOperation kind seq next => .trackOperation kind seq next
+  | .spawn child resume => .spawn child resume
+  | .yieldNow next => .yieldNow next
+  | .join fiberId resume => .join fiberId resume
+  | .waitSignal name resume => .waitSignal name resume
+  | .waitCancellation resume => .waitCancellation resume
+  | .waitActivity seq resume => .waitActivity seq resume
+  | .waitTimer seq resume => .waitTimer seq resume
+  | .waitChildStart seq resume => .waitChildStart seq resume
+  | .waitChildResult seq resume => .waitChildResult seq resume
+  | .waitExternalSignal seq resume => .waitExternalSignal seq resume
+  | .waitExternalCancellation seq resume =>
+      .waitExternalCancellation seq resume
+  | .quiesce next => .quiesce next
+  | .complete result => .complete result
+  | .fail failure => .fail failure
+  | .abort reason => .abort reason
+
+end Step
+
+namespace StatefulStep
+
+/-- Erase a `Unit` state instruction while preserving its scheduler step. -/
+def toStateless :
+    StatefulStep Program Action Result Unit → Step Program Action Result
+  | .emit action next => .emit action next
+  | .allocateOperation family resume => .allocateOperation family resume
+  | .allocateSideEffect resume => .allocateSideEffect resume
+  | .resolvePatch id candidate resume => .resolvePatch id candidate resume
+  | .trackOperation kind seq next => .trackOperation kind seq next
+  | .spawn child resume => .spawn child resume
+  | .yieldNow next => .yieldNow next
+  | .modifyState transition =>
+      let (_, next) := transition ()
+      .yieldNow next
+  | .join fiberId resume => .join fiberId resume
+  | .waitSignal name resume => .waitSignal name resume
+  | .waitCancellation resume => .waitCancellation resume
+  | .waitActivity seq resume => .waitActivity seq resume
+  | .waitTimer seq resume => .waitTimer seq resume
+  | .waitChildStart seq resume => .waitChildStart seq resume
+  | .waitChildResult seq resume => .waitChildResult seq resume
+  | .waitExternalSignal seq resume => .waitExternalSignal seq resume
+  | .waitExternalCancellation seq resume =>
+      .waitExternalCancellation seq resume
+  | .quiesce next => .quiesce next
+  | .complete result => .complete result
+  | .fail failure => .fail failure
+  | .abort reason => .abort reason
+
+end StatefulStep
+
 /-- A frontend is invoked with deterministic Workflow time, never host time. -/
+abbrev StatefulDriver (Program Action Result Shared : Type) :=
+  FiberId → Option WorkflowTimestamp → Program →
+    StatefulStep Program Action Result Shared
+
+/-- A stateless frontend is invoked with deterministic Workflow time. -/
 abbrev Driver (Program Action Result : Type) :=
-  FiberId → Option WorkflowTimestamp → Program → Step Program Action Result
+  FiberId → Option WorkflowTimestamp → Program →
+    Step Program Action Result
+
+namespace Driver
+
+/-- Lift a legacy frontend into a typed-state scheduler without mutation. -/
+def toStateful
+    (driver : Driver Program Action Result) :
+    StatefulDriver Program Action Result Shared :=
+  fun fiberId workflowTime program =>
+    (driver fiberId workflowTime program).toStateful
+
+end Driver
 
 inductive Outcome (Result : Type) where
   /-- At least one fiber explicitly suspended until the next activation. -/
@@ -350,6 +473,15 @@ structure Scheduler (Program Result : Type) where
 
 structure RunResult (Program Action Result : Type) where
   scheduler : Scheduler Program Result
+  actions : Array Action
+  steps : Nat
+  outcome : Outcome Result
+
+/-- A scheduler turn together with the resulting typed Workflow state. -/
+structure StatefulRunResult
+    (Program Action Result Shared : Type) where
+  scheduler : Scheduler Program Result
+  shared : Shared
   actions : Array Action
   steps : Nat
   outcome : Outcome Result
@@ -868,15 +1000,16 @@ private def finishFiber
     | some rootId => finishRetainedFiber scheduler fiberId rootId exit
     | none => finishChildFiber scheduler fiberId exit
 
-private def applyStep
+private def applyStatefulStep
     (scheduler : Scheduler Program Result)
     (fiber : Fiber Program)
-    (instruction : Step Program Action Result)
+    (instruction : StatefulStep Program Action Result Shared)
+    (shared : Shared)
     (actions : Array Action) :
-    Except Error (Scheduler Program Result × Array Action) :=
+    Except Error (Scheduler Program Result × Shared × Array Action) :=
   match instruction with
   | .emit action next =>
-      pure (enqueue scheduler { fiber with program := next },
+      pure (enqueue scheduler { fiber with program := next }, shared,
         actions.push action)
   | .allocateOperation family resume => do
       let seq := Activation.OperationSeq.ofNat scheduler.nextOperationValue
@@ -884,13 +1017,15 @@ private def applyStep
         scheduler with nextOperationValue := scheduler.nextOperationValue + 1
       }
       let scheduler ← trackFamily scheduler seq family
-      pure (enqueue scheduler { fiber with program := resume seq }, actions)
+      pure (enqueue scheduler { fiber with program := resume seq }, shared,
+        actions)
   | .allocateSideEffect resume =>
       let sequence := scheduler.nextSideEffectValue
       let scheduler := {
         scheduler with nextSideEffectValue := sequence + 1
       }
-      pure (enqueue scheduler { fiber with program := resume sequence }, actions)
+      pure (enqueue scheduler { fiber with program := resume sequence }, shared,
+        actions)
   | .resolvePatch id candidate resume =>
       let notified := scheduler.notifiedPatches.any fun current => current == id
       match findWhere (fun decision : PatchDecision => decision.id == id)
@@ -902,7 +1037,7 @@ private def applyStep
               firstInvocation := false
               notified
             }
-          }, actions)
+          }, shared, actions)
       | none =>
           let enabled := candidate || notified
           let scheduler := {
@@ -915,10 +1050,10 @@ private def applyStep
               firstInvocation := true
               notified
             }
-          }, actions)
+          }, shared, actions)
   | .trackOperation kind seq next => do
       let scheduler ← trackOperation scheduler seq kind
-      pure (enqueue scheduler { fiber with program := next }, actions)
+      pure (enqueue scheduler { fiber with program := next }, shared, actions)
   | .spawn child resume =>
       let childId : FiberId := { value := scheduler.nextFiberValue }
       let retainedFibers := match retainedOwner? scheduler fiber.id with
@@ -934,101 +1069,125 @@ private def applyStep
           { id := fiber.id, program := resume childId }
         ]
       }
-      pure (scheduler, actions)
+      pure (scheduler, shared, actions)
   | .yieldNow next =>
-      pure (enqueue scheduler { fiber with program := next }, actions)
+      pure (enqueue scheduler { fiber with program := next }, shared, actions)
+  | .modifyState transition =>
+      let (shared, next) := transition shared
+      pure (enqueue scheduler { fiber with program := next }, shared, actions)
   | .join target resume => do
       let scheduler ← registerJoin scheduler fiber.id target resume
-      pure (scheduler, actions)
+      pure (scheduler, shared, actions)
   | .waitSignal name resume =>
-      pure (registerSignal scheduler fiber.id name resume, actions)
+      pure (registerSignal scheduler fiber.id name resume, shared, actions)
   | .waitCancellation resume => do
       let scheduler ← registerCancellation scheduler fiber.id resume
-      pure (scheduler, actions)
+      pure (scheduler, shared, actions)
   | .waitActivity seq resume => do
       let scheduler ← registerOperation scheduler fiber.id seq .activity
         (fun resolution => match resolution with
           | .activity _ value => some (resume value)
           | _ => none)
-      pure (scheduler, actions)
+      pure (scheduler, shared, actions)
   | .waitTimer seq resume => do
       let scheduler ← registerOperation scheduler fiber.id seq .timer
         (fun resolution => match resolution with
           | .timer _ value => some (resume value)
           | _ => none)
-      pure (scheduler, actions)
+      pure (scheduler, shared, actions)
   | .waitChildStart seq resume => do
       let scheduler ← registerOperation scheduler fiber.id seq .childStart
         (fun resolution => match resolution with
           | .childStart _ value => some (resume value)
           | _ => none)
-      pure (scheduler, actions)
+      pure (scheduler, shared, actions)
   | .waitChildResult seq resume => do
       let scheduler ← registerOperation scheduler fiber.id seq .childResult
         (fun resolution => match resolution with
           | .childResult _ value => some (resume value)
           | _ => none)
-      pure (scheduler, actions)
+      pure (scheduler, shared, actions)
   | .waitExternalSignal seq resume => do
       let scheduler ← registerOperation scheduler fiber.id seq .externalSignal
         (fun resolution => match resolution with
           | .externalSignal _ value => some (resume value)
           | _ => none)
-      pure (scheduler, actions)
+      pure (scheduler, shared, actions)
   | .waitExternalCancellation seq resume => do
       let scheduler ← registerOperation scheduler fiber.id seq
         .externalCancellation
         (fun resolution => match resolution with
           | .externalCancellation _ value => some (resume value)
           | _ => none)
-      pure (scheduler, actions)
+      pure (scheduler, shared, actions)
   | .quiesce next =>
       pure ({ scheduler with
         quiescent := scheduler.quiescent ++ [{ fiber with program := next }]
-      }, actions)
+      }, shared, actions)
   | .complete result =>
-      pure (finishFiber scheduler fiber.id (.completed result), actions)
+      pure (finishFiber scheduler fiber.id (.completed result), shared, actions)
   | .fail failure =>
-      pure (finishFiber scheduler fiber.id (.failed failure), actions)
+      pure (finishFiber scheduler fiber.id (.failed failure), shared, actions)
   | .abort abort => throw (.driverAbort abort)
 
-private def settledResult
+private def settledStatefulResult
     (scheduler : Scheduler Program Result)
+    (shared : Shared)
     (actions : Array Action)
-    (steps : Nat) : RunResult Program Action Result :=
+    (steps : Nat) : StatefulRunResult Program Action Result Shared :=
   let outcome := match scheduler.rootExit with
     | some exit => Outcome.completed exit
     | none =>
         if scheduler.quiescent.isEmpty then Outcome.blocked
         else Outcome.quiescent
-  { scheduler, actions, steps, outcome }
+  { scheduler, shared, actions, steps, outcome }
 
-private def runLoop
-    (driver : Driver Program Action Result)
+private def runStatefulLoop
+    (driver : StatefulDriver Program Action Result Shared)
     (limit : Nat) :
-    (fuel : Nat) → Nat → Scheduler Program Result → Array Action →
-      Except Error (RunResult Program Action Result)
-  | 0, steps, scheduler, actions =>
+    (fuel : Nat) → Nat → Scheduler Program Result → Shared →
+      Array Action → Except Error
+        (StatefulRunResult Program Action Result Shared)
+  | 0, steps, scheduler, shared, actions =>
       if scheduler.ready.isEmpty then
-        pure (settledResult scheduler actions steps)
+        pure (settledStatefulResult scheduler shared actions steps)
       else
         throw (.stepLimitExceeded limit)
-  | fuel + 1, steps, scheduler, actions =>
+  | fuel + 1, steps, scheduler, shared, actions =>
       match scheduler.ready with
-      | [] => pure (settledResult scheduler actions steps)
+      | [] => pure (settledStatefulResult scheduler shared actions steps)
       | fiber :: remaining => do
           let current := { scheduler with ready := remaining }
           let instruction := driver fiber.id scheduler.workflowTime fiber.program
-          let (next, actions) ← applyStep current fiber instruction actions
-          runLoop driver limit fuel (steps + 1) next actions
+          let (next, shared, actions) ←
+            applyStatefulStep current fiber instruction shared actions
+          runStatefulLoop driver limit fuel (steps + 1) next shared actions
+
+/--
+Run one deterministic scheduler turn while threading typed Workflow state.
+Every `modifyState` instruction is one indivisible FIFO scheduler step.
+-/
+def runStateful
+    (scheduler : Scheduler Program Result)
+    (shared : Shared)
+    (driver : StatefulDriver Program Action Result Shared)
+    (config : Config := {}) :
+    Except Error (StatefulRunResult Program Action Result Shared) :=
+  runStatefulLoop driver config.maxSteps config.maxSteps 0 scheduler shared #[]
 
 /-- Run until root closure, quiescence, a typed wait, or the step bound. -/
 def run
     (scheduler : Scheduler Program Result)
     (driver : Driver Program Action Result)
     (config : Config := {}) :
-    Except Error (RunResult Program Action Result) :=
-  runLoop driver config.maxSteps config.maxSteps 0 scheduler #[]
+    Except Error (RunResult Program Action Result) := do
+  let result ← scheduler.runStateful () driver.toStateful config
+  pure {
+    scheduler := result.scheduler
+    actions := result.actions
+    steps := result.steps
+    outcome := result.outcome
+  }
 
 private def ingestOne
     (scheduler : Scheduler Program Result) (job : Activation.Job) :

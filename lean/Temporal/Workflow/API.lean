@@ -19,7 +19,7 @@ inductive ResultEnvelope where
   | value (payloads : Activation.Payloads)
   | terminal (terminal : RootTerminal)
 
-inductive Program where
+inductive Program (Shared : Type := Unit) where
   | done (result : ResultEnvelope)
   | fail (failure : Activation.Failure)
   | abort (abort : Scheduler.DriverAbort)
@@ -27,49 +27,56 @@ inductive Program where
   | sideEffect
       (snapshot : Unit → Activation.Payloads)
       (resume : Activation.Payloads →
-        Except Payloads.Error Program)
+        Except Payloads.Error (Program Shared))
   | sideEffectAt
       (sequence : Nat)
       (snapshot : Unit → Activation.Payloads)
       (resume : Activation.Payloads →
-        Except Payloads.Error Program)
+        Except Payloads.Error (Program Shared))
   | patch
       (id : String) (deprecated : Bool)
-      (resume : Bool → Program)
-  | now (resume : Activation.WorkflowTimestamp → Program)
-  | yieldNow (next : Program)
-  | quiesce (next : Program)
+      (resume : Bool → Program Shared)
+  | now (resume : Activation.WorkflowTimestamp → Program Shared)
+  | yieldNow (next : Program Shared)
+  | quiesce (next : Program Shared)
+  | modifyState
+      (transition : Shared → Shared × Program Shared)
   | allocateOperation
       (family : Scheduler.OperationFamily)
-      (resume : Activation.OperationSeq → Program)
-  | emit (action : Action.Action) (next : Program)
-  | spawn (child : Program) (resume : Scheduler.FiberId → Program)
+      (resume : Activation.OperationSeq → Program Shared)
+  | emit (action : Action.Action) (next : Program Shared)
+  | spawn
+      (child : Program Shared)
+      (resume : Scheduler.FiberId → Program Shared)
   | join
       (fiberId : Scheduler.FiberId)
-      (resume : Scheduler.FiberExit ResultEnvelope → Program)
+      (resume : Scheduler.FiberExit ResultEnvelope → Program Shared)
   | waitSignal
       (name : String)
-      (resume : Activation.WorkflowSignal → Program)
+      (resume : Activation.WorkflowSignal → Program Shared)
   | waitCancellation
-      (resume : Activation.WorkflowCancellation → Program)
+      (resume : Activation.WorkflowCancellation → Program Shared)
   | waitActivity
       (seq : Activation.OperationSeq)
-      (resume : Activation.ActivityResolution → Program)
+      (resume : Activation.ActivityResolution → Program Shared)
   | waitTimer
       (seq : Activation.OperationSeq)
-      (resume : Activation.TimerResolution → Program)
+      (resume : Activation.TimerResolution → Program Shared)
   | waitChildStart
       (seq : Activation.OperationSeq)
-      (resume : Activation.ChildStartResolution → Program)
+      (resume : Activation.ChildStartResolution → Program Shared)
   | waitChildResult
       (seq : Activation.OperationSeq)
-      (resume : Activation.ChildResolution → Program)
+      (resume : Activation.ChildResolution → Program Shared)
   | waitExternalSignal
       (seq : Activation.OperationSeq)
-      (resume : Activation.ExternalResolution → Program)
+      (resume : Activation.ExternalResolution → Program Shared)
   | waitExternalCancellation
       (seq : Activation.OperationSeq)
-      (resume : Activation.ExternalResolution → Program)
+      (resume : Activation.ExternalResolution → Program Shared)
+
+/-- Explicit name for a typed-state internal program. -/
+abbrev StatefulProgram (Shared : Type) := Program Shared
 
 private def unavailableTimeFailure : Activation.Failure := {
   «message» := "workflow time is unavailable"
@@ -85,9 +92,10 @@ private def recordedMarker?
     (sequence : Nat) : Option Activation.SideEffectMarker :=
   markers.find? fun marker => marker.sequence == sequence
 
-def driver
+def statefulDriver
     (context : Context) :
-    Scheduler.Driver Program Action.Action ResultEnvelope :=
+    Scheduler.StatefulDriver
+      (StatefulProgram Shared) Action.Action ResultEnvelope Shared :=
   fun fiberId timestamp program =>
     match program with
     | .done result => .complete result
@@ -144,6 +152,7 @@ def driver
         | none => .fail unavailableTimeFailure
     | .yieldNow next => .yieldNow next
     | .quiesce next => .quiesce next
+    | .modifyState transition => .modifyState transition
     | .allocateOperation family resume => .allocateOperation family resume
     | .emit action next => .emit action next
     | .spawn child resume => .spawn child resume
@@ -157,57 +166,82 @@ def driver
     | .waitExternalSignal seq resume => .waitExternalSignal seq resume
     | .waitExternalCancellation seq resume => .waitExternalCancellation seq resume
 
+/-- Stateless compatibility driver. -/
+def driver
+    (context : Context) :
+    Scheduler.Driver Program Action.Action ResultEnvelope :=
+  fun fiberId workflowTime program =>
+    (statefulDriver context fiberId workflowTime program).toStateless
+
 end Internal
 
 /-!
 A deterministic workflow computation. Effects are suspended in an internal program
 and interpreted only by the workflow scheduler.
 -/
-structure Workflow (α : Type) where
+structure StatefulWorkflow (Shared α : Type) where
   private mk ::
-  run : (α → Internal.Program) → Internal.Program
+  run :
+    (α → Internal.StatefulProgram Shared) → Internal.StatefulProgram Shared
+
+/-- A deterministic Workflow without explicit application state. -/
+abbrev Workflow (α : Type) := StatefulWorkflow Unit α
 
 namespace Workflow
 
-def pure (value : α) : Workflow α :=
+/-- Compatibility spelling for the original stateless program projection. -/
+abbrev run (workflow : Workflow α) := StatefulWorkflow.run workflow
+
+def pure (value : α) : StatefulWorkflow Shared α :=
   ⟨fun next => next value⟩
 
-def bind (workflow : Workflow α) (next : α → Workflow β) : Workflow β :=
+def bind
+    (workflow : StatefulWorkflow Shared α)
+    (next : α → StatefulWorkflow Shared β) : StatefulWorkflow Shared β :=
   ⟨fun done => workflow.run fun value => (next value).run done⟩
 
-instance : Monad Workflow where
+instance : Monad (StatefulWorkflow Shared) where
   pure := pure
   bind := bind
 
-def now : Workflow Activation.WorkflowTimestamp :=
+/-- Preserve typeclass lookup through the default stateless type spelling. -/
+instance (priority := high) : Monad Workflow where
+  pure := pure
+  bind := bind
+
+def now : StatefulWorkflow Shared Activation.WorkflowTimestamp :=
   ⟨fun next => .now next⟩
 
-def yieldNow : Workflow Unit :=
+def yieldNow : StatefulWorkflow Shared Unit :=
   ⟨fun next => .yieldNow (next ())⟩
 
-def quiesce : Workflow Unit :=
+def quiesce : StatefulWorkflow Shared Unit :=
   ⟨fun next => .quiesce (next ())⟩
 
-def waitSignal (name : String) : Workflow Activation.WorkflowSignal :=
+def waitSignal
+    (name : String) : StatefulWorkflow Shared Activation.WorkflowSignal :=
   ⟨fun next => .waitSignal name next⟩
 
-def waitCancellation : Workflow Activation.WorkflowCancellation :=
+def waitCancellation :
+    StatefulWorkflow Shared Activation.WorkflowCancellation :=
   ⟨fun next => .waitCancellation next⟩
 
-def fail (failure : Activation.Failure) : Workflow α :=
+def fail (failure : Activation.Failure) : StatefulWorkflow Shared α :=
   ⟨fun _next => .fail failure⟩
 
-def failMessage (detail : String) : Workflow α :=
+def failMessage (detail : String) : StatefulWorkflow Shared α :=
   fail { «message» := detail }
 
 /-- Cancel this Workflow execution. This terminal operation never resumes. -/
 def cancel
-    (attributes : Command.CancelWorkflowAttributes := {}) : Workflow α :=
+    (attributes : Command.CancelWorkflowAttributes := {}) :
+    StatefulWorkflow Shared α :=
   ⟨fun _next => .rootTerminal (.cancel attributes)⟩
 
 /-- Continue this Workflow as a new execution. This terminal operation never resumes. -/
 def continueAsNew
-    (attributes : Command.ContinueAsNewAttributes) : Workflow α :=
+    (attributes : Command.ContinueAsNewAttributes) :
+    StatefulWorkflow Shared α :=
   ⟨fun _next => .rootTerminal (.continueAsNew attributes)⟩
 
 /--
@@ -217,7 +251,8 @@ It cannot perform IO; replay decodes the recorded value without invoking the
 snapshot or the provider.
 -/
 def sideEffect
-    (codec : Payloads.Codec α) (snapshot : Unit → α) : Workflow α :=
+    (codec : Payloads.Codec α) (snapshot : Unit → α) :
+    StatefulWorkflow Shared α :=
   ⟨fun next => .sideEffect
     (fun _ => codec.encode (snapshot ()))
     (fun payloads => (codec.decode payloads).map next)⟩
@@ -227,7 +262,7 @@ Return whether this execution uses `id`.  A new execution records the
 canonical patch marker and returns `true`; replay of history without that
 marker returns `false`.  The first decision is memoized for the entire run.
 -/
-def patched (id : String) : Workflow Bool :=
+def patched (id : String) : StatefulWorkflow Shared Bool :=
   ⟨fun next => .patch id false next⟩
 
 /--
@@ -235,24 +270,53 @@ Mark an established patch as safe to remove.  New executions record a
 deprecated marker, while replay permits histories both with and without it.
 The returned decision has the same memoized semantics as `patched`.
 -/
-def deprecatePatch (id : String) : Workflow Bool :=
+def deprecatePatch (id : String) : StatefulWorkflow Shared Bool :=
   ⟨fun next => .patch id true next⟩
 
-def recordMarker (attributes : Command.RecordMarkerAttributes) : Workflow Unit :=
+def recordMarker (attributes : Command.RecordMarkerAttributes) :
+    StatefulWorkflow Shared Unit :=
   ⟨fun next =>
     .emit (.emitImmediate (.recordMarker attributes)) (next ())⟩
 
 def upsertSearchAttributes
-    (attributes : Command.UpsertSearchAttributes) : Workflow Unit :=
+    (attributes : Command.UpsertSearchAttributes) :
+    StatefulWorkflow Shared Unit :=
   ⟨fun next =>
     .emit (.emitImmediate (.upsertSearchAttributes attributes)) (next ())⟩
 
 def modifyProperties
-    (attributes : Command.ModifyWorkflowPropertiesAttributes) : Workflow Unit :=
+    (attributes : Command.ModifyWorkflowPropertiesAttributes) :
+    StatefulWorkflow Shared Unit :=
   ⟨fun next =>
     .emit (.emitImmediate (.modifyWorkflowProperties attributes)) (next ())⟩
 
 end Workflow
+
+/-!
+Typed application state is an instruction in the deterministic scheduler, not
+a host-language reference. Each transition is one scheduler step, so reads and
+writes are replay-safe and atomic with respect to Workflow fibers.
+-/
+namespace WorkflowState
+
+def get : StatefulWorkflow Shared Shared :=
+  ⟨fun next => .modifyState fun shared => (shared, next shared)⟩
+
+def set (replacement : Shared) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .modifyState fun _ => (replacement, next ())⟩
+
+def modify (transition : Shared → Shared) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .modifyState fun shared =>
+    (transition shared, next ())⟩
+
+/-- Atomically replace the state and return a value derived from its old value. -/
+def modifyGet
+    (transition : Shared → Shared × α) : StatefulWorkflow Shared α :=
+  ⟨fun next => .modifyState fun shared =>
+    let (replacement, value) := transition shared
+    (replacement, next value)⟩
+
+end WorkflowState
 
 namespace Fiber
 
@@ -268,25 +332,27 @@ inductive Exit (α : Type) where
   | failed (failure : Activation.Failure)
 
 /-- Spawn a child workflow and enqueue it deterministically. -/
-def spawn (codec : Payloads.Codec α) (child : Workflow α) :
-    Workflow (Handle α) :=
+def spawn
+    (codec : Payloads.Codec α) (child : StatefulWorkflow Shared α) :
+    StatefulWorkflow Shared (Handle α) :=
   ⟨fun next =>
     .spawn
       (child.run fun value => .done (.value (codec.encode value)))
       (fun id => next ⟨id, codec⟩)⟩
 
 private def malformedResult
-    (fiberId : Scheduler.FiberId) (error : Payloads.Error) : Internal.Program :=
+    (fiberId : Scheduler.FiberId) (error : Payloads.Error) :
+    Internal.StatefulProgram Shared :=
   .abort (.malformedData
     s!"fiber {fiberId.value}: result data is invalid: {repr error}")
 
 private def invalidTerminalResult
-    (fiberId : Scheduler.FiberId) : Internal.Program :=
+    (fiberId : Scheduler.FiberId) : Internal.StatefulProgram Shared :=
   .abort (.nondeterminism
     s!"fiber {fiberId.value} returned a root-only terminal result")
 
 /-- Join a child fiber, preserving an application failure as a typed value. -/
-def join (handle : Handle α) : Workflow (Exit α) :=
+def join (handle : Handle α) : StatefulWorkflow Shared (Exit α) :=
   ⟨fun next =>
     .join handle.id fun exit =>
       match exit with
@@ -298,7 +364,7 @@ def join (handle : Handle α) : Workflow (Exit α) :=
       | .completed (.terminal _) => invalidTerminalResult handle.id⟩
 
 /-- Join a child fiber and propagate its application failure in this fiber. -/
-def joinOrFail (handle : Handle α) : Workflow α := do
+def joinOrFail (handle : Handle α) : StatefulWorkflow Shared α := do
   match ← join handle with
   | .completed value => pure value
   | .failed failure => Workflow.fail failure
@@ -312,18 +378,21 @@ structure Handle where
   seq : Activation.OperationSeq
 deriving BEq, Repr
 
-def start (attributes : Command.StartTimerAttributes) : Workflow Handle :=
+def start (attributes : Command.StartTimerAttributes) :
+    StatefulWorkflow Shared Handle :=
   ⟨fun next =>
     .allocateOperation .timer fun seq =>
       .emit (.createTimer seq attributes) (next ⟨seq⟩)⟩
 
-def cancel (handle : Handle) : Workflow Unit :=
+def cancel (handle : Handle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelTimer handle.seq) (next ())⟩
 
-def await (handle : Handle) : Workflow Activation.TimerResolution :=
+def await (handle : Handle) :
+    StatefulWorkflow Shared Activation.TimerResolution :=
   ⟨fun next => .waitTimer handle.seq next⟩
 
-def sleep (attributes : Command.StartTimerAttributes) : Workflow Activation.TimerResolution := do
+def sleep (attributes : Command.StartTimerAttributes) :
+    StatefulWorkflow Shared Activation.TimerResolution := do
   let handle ← start attributes
   await handle
 
@@ -338,22 +407,26 @@ deriving BEq, Repr
 
 def start
     (cancellationPolicy : Machine.Activity.CancellationPolicy)
-    (attributes : Command.ScheduleActivityAttributes) : Workflow Handle :=
+    (attributes : Command.ScheduleActivityAttributes) :
+    StatefulWorkflow Shared Handle :=
   ⟨fun next =>
     .allocateOperation .activity fun seq =>
       .emit (.createActivity seq cancellationPolicy attributes) (next ⟨seq⟩)⟩
 
 def cancel
     (handle : Handle)
-    (details : Option Activation.Payloads := none) : Workflow Unit :=
+    (details : Option Activation.Payloads := none) :
+    StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelActivity handle.seq details) (next ())⟩
 
-def await (handle : Handle) : Workflow Activation.ActivityResolution :=
+def await (handle : Handle) :
+    StatefulWorkflow Shared Activation.ActivityResolution :=
   ⟨fun next => .waitActivity handle.seq next⟩
 
 def execute
     (cancellationPolicy : Machine.Activity.CancellationPolicy)
-    (attributes : Command.ScheduleActivityAttributes) : Workflow Activation.ActivityResolution := do
+    (attributes : Command.ScheduleActivityAttributes) :
+    StatefulWorkflow Shared Activation.ActivityResolution := do
   let handle ← start cancellationPolicy attributes
   await handle
 
@@ -366,7 +439,8 @@ structure Handle where
   seq : Activation.OperationSeq
 deriving BEq, Repr
 
-def start (attributes : Command.StartChildWorkflowAttributes) : Workflow Handle :=
+def start (attributes : Command.StartChildWorkflowAttributes) :
+    StatefulWorkflow Shared Handle :=
   ⟨fun next =>
     .allocateOperation .child fun seq =>
       .emit (.createChild seq attributes) (next ⟨seq⟩)⟩
@@ -374,13 +448,16 @@ def start (attributes : Command.StartChildWorkflowAttributes) : Workflow Handle 
 def cancel
     (handle : Handle)
     (reason : String := "")
-    (details : Option Activation.Payloads := none) : Workflow Unit :=
+    (details : Option Activation.Payloads := none) :
+    StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelChild handle.seq reason details) (next ())⟩
 
-def awaitStarted (handle : Handle) : Workflow Activation.ChildStartResolution :=
+def awaitStarted (handle : Handle) :
+    StatefulWorkflow Shared Activation.ChildStartResolution :=
   ⟨fun next => .waitChildStart handle.seq next⟩
 
-def awaitResult (handle : Handle) : Workflow Activation.ChildResolution :=
+def awaitResult (handle : Handle) :
+    StatefulWorkflow Shared Activation.ChildResolution :=
   ⟨fun next => .waitChildResult handle.seq next⟩
 
 end Child
@@ -397,25 +474,29 @@ structure CancellationHandle where
   seq : Activation.OperationSeq
 deriving BEq, Repr
 
-def signal (attributes : Command.SignalExternalWorkflowAttributes) : Workflow SignalHandle :=
+def signal (attributes : Command.SignalExternalWorkflowAttributes) :
+    StatefulWorkflow Shared SignalHandle :=
   ⟨fun next =>
     .allocateOperation .externalSignal fun seq =>
       .emit (.createExternalSignal seq attributes) (next ⟨seq⟩)⟩
 
-def cancelSignal (handle : SignalHandle) : Workflow Unit :=
+def cancelSignal (handle : SignalHandle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelExternalSignal handle.seq) (next ())⟩
 
-def awaitSignal (handle : SignalHandle) : Workflow Activation.ExternalResolution :=
+def awaitSignal (handle : SignalHandle) :
+    StatefulWorkflow Shared Activation.ExternalResolution :=
   ⟨fun next => .waitExternalSignal handle.seq next⟩
 
 def requestCancellation
-    (attributes : Command.RequestCancelExternalWorkflowAttributes) : Workflow CancellationHandle :=
+    (attributes : Command.RequestCancelExternalWorkflowAttributes) :
+    StatefulWorkflow Shared CancellationHandle :=
   ⟨fun next =>
     .allocateOperation .externalCancellation fun seq =>
       .emit (.createExternalCancellation seq attributes) (next ⟨seq⟩)⟩
 
 def awaitCancellation
-    (handle : CancellationHandle) : Workflow Activation.ExternalResolution :=
+    (handle : CancellationHandle) :
+    StatefulWorkflow Shared Activation.ExternalResolution :=
   ⟨fun next => .waitExternalCancellation handle.seq next⟩
 
 end External
@@ -431,6 +512,13 @@ abbrev QueryHandler :=
     Activation.WorkflowQuery →
     Except String Activation.QueryOutcome
 
+/-- Read-only query access to the settled typed application state. -/
+abbrev StatefulQueryHandler (Shared : Type) :=
+  Scheduler.Scheduler
+      (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+    Shared → Activation.WorkflowQuery →
+    Except String Activation.QueryOutcome
+
 abbrev UpdateHandlerResult := Deterministic.UpdateHandlerResult
 
 /--
@@ -442,6 +530,17 @@ abbrev UpdateHandler :=
   Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
     Activation.WorkflowUpdate →
     Except String UpdateHandlerResult
+
+/--
+Atomic synchronous Update over typed application state. A returned state is
+committed only with an accepted completion; rejection or callback failure
+retains the prior state.
+-/
+abbrev StatefulUpdateHandler (Shared : Type) :=
+  Scheduler.Scheduler
+      (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+    Shared → Activation.WorkflowUpdate →
+    Except String (Shared × UpdateHandlerResult)
 
 abbrev UpdateValidation := Deterministic.AsyncUpdateValidation
 
@@ -461,15 +560,59 @@ structure AsyncUpdateHandler where
       Activation.WorkflowUpdate →
         Except String (Workflow Activation.Payloads)
 
+/-- Retained asynchronous Update handler for a stateful Workflow. -/
+structure StatefulAsyncUpdateHandler (Shared : Type) where
+  validate :
+    Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → Activation.WorkflowUpdate → Except String UpdateValidation :=
+    fun _ _ _ => pure .accept
+  handle :
+    Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → Activation.WorkflowUpdate →
+        Except String (StatefulWorkflow Shared Activation.Payloads)
+
 namespace AsyncUpdateHandler
 
 /-- Encode the successful result of a typed asynchronous Update Workflow. -/
 def resultWith
-    (codec : Payloads.Codec α) (workflow : Workflow α) :
-    Workflow Activation.Payloads := do
+    (codec : Payloads.Codec α) (workflow : StatefulWorkflow Shared α) :
+    StatefulWorkflow Shared Activation.Payloads := do
   pure (codec.encode (← workflow))
 
 end AsyncUpdateHandler
+
+namespace StatefulAsyncUpdateHandler
+
+/-- Encode the successful result of a typed stateful Update Workflow. -/
+def resultWith
+    (codec : Payloads.Codec α) (workflow : StatefulWorkflow Shared α) :
+    StatefulWorkflow Shared Activation.Payloads :=
+  AsyncUpdateHandler.resultWith codec workflow
+
+end StatefulAsyncUpdateHandler
+
+/-- Initial state and root computation constructed together from decoded input. -/
+structure StatefulWorkflowStart (Shared Result : Type) where
+  state : Shared
+  workflow : StatefulWorkflow Shared Result
+
+/-!
+A codec-backed stateful Workflow registration. The application state is a
+typed replay value, never an `IO.Ref`; every mutation crosses the deterministic
+scheduler boundary.
+-/
+structure StatefulRegistered (Input Shared Result : Type) where
+  inputCodec : Payloads.Codec Input
+  resultCodec : Payloads.Codec Result
+  workflow : Input → StatefulWorkflowStart Shared Result
+  query : Option (StatefulQueryHandler Shared) := none
+  update : Option (StatefulUpdateHandler Shared) := none
+  asyncUpdate : Option (StatefulAsyncUpdateHandler Shared) := none
+  sideEffectProvider : SideEffect.Provider := SideEffect.Provider.pure
+  schedulerConfig : Scheduler.Config := {}
+  maxLocalTurns : Nat := 100
 
 /-!
 A codec-backed workflow registration. The input codec decodes the workflow-start
@@ -554,5 +697,80 @@ def frontend
   registered.definition.frontend
 
 end Registered
+
+namespace StatefulRegistered
+
+def definition
+    (registered : StatefulRegistered Input Shared Result) :
+    Deterministic.StatefulDefinition
+      (Internal.StatefulProgram Shared) Internal.ResultEnvelope Shared
+      RegistrationError := {
+  start := fun start => do
+    let arguments := start.arguments.getD { payloads := #[] }
+    let input ← registered.inputCodec.decode arguments
+      |>.mapError RegistrationError.inputDecode
+    let initialized := registered.workflow input
+    pure {
+      shared := initialized.state
+      program := initialized.workflow.run fun result =>
+        .done (.value (registered.resultCodec.encode result))
+    }
+  driver := Internal.statefulDriver {
+    provider := registered.sideEffectProvider
+  }
+  driverForActivation := some fun activation => Internal.statefulDriver {
+    replaying := activation.metadata.replaying
+    markers := activation.sideEffects
+    provider := registered.sideEffectProvider
+  }
+  terminal := fun
+    | .value payloads =>
+        pure (.completeWorkflow { result := some payloads })
+    | .terminal (.cancel attributes) =>
+        pure (.cancelWorkflow attributes)
+    | .terminal (.continueAsNew attributes) =>
+        pure (.continueAsNew attributes)
+  query := registered.query.map fun handler scheduler shared query =>
+    handler scheduler shared query |>.mapError RegistrationError.query
+  update := registered.update.map fun handler scheduler shared update =>
+    handler scheduler shared update |>.mapError RegistrationError.update
+  asyncUpdate := registered.asyncUpdate.map fun handler => {
+    validate := fun scheduler shared update =>
+      handler.validate scheduler shared update
+        |>.mapError RegistrationError.update
+    start := fun scheduler shared update => do
+      let workflow ← handler.handle scheduler shared update
+        |>.mapError RegistrationError.update
+      pure {
+        program := workflow.run fun payloads => .done (.value payloads)
+        complete := fun
+          | .value payloads => pure payloads
+          | .terminal _ => throw <| Payloads.failureOf
+              "Workflow Update returned a root-only terminal result"
+      }
+  }
+  queryFailure := fun
+    | .query detail => Payloads.failureOf detail
+    | .inputDecode error =>
+        Payloads.failureOf s!"Workflow query failed: {repr error}"
+    | .update detail => Payloads.failureOf detail
+  updateFailure := fun
+    | .update detail => Payloads.failureOf detail
+    | .inputDecode error =>
+        Payloads.failureOf s!"Workflow update failed: {repr error}"
+    | .query detail => Payloads.failureOf detail
+  schedulerConfig := registered.schedulerConfig
+  maxLocalTurns := registered.maxLocalTurns
+}
+
+def frontend
+    (registered : StatefulRegistered Input Shared Result) :
+    Engine.Frontend
+      (Deterministic.StatefulState
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope Shared)
+      (Deterministic.Error RegistrationError) :=
+  registered.definition.frontend
+
+end StatefulRegistered
 
 end Temporal.Workflow

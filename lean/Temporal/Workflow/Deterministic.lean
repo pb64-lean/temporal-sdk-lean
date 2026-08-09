@@ -53,6 +53,21 @@ structure AsyncUpdateDefinition
     Scheduler.Scheduler Program Result → Activation.WorkflowUpdate →
       Except DefinitionError (AsyncUpdateProgram Program Result)
 
+/--
+State-aware asynchronous Update admission. Validation and handler creation
+observe the settled application state by value; only the returned scheduler
+program can mutate the live state.
+-/
+structure StatefulAsyncUpdateDefinition
+    (Program Result Shared DefinitionError : Type) where
+  validate :
+    Scheduler.Scheduler Program Result → Shared → Activation.WorkflowUpdate →
+      Except DefinitionError AsyncUpdateValidation :=
+    fun _ _ _ => pure .accept
+  start :
+    Scheduler.Scheduler Program Result → Shared → Activation.WorkflowUpdate →
+      Except DefinitionError (AsyncUpdateProgram Program Result)
+
 /-- One accepted Update awaiting its retained scheduler fiber's completion. -/
 structure PendingUpdate (Result : Type) where
   fiberId : Scheduler.FiberId
@@ -62,10 +77,23 @@ structure PendingUpdate (Result : Type) where
 abbrev Store := Machine.Store.Store
 
 /-- Persistent deterministic frontend state reconstructed by non-sticky replay. -/
+structure StatefulState (Program Result Shared : Type) where
+  scheduler : Option (Scheduler.Scheduler Program Result) := none
+  /-- Present exactly when `scheduler` is present. -/
+  shared : Option Shared := none
+  pendingUpdates : List (PendingUpdate Result) := []
+  terminalSelected : Bool := false
+
+/-- Persistent deterministic frontend state for stateless definitions. -/
 structure State (Program Result : Type) where
   scheduler : Option (Scheduler.Scheduler Program Result) := none
   pendingUpdates : List (PendingUpdate Result) := []
   terminalSelected : Bool := false
+
+/-- Root program and initial typed application state created from Workflow input. -/
+structure StatefulStart (Program Shared : Type) where
+  program : Program
+  shared : Shared
 
 /--
 A language-neutral deterministic Workflow definition.  Query handlers receive
@@ -103,11 +131,47 @@ structure Definition (Program Result DefinitionError : Type) where
   schedulerConfig : Scheduler.Config := {}
   maxLocalTurns : Nat := 100
 
+/--
+A deterministic Workflow definition with typed application state. State is
+threaded through scheduler steps and persisted in replay state; query and
+validation callbacks receive snapshots and cannot replace it.
+-/
+structure StatefulDefinition
+    (Program Result Shared DefinitionError : Type) where
+  start :
+    Activation.WorkflowStart →
+      Except DefinitionError (StatefulStart Program Shared)
+  driver : Scheduler.StatefulDriver Program Action.Action Result Shared
+  driverForActivation : Option
+    (Activation.WorkflowActivation →
+      Scheduler.StatefulDriver Program Action.Action Result Shared) := none
+  terminal : Result → Except DefinitionError Command.Intent
+  query : Option
+    (Scheduler.Scheduler Program Result → Shared → Activation.WorkflowQuery →
+      Except DefinitionError Activation.QueryOutcome) := none
+  /--
+  A successful completion commits the returned replacement state atomically.
+  Rejection and callback failure retain the prior state because rejected
+  Updates are not durable replay events.
+  -/
+  update : Option
+    (Scheduler.Scheduler Program Result → Shared → Activation.WorkflowUpdate →
+      Except DefinitionError (Shared × UpdateHandlerResult)) := none
+  asyncUpdate : Option
+    (StatefulAsyncUpdateDefinition Program Result Shared DefinitionError) := none
+  queryFailure : DefinitionError → Activation.Failure :=
+    fun _ => Payloads.failureOf "Workflow query handler failed"
+  updateFailure : DefinitionError → Activation.Failure :=
+    fun _ => Payloads.failureOf "Workflow update handler failed"
+  schedulerConfig : Scheduler.Config := {}
+  maxLocalTurns : Nat := 100
+
 inductive Error (DefinitionError : Type) where
   | definition (error : DefinitionError)
   | missingWorkflowStart
   | duplicateWorkflowStart
   | workflowStartAfterInitialization
+  | inconsistentWorkflowState
   | scheduler (error : Scheduler.Error)
   | action (error : Action.Error)
   | sideEffectLedgerSequenceMismatch (expected actual : Nat)
@@ -149,34 +213,37 @@ private def classifyJobs
   jobs.foldlM classifyOne {}
 
 private def initializeScheduler
-    (definition : Definition Program Result DefinitionError)
-    (state : State Program Result)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
+    (state : StatefulState Program Result Shared)
     (start : Option Activation.WorkflowStart) :
-    Except (Error DefinitionError) (Scheduler.Scheduler Program Result) := do
-  match state.scheduler, start with
-  | none, none => throw .missingWorkflowStart
-  | some _, some _ => throw .workflowStartAfterInitialization
-  | some scheduler, none => pure scheduler
-  | none, some start =>
-      let program ← match definition.start start with
-        | .ok program => pure program
+    Except (Error DefinitionError)
+      (Scheduler.Scheduler Program Result × Shared) := do
+  match state.scheduler, state.shared, start with
+  | none, none, none => throw .missingWorkflowStart
+  | some _, some _, some _ => throw .workflowStartAfterInitialization
+  | some scheduler, some shared, none => pure (scheduler, shared)
+  | none, none, some start =>
+      let initialized ← match definition.start start with
+        | .ok initialized => pure initialized
         | .error error => throw (.definition error)
-      pure (Scheduler.Scheduler.create program)
+      pure (Scheduler.Scheduler.create initialized.program, initialized.shared)
+  | _, _, _ => throw .inconsistentWorkflowState
 
-private structure Settled (Program Result : Type) where
+private structure Settled (Program Result Shared : Type) where
   scheduler : Scheduler.Scheduler Program Result
+  shared : Shared
   store : Store
   outcome : Scheduler.Outcome Result
 
 private def settleLoop
-    (definition : Definition Program Result DefinitionError)
-    (driver : Scheduler.Driver Program Action.Action Result)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
+    (driver : Scheduler.StatefulDriver Program Action.Action Result Shared)
     (limit : Nat) :
-    Nat → Scheduler.Scheduler Program Result → Store →
-      Except (Error DefinitionError) (Settled Program Result)
-  | 0, _, _ => throw (.localTurnLimitExceeded limit)
-  | remaining + 1, scheduler, store => do
-      let run ← match scheduler.run driver
+    Nat → Scheduler.Scheduler Program Result → Shared → Store →
+      Except (Error DefinitionError) (Settled Program Result Shared)
+  | 0, _, _, _ => throw (.localTurnLimitExceeded limit)
+  | remaining + 1, scheduler, shared, store => do
+      let run ← match scheduler.runStateful shared driver
           definition.schedulerConfig with
         | .ok run => pure run
         | .error error => throw (.scheduler error)
@@ -187,6 +254,7 @@ private def settleLoop
       if drained.jobs.isEmpty then
         pure {
           scheduler := run.scheduler
+          shared := run.shared
           store := drained.store
           outcome := run.outcome
         }
@@ -198,6 +266,7 @@ private def settleLoop
             -- scheduler which correctly rejects work after root closure.
             pure {
               scheduler := run.scheduler
+              shared := run.shared
               store := drained.store
               outcome := run.outcome
             }
@@ -206,38 +275,41 @@ private def settleLoop
                 drained.jobs with
               | .ok scheduler => pure scheduler
               | .error error => throw (.scheduler error)
-            settleLoop definition driver limit remaining scheduler
+            settleLoop definition driver limit remaining scheduler run.shared
               drained.store
 
 private def settle
-    (definition : Definition Program Result DefinitionError)
-    (driver : Scheduler.Driver Program Action.Action Result)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
+    (driver : Scheduler.StatefulDriver Program Action.Action Result Shared)
     (scheduler : Scheduler.Scheduler Program Result)
+    (shared : Shared)
     (store : Store) :
-    Except (Error DefinitionError) (Settled Program Result) :=
+    Except (Error DefinitionError) (Settled Program Result Shared) :=
   settleLoop definition driver definition.maxLocalTurns
-    definition.maxLocalTurns scheduler store
+    definition.maxLocalTurns scheduler shared store
 
 private def answerQuery
-    (definition : Definition Program Result DefinitionError)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
     (scheduler : Scheduler.Scheduler Program Result)
+    (shared : Shared)
     (query : Activation.WorkflowQuery) :
     Except (Error DefinitionError) Activation.QueryResult := do
   let outcome := match definition.query with
     | none => Activation.QueryOutcome.failed <|
         Payloads.failureOf s!"No Workflow query handler is registered for '{query.name}'"
     | some handler =>
-        match handler scheduler query with
+        match handler scheduler shared query with
         | .ok outcome => outcome
         | .error error => .failed (definition.queryFailure error)
   pure { id := query.id, outcome }
 
 private def answerQueries
-    (definition : Definition Program Result DefinitionError)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
     (scheduler : Scheduler.Scheduler Program Result)
+    (shared : Shared)
     (queries : Array Activation.WorkflowQuery) :
     Except (Error DefinitionError) (Array Activation.QueryResult) :=
-  queries.mapM (answerQuery definition scheduler)
+  queries.mapM (answerQuery definition scheduler shared)
 
 private def responseSequence
     (response : UpdateHandlerResult) : Array Activation.UpdateResponse :=
@@ -247,17 +319,24 @@ private def responseSequence
   | .completeFailure failure => #[.accept, .completeFailure failure]
 
 private def answerUpdate
-    (definition : Definition Program Result DefinitionError)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
     (scheduler : Scheduler.Scheduler Program Result)
-    (update : Activation.WorkflowUpdate) : Array Activation.UpdateResult :=
-  let response := match definition.update with
-    | none => UpdateHandlerResult.reject <|
-        Payloads.failureOf s!"No Workflow update handler is registered for '{update.request.input.map (·.name) |>.getD ""}'"
+    (shared : Shared)
+    (update : Activation.WorkflowUpdate) :
+    Shared × Array Activation.UpdateResult :=
+  let (nextShared, response) := match definition.update with
+    | none => (shared, UpdateHandlerResult.reject <|
+        Payloads.failureOf s!"No Workflow update handler is registered for '{update.request.input.map (·.name) |>.getD ""}'")
     | some handler =>
-        match handler scheduler update with
-        | .ok response => response
-        | .error error => .reject (definition.updateFailure error)
-  (responseSequence response).map fun response => { update, response }
+        match handler scheduler shared update with
+        | .ok (candidate, response) =>
+            match response with
+            | .reject _ => (shared, response)
+            | .completeSuccess _ | .completeFailure _ =>
+                (candidate, response)
+        | .error error =>
+            (shared, .reject (definition.updateFailure error))
+  (nextShared, (responseSequence response).map fun response => { update, response })
 
 private structure StagedUpdate (Program Result : Type) where
   update : Activation.WorkflowUpdate
@@ -316,8 +395,9 @@ private def drainAsyncCompletions
   let completed ← exits.foldlM completeAsyncUpdate { pending }
   pure (scheduler, completed.pending, completed.results)
 
-private structure ProcessingState (Program Result : Type) where
+private structure ProcessingState (Program Result Shared : Type) where
   scheduler : Scheduler.Scheduler Program Result
+  shared : Shared
   store : Store
   pending : List (PendingUpdate Result)
   staged : List (StagedUpdate Program Result) := []
@@ -353,17 +433,18 @@ private def reserveUpdateResultCommands
   results.foldlM reserveUpdateResultCommand store
 
 private def settleProcessing
-    (definition : Definition Program Result DefinitionError)
-    (driver : Scheduler.Driver Program Action.Action Result)
-    (state : ProcessingState Program Result) :
-    Except (Error DefinitionError) (ProcessingState Program Result) := do
-  let settled ← settle definition driver state.scheduler state.store
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
+    (driver : Scheduler.StatefulDriver Program Action.Action Result Shared)
+    (state : ProcessingState Program Result Shared) :
+    Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
+  let settled ← settle definition driver state.scheduler state.shared state.store
   let (scheduler, pending, completed) ←
     drainAsyncCompletions settled.scheduler state.pending
   let store ← reserveUpdateResultCommands settled.store completed
   pure {
     state with
     scheduler
+    shared := settled.shared
     store
     pending
     results := state.results ++ completed
@@ -371,10 +452,10 @@ private def settleProcessing
   }
 
 private def stageAcceptedUpdate
-    (state : ProcessingState Program Result)
+    (state : ProcessingState Program Result Shared)
     (update : Activation.WorkflowUpdate)
     (accepted : AsyncUpdateProgram Program Result) :
-    Except (Error DefinitionError) (ProcessingState Program Result) := do
+    Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
   let result : Activation.UpdateResult := { update, response := .accept }
   let store ← reserveUpdateResultCommand state.store result
   pure {
@@ -389,29 +470,30 @@ private def stageAcceptedUpdate
   }
 
 private def rejectUpdate
-    (state : ProcessingState Program Result)
+    (state : ProcessingState Program Result Shared)
     (update : Activation.WorkflowUpdate)
-    (failure : Activation.Failure) : ProcessingState Program Result := {
+    (failure : Activation.Failure) : ProcessingState Program Result Shared := {
   state with results := state.results.push (rejectedResult update failure)
 }
 
 private def stageAsyncUpdate
-    (definition : Definition Program Result DefinitionError)
-    (handler : AsyncUpdateDefinition Program Result DefinitionError)
-    (state : ProcessingState Program Result)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
+    (handler : StatefulAsyncUpdateDefinition
+      Program Result Shared DefinitionError)
+    (state : ProcessingState Program Result Shared)
     (update : Activation.WorkflowUpdate) :
-    Except (Error DefinitionError) (ProcessingState Program Result) := do
+    Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
   let validation ← if update.replayAccepted then
     pure AsyncUpdateValidation.accept
   else
-    match handler.validate state.scheduler update with
+    match handler.validate state.scheduler state.shared update with
     | .ok validation => pure validation
     | .error error =>
         return rejectUpdate state update (definition.updateFailure error)
   match validation with
   | .reject failure => pure (rejectUpdate state update failure)
   | .accept =>
-      let accepted ← match handler.start state.scheduler update with
+      let accepted ← match handler.start state.scheduler state.shared update with
         | .ok accepted => pure accepted
         | .error error =>
             if update.replayAccepted then
@@ -421,27 +503,28 @@ private def stageAsyncUpdate
       stageAcceptedUpdate state update accepted
 
 private def addSynchronousUpdate
-    (definition : Definition Program Result DefinitionError)
-    (state : ProcessingState Program Result)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
+    (state : ProcessingState Program Result Shared)
     (update : Activation.WorkflowUpdate) :
-    Except (Error DefinitionError) (ProcessingState Program Result) := do
-  let results := answerUpdate definition state.scheduler update
+    Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
+  let (shared, results) :=
+    answerUpdate definition state.scheduler state.shared update
   let store ← reserveUpdateResultCommands state.store results
-  pure { state with store, results := state.results ++ results }
+  pure { state with shared, store, results := state.results ++ results }
 
 private def addUpdate
-    (definition : Definition Program Result DefinitionError)
-    (state : ProcessingState Program Result)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
+    (state : ProcessingState Program Result Shared)
     (update : Activation.WorkflowUpdate) :
-    Except (Error DefinitionError) (ProcessingState Program Result) :=
+    Except (Error DefinitionError) (ProcessingState Program Result Shared) :=
   match definition.asyncUpdate with
   | some handler => stageAsyncUpdate definition handler state update
   | none => addSynchronousUpdate definition state update
 
 private def ingestOrderedJob
-    (state : ProcessingState Program Result)
+    (state : ProcessingState Program Result Shared)
     (job : Activation.Job) :
-    Except (Error DefinitionError) (ProcessingState Program Result) := do
+    Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
   if state.scheduler.rootExit.isSome then
     pure state
   else
@@ -451,10 +534,10 @@ private def ingestOrderedJob
     pure { state with scheduler }
 
 private def processOrderedJobs
-    (definition : Definition Program Result DefinitionError)
-    (driver : Scheduler.Driver Program Action.Action Result) :
-    List Activation.Job → ProcessingState Program Result →
-      Except (Error DefinitionError) (ProcessingState Program Result)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
+    (driver : Scheduler.StatefulDriver Program Action.Action Result Shared) :
+    List Activation.Job → ProcessingState Program Result Shared →
+      Except (Error DefinitionError) (ProcessingState Program Result Shared)
   | [], state => pure state
   | job :: rest, state => do
       let state ← match job.variant with
@@ -466,8 +549,8 @@ private def processOrderedJobs
       processOrderedJobs definition driver rest state
 
 private def enqueueStagedUpdates
-    (state : ProcessingState Program Result) :
-    ProcessingState Program Result :=
+    (state : ProcessingState Program Result Shared) :
+    ProcessingState Program Result Shared :=
   if state.scheduler.rootExit.isSome then
     { state with staged := [] }
   else
@@ -484,7 +567,7 @@ private def enqueueStagedUpdates
     { state with scheduler, pending, staged := [] }
 
 private def selectTerminal
-    (definition : Definition Program Result DefinitionError)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
     (alreadySelected : Bool)
     (store : Store) : Scheduler.Outcome Result →
     Except (Error DefinitionError) (Store × Bool)
@@ -515,12 +598,12 @@ private def validateSideEffectSequences :
       validateSideEffectSequences (expected + 1) rest
 
 private def activate
-    (definition : Definition Program Result DefinitionError)
-    (state : State Program Result)
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
+    (state : StatefulState Program Result Shared)
     (store : Store)
     (activation : Activation.WorkflowActivation) :
     Except (Error DefinitionError)
-      (Engine.FrontendTurn (State Program Result)) := do
+      (Engine.FrontendTurn (StatefulState Program Result Shared)) := do
   let classified ← classifyJobs activation.jobs
   if activation.metadata.workflowTaskStartedEventId.isNone then
     unless !classified.start.isSome && classified.schedulerJobs.isEmpty &&
@@ -531,14 +614,18 @@ private def activate
         activation.patches.size)
     let some scheduler := state.scheduler
       | throw .missingWorkflowStart
-    let queryResults ← answerQueries definition scheduler classified.queries
+    let some shared := state.shared
+      | throw .inconsistentWorkflowState
+    let queryResults ← answerQueries definition scheduler shared
+      classified.queries
     return {
       state
       store
       queryResults
       forceCreateNewWorkflowTask := false
     }
-  let scheduler ← initializeScheduler definition state classified.start
+  let (scheduler, shared) ←
+    initializeScheduler definition state classified.start
   let scheduler := scheduler.observePatches activation.patches
   let boundary ← match scheduler.beginActivationAt
       activation.metadata.timestamp with
@@ -553,6 +640,7 @@ private def activate
     activation.sideEffects.toList
   let processed ← processOrderedJobs definition driver activation.jobs.toList {
       scheduler
+      shared
       store
       pending := state.pendingUpdates
     }
@@ -573,7 +661,7 @@ private def activate
     unless settled.scheduler.nextSideEffectValue == expectedSideEffectEnd do
       throw (.sideEffectLedgerConsumptionMismatch expectedSideEffectEnd
         settled.scheduler.nextSideEffectValue)
-  let queryResults ← answerQueries definition settled.scheduler
+  let queryResults ← answerQueries definition settled.scheduler settled.shared
     classified.queries
   let (store, terminalSelected) ← selectTerminal definition
     state.terminalSelected settled.store settled.outcome
@@ -583,6 +671,7 @@ private def activate
   pure {
     state := {
       scheduler := some settled.scheduler
+      shared := some settled.shared
       pendingUpdates := if terminalSelected then [] else settled.pending
       terminalSelected
     }
@@ -592,12 +681,67 @@ private def activate
     forceCreateNewWorkflowTask
   }
 
-/-- Expose a deterministic definition through the pure Engine frontend seam. -/
+/-- Expose a stateful deterministic definition through the Engine frontend. -/
+def StatefulDefinition.frontend
+    (definition : StatefulDefinition Program Result Shared DefinitionError) :
+    Engine.Frontend
+      (StatefulState Program Result Shared) (Error DefinitionError) := {
+  initial := {}
+  activate := activate definition
+}
+
+private def AsyncUpdateDefinition.toStateful
+    (definition : AsyncUpdateDefinition Program Result DefinitionError) :
+    StatefulAsyncUpdateDefinition Program Result Unit DefinitionError := {
+  validate := fun scheduler _ update => definition.validate scheduler update
+  start := fun scheduler _ update => definition.start scheduler update
+}
+
+/-- Lift a legacy stateless definition into the typed-state execution core. -/
+def Definition.toStateful
+    (definition : Definition Program Result DefinitionError) :
+    StatefulDefinition Program Result Unit DefinitionError := {
+  start := fun start => do
+    pure { program := ← definition.start start, shared := () }
+  driver := definition.driver.toStateful
+  driverForActivation := definition.driverForActivation.map fun select activation =>
+    (select activation).toStateful
+  terminal := definition.terminal
+  query := definition.query.map fun handler scheduler _ query =>
+    handler scheduler query
+  update := definition.update.map fun handler scheduler _ update => do
+    pure ((), ← handler scheduler update)
+  asyncUpdate := definition.asyncUpdate.map (·.toStateful)
+  queryFailure := definition.queryFailure
+  updateFailure := definition.updateFailure
+  schedulerConfig := definition.schedulerConfig
+  maxLocalTurns := definition.maxLocalTurns
+}
+
+/-- Expose a backwards-compatible stateless definition through the same core. -/
 def Definition.frontend
     (definition : Definition Program Result DefinitionError) :
     Engine.Frontend (State Program Result) (Error DefinitionError) := {
   initial := {}
-  activate := activate definition
+  activate := fun state store activation => do
+    let stateful : StatefulState Program Result Unit := {
+      scheduler := state.scheduler
+      shared := state.scheduler.map fun _ => ()
+      pendingUpdates := state.pendingUpdates
+      terminalSelected := state.terminalSelected
+    }
+    let turn ← activate definition.toStateful stateful store activation
+    pure {
+      state := {
+        scheduler := turn.state.scheduler
+        pendingUpdates := turn.state.pendingUpdates
+        terminalSelected := turn.state.terminalSelected
+      }
+      store := turn.store
+      queryResults := turn.queryResults
+      updateResults := turn.updateResults
+      forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
+    }
 }
 
 end Temporal.Workflow.Deterministic

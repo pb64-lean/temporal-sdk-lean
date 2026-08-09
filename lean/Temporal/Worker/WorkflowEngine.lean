@@ -97,7 +97,7 @@ def names (registry : Registry) : Array String :=
 Register an already type-erased handler. This advanced escape hatch preserves
 safe, unambiguous type routing but cannot verify the handler's namespace or
 determinism; ordinary registrations should use `register?` or
-`registerFrontend?`.
+`registerStateful?`, or `registerFrontend?`.
 -/
 def registerOpaqueHandler?
     (registry : Registry)
@@ -135,6 +135,18 @@ def register?
     (registry : Registry)
     (workflowType : String)
     (registered : Temporal.Workflow.Registered Input Result) : Option Registry :=
+  registry.registerFrontend? workflowType registered.frontend
+
+/--
+Register one codec-backed Workflow with typed deterministic application state.
+The state type remains known until the closed frontend crosses the same
+handler type-erasure boundary as a stateless registration.
+-/
+def registerStateful?
+    (registry : Registry)
+    (workflowType : String)
+    (registered : Temporal.Workflow.StatefulRegistered Input Shared Result) :
+    Option Registry :=
   registry.registerFrontend? workflowType registered.frontend
 
 private def invalidWorkflowType :

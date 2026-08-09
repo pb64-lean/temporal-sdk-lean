@@ -1031,6 +1031,372 @@ private def testUpdateSignalEventOrdering : IO Unit := do
         "Update validator did not observe the earlier Signal"
   | _ => fail "Signal-first activation accepted against the wrong snapshot"
 
+private structure CounterState where
+  value : Nat
+  trace : List String := []
+deriving BEq, Repr
+
+private def incrementCounter
+    (label : String) (amount : Nat := 1) :
+    StatefulWorkflow CounterState Unit :=
+  WorkflowState.modify fun state => {
+    state with
+    value := state.value + amount
+    trace := state.trace ++ [label]
+  }
+
+private def counterWorkflow
+    (input : String) : StatefulWorkflowStart CounterState Unit := {
+  state := { value := input.length, trace := [s!"initial:{input}"] }
+  workflow := do
+    let first ← Fiber.spawn unitCodec (incrementCounter "child-1")
+    let second ← Fiber.spawn unitCodec (incrementCounter "child-2")
+    let _ ← Fiber.joinOrFail first
+    let _ ← Fiber.joinOrFail second
+    let signal ← Workflow.waitSignal "counter"
+    incrementCounter s!"signal:{signal.identity}" 10
+    Workflow.quiesce
+}
+
+private def counterQuery
+    (_ : Scheduler.Scheduler
+      (Internal.StatefulProgram CounterState) Internal.ResultEnvelope)
+    (state : CounterState) (query : Activation.WorkflowQuery) :
+    Except String Activation.QueryOutcome :=
+  if query.name == "counter" then
+    pure (.answered (stringCodec.encode s!"{state.value}"))
+  else
+    throw s!"unsupported stateful query '{query.name}'"
+
+private def counterRegistration :
+    StatefulRegistered String CounterState Unit := {
+  inputCodec := stringCodec
+  resultCodec := unitCodec
+  workflow := counterWorkflow
+  query := some counterQuery
+  update := some fun _ state update =>
+    let name := update.request.input.map (·.name) |>.getD ""
+    if name == "increment" then
+      pure ({ state with
+        value := state.value + 1
+        trace := state.trace ++ ["update"]
+      }, .completeSuccess (stringCodec.encode s!"observed:{state.value}"))
+    else if name == "reject" then
+      pure ({ value := 999, trace := ["must-not-commit"] },
+        .reject (Payloads.failureOf "stateful Update rejected"))
+    else
+      throw s!"unsupported stateful Update '{name}'"
+}
+
+private def counterActivation
+    (signalFirst : Bool) (updateName : String) :
+    IO Activation.WorkflowActivation := do
+  let some startEventId := Activation.EventId.ofInt64? 1
+    | fail "valid stateful start Event ID was rejected"
+  let signalEventValue : Int64 := if signalFirst then 2 else 3
+  let updateEventValue : Int64 := if signalFirst then 3 else 2
+  let some signalEventId := Activation.EventId.ofInt64? signalEventValue
+    | fail "valid stateful Signal Event ID was rejected"
+  let some updateEventId := Activation.EventId.ofInt64? updateEventValue
+    | fail "valid stateful Update Event ID was rejected"
+  let some taskEventId := Activation.EventId.ofInt64? 4
+    | fail "valid stateful Workflow Task Event ID was rejected"
+  let some timestamp := Activation.WorkflowTimestamp.ofParts?
+      1_700_000_126 456
+    | fail "valid stateful Workflow timestamp was rejected"
+  let start : Activation.Job := {
+    sourceEventId := some startEventId
+    variant := .startWorkflow {
+      arguments := some (stringCodec.encode "seed")
+      originalExecutionRunId := "run-1"
+      firstExecutionRunId := "run-1"
+      attempt := 1
+    }
+  }
+  let signal : Activation.Job := {
+    sourceEventId := some signalEventId
+    variant := .signalWorkflow {
+      name := "counter"
+      identity := "sender"
+    }
+  }
+  let update : Activation.Job := {
+    sourceEventId := some updateEventId
+    variant := .updateWorkflow {
+      requestMessageId := "counter-update/request"
+      protocolInstanceId := "counter-update"
+      sequencingEventId := updateEventId
+      request := workflowUpdateRequest updateName "counter-update"
+        "counter-request"
+    }
+  }
+  let query : Activation.Job := {
+    sourceEventId := none
+    variant := .queryWorkflow {
+      id := .request "counter-query"
+      name := "counter"
+    }
+  }
+  let ordered := if signalFirst then #[start, signal, update]
+    else #[start, update, signal]
+  let metadata : Activation.Metadata := {
+    temporalNamespace := "payments"
+    workflowId := "workflow-1"
+    runId := "run-1"
+    workflowType := "StatefulCounterWorkflow"
+    workflowTaskStartedEventId := some taskEventId
+    timestamp
+    replaying := false
+    historyLength := 4
+  }
+  let some activation := Activation.WorkflowActivation.create?
+      metadata (ordered.push query)
+    | fail "stateful Signal/Update activation was rejected"
+  pure activation
+
+private abbrev CounterFrontendState :=
+  Deterministic.StatefulState
+    (Internal.StatefulProgram CounterState) Internal.ResultEnvelope CounterState
+
+private def decodedQuery
+    (turn : Engine.FrontendTurn CounterFrontendState)
+    (detail : String) : IO String := do
+  let some result := turn.queryResults[0]?
+    | fail s!"{detail}: query result was missing"
+  match result.outcome with
+  | .answered payloads =>
+      match stringCodec.decode payloads with
+      | .ok value => pure value
+      | .error error => fail s!"{detail}: query result was invalid: {repr error}"
+  | .failed failure => fail s!"{detail}: query failed: {failure.«message»}"
+
+private def completedUpdateValue
+    (turn : Engine.FrontendTurn CounterFrontendState)
+    (detail : String) : IO String := do
+  let some result := turn.updateResults.find? fun result =>
+      match result.response with
+      | .completeSuccess _ => true
+      | _ => false
+    | fail s!"{detail}: successful Update completion was missing"
+  let .completeSuccess payloads := result.response
+    | fail s!"{detail}: selected Update result changed kind"
+  match stringCodec.decode payloads with
+  | .ok value => pure value
+  | .error error => fail s!"{detail}: Update result was invalid: {repr error}"
+
+private def testStatefulSignalUpdateAndQuery : IO Unit := do
+  let frontend := counterRegistration.frontend
+  let signalFirstActivation ← counterActivation true "increment"
+  let signalFirst ← match frontend.activate frontend.initial
+      Machine.Store.empty signalFirstActivation with
+    | .ok turn => pure turn
+    | .error error => fail s!"Signal-first stateful activation failed: {repr error}"
+  let some signalFirstState := signalFirst.state.shared
+    | fail "Signal-first stateful activation lost application state"
+  expect (signalFirstState.value == 17 &&
+      signalFirstState.trace == ["initial:seed", "child-1", "child-2",
+        "signal:sender", "update"])
+    "Signal-first execution lost initial, child, Signal, or Update state"
+  expect ((← completedUpdateValue signalFirst "Signal-first stateful Update") ==
+      "observed:16")
+    "Signal-first Update did not observe the earlier Signal mutation"
+  expect ((← decodedQuery signalFirst "Signal-first stateful query") == "17")
+    "stateful query did not read the committed Update state"
+
+  let updateFirstActivation ← counterActivation false "increment"
+  let updateFirst ← match frontend.activate frontend.initial
+      Machine.Store.empty updateFirstActivation with
+    | .ok turn => pure turn
+    | .error error => fail s!"Update-first stateful activation failed: {repr error}"
+  let some updateFirstState := updateFirst.state.shared
+    | fail "Update-first stateful activation lost application state"
+  expect (updateFirstState.value == 17)
+    "Update-first execution lost a deterministic state transition"
+  expect ((← completedUpdateValue updateFirst "Update-first stateful Update") ==
+      "observed:6")
+    "Update-first handler observed a later Signal mutation"
+  expect ((← decodedQuery updateFirst "Update-first stateful query") == "17")
+    "stateful query changed final state across equivalent job orders"
+
+  let rejectedActivation ← counterActivation true "reject"
+  let rejected ← match frontend.activate frontend.initial
+      Machine.Store.empty rejectedActivation with
+    | .ok turn => pure turn
+    | .error error => fail s!"Rejected stateful activation failed: {repr error}"
+  let some rejectedState := rejected.state.shared
+    | fail "rejected stateful activation lost application state"
+  expect (rejectedState.value == 16 &&
+      !rejectedState.trace.contains "must-not-commit")
+    "rejected synchronous Update committed its candidate state"
+  expect ((← decodedQuery rejected "post-rejection stateful query") == "16")
+    "query did not observe rollback after Update rejection"
+  let some rejection := rejected.updateResults[0]?
+    | fail "stateful Update rejection was missing"
+  match rejection.response with
+  | .reject failure =>
+      expect (failure.«message» == "stateful Update rejected")
+        "stateful Update rejection changed its failure"
+  | _ => fail "stateful Update rejection became an accepted completion"
+
+private def replaySignalEvent (eventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowExecutionSignaled with
+  attributes := some (.workflow_execution_signaled_event_attributes {
+    signal_name := "counter"
+    identity := "replay-sender"
+  })
+}
+
+private def counterReplayTask : Engine.WorkflowTask :=
+  let current := task #[
+    workflowStarted (some (stringCodec.encode "seed")),
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_126,
+    workflowTaskCompleted 4 2 3,
+    replaySignalEvent 5,
+    workflowTaskScheduled 6,
+    workflowTaskStarted 7 6 1_700_000_127
+  ] 7
+  { current with previous_started_event_id := 3 }
+
+private def testStatefulNonStickyReplay : IO Unit := do
+  let first ← getOk "first stateful non-sticky reconstruction failed" <|
+    Engine.run "payments" counterRegistration.frontend counterReplayTask
+  let second ← getOk "second stateful non-sticky reconstruction failed" <|
+    Engine.run "payments" counterRegistration.frontend counterReplayTask
+  let some firstState := first.finalState.shared
+    | fail "first non-sticky reconstruction lost application state"
+  let some secondState := second.finalState.shared
+    | fail "second non-sticky reconstruction lost application state"
+  expect (first.activationCount == 2 && second.activationCount == 2 &&
+      firstState == secondState && firstState.value == 16 &&
+      firstState.trace == ["initial:seed", "child-1", "child-2",
+        "signal:replay-sender"])
+    "non-sticky replay did not reconstruct the same typed Workflow state"
+
+private def asyncCounterRegistration :
+    StatefulRegistered String CounterState Unit := {
+  inputCodec := stringCodec
+  resultCodec := unitCodec
+  workflow := fun input => {
+    state := { value := input.length, trace := [s!"initial:{input}"] }
+    workflow := do
+      Workflow.quiesce
+      Workflow.quiesce
+  }
+  query := some counterQuery
+  asyncUpdate := some {
+    validate := fun _ state _ =>
+      if state.value == 4 then pure .accept
+      else pure (.reject (Payloads.failureOf "unexpected initial state"))
+    handle := fun _ state _ => do
+      unless state.value == 4 do
+        throw "asynchronous handler observed the wrong admission snapshot"
+      pure (StatefulAsyncUpdateHandler.resultWith stringCodec do
+        incrementCounter "async-before-timer" 20
+        let resolution ← Timer.sleep timerAttributes
+        unless resolution == .fired do
+          Workflow.failMessage "stateful Update Timer did not fire"
+        incrementCounter "async-after-timer" 30
+        let settled ← WorkflowState.get
+        pure s!"async:{settled.value}")
+  }
+}
+
+private def asyncCounterActivation : IO Activation.WorkflowActivation := do
+  let base ← counterActivation false "async"
+  let some start := base.jobs[0]?
+    | fail "stateful async start job was missing"
+  let some update := base.jobs[1]?
+    | fail "stateful async Update job was missing"
+  let some activation := Activation.WorkflowActivation.create?
+      base.metadata #[start, update]
+    | fail "stateful asynchronous Update activation was rejected"
+  pure activation
+
+private def asyncCounterFollowup : IO Activation.WorkflowActivation := do
+  let some startedEventId := Activation.EventId.ofInt64? 5
+    | fail "valid stateful async follow-up Event ID was rejected"
+  let some timestamp := Activation.WorkflowTimestamp.ofParts?
+      1_700_000_128 456
+    | fail "valid stateful async follow-up timestamp was rejected"
+  let metadata : Activation.Metadata := {
+    temporalNamespace := "payments"
+    workflowId := "workflow-1"
+    runId := "run-1"
+    workflowType := "StatefulAsyncCounterWorkflow"
+    workflowTaskStartedEventId := some startedEventId
+    timestamp
+    replaying := false
+    historyLength := 5
+  }
+  let jobs : Array Activation.Job := #[
+    {
+      sourceEventId := none
+      variant := .resolveTimer {
+        seq := Activation.OperationSeq.ofNat 1
+        resolution := .fired
+      }
+    },
+    {
+      sourceEventId := none
+      variant := .queryWorkflow {
+        id := .request "async-counter-query"
+        name := "counter"
+      }
+    }
+  ]
+  let some activation := Activation.WorkflowActivation.create? metadata jobs
+    | fail "stateful async follow-up activation was rejected"
+  pure activation
+
+private def testStatefulAsyncUpdateAcrossSuspension : IO Unit := do
+  let frontend := asyncCounterRegistration.frontend
+  let activation ← asyncCounterActivation
+  let admitted ← match frontend.activate frontend.initial Machine.Store.empty
+      activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"stateful async Update admission failed: {repr error}"
+  let some admittedState := admitted.state.shared
+    | fail "stateful async Update admission lost application state"
+  expect (admittedState.value == 24 &&
+      admittedState.trace == ["initial:seed", "async-before-timer"] &&
+      admitted.state.pendingUpdates.length == 1)
+    "stateful async Update did not retain its pre-suspension mutation"
+  let some acceptance := admitted.updateResults[0]?
+    | fail "stateful async Update omitted acceptance"
+  match acceptance.response with
+  | .accept => pure ()
+  | _ => fail "stateful async Update completed before suspension"
+  let encoded ← match UpdateBoundary.advance UpdateBoundary.State.empty
+      { updates := #[acceptance.update] } admitted.updateResults with
+    | .ok (_, encoded) => pure encoded
+    | .error error => fail s!"stateful async acceptance encoding failed: {repr error}"
+  let protocolStore ← encoded.effects.foldlM (fun store effect =>
+    match Machine.Store.emitProtocol store effect with
+    | .ok store => pure store
+    | .error error =>
+        fail s!"stateful async acceptance emission failed: {repr error}")
+    admitted.store
+  let finalized ← match Machine.Store.finalizeCommands protocolStore with
+    | .ok finalized => pure finalized
+    | .error error => fail s!"stateful async Timer finalization failed: {repr error}"
+  let followup ← asyncCounterFollowup
+  let completed ← match frontend.activate admitted.state finalized.store
+      followup with
+    | .ok turn => pure turn
+    | .error error => fail s!"stateful async Update completion failed: {repr error}"
+  let some completedState := completed.state.shared
+    | fail "stateful async Update completion lost application state"
+  expect (completedState.value == 54 &&
+      completedState.trace == ["initial:seed", "async-before-timer",
+        "async-after-timer"] && completed.state.pendingUpdates.isEmpty)
+    "stateful async Update lost its live state across suspension"
+  expect ((← completedUpdateValue completed "stateful async Update") ==
+      "async:54")
+    "stateful async Update completed from a stale state snapshot"
+  expect ((← decodedQuery completed "post-async stateful query") == "54")
+    "query did not observe the async Update's committed live state"
+
 private def timeTask : Engine.WorkflowTask :=
   let queries := (Std.HashMap.emptyWithCapacity 2)
     |>.insert "time-request" { query_type := "logical-time" }
@@ -1467,6 +1833,9 @@ def runTests : IO Unit := do
   testAsyncUpdateDoesNotDeferRootTerminal
   testAsynchronousUpdateEngineReplay
   testUpdateSignalEventOrdering
+  testStatefulSignalUpdateAndQuery
+  testStatefulNonStickyReplay
+  testStatefulAsyncUpdateAcrossSuspension
   testCodecsTimeAndEventWaits
   testTypedOperationWaits
   testChildStartAndResultWaits

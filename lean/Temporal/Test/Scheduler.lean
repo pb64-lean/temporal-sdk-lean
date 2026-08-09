@@ -83,10 +83,72 @@ private def driver
   | .complete result => .complete result
   | .spin => .yieldNow .spin
 
+private def qualifiedStatelessConstructor : Step Program String String :=
+  Step.complete "qualified"
+
+private def isStatelessCompletion : Step Program String String → Bool
+  | .emit _ _
+  | .allocateOperation _ _
+  | .allocateSideEffect _
+  | .resolvePatch _ _ _
+  | .trackOperation _ _ _
+  | .spawn _ _
+  | .yieldNow _
+  | .join _ _
+  | .waitSignal _ _
+  | .waitCancellation _
+  | .waitActivity _ _
+  | .waitTimer _ _
+  | .waitChildStart _ _
+  | .waitChildResult _ _
+  | .waitExternalSignal _ _
+  | .waitExternalCancellation _ _
+  | .quiesce _
+  | .fail _
+  | .abort _ => false
+  | .complete _ => true
+
 private def runOk
     (detail : String) (scheduler : Scheduler Program String) :
     IO (RunResult Program String String) :=
   getOk detail (scheduler.run driver)
+
+private structure SharedState where
+  modifications : Nat := 0
+  trace : List String := []
+deriving BEq, Repr
+
+private inductive StatefulProgram where
+  | modify (label : String) (next : StatefulProgram)
+  | spawn
+      (child : StatefulProgram) (resume : FiberId → StatefulProgram)
+  | join
+      (fiberId : FiberId)
+      (resume : FiberExit String → StatefulProgram)
+  | signal
+      (name : String)
+      (resume : Activation.WorkflowSignal → StatefulProgram)
+  | complete (result : String)
+
+private def statefulDriver
+    (_ : FiberId) (_ : Option Activation.WorkflowTimestamp) :
+    StatefulProgram →
+      StatefulStep StatefulProgram String String SharedState
+  | .modify label next => .modifyState fun shared =>
+      ({
+        modifications := shared.modifications + 1
+        trace := shared.trace ++ [label]
+      }, next)
+  | .spawn child resume => .spawn child resume
+  | .join fiberId resume => .join fiberId resume
+  | .signal name resume => .waitSignal name resume
+  | .complete result => .complete result
+
+private def runStatefulOk
+    (detail : String) (scheduler : Scheduler StatefulProgram String)
+    (shared : SharedState) :
+    IO (StatefulRunResult StatefulProgram String String SharedState) :=
+  getOk detail (scheduler.runStateful shared statefulDriver)
 
 private def expectCompleted
     (result : RunResult Program String String) (expected : String)
@@ -102,6 +164,8 @@ private def signalJob (identity : String) : Activation.Job := {
 }
 
 private def testFifoFibersAndJoin : IO Unit := do
+  expect (isStatelessCompletion qualifiedStatelessConstructor)
+    "legacy Step construction or exhaustive matching changed"
   let root : Program := .spawn
     (.emit "child-1" (.yieldNow (.emit "child-2" (.complete "child"))))
     (fun childId =>
@@ -117,6 +181,50 @@ private def testFifoFibersAndJoin : IO Unit := do
   expect (second.actions == first.actions && second.steps == first.steps)
     "repeating the same interleaving changed the schedule"
   expectCompleted first "root" "FIFO run"
+
+private def testAtomicFifoState : IO Unit := do
+  let child (label : String) : StatefulProgram :=
+    .modify s!"{label}-1" <| .modify s!"{label}-2" <|
+      .complete label
+  let root : StatefulProgram :=
+    .spawn (child "a") fun a =>
+    .spawn (child "b") fun b =>
+    .modify "root" <| .join a fun _ => .join b fun _ =>
+      .complete "stateful"
+  let result ← runStatefulOk "stateful FIFO run failed"
+    (Scheduler.create root) {}
+  expect (result.shared.modifications == 5)
+    "concurrent state transitions lost an update"
+  expect (result.shared.trace == ["a-1", "a-2", "b-1", "root", "b-2"])
+    "state transitions did not follow FIFO fiber scheduling"
+  match result.outcome with
+  | .completed (.completed value) =>
+      expect (value == "stateful") "stateful root returned the wrong result"
+  | _ => fail "stateful FIFO root did not complete"
+
+private def testStateAcrossBlockedRun : IO Unit := do
+  let root : StatefulProgram :=
+    .modify "before-block" <| .signal "go" fun signal =>
+      .modify signal.identity (.complete "resumed")
+  let blocked ← runStatefulOk "stateful block failed"
+    (Scheduler.create root) {}
+  expect (blocked.shared.modifications == 1 &&
+      blocked.shared.trace == ["before-block"])
+    "state before an event wait was not returned"
+  match blocked.outcome with
+  | .blocked => pure ()
+  | _ => fail "stateful signal wait did not block"
+  let scheduler ← getOk "stateful signal ingestion failed" <|
+    blocked.scheduler.ingestAt (timestamp 9) #[signalJob "after-resume"]
+  let completed ← runStatefulOk "stateful resume failed"
+    scheduler blocked.shared
+  expect (completed.shared.modifications == 2 &&
+      completed.shared.trace == ["before-block", "after-resume"])
+    "state was not preserved across blocked scheduler turns"
+  match completed.outcome with
+  | .completed (.completed value) =>
+      expect (value == "resumed") "resumed stateful root returned the wrong result"
+  | _ => fail "resumed stateful root did not complete"
 
 private def testSignalBuffering : IO Unit := do
   let root : Program :=
@@ -479,6 +587,8 @@ private def testTypedRejections : IO Unit := do
 
 def run : IO Unit := do
   testFifoFibersAndJoin
+  testAtomicFifoState
+  testStateAcrossBlockedRun
   testSignalBuffering
   testGlobalOperationAllocation
   testExactOperationRouting

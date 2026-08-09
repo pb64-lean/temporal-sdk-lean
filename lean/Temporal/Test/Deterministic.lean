@@ -354,6 +354,258 @@ private def testDirectQueryDoesNotResumeQuiescentWorkflow : IO Unit := do
   expect (scheduler.rootExit.isNone && scheduler.quiescent.length == 1)
     "direct query advanced or removed the replayed quiescent fiber"
 
+private structure SharedState where
+  value : Nat
+  trace : List String := []
+deriving BEq, Repr
+
+private inductive StatefulTestProgram where
+  | modify
+      (label : String) (amount : Nat) (next : StatefulTestProgram)
+  | wait
+
+private def statefulTestDriver :
+    Scheduler.StatefulDriver StatefulTestProgram Action.Action Nat SharedState :=
+  fun _ _ program => match program with
+  | .modify label amount next => .modifyState fun shared =>
+      ({
+        value := shared.value + amount
+        trace := shared.trace ++ [label]
+      }, next)
+  | .wait => .waitSignal "advance" fun _ =>
+      .modify "signal" 100 .wait
+
+private def statefulDefinition :
+    StatefulDefinition StatefulTestProgram Nat SharedState DefinitionError := {
+  start := fun _ => pure {
+    program := .modify "initialized" 1 .wait
+    shared := { value := 10 }
+  }
+  driver := statefulTestDriver
+  terminal := fun _ => pure (.completeWorkflow {})
+  query := some fun _ shared query =>
+    if query.name == "state" then
+      pure (.answered {
+        payloads := #[Payloads.stringPayload s!"{shared.value}"]
+      })
+    else
+      throw .invalidQuery
+  update := some fun _ shared update =>
+    match update.request.input.map (·.name) with
+    | some "increment" =>
+        pure ({
+          value := shared.value + 7
+          trace := shared.trace ++ ["committed-update"]
+        }, .completeSuccess {})
+    | some "reject" =>
+        pure ({ value := 999, trace := shared.trace ++ ["rejected-update"] },
+          .reject (Payloads.failureOf "rejected"))
+    | _ => throw .invalidQuery
+  updateFailure := fun _ => Payloads.failureOf "invalid stateful update"
+}
+
+private def activationEventId (value : Int64) : Activation.EventId :=
+  (Activation.EventId.ofInt64? value).getD
+    (panic! "invalid activation Event ID")
+
+private def activationTimestamp
+    (seconds : Int64) : Activation.WorkflowTimestamp :=
+  (Activation.WorkflowTimestamp.ofParts? seconds 0).getD
+    (panic! "invalid activation timestamp")
+
+private def statefulActivation
+    (startedEventId : Int64) (jobs : Array Activation.Job)
+    (replaying : Bool := false) : Except String Activation.WorkflowActivation :=
+  match Activation.WorkflowActivation.create? {
+    temporalNamespace := "payments"
+    workflowId := "workflow-1"
+    runId := "run-1"
+    workflowType := "DeterministicWorkflow"
+    workflowTaskStartedEventId := some (activationEventId startedEventId)
+    timestamp := activationTimestamp startedEventId
+    replaying
+  } jobs with
+  | some activation => pure activation
+  | none => throw "invalid stateful test activation"
+
+private def statefulStartJob : Activation.Job := {
+  sourceEventId := some (activationEventId 1)
+  variant := .startWorkflow {
+    originalExecutionRunId := "run-1"
+    firstExecutionRunId := "run-1"
+    attempt := 1
+  }
+}
+
+private def statefulUpdate
+    (eventId : Int64) (id name : String) : Activation.WorkflowUpdate := {
+  requestMessageId := s!"{id}/request"
+  protocolInstanceId := id
+  sequencingEventId := activationEventId eventId
+  request := {
+    «meta» := some { update_id := id, identity := "client" }
+    input := some { name }
+    request_id := s!"{id}-request"
+  }
+}
+
+private def statefulUpdateJob
+    (eventId : Int64) (id name : String) : Activation.Job := {
+  sourceEventId := some (activationEventId eventId)
+  variant := .updateWorkflow (statefulUpdate eventId id name)
+}
+
+private def statefulQueryJob : Activation.Job := {
+  sourceEventId := none
+  variant := .queryWorkflow {
+    id := .request "state-request"
+    name := "state"
+  }
+}
+
+private def getFrontendOk
+    (detail : String) :
+    Except (Deterministic.Error DefinitionError) α → IO α
+  | .ok value => pure value
+  | .error error => fail s!"{detail}: {repr error}"
+
+private def getActivation
+    (detail : String) : Except String Activation.WorkflowActivation →
+      IO Activation.WorkflowActivation
+  | .ok activation => pure activation
+  | .error error => fail s!"{detail}: {error}"
+
+private def queryAnswerString
+    (detail : String) (result : Activation.QueryResult) : IO String := do
+  let payloads ← match result.outcome with
+    | .answered payloads => pure payloads
+    | .failed failure => fail s!"{detail}: {failure.«message»}"
+  match Payloads.stringAt payloads.payloads 0 detail with
+  | .ok value => pure value
+  | .error error => fail s!"{detail}: {repr error}"
+
+private def testStatefulInitializationUpdatesAndQueries : IO Unit := do
+  let frontend := statefulDefinition.frontend
+  let initialActivation ← getActivation "stateful initialization" <|
+    statefulActivation 1 #[statefulStartJob]
+  let initialized ← getFrontendOk "stateful initialization failed" <|
+    frontend.activate frontend.initial Machine.Store.empty
+      initialActivation
+  let some initialShared := initialized.state.shared
+    | fail "stateful initialization omitted shared state"
+  expect (initialShared == {
+      value := 11
+      trace := ["initialized"]
+    }) "initial state did not persist through the scheduler turn"
+  let updateActivation ← getActivation "stateful Update activation" <|
+    statefulActivation 4 #[
+      statefulUpdateJob 2 "commit" "increment",
+      statefulUpdateJob 3 "rollback" "reject",
+      statefulQueryJob
+    ]
+  let turn ← getFrontendOk "stateful Update activation failed" <|
+    frontend.activate initialized.state initialized.store updateActivation
+  let some shared := turn.state.shared
+    | fail "stateful Update activation omitted shared state"
+  expect (shared == {
+      value := 18
+      trace := ["initialized", "committed-update"]
+    }) "Update commit or rejection rollback produced the wrong shared state"
+  expect (turn.updateResults.size == 3)
+    "stateful synchronous Updates emitted the wrong response sequence"
+  let responses : Array Activation.UpdateResponse :=
+    turn.updateResults.map (·.response)
+  match responses[0]?, responses[1]?, responses[2]? with
+  | some Activation.UpdateResponse.accept,
+      some (Activation.UpdateResponse.completeSuccess _),
+      some (Activation.UpdateResponse.reject failure) =>
+      expect (failure.«message» == "rejected")
+        "stateful Update rejection lost its failure"
+  | _, _, _ => fail "stateful synchronous Update responses changed order"
+  let some queryResult := turn.queryResults[0]?
+    | fail "stateful post-Update query result was missing"
+  expect ((← queryAnswerString "stateful query answer" queryResult) == "18")
+    "query did not observe committed state after rejected-state rollback"
+
+private def testInconsistentStatefulInvariant : IO Unit := do
+  let frontend := statefulDefinition.frontend
+  let initialActivation ← getActivation "stateful invariant setup" <|
+    statefulActivation 1 #[statefulStartJob]
+  let initialized ← getFrontendOk "stateful invariant setup failed" <|
+    frontend.activate frontend.initial Machine.Store.empty
+      initialActivation
+  let inconsistent := {
+    initialized.state with shared := none
+  }
+  let emptyActivation ← getActivation "stateful invariant activation" <|
+    statefulActivation 2 #[]
+  match frontend.activate inconsistent initialized.store emptyActivation with
+  | .error .inconsistentWorkflowState => pure ()
+  | .error error =>
+      fail s!"inconsistent stateful invariant returned {repr error}"
+  | .ok _ => fail "scheduler state without shared state was accepted"
+
+private def workflowTaskScheduledAt (eventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskScheduled with
+  attributes := some (.workflow_task_scheduled_event_attributes { attempt := 1 })
+}
+
+private def workflowTaskStartedAt
+    (eventId scheduledEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskStarted with
+  event_time := some { seconds := 1_700_000_000 + eventId, nanos := 0 }
+  attributes := some (.workflow_task_started_event_attributes {
+    scheduled_event_id := scheduledEventId
+  })
+}
+
+private def workflowSignaled (eventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowExecutionSignaled with
+  attributes := some (.workflow_execution_signaled_event_attributes {
+    signal_name := "advance"
+    identity := "replay-test"
+  })
+}
+
+private def statefulReplayTask : Engine.WorkflowTask := {
+  currentTask ((Std.HashMap.emptyWithCapacity 1).insert "state-request" {
+    query_type := "state"
+  }) with
+  previous_started_event_id := 3
+  started_event_id := 7
+  history := some { events := #[
+    workflowStarted,
+    workflowTaskScheduled,
+    workflowTaskStarted,
+    workflowTaskCompleted,
+    workflowSignaled 5,
+    workflowTaskScheduledAt 6,
+    workflowTaskStartedAt 7 6
+  ] }
+}
+
+private def testStatefulEngineReplayReconstruction : IO Unit := do
+  let result ← getOk "stateful Engine replay failed" <|
+    Engine.run "payments" statefulDefinition.frontend statefulReplayTask
+  expect (result.activationCount == 2)
+    "stateful replay did not process replay and current activations"
+  let some shared := result.finalState.shared
+    | fail "stateful Engine replay omitted reconstructed state"
+  expect (shared == {
+      value := 111
+      trace := ["initialized", "signal"]
+    }) "Engine replay did not reconstruct typed shared state deterministically"
+  let some queryResult := result.completion.queryResults.get? "state-request"
+    | fail "stateful replay completion omitted its query result"
+  let some answer := queryResult.answer
+    | fail "stateful replay query omitted its answer"
+  let answerValue ← match Payloads.stringAt answer.payloads 0
+      "stateful replay query" with
+    | .ok value => pure value
+    | .error error => fail s!"stateful replay query was malformed: {repr error}"
+  expect (answerValue == "111")
+    "current query did not observe state reconstructed during replay"
+
 def runTests : IO Unit := do
   testLocalResolutionReachesOneTerminal
   testLocalTurnBound
@@ -362,6 +614,9 @@ def runTests : IO Unit := do
   testStartErrorsAndPerQueryFailures
   testRootFailureBecomesTerminalIntent
   testDirectQueryDoesNotResumeQuiescentWorkflow
+  testStatefulInitializationUpdatesAndQueries
+  testInconsistentStatefulInvariant
+  testStatefulEngineReplayReconstruction
   IO.println "Temporal deterministic Workflow frontend tests passed"
 
 end Temporal.Test.Deterministic

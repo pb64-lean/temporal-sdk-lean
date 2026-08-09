@@ -47,12 +47,16 @@ operations, markers, and terminal lifecycles; its canonical protocol boundary
 covers retained Workflow Update admission, rejection, acceptance, and
 completion across Workflow Tasks.  The public Workflow layer provides
 deterministic time, suspension, typed operation handles, Signals, Queries,
-synchronous read-only Updates, asynchronous Update handlers with replay-safe
-validation and ordinary Workflow effects, generic marker/Search Attribute/Memo
-commands, replay-safe side effects, and durable `patched`/`deprecatePatch`
-code-evolution decisions with current and legacy Temporal marker compatibility.
-The same engine is available through an offline replayer and a live Workflow
-Task handler adapter.
+synchronous and asynchronous Updates, and typed application state whose atomic
+transitions are scheduled and replayed with Workflow fibers. Queries and Update
+validators receive read-only snapshots; accepted Update handlers and ordinary
+Workflow code can change the live state through deterministic instructions.
+The layer also provides generic marker/Search Attribute/Memo commands,
+replay-safe side effects, and durable `patched`/`deprecatePatch` code-evolution
+decisions with current and legacy Temporal marker compatibility. A live
+Workflow Task handler adapter and a lower-level scripted command-matching
+replayer are available; saved-history replay through the complete production
+engine remains future compatibility work.
 
 Workflow workers require a Temporal server that advertises Workflow Task SDK
 metadata support through `GetSystemInfo`. Worker startup checks that capability
@@ -64,6 +68,14 @@ with `patched`; after every relevant execution has advanced through that call,
 deploy `deprecatePatch`; only after histories have advanced through the
 deprecation may the call be removed. Patch IDs are durable history identities:
 choose them uniquely and never reuse an ID for another code change.
+
+For typed application state, define a `StatefulRegistered Input State Result`.
+Its `workflow` callback returns the input-derived initial state beside a
+`StatefulWorkflow State Result`. Workflow code reads or atomically changes the
+live value through `WorkflowState.get`, `set`, `modify`, and `modifyGet`;
+state-aware Query and Update callbacks receive the settled typed snapshot.
+Install the definition with `WorkflowEngine.Registry.registerStateful?`.
+Ordinary `Registered` definitions remain the stateless `Unit` specialization.
 
 ## Error taxonomy
 
