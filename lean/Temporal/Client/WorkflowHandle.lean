@@ -75,7 +75,8 @@ deriving BEq, DecidableEq, Repr
 
 namespace QueryRejectCondition
 
-private def toWire : QueryRejectCondition → Int32
+private def toWire : QueryRejectCondition →
+    _root_.temporal.api.enums.v1.QueryRejectCondition
   | .none => Temporal.Proto.queryRejectConditionNone
   | .notOpen => Temporal.Proto.queryRejectConditionNotOpen
   | .notCompletedCleanly =>
@@ -405,35 +406,35 @@ private partial def poll
       else
         poll handle cancellation options page.nextPageToken
           (emptyPages + 1) visitedRunIds
-  | some (.completed payloads newRunId) =>
-      if newRunId.isEmpty then
-        pure (completedOutcome handle payloads)
+  | some (.completed close) =>
+      if close.newExecutionRunId.isEmpty then
+        pure (completedOutcome handle close.result)
       else
-        match nextRun handle newRunId visitedRunIds with
+        match nextRun handle close.newExecutionRunId visitedRunIds with
         | .error error => pure (.error error)
         | .ok (next, visitedRunIds) =>
             if options.followRunChain then
               poll next cancellation options ByteArray.empty emptyPages
                 visitedRunIds
             else
-              pure (completedOutcome handle payloads)
-  | some (.failed wireFailure newRunId) =>
-      if newRunId.isEmpty then
-        pure (failedOutcome wireFailure options)
+              pure (completedOutcome handle close.result)
+  | some (.failed close) =>
+      if close.newExecutionRunId.isEmpty then
+        pure (failedOutcome close.failure options)
       else
-        match nextRun handle newRunId visitedRunIds with
+        match nextRun handle close.newExecutionRunId visitedRunIds with
         | .error error => pure (.error error)
         | .ok (next, visitedRunIds) =>
             if options.followRunChain then
               poll next cancellation options ByteArray.empty emptyPages
                 visitedRunIds
             else
-              pure (failedOutcome wireFailure options)
-  | some (.timedOut newRunId) =>
-      if newRunId.isEmpty then
+              pure (failedOutcome close.failure options)
+  | some (.timedOut close) =>
+      if close.newExecutionRunId.isEmpty then
         pure (.ok .timedOut)
       else
-        match nextRun handle newRunId visitedRunIds with
+        match nextRun handle close.newExecutionRunId visitedRunIds with
         | .error error => pure (.error error)
         | .ok (next, visitedRunIds) =>
             if options.followRunChain then
@@ -441,8 +442,8 @@ private partial def poll
                 visitedRunIds
             else
               pure (.ok .timedOut)
-  | some .canceled => pure (.ok .canceled)
-  | some (.terminated reason) => pure (.ok (.terminated reason))
+  | some (.canceled _) => pure (.ok .canceled)
+  | some (.terminated close) => pure (.ok (.terminated close.reason))
   | some (.continuedAsNew runId) =>
       match nextRun handle runId visitedRunIds with
       | .error error => pure (.error error)

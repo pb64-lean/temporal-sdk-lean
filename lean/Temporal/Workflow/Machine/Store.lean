@@ -25,6 +25,7 @@ namespace Temporal.Workflow.Machine.Store
 open Temporal.Workflow
 
 abbrev Event := _root_.temporal.api.history.v1.HistoryEvent
+abbrev EventType := _root_.temporal.api.enums.v1.EventType
 
 inductive OperationKind where
   | activity
@@ -641,7 +642,7 @@ private def beginEvent (store : Store) (event : Event) : Except Error Store := d
   pure { store with lastHistoryEventId := some eventId }
 
 private def unroutable (event : Event) : Except Error α :=
-  throw (.unroutableKnownMachineEvent event.event_id event.event_type)
+  throw (.unroutableKnownMachineEvent event.event_id event.event_type.toInt32)
 
 private def absorbActivityEvent
     (store : Store) (index : Nat) (entry : ActivityEntry)
@@ -660,7 +661,8 @@ private def absorbActivityEvent
 
 private def routeActivity (store : Store) (event : Event) : Except Error Store := do
   if event.event_type == Temporal.Proto.eventActivityTaskScheduled then
-    let some attributes := event.activity_task_scheduled_event_attributes
+    let some (.activity_task_scheduled_event_attributes attributes) :=
+        event.attributes
       | unroutable event
     let some index := findIndex? store.activities (fun entry =>
         entry.activityId == attributes.activity_id)
@@ -673,67 +675,63 @@ private def routeActivity (store : Store) (event : Event) : Except Error Store :
       | throw (.invalidHistoryEventId event.event_id)
     pure (absorbActivityEvent store index entry step (some sourceEventId))
   else
-    let scheduledEventId? :=
-      if event.event_type == Temporal.Proto.eventActivityTaskStarted then
-        event.activity_task_started_event_attributes.map (·.scheduled_event_id)
-      else if event.event_type == Temporal.Proto.eventActivityTaskCompleted then
-        event.activity_task_completed_event_attributes.map (·.scheduled_event_id)
-      else if event.event_type == Temporal.Proto.eventActivityTaskFailed then
-        event.activity_task_failed_event_attributes.map (·.scheduled_event_id)
-      else if event.event_type == Temporal.Proto.eventActivityTaskTimedOut then
-        event.activity_task_timed_out_event_attributes.map (·.scheduled_event_id)
-      else if event.event_type ==
-          Temporal.Proto.eventActivityTaskCancelRequested then
-        event.activity_task_cancel_requested_event_attributes.map
-          (·.scheduled_event_id)
-      else if event.event_type == Temporal.Proto.eventActivityTaskCanceled then
-        event.activity_task_canceled_event_attributes.map (·.scheduled_event_id)
-      else
-        none
+    let scheduledEventId? := match event.event_type, event.attributes with
+      | .EVENT_TYPE_ACTIVITY_TASK_STARTED,
+          some (.activity_task_started_event_attributes attributes) =>
+          some attributes.scheduled_event_id
+      | .EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+          some (.activity_task_completed_event_attributes attributes) =>
+          some attributes.scheduled_event_id
+      | .EVENT_TYPE_ACTIVITY_TASK_FAILED,
+          some (.activity_task_failed_event_attributes attributes) =>
+          some attributes.scheduled_event_id
+      | .EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+          some (.activity_task_timed_out_event_attributes attributes) =>
+          some attributes.scheduled_event_id
+      | .EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED,
+          some (.activity_task_cancel_requested_event_attributes attributes) =>
+          some attributes.scheduled_event_id
+      | .EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+          some (.activity_task_canceled_event_attributes attributes) =>
+          some attributes.scheduled_event_id
+      | _, _ => none
     let some scheduledEventId := scheduledEventId? | unroutable event
     let some index := findIndex? store.activities (fun entry =>
         entry.scheduledEventId.map (·.toInt64) == some scheduledEventId)
       | unroutable event
     let some entry := store.activities[index]? | unroutable event
-    let step ←
-      if event.event_type == Temporal.Proto.eventActivityTaskStarted then
-        let some attributes := event.activity_task_started_event_attributes
-          | unroutable event
+    let step ← match event.event_type, event.attributes with
+      | .EVENT_TYPE_ACTIVITY_TASK_STARTED,
+          some (.activity_task_started_event_attributes attributes) =>
         match entry.machine.applyStarted event.event_id attributes with
         | .ok step => pure step
         | .error error => throw (.activity error)
-      else if event.event_type == Temporal.Proto.eventActivityTaskCompleted then
-        let some attributes := event.activity_task_completed_event_attributes
-          | unroutable event
+      | .EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+          some (.activity_task_completed_event_attributes attributes) =>
         match entry.machine.applyCompleted event.event_id attributes with
         | .ok step => pure step
         | .error error => throw (.activity error)
-      else if event.event_type == Temporal.Proto.eventActivityTaskFailed then
-        let some attributes := event.activity_task_failed_event_attributes
-          | unroutable event
+      | .EVENT_TYPE_ACTIVITY_TASK_FAILED,
+          some (.activity_task_failed_event_attributes attributes) =>
         match entry.machine.applyFailed event.event_id attributes with
         | .ok step => pure step
         | .error error => throw (.activity error)
-      else if event.event_type == Temporal.Proto.eventActivityTaskTimedOut then
-        let some attributes := event.activity_task_timed_out_event_attributes
-          | unroutable event
+      | .EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+          some (.activity_task_timed_out_event_attributes attributes) =>
         match entry.machine.applyTimedOut event.event_id attributes with
         | .ok step => pure step
         | .error error => throw (.activity error)
-      else if event.event_type ==
-          Temporal.Proto.eventActivityTaskCancelRequested then
-        let some attributes :=
-            event.activity_task_cancel_requested_event_attributes
-          | unroutable event
+      | .EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED,
+          some (.activity_task_cancel_requested_event_attributes attributes) =>
         match entry.machine.applyCancelRequested event.event_id attributes with
         | .ok step => pure step
         | .error error => throw (.activity error)
-      else
-        let some attributes := event.activity_task_canceled_event_attributes
-          | unroutable event
+      | .EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+          some (.activity_task_canceled_event_attributes attributes) =>
         match entry.machine.applyCanceled event.event_id attributes with
         | .ok step => pure step
         | .error error => throw (.activity error)
+      | _, _ => unroutable event
     pure (absorbActivityEvent store index entry step)
 
 private def absorbTimerEvent
@@ -752,20 +750,22 @@ private def absorbTimerEvent
   enqueueJobs store step.jobs
 
 private def routeTimer (store : Store) (event : Event) : Except Error Store := do
-  let index? :=
-    if event.event_type == Temporal.Proto.eventTimerStarted then
-      event.timer_started_event_attributes.bind fun attributes =>
-        findIndex? store.timers (fun entry =>
+  let index? := match event.event_type, event.attributes with
+    | .EVENT_TYPE_TIMER_STARTED,
+        some (.timer_started_event_attributes attributes) =>
+        findIndex? store.timers (fun (entry : TimerEntry) =>
           entry.timerId == attributes.timer_id)
-    else
-      let startedEventId? :=
-        if event.event_type == Temporal.Proto.eventTimerFired then
-          event.timer_fired_event_attributes.map (·.started_event_id)
-        else
-          event.timer_canceled_event_attributes.map (·.started_event_id)
-      startedEventId?.bind fun startedEventId =>
-        findIndex? store.timers (fun entry =>
-          entry.startedEventId.map (·.toInt64) == some startedEventId)
+    | .EVENT_TYPE_TIMER_FIRED,
+        some (.timer_fired_event_attributes attributes) =>
+        findIndex? store.timers (fun (entry : TimerEntry) =>
+          entry.startedEventId.map Activation.EventId.toInt64 ==
+            some attributes.started_event_id)
+    | .EVENT_TYPE_TIMER_CANCELED,
+        some (.timer_canceled_event_attributes attributes) =>
+        findIndex? store.timers (fun (entry : TimerEntry) =>
+          entry.startedEventId.map Activation.EventId.toInt64 ==
+            some attributes.started_event_id)
+    | _, _ => none
   let some index := index? | unroutable event
   let some entry := store.timers[index]? | unroutable event
   let step ← match Timer.applyEvent entry.machine event with
@@ -788,45 +788,49 @@ private def absorbChildEvent
   enqueueJobs store step.jobs
 
 private def routeChild (store : Store) (event : Event) : Except Error Store := do
-  let index? :=
-    if event.event_type ==
-        Temporal.Proto.eventStartChildWorkflowExecutionInitiated then
-      event.start_child_workflow_execution_initiated_event_attributes.bind
-        fun attributes => findIndex? store.children (fun entry =>
+  let index? := match event.event_type, event.attributes with
+    | .EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED,
+        some (.start_child_workflow_execution_initiated_event_attributes
+          attributes) =>
+        findIndex? store.children (fun (entry : ChildEntry) =>
           entry.workflowId == attributes.workflow_id)
-    else
-      let initiatedEventId? :=
-        if event.event_type ==
-            Temporal.Proto.eventStartChildWorkflowExecutionFailed then
-          event.start_child_workflow_execution_failed_event_attributes.map
-            (·.initiated_event_id)
-        else if event.event_type ==
-            Temporal.Proto.eventChildWorkflowExecutionStarted then
-          event.child_workflow_execution_started_event_attributes.map
-            (·.initiated_event_id)
-        else if event.event_type ==
-            Temporal.Proto.eventChildWorkflowExecutionCompleted then
-          event.child_workflow_execution_completed_event_attributes.map
-            (·.initiated_event_id)
-        else if event.event_type ==
-            Temporal.Proto.eventChildWorkflowExecutionFailed then
-          event.child_workflow_execution_failed_event_attributes.map
-            (·.initiated_event_id)
-        else if event.event_type ==
-            Temporal.Proto.eventChildWorkflowExecutionTimedOut then
-          event.child_workflow_execution_timed_out_event_attributes.map
-            (·.initiated_event_id)
-        else if event.event_type ==
-            Temporal.Proto.eventChildWorkflowExecutionCanceled then
-          event.child_workflow_execution_canceled_event_attributes.map
-            (·.initiated_event_id)
-        else
-          event.child_workflow_execution_terminated_event_attributes.map
-            (·.initiated_event_id)
-      initiatedEventId?.bind fun initiatedEventId =>
-        findIndex? store.children (fun entry =>
-          entry.machine.initiatedEventId.map (·.toInt64) ==
-            some initiatedEventId)
+    | .EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED,
+        some (.start_child_workflow_execution_failed_event_attributes
+          attributes) =>
+        findIndex? store.children (fun (entry : ChildEntry) =>
+          entry.machine.initiatedEventId.map Activation.EventId.toInt64 ==
+            some attributes.initiated_event_id)
+    | .EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
+        some (.child_workflow_execution_started_event_attributes attributes) =>
+        findIndex? store.children (fun (entry : ChildEntry) =>
+          entry.machine.initiatedEventId.map Activation.EventId.toInt64 ==
+            some attributes.initiated_event_id)
+    | .EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED,
+        some (.child_workflow_execution_completed_event_attributes attributes) =>
+        findIndex? store.children (fun (entry : ChildEntry) =>
+          entry.machine.initiatedEventId.map Activation.EventId.toInt64 ==
+            some attributes.initiated_event_id)
+    | .EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED,
+        some (.child_workflow_execution_failed_event_attributes attributes) =>
+        findIndex? store.children (fun (entry : ChildEntry) =>
+          entry.machine.initiatedEventId.map Activation.EventId.toInt64 ==
+            some attributes.initiated_event_id)
+    | .EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT,
+        some (.child_workflow_execution_timed_out_event_attributes attributes) =>
+        findIndex? store.children (fun (entry : ChildEntry) =>
+          entry.machine.initiatedEventId.map Activation.EventId.toInt64 ==
+            some attributes.initiated_event_id)
+    | .EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED,
+        some (.child_workflow_execution_canceled_event_attributes attributes) =>
+        findIndex? store.children (fun (entry : ChildEntry) =>
+          entry.machine.initiatedEventId.map Activation.EventId.toInt64 ==
+            some attributes.initiated_event_id)
+    | .EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED,
+        some (.child_workflow_execution_terminated_event_attributes attributes) =>
+        findIndex? store.children (fun (entry : ChildEntry) =>
+          entry.machine.initiatedEventId.map Activation.EventId.toInt64 ==
+            some attributes.initiated_event_id)
+    | _, _ => none
   let some index := index? | unroutable event
   let some entry := store.children[index]? | unroutable event
   let step ← match Child.applyEvent entry.machine event with
@@ -847,25 +851,25 @@ private def absorbSignalEvent
 
 private def routeExternalSignal
     (store : Store) (event : Event) : Except Error Store := do
-  let index? :=
-    if event.event_type ==
-        Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated then
-      event.signal_external_workflow_execution_initiated_event_attributes.bind
-        fun attributes => findIndex? store.externalSignals (fun entry =>
+  let index? := match event.event_type, event.attributes with
+    | .EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED,
+        some (.signal_external_workflow_execution_initiated_event_attributes
+          attributes) =>
+        findIndex? store.externalSignals (fun (entry : SignalEntry) =>
           entry.commandId == attributes.control)
-    else
-      let initiatedEventId? :=
-        if event.event_type ==
-            Temporal.Proto.eventExternalWorkflowExecutionSignaled then
-          event.external_workflow_execution_signaled_event_attributes.map
-            (·.initiated_event_id)
-        else
-          event.signal_external_workflow_execution_failed_event_attributes.map
-            (·.initiated_event_id)
-      initiatedEventId?.bind fun initiatedEventId =>
-        findIndex? store.externalSignals (fun entry =>
-          entry.machine.initiatedEventId.map (·.toInt64) ==
-            some initiatedEventId)
+    | .EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_SIGNALED,
+        some (.external_workflow_execution_signaled_event_attributes
+          attributes) =>
+        findIndex? store.externalSignals (fun (entry : SignalEntry) =>
+          entry.machine.initiatedEventId.map Activation.EventId.toInt64 ==
+            some attributes.initiated_event_id)
+    | .EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED,
+        some (.signal_external_workflow_execution_failed_event_attributes
+          attributes) =>
+        findIndex? store.externalSignals (fun (entry : SignalEntry) =>
+          entry.machine.initiatedEventId.map Activation.EventId.toInt64 ==
+            some attributes.initiated_event_id)
+    | _, _ => none
   let some index := index? | unroutable event
   let some entry := store.externalSignals[index]? | unroutable event
   let step ← match External.Signal.applyEvent entry.machine event with
@@ -886,25 +890,27 @@ private def absorbCancelEvent
 
 private def routeExternalCancel
     (store : Store) (event : Event) : Except Error Store := do
-  let index? :=
-    if event.event_type ==
-        Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated then
-      event.request_cancel_external_workflow_execution_initiated_event_attributes.bind
-        fun attributes => findIndex? store.externalCancels (fun entry =>
+  let index? := match event.event_type, event.attributes with
+    | .EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED,
+        some
+          (.request_cancel_external_workflow_execution_initiated_event_attributes
+            attributes) =>
+        findIndex? store.externalCancels (fun (entry : CancelEntry) =>
           entry.commandId == attributes.control)
-    else
-      let initiatedEventId? :=
-        if event.event_type ==
-            Temporal.Proto.eventExternalWorkflowExecutionCancelRequested then
-          event.external_workflow_execution_cancel_requested_event_attributes.map
-            (·.initiated_event_id)
-        else
-          event.request_cancel_external_workflow_execution_failed_event_attributes.map
-            (·.initiated_event_id)
-      initiatedEventId?.bind fun initiatedEventId =>
-        findIndex? store.externalCancels (fun entry =>
-          entry.machine.initiatedEventId.map (·.toInt64) ==
-            some initiatedEventId)
+    | .EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
+        some (.external_workflow_execution_cancel_requested_event_attributes
+          attributes) =>
+        findIndex? store.externalCancels (fun (entry : CancelEntry) =>
+          entry.machine.initiatedEventId.map Activation.EventId.toInt64 ==
+            some attributes.initiated_event_id)
+    | .EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED,
+        some
+          (.request_cancel_external_workflow_execution_failed_event_attributes
+            attributes) =>
+        findIndex? store.externalCancels (fun (entry : CancelEntry) =>
+          entry.machine.initiatedEventId.map Activation.EventId.toInt64 ==
+            some attributes.initiated_event_id)
+    | _, _ => none
   let some index := index? | unroutable event
   let some entry := store.externalCancels[index]? | unroutable event
   let step ← match External.CancelRequest.applyEvent entry.machine event with
@@ -926,7 +932,7 @@ private def routeTerminal (store : Store) (event : Event) : Except Error Store :
     | .error error => throw (.terminal error)
   pure { store with terminal := terminal }
 
-private def isActivityEvent (eventType : Int32) : Bool :=
+private def isActivityEvent (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventActivityTaskScheduled ||
     eventType == Temporal.Proto.eventActivityTaskStarted ||
     eventType == Temporal.Proto.eventActivityTaskCompleted ||
@@ -935,12 +941,12 @@ private def isActivityEvent (eventType : Int32) : Bool :=
     eventType == Temporal.Proto.eventActivityTaskCancelRequested ||
     eventType == Temporal.Proto.eventActivityTaskCanceled
 
-private def isTimerEvent (eventType : Int32) : Bool :=
+private def isTimerEvent (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventTimerStarted ||
     eventType == Temporal.Proto.eventTimerFired ||
     eventType == Temporal.Proto.eventTimerCanceled
 
-private def isChildEvent (eventType : Int32) : Bool :=
+private def isChildEvent (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventStartChildWorkflowExecutionInitiated ||
     eventType == Temporal.Proto.eventStartChildWorkflowExecutionFailed ||
     eventType == Temporal.Proto.eventChildWorkflowExecutionStarted ||
@@ -950,19 +956,19 @@ private def isChildEvent (eventType : Int32) : Bool :=
     eventType == Temporal.Proto.eventChildWorkflowExecutionCanceled ||
     eventType == Temporal.Proto.eventChildWorkflowExecutionTerminated
 
-private def isExternalSignalEvent (eventType : Int32) : Bool :=
+private def isExternalSignalEvent (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated ||
     eventType == Temporal.Proto.eventExternalWorkflowExecutionSignaled ||
     eventType == Temporal.Proto.eventSignalExternalWorkflowExecutionFailed
 
-private def isExternalCancelEvent (eventType : Int32) : Bool :=
+private def isExternalCancelEvent (eventType : EventType) : Bool :=
   eventType ==
       Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated ||
     eventType == Temporal.Proto.eventExternalWorkflowExecutionCancelRequested ||
     eventType ==
       Temporal.Proto.eventRequestCancelExternalWorkflowExecutionFailed
 
-private def isTerminalEvent (eventType : Int32) : Bool :=
+private def isTerminalEvent (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventWorkflowExecutionCompleted ||
     eventType == Temporal.Proto.eventWorkflowExecutionFailed ||
     eventType == Temporal.Proto.eventWorkflowExecutionTimedOut ||
@@ -970,32 +976,27 @@ private def isTerminalEvent (eventType : Int32) : Bool :=
     eventType == Temporal.Proto.eventWorkflowExecutionTerminated ||
     eventType == Temporal.Proto.eventWorkflowExecutionContinuedAsNew
 
-private def isStructuralEvent (eventType : Int32) : Bool :=
+private def isStructuralEvent (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventWorkflowTaskScheduled ||
     eventType == Temporal.Proto.eventWorkflowTaskStarted ||
     eventType == Temporal.Proto.eventWorkflowTaskFailed ||
     eventType == Temporal.Proto.eventWorkflowTaskTimedOut
 
-private def isImmediateCommandEvent (eventType : Int32) : Bool :=
+private def isImmediateCommandEvent (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventMarkerRecorded ||
     eventType == Temporal.Proto.eventUpsertWorkflowSearchAttributes ||
     eventType == Temporal.Proto.eventWorkflowPropertiesModified
 
 private def routeImmediateCommand
     (store : Store) (event : Event) : Except Error Store :=
-  if event.event_type == Temporal.Proto.eventMarkerRecorded then
-    if event.marker_recorded_event_attributes.isSome then pure store
-    else unroutable event
-  else if event.event_type ==
-      Temporal.Proto.eventUpsertWorkflowSearchAttributes then
-    if event.upsert_workflow_search_attributes_event_attributes.isSome then
-      pure store
-    else
-      unroutable event
-  else if event.workflow_properties_modified_event_attributes.isSome then
-    pure store
-  else
-    unroutable event
+  match event.event_type, event.attributes with
+  | .EVENT_TYPE_MARKER_RECORDED,
+      some (.marker_recorded_event_attributes _) => pure store
+  | .EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+      some (.upsert_workflow_search_attributes_event_attributes _) => pure store
+  | .EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED,
+      some (.workflow_properties_modified_event_attributes _) => pure store
+  | _, _ => unroutable event
 
 private def applyOneEvent (store : Store) (event : Event) : Except Error Store := do
   let store ← beginEvent store event
@@ -1027,7 +1028,7 @@ private def applyOneEvent (store : Store) (event : Event) : Except Error Store :
   else if event.worker_may_ignore then
     pure store
   else
-    throw (.unsupportedSemanticEvent event.event_id event.event_type)
+    throw (.unsupportedSemanticEvent event.event_id event.event_type.toInt32)
 
 private def applyEventList (store : Store) : List Event → Except Error Store
   | [] => pure store

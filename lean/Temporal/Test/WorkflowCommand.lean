@@ -22,28 +22,15 @@ private def bytes (values : Array UInt8) : ByteArray :=
   ByteArray.mk values
 
 private def attributeCount (command : WireCommand) : Nat :=
-  #[
-    command.schedule_activity_task_command_attributes.isSome,
-    command.start_timer_command_attributes.isSome,
-    command.complete_workflow_execution_command_attributes.isSome,
-    command.fail_workflow_execution_command_attributes.isSome,
-    command.request_cancel_activity_task_command_attributes.isSome,
-    command.cancel_timer_command_attributes.isSome,
-    command.cancel_workflow_execution_command_attributes.isSome,
-    command.request_cancel_external_workflow_execution_command_attributes.isSome,
-    command.record_marker_command_attributes.isSome,
-    command.continue_as_new_workflow_execution_command_attributes.isSome,
-    command.start_child_workflow_execution_command_attributes.isSome,
-    command.signal_external_workflow_execution_command_attributes.isSome,
-    command.upsert_workflow_search_attributes_command_attributes.isSome,
-    command.protocol_message_command_attributes.isSome,
-    command.modify_workflow_properties_command_attributes.isSome
-  ].foldl (fun count present => count + if present then 1 else 0) 0
+  if command.attributes.isSome then 1 else 0
+
+private abbrev CommandType :=
+  _root_.temporal.api.enums.v1.CommandType
 
 private structure Case where
   label : String
   intent : Intent
-  commandType : Int32
+  commandType : CommandType
   expected : ByteArray
 
 private def cases : Array Case := #[

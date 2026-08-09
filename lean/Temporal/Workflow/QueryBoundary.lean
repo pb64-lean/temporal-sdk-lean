@@ -108,21 +108,17 @@ private def containsId
     (ids : Array Activation.QueryId) (id : Activation.QueryId) : Bool :=
   ids.any (· == id)
 
-private def queryResultTypeAnswered : Int32 := 1
-
-private def queryResultTypeFailed : Int32 := 2
-
 private def failedQueryMessage (failure : Activation.Failure) : String :=
   let detail := Temporal.Payloads.boundedFailureDetail failure.«message»
   if detail.isEmpty then "Workflow query failed" else detail
 
 private def encodeOutcome : Activation.QueryOutcome → WireQueryResult
   | .answered result => {
-      result_type := queryResultTypeAnswered
-      answer := result
+      result_type := Temporal.Proto.queryResultTypeAnswered
+      answer := some result
     }
   | .failed failure => {
-      result_type := queryResultTypeFailed
+      result_type := Temporal.Proto.queryResultTypeFailed
       -- Temporal still validates this compatibility field even when the
       -- structured Failure arm is present. Keep the complete Failure while
       -- bounding the duplicated plain-text diagnostic.

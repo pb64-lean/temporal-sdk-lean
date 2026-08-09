@@ -13,26 +13,28 @@ private def expectEq [BEq α] [Repr α]
   unless actual == expected do
     fail s!"{detail}: expected {repr expected}, got {repr actual}"
 
-private def event (eventId : Int64) (eventType : Int32) : Event := {
+private def event
+    (eventId : Int64)
+    (eventType : Temporal.Workflow.History.EventType) : Event := {
   event_id := eventId
   event_type := eventType
 }
 
 private def start (eventId : Int64 := 1) (attempt : Int32 := 2) : Event := {
   event eventId Temporal.Proto.eventWorkflowExecutionStarted with
-  workflow_execution_started_event_attributes := some {
+  attributes := some (.workflow_execution_started_event_attributes {
     input := some { payloads := #[] }
     header := some {}
     original_execution_run_id := "original-run"
     first_execution_run_id := "first-run"
     continued_execution_run_id := "previous-run"
     attempt
-  }
+  })
 }
 
 private def signal (eventId : Int64 := 4) : Event := {
   event eventId Temporal.Proto.eventWorkflowExecutionSignaled with
-  workflow_execution_signaled_event_attributes := some {
+  attributes := some (.workflow_execution_signaled_event_attributes {
     signal_name := "ready"
     input := some { payloads := #[] }
     header := some {}
@@ -41,15 +43,15 @@ private def signal (eventId : Int64 := 4) : Event := {
       workflow_id := "source-workflow"
       run_id := "source-run"
     }
-  }
+  })
 }
 
 private def cancelRequested (eventId : Int64 := 5) : Event := {
   event eventId Temporal.Proto.eventWorkflowExecutionCancelRequested with
-  workflow_execution_cancel_requested_event_attributes := some {
+  attributes := some (.workflow_execution_cancel_requested_event_attributes {
     cause := "operator request"
     identity := "operator"
-  }
+  })
 }
 
 private def testOrderedProjection : IO Unit := do
@@ -102,10 +104,7 @@ private def testMalformedDirectEvents : IO Unit := do
       expectEq actual (.invalidAttempt 1 0)
         "zero Workflow attempt produced the wrong error"
   | .ok _ => fail "zero Workflow attempt was accepted"
-  match fromEvent {
-      event 4 Temporal.Proto.eventWorkflowExecutionSignaled with
-      workflow_execution_signaled_event_attributes := none
-    } with
+  match fromEvent (event 4 Temporal.Proto.eventWorkflowExecutionSignaled) with
   | .error actual =>
       expectEq actual (.missingAttributes .workflowSignaled 4)
         "missing signal attributes produced the wrong error"

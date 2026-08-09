@@ -195,7 +195,7 @@ private def resolutionJob
 }
 
 private def canceledFailure (details : Option Payloads) : Failure := {
-  canceled_failure_info := some { details }
+  failure_info := some (.canceled_failure_info { details })
 }
 
 private def resolve

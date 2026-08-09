@@ -11,7 +11,10 @@ private def fail (detail : String) : IO α :=
 private def expect (condition : Bool) (detail : String) : IO Unit :=
   unless condition do fail detail
 
-private def event (id : Int64) (eventType : Int32) : Event := {
+private abbrev EventType :=
+  _root_.temporal.api.enums.v1.EventType
+
+private def event (id : Int64) (eventType : EventType) : Event := {
   event_id := id
   event_type := eventType
 }

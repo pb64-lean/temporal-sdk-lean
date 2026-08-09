@@ -223,7 +223,11 @@ private def testRequestConstructionAndDefaults : IO Unit := do
 private def testTypedExecute : IO Unit := do
   let expected : RunResult := { summary := "processed-41" }
   let h ← harness [started "run-result" "workflow-result"] [{
-    event := some (.completed (resultCodec.encode expected) "")
+    event := some (.completed {
+      result := resultCodec.encode expected
+      workflowTaskCompletedEventId := 0
+      newExecutionRunId := ""
+    })
     nextPageToken := ByteArray.empty
   }]
   let ids ← generator ["execute-request"]

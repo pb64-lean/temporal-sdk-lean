@@ -5,9 +5,9 @@ import Temporal.Proto.Wire
 # Typed Temporal failures
 
 The wire `Failure` record represents its mutually-exclusive failure-info
-families as independent optional fields.  This module exposes a closed typed
-sum, validates the identities and History references carried by provenance
-records, and rejects wire values which populate more than one known family.
+families with the canonical protobuf oneof. This module exposes a closed typed
+sum and validates the identities and History references carried by provenance
+records.
 
 Conversion from untrusted wire values is bounded by cause depth and by the
 size of the complete protobuf encoding.  The latter includes payloads and
@@ -26,6 +26,12 @@ abbrev WireActivityType := _root_.temporal.api.common.v1.ActivityType
 abbrev WireWorkflowExecution :=
   _root_.temporal.api.common.v1.WorkflowExecution
 abbrev WireWorkflowType := _root_.temporal.api.common.v1.WorkflowType
+abbrev ApplicationErrorCategory :=
+  _root_.temporal.api.enums.v1.ApplicationErrorCategory
+abbrev TimeoutType := _root_.temporal.api.enums.v1.TimeoutType
+abbrev RetryState := _root_.temporal.api.enums.v1.RetryState
+abbrev NexusHandlerRetryBehavior :=
+  _root_.temporal.api.enums.v1.NexusHandlerErrorRetryBehavior
 abbrev UnknownFields :=
   Std.HashMap Nat (Array Protobuf.Encoding.ProtoVal)
 
@@ -44,19 +50,21 @@ structure Application where
   nonRetryable : Bool
   details : Option Payloads
   nextRetryDelay : Option Duration
-  category : Int32
+  category : ApplicationErrorCategory
   unknownFields : UnknownFields := {}
 
 structure Timeout where
-  timeoutType : Int32
+  timeoutType : TimeoutType
   lastHeartbeatDetails : Option Payloads
   unknownFields : UnknownFields := {}
 
 structure Canceled where
   details : Option Payloads
+  identity : String := ""
   unknownFields : UnknownFields := {}
 
 structure Terminated where
+  identity : String := ""
   unknownFields : UnknownFields := {}
 
 structure Server where
@@ -73,7 +81,7 @@ structure Activity where
   identity : String
   activityType : WireActivityType
   activityId : String
-  retryState : Int32
+  retryState : RetryState
   unknownFields : UnknownFields := {}
 
 structure ChildWorkflow where
@@ -82,7 +90,21 @@ structure ChildWorkflow where
   workflowType : WireWorkflowType
   initiatedEventId : Int64
   startedEventId : Int64
-  retryState : Int32
+  retryState : RetryState
+  unknownFields : UnknownFields := {}
+
+structure NexusOperation where
+  scheduledEventId : Int64
+  endpoint : String
+  service : String
+  operation : String
+  operationId : String
+  operationToken : String
+  unknownFields : UnknownFields := {}
+
+structure NexusHandler where
+  typeName : String
+  retryBehavior : NexusHandlerRetryBehavior
   unknownFields : UnknownFields := {}
 
 /-- Exactly one semantic failure-info family. -/
@@ -96,6 +118,8 @@ inductive Info where
   | reset (value : Reset)
   | activity (value : Activity)
   | childWorkflow (value : ChildWorkflow)
+  | nexusOperation (value : NexusOperation)
+  | nexusHandler (value : NexusHandler)
 
 instance : Inhabited Info := ⟨.unspecified⟩
 
@@ -109,17 +133,6 @@ structure View where
   info : Info := .unspecified
   unknownFields : UnknownFields := {}
 deriving Inhabited
-
-inductive InfoKind where
-  | application
-  | timeout
-  | canceled
-  | terminated
-  | server
-  | reset
-  | activity
-  | childWorkflow
-deriving BEq, DecidableEq, Repr
 
 inductive IdentityField where
   | applicationType
@@ -140,7 +153,6 @@ inductive ReferenceField where
 deriving BEq, DecidableEq, Repr
 
 inductive Error where
-  | conflictingInfoVariants (variants : Array InfoKind)
   | missingIdentity (field : IdentityField)
   | invalidIdentity (field : IdentityField) (value : String)
   | nonpositiveReference (field : ReferenceField) (value : Int64)
@@ -211,100 +223,96 @@ private def validateInfo : Info → Except Error Unit
   | .timeout _ => pure ()
   | .activity value => validateActivity value
   | .childWorkflow value => validateChildWorkflow value
-  | .canceled _ | .terminated _ | .server _ | .reset _ => pure ()
+  | .canceled _ | .terminated _ | .server _ | .reset _ |
+      .nexusOperation _ | .nexusHandler _ => pure ()
 
-private def populatedInfoKinds (wire : WireFailure) : Array InfoKind := Id.run do
-  let mut result : Array InfoKind := #[]
-  if wire.application_failure_info.isSome then
-    result := result.push .application
-  if wire.timeout_failure_info.isSome then
-    result := result.push .timeout
-  if wire.canceled_failure_info.isSome then
-    result := result.push .canceled
-  if wire.terminated_failure_info.isSome then
-    result := result.push .terminated
-  if wire.server_failure_info.isSome then
-    result := result.push .server
-  if wire.reset_workflow_failure_info.isSome then
-    result := result.push .reset
-  if wire.activity_failure_info.isSome then
-    result := result.push .activity
-  if wire.child_workflow_execution_failure_info.isSome then
-    result := result.push .childWorkflow
-  return result
-
-private def infoFromWire (wire : WireFailure) : Except Error Info := do
-  let variants := populatedInfoKinds wire
-  if variants.size > 1 then
-    throw (.conflictingInfoVariants variants)
-  if let some value := wire.application_failure_info then
-    let typed : Application := {
-      typeName := value.«type»
-      nonRetryable := value.non_retryable
-      details := value.details
-      nextRetryDelay := value.next_retry_delay
-      category := value.category
-      unknownFields := value.«Unknown.Fields»
-    }
-    validateApplication typed
-    pure (.application typed)
-  else if let some value := wire.timeout_failure_info then
-    let typed : Timeout := {
-      timeoutType := value.timeout_type
-      lastHeartbeatDetails := value.last_heartbeat_details
-      unknownFields := value.«Unknown.Fields»
-    }
-    pure (.timeout typed)
-  else if let some value := wire.canceled_failure_info then
-    pure (.canceled {
-      details := value.details
-      unknownFields := value.«Unknown.Fields»
-    })
-  else if let some value := wire.terminated_failure_info then
-    pure (.terminated { unknownFields := value.«Unknown.Fields» })
-  else if let some value := wire.server_failure_info then
-    pure (.server {
-      nonRetryable := value.non_retryable
-      unknownFields := value.«Unknown.Fields»
-    })
-  else if let some value := wire.reset_workflow_failure_info then
-    pure (.reset {
-      lastHeartbeatDetails := value.last_heartbeat_details
-      unknownFields := value.«Unknown.Fields»
-    })
-  else if let some value := wire.activity_failure_info then
-    let some activityType := value.activity_type
-      | throw (.missingIdentity .activityType)
-    let typed : Activity := {
-      scheduledEventId := value.scheduled_event_id
-      startedEventId := value.started_event_id
-      identity := value.identity
-      activityType
-      activityId := value.activity_id
-      retryState := value.retry_state
-      unknownFields := value.«Unknown.Fields»
-    }
-    validateActivity typed
-    pure (.activity typed)
-  else if let some value :=
-      wire.child_workflow_execution_failure_info then
-    let some workflowExecution := value.workflow_execution
-      | throw (.missingIdentity .childWorkflowExecution)
-    let some workflowType := value.workflow_type
-      | throw (.missingIdentity .childWorkflowType)
-    let typed : ChildWorkflow := {
-      temporalNamespace := value.«namespace»
-      workflowExecution
-      workflowType
-      initiatedEventId := value.initiated_event_id
-      startedEventId := value.started_event_id
-      retryState := value.retry_state
-      unknownFields := value.«Unknown.Fields»
-    }
-    validateChildWorkflow typed
-    pure (.childWorkflow typed)
-  else
-    pure .unspecified
+private def infoFromWire (wire : WireFailure) : Except Error Info :=
+  match wire.failure_info with
+  | none => pure .unspecified
+  | some (.application_failure_info value) => do
+      let typed : Application := {
+        typeName := value.«type»
+        nonRetryable := value.non_retryable
+        details := value.details
+        nextRetryDelay := value.next_retry_delay
+        category := value.category
+        unknownFields := value.«Unknown.Fields»
+      }
+      validateApplication typed
+      pure (.application typed)
+  | some (.timeout_failure_info value) =>
+      pure (.timeout {
+        timeoutType := value.timeout_type
+        lastHeartbeatDetails := value.last_heartbeat_details
+        unknownFields := value.«Unknown.Fields»
+      })
+  | some (.canceled_failure_info value) =>
+      pure (.canceled {
+        details := value.details
+        identity := value.identity
+        unknownFields := value.«Unknown.Fields»
+      })
+  | some (.terminated_failure_info value) =>
+      pure (.terminated {
+        identity := value.identity
+        unknownFields := value.«Unknown.Fields»
+      })
+  | some (.server_failure_info value) =>
+      pure (.server {
+        nonRetryable := value.non_retryable
+        unknownFields := value.«Unknown.Fields»
+      })
+  | some (.reset_workflow_failure_info value) =>
+      pure (.reset {
+        lastHeartbeatDetails := value.last_heartbeat_details
+        unknownFields := value.«Unknown.Fields»
+      })
+  | some (.activity_failure_info value) => do
+      let some activityType := value.activity_type
+        | throw (.missingIdentity .activityType)
+      let typed : Activity := {
+        scheduledEventId := value.scheduled_event_id
+        startedEventId := value.started_event_id
+        identity := value.identity
+        activityType
+        activityId := value.activity_id
+        retryState := value.retry_state
+        unknownFields := value.«Unknown.Fields»
+      }
+      validateActivity typed
+      pure (.activity typed)
+  | some (.child_workflow_execution_failure_info value) => do
+      let some workflowExecution := value.workflow_execution
+        | throw (.missingIdentity .childWorkflowExecution)
+      let some workflowType := value.workflow_type
+        | throw (.missingIdentity .childWorkflowType)
+      let typed : ChildWorkflow := {
+        temporalNamespace := value.«namespace»
+        workflowExecution
+        workflowType
+        initiatedEventId := value.initiated_event_id
+        startedEventId := value.started_event_id
+        retryState := value.retry_state
+        unknownFields := value.«Unknown.Fields»
+      }
+      validateChildWorkflow typed
+      pure (.childWorkflow typed)
+  | some (.nexus_operation_execution_failure_info value) =>
+      pure (.nexusOperation {
+        scheduledEventId := value.scheduled_event_id
+        endpoint := value.endpoint
+        service := value.service
+        operation := value.operation
+        operationId := value.operation_id
+        operationToken := value.operation_token
+        unknownFields := value.«Unknown.Fields»
+      })
+  | some (.nexus_handler_failure_info value) =>
+      pure (.nexusHandler {
+        typeName := value.«type»
+        retryBehavior := value.retry_behavior
+        unknownFields := value.«Unknown.Fields»
+      })
 
 private partial def checkWireDepth
     (limits : Limits) (depth : Nat) (wire : WireFailure) : Except Error Unit := do
@@ -347,42 +355,44 @@ private def setInfo (wire : WireFailure) : Info → Except Error WireFailure
   | .unspecified => pure wire
   | .application value => do
       validateApplication value
-      pure { wire with application_failure_info := some {
+      pure { wire with failure_info := some (.application_failure_info {
         «type» := value.typeName
         non_retryable := value.nonRetryable
         details := value.details
         next_retry_delay := value.nextRetryDelay
         category := value.category
         «Unknown.Fields» := value.unknownFields
-      } }
+      }) }
   | .timeout value => do
-      pure { wire with timeout_failure_info := some {
+      pure { wire with failure_info := some (.timeout_failure_info {
         timeout_type := value.timeoutType
         last_heartbeat_details := value.lastHeartbeatDetails
         «Unknown.Fields» := value.unknownFields
-      } }
+      }) }
   | .canceled value =>
-      pure { wire with canceled_failure_info := some {
+      pure { wire with failure_info := some (.canceled_failure_info {
         details := value.details
+        identity := value.identity
         «Unknown.Fields» := value.unknownFields
-      } }
+      }) }
   | .terminated value =>
-      pure { wire with terminated_failure_info := some {
+      pure { wire with failure_info := some (.terminated_failure_info {
+        identity := value.identity
         «Unknown.Fields» := value.unknownFields
-      } }
+      }) }
   | .server value =>
-      pure { wire with server_failure_info := some {
+      pure { wire with failure_info := some (.server_failure_info {
         non_retryable := value.nonRetryable
         «Unknown.Fields» := value.unknownFields
-      } }
+      }) }
   | .reset value =>
-      pure { wire with reset_workflow_failure_info := some {
+      pure { wire with failure_info := some (.reset_workflow_failure_info {
         last_heartbeat_details := value.lastHeartbeatDetails
         «Unknown.Fields» := value.unknownFields
-      } }
+      }) }
   | .activity value => do
       validateActivity value
-      pure { wire with activity_failure_info := some {
+      pure { wire with failure_info := some (.activity_failure_info {
         scheduled_event_id := value.scheduledEventId
         started_event_id := value.startedEventId
         identity := value.identity
@@ -390,10 +400,10 @@ private def setInfo (wire : WireFailure) : Info → Except Error WireFailure
         activity_id := value.activityId
         retry_state := value.retryState
         «Unknown.Fields» := value.unknownFields
-      } }
+      }) }
   | .childWorkflow value => do
       validateChildWorkflow value
-      pure { wire with child_workflow_execution_failure_info := some {
+      pure { wire with failure_info := some (.child_workflow_execution_failure_info {
         «namespace» := value.temporalNamespace
         workflow_execution := some value.workflowExecution
         workflow_type := some value.workflowType
@@ -401,7 +411,23 @@ private def setInfo (wire : WireFailure) : Info → Except Error WireFailure
         started_event_id := value.startedEventId
         retry_state := value.retryState
         «Unknown.Fields» := value.unknownFields
-      } }
+      }) }
+  | .nexusOperation value =>
+      pure { wire with failure_info := some (.nexus_operation_execution_failure_info {
+        scheduled_event_id := value.scheduledEventId
+        endpoint := value.endpoint
+        service := value.service
+        operation := value.operation
+        operation_id := value.operationId
+        operation_token := value.operationToken
+        «Unknown.Fields» := value.unknownFields
+      }) }
+  | .nexusHandler value =>
+      pure { wire with failure_info := some (.nexus_handler_failure_info {
+        «type» := value.typeName
+        retry_behavior := value.retryBehavior
+        «Unknown.Fields» := value.unknownFields
+      }) }
 
 private partial def toWireAt
     (limits : Limits) (depth : Nat) (value : View) : Except Error WireFailure := do
@@ -442,7 +468,8 @@ def application
     (details : Option Payloads := none)
     (nonRetryable : Bool := false)
     (nextRetryDelay : Option Duration := none)
-    (category : Int32 := 0)
+    (category : ApplicationErrorCategory :=
+      .APPLICATION_ERROR_CATEGORY_UNSPECIFIED)
     (limits : Limits := defaultLimits) : Except Error View := do
   requireIdentity .applicationType typeName
   bounded {
@@ -474,7 +501,8 @@ def handler
     (details : Option Payloads := none)
     (limits : Limits := defaultLimits) : Except Error View :=
   application messageText handlerFailureType cause source stackTrace
-    encodedAttributes details true none 0 limits
+    encodedAttributes details true none
+      .APPLICATION_ERROR_CATEGORY_UNSPECIFIED limits
 
 /-- Construct a bounded, non-retryable replay nondeterminism failure. -/
 def nondeterminism
@@ -486,6 +514,7 @@ def nondeterminism
     (details : Option Payloads := none)
     (limits : Limits := defaultLimits) : Except Error View :=
   application messageText nondeterminismFailureType cause source stackTrace
-    encodedAttributes details true none 0 limits
+    encodedAttributes details true none
+      .APPLICATION_ERROR_CATEGORY_UNSPECIFIED limits
 
 end Temporal.Failure

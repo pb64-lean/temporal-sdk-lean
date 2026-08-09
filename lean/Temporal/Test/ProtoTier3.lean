@@ -39,7 +39,7 @@ private def commandCases : Array CommandCase := #[
     label := "schedule activity"
     command := {
       command_type := commandScheduleActivityTask
-      schedule_activity_task_command_attributes := some {}
+      attributes := some (.schedule_activity_task_command_attributes {})
     }
     expected := bytes #[0x08, 0x01, 0x12, 0x00]
   },
@@ -47,7 +47,7 @@ private def commandCases : Array CommandCase := #[
     label := "request activity cancellation"
     command := {
       command_type := commandRequestCancelActivityTask
-      request_cancel_activity_task_command_attributes := some {}
+      attributes := some (.request_cancel_activity_task_command_attributes {})
     }
     expected := bytes #[0x08, 0x02, 0x32, 0x00]
   },
@@ -55,7 +55,7 @@ private def commandCases : Array CommandCase := #[
     label := "start timer"
     command := {
       command_type := commandStartTimer
-      start_timer_command_attributes := some {}
+      attributes := some (.start_timer_command_attributes {})
     }
     expected := bytes #[0x08, 0x03, 0x1a, 0x00]
   },
@@ -63,7 +63,7 @@ private def commandCases : Array CommandCase := #[
     label := "complete workflow"
     command := {
       command_type := commandCompleteWorkflowExecution
-      complete_workflow_execution_command_attributes := some {}
+      attributes := some (.complete_workflow_execution_command_attributes {})
     }
     expected := bytes #[0x08, 0x04, 0x22, 0x00]
   },
@@ -71,7 +71,7 @@ private def commandCases : Array CommandCase := #[
     label := "fail workflow"
     command := {
       command_type := commandFailWorkflowExecution
-      fail_workflow_execution_command_attributes := some {}
+      attributes := some (.fail_workflow_execution_command_attributes {})
     }
     expected := bytes #[0x08, 0x05, 0x2a, 0x00]
   },
@@ -79,7 +79,7 @@ private def commandCases : Array CommandCase := #[
     label := "cancel timer"
     command := {
       command_type := commandCancelTimer
-      cancel_timer_command_attributes := some {}
+      attributes := some (.cancel_timer_command_attributes {})
     }
     expected := bytes #[0x08, 0x06, 0x3a, 0x00]
   },
@@ -87,7 +87,7 @@ private def commandCases : Array CommandCase := #[
     label := "cancel workflow"
     command := {
       command_type := commandCancelWorkflowExecution
-      cancel_workflow_execution_command_attributes := some {}
+      attributes := some (.cancel_workflow_execution_command_attributes {})
     }
     expected := bytes #[0x08, 0x07, 0x42, 0x00]
   },
@@ -95,7 +95,7 @@ private def commandCases : Array CommandCase := #[
     label := "request external cancellation"
     command := {
       command_type := commandRequestCancelExternalWorkflowExecution
-      request_cancel_external_workflow_execution_command_attributes := some {}
+      attributes := some (.request_cancel_external_workflow_execution_command_attributes {})
     }
     expected := bytes #[0x08, 0x08, 0x4a, 0x00]
   },
@@ -103,7 +103,7 @@ private def commandCases : Array CommandCase := #[
     label := "record marker"
     command := {
       command_type := commandRecordMarker
-      record_marker_command_attributes := some {}
+      attributes := some (.record_marker_command_attributes {})
     }
     expected := bytes #[0x08, 0x09, 0x52, 0x00]
   },
@@ -111,7 +111,7 @@ private def commandCases : Array CommandCase := #[
     label := "continue as new"
     command := {
       command_type := commandContinueAsNewWorkflowExecution
-      continue_as_new_workflow_execution_command_attributes := some {}
+      attributes := some (.continue_as_new_workflow_execution_command_attributes {})
     }
     expected := bytes #[0x08, 0x0a, 0x5a, 0x00]
   },
@@ -119,7 +119,7 @@ private def commandCases : Array CommandCase := #[
     label := "start child workflow"
     command := {
       command_type := commandStartChildWorkflowExecution
-      start_child_workflow_execution_command_attributes := some {}
+      attributes := some (.start_child_workflow_execution_command_attributes {})
     }
     expected := bytes #[0x08, 0x0b, 0x62, 0x00]
   },
@@ -127,7 +127,7 @@ private def commandCases : Array CommandCase := #[
     label := "signal external workflow"
     command := {
       command_type := commandSignalExternalWorkflowExecution
-      signal_external_workflow_execution_command_attributes := some {}
+      attributes := some (.signal_external_workflow_execution_command_attributes {})
     }
     expected := bytes #[0x08, 0x0c, 0x6a, 0x00]
   },
@@ -135,7 +135,7 @@ private def commandCases : Array CommandCase := #[
     label := "upsert search attributes"
     command := {
       command_type := commandUpsertWorkflowSearchAttributes
-      upsert_workflow_search_attributes_command_attributes := some {}
+      attributes := some (.upsert_workflow_search_attributes_command_attributes {})
     }
     expected := bytes #[0x08, 0x0d, 0x72, 0x00]
   },
@@ -143,7 +143,7 @@ private def commandCases : Array CommandCase := #[
     label := "protocol message"
     command := {
       command_type := commandProtocolMessage
-      protocol_message_command_attributes := some {}
+      attributes := some (.protocol_message_command_attributes {})
     }
     expected := bytes #[0x08, 0x0e, 0x7a, 0x00]
   },
@@ -151,7 +151,7 @@ private def commandCases : Array CommandCase := #[
     label := "modify workflow properties"
     command := {
       command_type := commandModifyWorkflowProperties
-      modify_workflow_properties_command_attributes := some {}
+      attributes := some (.modify_workflow_properties_command_attributes {})
     }
     expected := bytes #[0x08, 0x10, 0x8a, 0x01, 0x00]
   }
@@ -167,7 +167,7 @@ private def eventCases : Array EventCase := #[
     label := "workflow task scheduled"
     event := {
       event_type := eventWorkflowTaskScheduled
-      workflow_task_scheduled_event_attributes := some {}
+      attributes := some (.workflow_task_scheduled_event_attributes {})
     }
     expected := bytes #[0x18, 0x05, 0x52, 0x00]
   },
@@ -175,7 +175,7 @@ private def eventCases : Array EventCase := #[
     label := "workflow task started"
     event := {
       event_type := eventWorkflowTaskStarted
-      workflow_task_started_event_attributes := some {}
+      attributes := some (.workflow_task_started_event_attributes {})
     }
     expected := bytes #[0x18, 0x06, 0x5a, 0x00]
   },
@@ -183,7 +183,7 @@ private def eventCases : Array EventCase := #[
     label := "workflow task completed"
     event := {
       event_type := eventWorkflowTaskCompleted
-      workflow_task_completed_event_attributes := some {}
+      attributes := some (.workflow_task_completed_event_attributes {})
     }
     expected := bytes #[0x18, 0x07, 0x62, 0x00]
   },
@@ -191,7 +191,7 @@ private def eventCases : Array EventCase := #[
     label := "workflow task timed out"
     event := {
       event_type := eventWorkflowTaskTimedOut
-      workflow_task_timed_out_event_attributes := some {}
+      attributes := some (.workflow_task_timed_out_event_attributes {})
     }
     expected := bytes #[0x18, 0x08, 0x6a, 0x00]
   },
@@ -199,7 +199,7 @@ private def eventCases : Array EventCase := #[
     label := "workflow task failed"
     event := {
       event_type := eventWorkflowTaskFailed
-      workflow_task_failed_event_attributes := some {}
+      attributes := some (.workflow_task_failed_event_attributes {})
     }
     expected := bytes #[0x18, 0x09, 0x72, 0x00]
   },
@@ -207,7 +207,7 @@ private def eventCases : Array EventCase := #[
     label := "timer started"
     event := {
       event_type := eventTimerStarted
-      timer_started_event_attributes := some {}
+      attributes := some (.timer_started_event_attributes {})
     }
     expected := bytes #[0x18, 0x11, 0xa2, 0x01, 0x00]
   },
@@ -215,7 +215,7 @@ private def eventCases : Array EventCase := #[
     label := "timer fired"
     event := {
       event_type := eventTimerFired
-      timer_fired_event_attributes := some {}
+      attributes := some (.timer_fired_event_attributes {})
     }
     expected := bytes #[0x18, 0x12, 0xaa, 0x01, 0x00]
   },
@@ -223,7 +223,7 @@ private def eventCases : Array EventCase := #[
     label := "timer canceled"
     event := {
       event_type := eventTimerCanceled
-      timer_canceled_event_attributes := some {}
+      attributes := some (.timer_canceled_event_attributes {})
     }
     expected := bytes #[0x18, 0x13, 0xc2, 0x01, 0x00]
   },
@@ -231,7 +231,7 @@ private def eventCases : Array EventCase := #[
     label := "external cancellation initiated"
     event := {
       event_type := eventRequestCancelExternalWorkflowExecutionInitiated
-      request_cancel_external_workflow_execution_initiated_event_attributes := some {}
+      attributes := some (.request_cancel_external_workflow_execution_initiated_event_attributes {})
     }
     expected := bytes #[0x18, 0x16, 0xf2, 0x01, 0x00]
   },
@@ -239,7 +239,7 @@ private def eventCases : Array EventCase := #[
     label := "external cancellation failed"
     event := {
       event_type := eventRequestCancelExternalWorkflowExecutionFailed
-      request_cancel_external_workflow_execution_failed_event_attributes := some {}
+      attributes := some (.request_cancel_external_workflow_execution_failed_event_attributes {})
     }
     expected := bytes #[0x18, 0x17, 0xfa, 0x01, 0x00]
   },
@@ -247,7 +247,7 @@ private def eventCases : Array EventCase := #[
     label := "external cancellation requested"
     event := {
       event_type := eventExternalWorkflowExecutionCancelRequested
-      external_workflow_execution_cancel_requested_event_attributes := some {}
+      attributes := some (.external_workflow_execution_cancel_requested_event_attributes {})
     }
     expected := bytes #[0x18, 0x18, 0x82, 0x02, 0x00]
   },
@@ -255,7 +255,7 @@ private def eventCases : Array EventCase := #[
     label := "marker recorded"
     event := {
       event_type := eventMarkerRecorded
-      marker_recorded_event_attributes := some {}
+      attributes := some (.marker_recorded_event_attributes {})
     }
     expected := bytes #[0x18, 0x19, 0xca, 0x01, 0x00]
   },
@@ -263,7 +263,7 @@ private def eventCases : Array EventCase := #[
     label := "continued as new"
     event := {
       event_type := eventWorkflowExecutionContinuedAsNew
-      workflow_execution_continued_as_new_event_attributes := some {}
+      attributes := some (.workflow_execution_continued_as_new_event_attributes {})
     }
     expected := bytes #[0x18, 0x1c, 0x8a, 0x02, 0x00]
   },
@@ -271,7 +271,7 @@ private def eventCases : Array EventCase := #[
     label := "child start initiated"
     event := {
       event_type := eventStartChildWorkflowExecutionInitiated
-      start_child_workflow_execution_initiated_event_attributes := some {}
+      attributes := some (.start_child_workflow_execution_initiated_event_attributes {})
     }
     expected := bytes #[0x18, 0x1d, 0x92, 0x02, 0x00]
   },
@@ -279,7 +279,7 @@ private def eventCases : Array EventCase := #[
     label := "child start failed"
     event := {
       event_type := eventStartChildWorkflowExecutionFailed
-      start_child_workflow_execution_failed_event_attributes := some {}
+      attributes := some (.start_child_workflow_execution_failed_event_attributes {})
     }
     expected := bytes #[0x18, 0x1e, 0x9a, 0x02, 0x00]
   },
@@ -287,7 +287,7 @@ private def eventCases : Array EventCase := #[
     label := "child started"
     event := {
       event_type := eventChildWorkflowExecutionStarted
-      child_workflow_execution_started_event_attributes := some {}
+      attributes := some (.child_workflow_execution_started_event_attributes {})
     }
     expected := bytes #[0x18, 0x1f, 0xa2, 0x02, 0x00]
   },
@@ -295,7 +295,7 @@ private def eventCases : Array EventCase := #[
     label := "child completed"
     event := {
       event_type := eventChildWorkflowExecutionCompleted
-      child_workflow_execution_completed_event_attributes := some {}
+      attributes := some (.child_workflow_execution_completed_event_attributes {})
     }
     expected := bytes #[0x18, 0x20, 0xaa, 0x02, 0x00]
   },
@@ -303,7 +303,7 @@ private def eventCases : Array EventCase := #[
     label := "child failed"
     event := {
       event_type := eventChildWorkflowExecutionFailed
-      child_workflow_execution_failed_event_attributes := some {}
+      attributes := some (.child_workflow_execution_failed_event_attributes {})
     }
     expected := bytes #[0x18, 0x21, 0xb2, 0x02, 0x00]
   },
@@ -311,7 +311,7 @@ private def eventCases : Array EventCase := #[
     label := "child canceled"
     event := {
       event_type := eventChildWorkflowExecutionCanceled
-      child_workflow_execution_canceled_event_attributes := some {}
+      attributes := some (.child_workflow_execution_canceled_event_attributes {})
     }
     expected := bytes #[0x18, 0x22, 0xba, 0x02, 0x00]
   },
@@ -319,7 +319,7 @@ private def eventCases : Array EventCase := #[
     label := "child timed out"
     event := {
       event_type := eventChildWorkflowExecutionTimedOut
-      child_workflow_execution_timed_out_event_attributes := some {}
+      attributes := some (.child_workflow_execution_timed_out_event_attributes {})
     }
     expected := bytes #[0x18, 0x23, 0xc2, 0x02, 0x00]
   },
@@ -327,7 +327,7 @@ private def eventCases : Array EventCase := #[
     label := "child terminated"
     event := {
       event_type := eventChildWorkflowExecutionTerminated
-      child_workflow_execution_terminated_event_attributes := some {}
+      attributes := some (.child_workflow_execution_terminated_event_attributes {})
     }
     expected := bytes #[0x18, 0x24, 0xca, 0x02, 0x00]
   },
@@ -335,7 +335,7 @@ private def eventCases : Array EventCase := #[
     label := "external signal initiated"
     event := {
       event_type := eventSignalExternalWorkflowExecutionInitiated
-      signal_external_workflow_execution_initiated_event_attributes := some {}
+      attributes := some (.signal_external_workflow_execution_initiated_event_attributes {})
     }
     expected := bytes #[0x18, 0x25, 0xd2, 0x02, 0x00]
   },
@@ -343,7 +343,7 @@ private def eventCases : Array EventCase := #[
     label := "external signal failed"
     event := {
       event_type := eventSignalExternalWorkflowExecutionFailed
-      signal_external_workflow_execution_failed_event_attributes := some {}
+      attributes := some (.signal_external_workflow_execution_failed_event_attributes {})
     }
     expected := bytes #[0x18, 0x26, 0xda, 0x02, 0x00]
   },
@@ -351,7 +351,7 @@ private def eventCases : Array EventCase := #[
     label := "external signal delivered"
     event := {
       event_type := eventExternalWorkflowExecutionSignaled
-      external_workflow_execution_signaled_event_attributes := some {}
+      attributes := some (.external_workflow_execution_signaled_event_attributes {})
     }
     expected := bytes #[0x18, 0x27, 0xe2, 0x02, 0x00]
   },
@@ -359,7 +359,7 @@ private def eventCases : Array EventCase := #[
     label := "search attributes upserted"
     event := {
       event_type := eventUpsertWorkflowSearchAttributes
-      upsert_workflow_search_attributes_event_attributes := some {}
+      attributes := some (.upsert_workflow_search_attributes_event_attributes {})
     }
     expected := bytes #[0x18, 0x28, 0xea, 0x02, 0x00]
   },
@@ -367,7 +367,7 @@ private def eventCases : Array EventCase := #[
     label := "workflow properties modified"
     event := {
       event_type := eventWorkflowPropertiesModified
-      workflow_properties_modified_event_attributes := some {}
+      attributes := some (.workflow_properties_modified_event_attributes {})
     }
     expected := bytes #[0x18, 0x2e, 0x9a, 0x03, 0x00]
   }
@@ -390,10 +390,10 @@ private def testDeterministicFields : IO Unit := do
     event_id := 7
     event_time := some { seconds := 9 }
     event_type := eventWorkflowTaskStarted
-    workflow_task_started_event_attributes := some {
+    attributes := some (.workflow_task_started_event_attributes {
       scheduled_event_id := 5
       identity := "w"
-    }
+    })
   }
   expect (workflowTask == bytes #[
     0x08, 0x07,
@@ -404,10 +404,10 @@ private def testDeterministicFields : IO Unit := do
 
   let timer ← encodeCommand {
     command_type := commandStartTimer
-    start_timer_command_attributes := some {
+    attributes := some (.start_timer_command_attributes {
       timer_id := "t"
       start_to_fire_timeout := some { seconds := 5 }
-    }
+    })
   }
   expect (timer == bytes #[
     0x08, 0x03,
@@ -416,12 +416,13 @@ private def testDeterministicFields : IO Unit := do
 
   let child ← encodeCommand {
     command_type := commandStartChildWorkflowExecution
-    start_child_workflow_execution_command_attributes := some {
+    attributes := some (.start_child_workflow_execution_command_attributes {
       «namespace» := "ns"
       workflow_id := "c"
-      parent_close_policy := 1
+      parent_close_policy :=
+        _root_.temporal.api.enums.v1.ParentClosePolicy.PARENT_CLOSE_POLICY_TERMINATE
       inherit_build_id := true
-    }
+    })
   }
   expect (child == bytes #[
     0x08, 0x0b,
@@ -434,11 +435,12 @@ private def testDeterministicFields : IO Unit := do
 
   let externalCancel ← encodeCommand {
     command_type := commandRequestCancelExternalWorkflowExecution
-    request_cancel_external_workflow_execution_command_attributes := some {
+    attributes := some
+      (.request_cancel_external_workflow_execution_command_attributes {
       workflow_id := "w"
       child_workflow_only := true
       reason := "r"
-    }
+    })
   }
   expect (externalCancel == bytes #[
     0x08, 0x08,
@@ -450,10 +452,10 @@ private def testDeterministicFields : IO Unit := do
 
   let continued ← encodeEvent {
     event_type := eventWorkflowExecutionContinuedAsNew
-    workflow_execution_continued_as_new_event_attributes := some {
+    attributes := some (.workflow_execution_continued_as_new_event_attributes {
       new_execution_run_id := "r"
       workflow_task_completed_event_id := 9
-    }
+    })
   }
   expect (continued == bytes #[
     0x18, 0x1c,
@@ -462,10 +464,10 @@ private def testDeterministicFields : IO Unit := do
 
   let childFailure ← match
       _root_.temporal.api.failure.v1.Failure.encode {
-        child_workflow_execution_failure_info := some {
+        failure_info := some (.child_workflow_execution_failure_info {
           «namespace» := "ns"
           initiated_event_id := 4
-        }
+        })
       } with
     | .ok encoded => pure encoded
     | .error _ => fail "child-workflow failure did not encode"
@@ -494,6 +496,34 @@ private def testDeterministicFields : IO Unit := do
   expect (sdkMetadata == bytes #[
     0x62, 0x03, 0x1a, 0x01, 0x6c
   ]) "workflow-task SDK compatibility metadata used the wrong field"
+
+  let queryCompletion ← match
+      _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.encode {
+        task_token := bytes #[0xaa, 0x00, 0xff]
+        completed_type := queryResultTypeFailed
+        query_result := some { payloads := #[] }
+        error_message := "no"
+        «namespace» := "ns"
+        failure := some { «message» := "bad" }
+        cause := workflowTaskFailedCauseNonDeterministic
+        poller_group_id := "pg"
+      } with
+    | .ok encoded => pure encoded
+    | .error _ => fail "query completion did not encode"
+  expect (queryCompletion == bytes #[
+    0x0a, 0x03, 0xaa, 0x00, 0xff,
+    0x10, 0x02,
+    0x1a, 0x00,
+    0x22, 0x02, 0x6e, 0x6f,
+    0x32, 0x02, 0x6e, 0x73,
+    0x3a, 0x05, 0x0a, 0x03, 0x62, 0x61, 0x64,
+    0x40, 0x18,
+    0x4a, 0x02, 0x70, 0x67
+  ]) "query completion fields diverged from the Temporal wire schema"
+  expect (queryResultTypeUnspecified.toInt32 == 0 &&
+      queryResultTypeAnswered.toInt32 == 1 &&
+      queryResultTypeFailed.toInt32 == 2)
+    "query result enum values diverged from the Temporal API"
 
 def main : IO Unit := do
   testCommandEnvelopeTags

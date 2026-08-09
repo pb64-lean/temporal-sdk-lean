@@ -98,7 +98,9 @@ private def ambiguousStart : ClientError → Bool
   | .invalidDescribeResponse
   | .invalidQueryRequest
   | .invalidQueryResponse
-  | .invalidHistoryResponse => false
+  | .invalidHistoryResponse
+  | .invalidRawHistory
+  | .unsupportedHistoryEncoding _ => false
   | .transport .requestEncoding
   | .transport .channelDraining
   | .transport .channelClosed
@@ -125,12 +127,12 @@ private def definitelyAbsent : ClientError → Bool
   | _ => false
 
 private def validCurrentStatus (status : Int32) : Bool :=
-  status == Temporal.Proto.workflowExecutionStatusRunning ||
-    status == Temporal.Proto.workflowExecutionStatusCompleted ||
-    status == Temporal.Proto.workflowExecutionStatusFailed ||
-    status == Temporal.Proto.workflowExecutionStatusCanceled ||
-    status == Temporal.Proto.workflowExecutionStatusTerminated ||
-    status == Temporal.Proto.workflowExecutionStatusTimedOut
+  status == Temporal.Proto.workflowExecutionStatusRunning.toInt32 ||
+    status == Temporal.Proto.workflowExecutionStatusCompleted.toInt32 ||
+    status == Temporal.Proto.workflowExecutionStatusFailed.toInt32 ||
+    status == Temporal.Proto.workflowExecutionStatusCanceled.toInt32 ||
+    status == Temporal.Proto.workflowExecutionStatusTerminated.toInt32 ||
+    status == Temporal.Proto.workflowExecutionStatusTimedOut.toInt32
 
 /-- Reject characters unsafe in identifiers, headers, or log metadata. -/
 private def isSafeCharacter (character : Char) : Bool :=
@@ -212,7 +214,8 @@ private def startEvidenceRequest
   }
   maximum_page_size := 1
   wait_new_event := false
-  history_event_filter_type := 0
+  history_event_filter_type :=
+    _root_.temporal.api.enums.v1.HistoryEventFilterType.HISTORY_EVENT_FILTER_TYPE_UNSPECIFIED
 }
 
 private def workflowTypeMatches
@@ -230,7 +233,8 @@ private def taskQueueMatches
       expected.name == actual.name &&
         expected.normal_name == actual.normal_name &&
         (actual.kind == expected.kind ||
-          (expected.kind == 0 &&
+          (expected.kind ==
+              _root_.temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_UNSPECIFIED &&
             actual.kind ==
               Temporal.Proto.taskQueueKindNormal))
   | _, _ => false

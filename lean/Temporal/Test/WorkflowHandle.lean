@@ -47,7 +47,11 @@ private def unitCodec : Temporal.Payloads.Codec Unit := {
 
 private def completedPage (value : String) :
     Temporal.WorkflowClient.ClosePage := {
-  event := some (.completed (stringCodec.encode value) "")
+  event := some (.completed {
+    result := stringCodec.encode value
+    workflowTaskCompletedEventId := 0
+    newExecutionRunId := ""
+  })
   nextPageToken := ByteArray.empty
 }
 
@@ -81,7 +85,7 @@ private def Harness.service (harness : Harness) :
         runId := "run-1"
       }
       firstRunId := "run-first"
-      status := Temporal.Proto.workflowExecutionStatusRunning
+      status := Temporal.Proto.workflowExecutionStatusRunning.toInt32
     })
   signal := fun request => do
     harness.captured.modify fun captured =>
@@ -238,15 +242,29 @@ private def testContinueAsNew : IO Unit := do
 private def testLinkedRunsAndCycles : IO Unit := do
   let linked ← harness [
     {
-      event := some (.completed (stringCodec.encode "cron-result") "run-2")
+      event := some (.completed {
+        result := stringCodec.encode "cron-result"
+        workflowTaskCompletedEventId := 0
+        newExecutionRunId := "run-2"
+      })
       nextPageToken := ByteArray.mk #[1]
     },
     {
-      event := some (.failed { «message» := "retryable" } "run-3")
+      event := some (.failed {
+        failure := { «message» := "retryable" }
+        retryState :=
+          _root_.temporal.api.enums.v1.RetryState.RETRY_STATE_UNSPECIFIED.toInt32
+        workflowTaskCompletedEventId := 0
+        newExecutionRunId := "run-3"
+      })
       nextPageToken := ByteArray.mk #[2]
     },
     {
-      event := some (.timedOut "run-4")
+      event := some (.timedOut {
+        retryState :=
+          _root_.temporal.api.enums.v1.RetryState.RETRY_STATE_UNSPECIFIED.toInt32
+        newExecutionRunId := "run-4"
+      })
       nextPageToken := ByteArray.mk #[3]
     },
     completedPage "final-result"
@@ -266,7 +284,11 @@ private def testLinkedRunsAndCycles : IO Unit := do
       "linked run inherited the previous run's page token"
 
   let currentOnly ← harness [{
-    event := some (.completed (stringCodec.encode "current") "run-2")
+    event := some (.completed {
+      result := stringCodec.encode "current"
+      workflowTaskCompletedEventId := 0
+      newExecutionRunId := "run-2"
+    })
     nextPageToken := ByteArray.empty
   }]
   let currentOnlyHandle : Handle String :=
@@ -287,7 +309,11 @@ private def testLinkedRunsAndCycles : IO Unit := do
   let cyclic ← harness [
     continuedPage "run-2",
     {
-      event := some (.timedOut "run-1")
+      event := some (.timedOut {
+        retryState :=
+          _root_.temporal.api.enums.v1.RetryState.RETRY_STATE_UNSPECIFIED.toInt32
+        newExecutionRunId := "run-1"
+      })
       nextPageToken := ByteArray.empty
     }
   ]
@@ -300,7 +326,11 @@ private def testLinkedRunsAndCycles : IO Unit := do
 
 private def testEmptyCompletedResult : IO Unit := do
   let h ← harness [{
-    event := some (.completed {} "")
+    event := some (.completed {
+      result := {}
+      workflowTaskCompletedEventId := 0
+      newExecutionRunId := ""
+    })
     nextPageToken := ByteArray.empty
   }]
   let handle : Handle Unit :=
@@ -315,21 +345,27 @@ private def testStructuredFailure : IO Unit := do
     «message» := "application cause"
     source := "lean-worker"
     stack_trace := "cause-stack"
-    application_failure_info := some {
+    failure_info := some (.application_failure_info {
       «type» := "ExampleFailure"
       non_retryable := true
-      category := 7
-    }
+      category := .APPLICATION_ERROR_CATEGORY_BENIGN
+    })
   }
   let failure : _root_.temporal.api.failure.v1.Failure := {
     «message» := "workflow failed"
     source := "temporal-server"
     stack_trace := "root-stack"
     cause := some cause
-    server_failure_info := some { non_retryable := false }
+    failure_info := some (.server_failure_info { non_retryable := false })
   }
   let h ← harness [{
-    event := some (.failed failure "")
+    event := some (.failed {
+      failure
+      retryState :=
+        _root_.temporal.api.enums.v1.RetryState.RETRY_STATE_UNSPECIFIED.toInt32
+      workflowTaskCompletedEventId := 0
+      newExecutionRunId := ""
+    })
     nextPageToken := ByteArray.empty
   }]
   let handle : Handle String :=
@@ -353,7 +389,8 @@ private def testStructuredFailure : IO Unit := do
           match nested.info with
           | .application application =>
               expect (application.typeName == "ExampleFailure" &&
-                  application.nonRetryable && application.category == 7)
+                  application.nonRetryable && application.category ==
+                    .APPLICATION_ERROR_CATEGORY_BENIGN)
                 "structured failure lost application metadata"
           | _ => fail "structured failure lost cause info family"
       | none => fail "structured failure collapsed its cause tree"
@@ -397,23 +434,34 @@ private def testTypedErrors : IO Unit := do
 
   let malformed ← harness [{
     event := some (.failed {
-      «message» := "conflicting failure"
-      application_failure_info := some { «type» := "A" }
-      server_failure_info := some {}
-    } "")
+      failure := {
+        «message» := "invalid activity failure"
+        failure_info := some (.activity_failure_info {
+          scheduled_event_id := 1
+          started_event_id := 2
+          activity_type := some { name := "Activity" }
+        })
+      }
+      retryState :=
+        _root_.temporal.api.enums.v1.RetryState.RETRY_STATE_UNSPECIFIED.toInt32
+      workflowTaskCompletedEventId := 0
+      newExecutionRunId := ""
+    })
     nextPageToken := ByteArray.empty
   }]
   let malformedHandle : Handle String :=
     Handle.ofService malformed.service (← identity) stringCodec
   match ← malformedHandle.result (← Temporal.Cancellation.create) with
-  | .error (.failureDecoding (.conflictingInfoVariants variants)) =>
-      expect (variants == #[.application, .server])
-        "failure decoding changed conflicting variants"
+  | .error (.failureDecoding (.missingIdentity .activityId)) => pure ()
   | .error error => fail s!"malformed failure returned {repr error}"
   | .ok _ => fail "malformed failure tree was accepted"
 
   let undecodable ← harness [{
-    event := some (.completed {} "")
+    event := some (.completed {
+      result := {}
+      workflowTaskCompletedEventId := 0
+      newExecutionRunId := ""
+    })
     nextPageToken := ByteArray.empty
   }]
   let undecodableHandle : Handle String :=
@@ -472,14 +520,16 @@ private def testTypedQuery : IO Unit := do
   | .error error => fail s!"Query input did not decode: {repr error}"
 
   let rejected ← harness [] [
-    .ok (.rejected Temporal.Proto.workflowExecutionStatusTerminated)
+    .ok (.rejected
+      Temporal.Proto.workflowExecutionStatusTerminated.toInt32)
   ]
   let rejectedHandle : Handle String :=
     Handle.ofService rejected.service (← identity) stringCodec
   match ← rejectedHandle.query (← Temporal.Cancellation.create)
       "state" "input" stringCodec stringCodec with
   | .error (.queryRejected status) =>
-      expect (status == Temporal.Proto.workflowExecutionStatusTerminated)
+      expect (status ==
+        Temporal.Proto.workflowExecutionStatusTerminated.toInt32)
         "typed Query rejection changed Workflow status"
   | .error error => fail s!"typed Query rejection returned {repr error}"
   | .ok _ => fail "typed Query rejection was accepted as an answer"

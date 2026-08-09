@@ -26,25 +26,26 @@ private def fromStore
 private def bytes (values : Array UInt8) : ByteArray :=
   ByteArray.mk values
 
-private def event (eventId : Int64) (eventType : Int32) : Event := {
+private def event
+    (eventId : Int64) (eventType : History.EventType) : Event := {
   event_id := eventId
   event_type := eventType
 }
 
 private def workflowStarted : Event := {
   event 1 Temporal.Proto.eventWorkflowExecutionStarted with
-  workflow_execution_started_event_attributes := some {
+  attributes := some (.workflow_execution_started_event_attributes {
     workflow_type := some { name := "EngineWorkflow" }
     original_execution_run_id := "run-1"
     first_execution_run_id := "run-1"
     attempt := 1
-  }
+  })
 }
 
 private def workflowTaskScheduled
     (eventId : Int64) (attempt : Int32 := 1) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskScheduled with
-  workflow_task_scheduled_event_attributes := some { attempt }
+  attributes := some (.workflow_task_scheduled_event_attributes { attempt })
 }
 
 private def workflowTaskStarted
@@ -52,65 +53,65 @@ private def workflowTaskStarted
     (seconds : Int64 := 1_700_000_000) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskStarted with
   event_time := some { seconds, nanos := 123 }
-  workflow_task_started_event_attributes := some {
+  attributes := some (.workflow_task_started_event_attributes {
     scheduled_event_id := scheduledEventId
-  }
+  })
 }
 
 private def workflowTaskCompleted
     (eventId scheduledEventId startedEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskCompleted with
-  workflow_task_completed_event_attributes := some {
+  attributes := some (.workflow_task_completed_event_attributes {
     scheduled_event_id := scheduledEventId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def workflowTaskFailed
     (eventId scheduledEventId startedEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskFailed with
-  workflow_task_failed_event_attributes := some {
+  attributes := some (.workflow_task_failed_event_attributes {
     scheduled_event_id := scheduledEventId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def timerStarted
     (eventId workflowTaskCompletedEventId : Int64)
     (timerId : String := "wake") : Event := {
   event eventId Temporal.Proto.eventTimerStarted with
-  timer_started_event_attributes := some {
+  attributes := some (.timer_started_event_attributes {
     timer_id := timerId
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def timerFired
     (eventId startedEventId : Int64)
     (timerId : String := "wake") : Event := {
   event eventId Temporal.Proto.eventTimerFired with
-  timer_fired_event_attributes := some {
+  attributes := some (.timer_fired_event_attributes {
     timer_id := timerId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def markerRecorded
     (eventId workflowTaskCompletedEventId : Int64)
     (markerName : String) : Event := {
   event eventId Temporal.Proto.eventMarkerRecorded with
-  marker_recorded_event_attributes := some {
+  attributes := some (.marker_recorded_event_attributes {
     marker_name := markerName
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def workflowSignaled (eventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowExecutionSignaled with
-  workflow_execution_signaled_event_attributes := some {
+  attributes := some (.workflow_execution_signaled_event_attributes {
     signal_name := "notice"
     identity := "sender"
-  }
+  })
 }
 
 private abbrev WireQuery := _root_.temporal.api.query.v1.WorkflowQuery
@@ -242,7 +243,7 @@ private def happyFrontend : Frontend HappyState String := {
         store := allocation.store
         queryResults := #[{
           id := .request "status-request"
-          outcome := .answered none
+          outcome := .answered {}
         }]
         forceCreateNewWorkflowTask := true
       }
@@ -278,8 +279,9 @@ private def testReplayToValidatedCurrentCompletion : IO Unit := do
   let some queryResult :=
       result.completion.queryResults.get? "status-request"
     | fail "the keyed query result was not encoded"
-  expect (queryResult.result_type == 1)
-    "the keyed query result used the wrong wire variant"
+  expect (queryResult.result_type == Temporal.Proto.queryResultTypeAnswered &&
+      queryResult.answer.isSome)
+    "the keyed query result was not a valid answered result"
   expect result.completion.legacyQueryResult.isNone
     "a keyed query produced a legacy result"
   expect result.completion.forceCreateNewWorkflowTask
@@ -399,6 +401,16 @@ private def currentOnlyTask : WorkflowTask :=
     workflowTaskStarted 3 2
   ] 0 3
 
+private def directQueryTask : WorkflowTask := {
+  task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2,
+    workflowTaskCompleted 4 2 3
+  ] 3 0 with
+  query := some { query_type := "status" }
+}
+
 private def testLocalJobQuiescenceAndElision : IO Unit := do
   let result ← getOk "quiescent same-turn cancellation failed" <|
     Engine.run "payments" (cancelTimerTurn true) currentOnlyTask
@@ -419,7 +431,7 @@ private def queryOnReplayFrontend : Frontend Unit String := {
         store
         queryResults := #[{
           id := .request "status-request"
-          outcome := .answered none
+          outcome := .answered {}
         }]
       }
     else
@@ -432,6 +444,43 @@ private def testReplayQueryMisuse : IO Unit := do
   | .error (.replayQueryResults 3 1) => pure ()
   | .error error => fail s!"replay query-result error changed: {repr error}"
   | .ok _ => fail "a replay activation returned a query result"
+
+private def mutatingQueryFrontend
+    (emitIntent forceCreateNewWorkflowTask : Bool) :
+    Frontend Unit String := {
+  initial := ()
+  activate := fun _ store activation => do
+    if activation.metadata.workflowTaskStartedEventId.isSome then
+      pure { state := (), store }
+    else
+      let store ←
+        if emitIntent then
+          fromStore "query mutation emission failed" <|
+            Machine.Store.emitImmediate store (.upsertSearchAttributes {})
+        else
+          pure store
+      pure {
+        state := ()
+        store
+        queryResults := #[{
+          id := .legacy
+          outcome := .answered {}
+        }]
+        forceCreateNewWorkflowTask
+      }
+}
+
+private def testDirectQueryMutationIsRejected : IO Unit := do
+  match Engine.run "payments" (mutatingQueryFrontend true false)
+      directQueryTask with
+  | .error (.querySnapshotMutation 1 false) => pure ()
+  | .error error => fail s!"direct-query command error changed: {repr error}"
+  | .ok _ => fail "a direct-query command was silently discarded"
+  match Engine.run "payments" (mutatingQueryFrontend false true)
+      directQueryTask with
+  | .error (.querySnapshotMutation 0 true) => pure ()
+  | .error error => fail s!"direct-query force error changed: {repr error}"
+  | .ok _ => fail "a direct-query follow-up request was silently discarded"
 
 private structure CountState where
   calls : Nat := 0
@@ -532,6 +581,7 @@ def runTests : IO Unit := do
   testTypedMachineHistoryFailure
   testLocalJobQuiescenceAndElision
   testReplayQueryMisuse
+  testDirectQueryMutationIsRejected
   testFailedPhysicalAttemptIsFolded
   testTerminalFinalization
   testPollValidationBeforeFrontend

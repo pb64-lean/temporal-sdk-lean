@@ -336,7 +336,7 @@ structure ActivityFailure where
 Error channel of one activity body.  A plain `String` coerces to `.plain`
 and settles as a message-only wire failure — exactly the previous `String`
 error channel — while `.application` (a coerced `ActivityFailure`) settles
-with `application_failure_info` so the server can honor failure type,
+with the application failure-info oneof so the server can honor failure type,
 non-retryability, and details.
 -/
 inductive ActivityError where
@@ -351,11 +351,11 @@ def failureOfError : ActivityError → Failure
   | .plain detail => failureOf detail
   | .application failure => {
       «message» := boundedFailureDetail failure.«message»
-      application_failure_info := some {
+      failure_info := some (.application_failure_info {
         «type» := failure.«type»
         non_retryable := failure.nonRetryable
         details := failure.details
-      }
+      })
     }
 
 end Temporal.Payloads

@@ -1,0 +1,393 @@
+"""Bazel proto targets for the canonical Temporal API v1.63.5 archive."""
+
+load("@rules_proto//proto:defs.bzl", "proto_library")
+
+package(default_visibility = ["//visibility:public"])
+
+proto_library(
+    name = "google_api_http_proto",
+    srcs = ["google/api/http.proto"],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "google_api_annotations_proto",
+    srcs = ["google/api/annotations.proto"],
+    deps = [
+        ":google_api_http_proto",
+        "@protobuf//:descriptor_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "nexus_annotations_v1_proto",
+    srcs = ["nexusannotations/v1/options.proto"],
+    deps = ["@protobuf//:descriptor_proto"],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "protometa_v1_proto",
+    srcs = ["temporal/api/protometa/v1/annotations.proto"],
+    deps = ["@protobuf//:descriptor_proto"],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "enums_v1_proto",
+    srcs = [
+        "temporal/api/enums/v1/activity.proto",
+        "temporal/api/enums/v1/batch_operation.proto",
+        "temporal/api/enums/v1/command_type.proto",
+        "temporal/api/enums/v1/common.proto",
+        "temporal/api/enums/v1/deployment.proto",
+        "temporal/api/enums/v1/event_type.proto",
+        "temporal/api/enums/v1/failed_cause.proto",
+        "temporal/api/enums/v1/namespace.proto",
+        "temporal/api/enums/v1/nexus.proto",
+        "temporal/api/enums/v1/query.proto",
+        "temporal/api/enums/v1/reset.proto",
+        "temporal/api/enums/v1/schedule.proto",
+        "temporal/api/enums/v1/task_queue.proto",
+        "temporal/api/enums/v1/time_skipping.proto",
+        "temporal/api/enums/v1/update.proto",
+        "temporal/api/enums/v1/workflow.proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "common_v1_proto",
+    srcs = ["temporal/api/common/v1/message.proto"],
+    deps = [
+        ":enums_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:empty_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "compute_v1_proto",
+    srcs = [
+        "temporal/api/compute/v1/config.proto",
+        "temporal/api/compute/v1/provider.proto",
+        "temporal/api/compute/v1/scaler.proto",
+    ],
+    deps = [
+        ":common_v1_proto",
+        ":enums_v1_proto",
+        "@protobuf//:field_mask_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "deployment_v1_proto",
+    srcs = ["temporal/api/deployment/v1/message.proto"],
+    deps = [
+        ":common_v1_proto",
+        ":compute_v1_proto",
+        ":enums_v1_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "failure_v1_proto",
+    srcs = ["temporal/api/failure/v1/message.proto"],
+    deps = [
+        ":common_v1_proto",
+        ":enums_v1_proto",
+        "@protobuf//:duration_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "callback_v1_proto",
+    srcs = ["temporal/api/callback/v1/message.proto"],
+    deps = [
+        ":common_v1_proto",
+        ":enums_v1_proto",
+        ":failure_v1_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "sdk_v1_proto",
+    srcs = [
+        "temporal/api/sdk/v1/event_group_marker.proto",
+        "temporal/api/sdk/v1/task_complete_metadata.proto",
+        "temporal/api/sdk/v1/user_metadata.proto",
+        "temporal/api/sdk/v1/worker_config.proto",
+    ],
+    deps = [":common_v1_proto"],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "taskqueue_v1_proto",
+    srcs = ["temporal/api/taskqueue/v1/message.proto"],
+    deps = [
+        ":common_v1_proto",
+        ":deployment_v1_proto",
+        ":enums_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:timestamp_proto",
+        "@protobuf//:wrappers_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "activity_v1_proto",
+    srcs = ["temporal/api/activity/v1/message.proto"],
+    deps = [
+        ":callback_v1_proto",
+        ":common_v1_proto",
+        ":deployment_v1_proto",
+        ":enums_v1_proto",
+        ":failure_v1_proto",
+        ":sdk_v1_proto",
+        ":taskqueue_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "update_v1_proto",
+    srcs = ["temporal/api/update/v1/message.proto"],
+    deps = [
+        ":common_v1_proto",
+        ":enums_v1_proto",
+        ":failure_v1_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "workflow_v1_proto",
+    srcs = ["temporal/api/workflow/v1/message.proto"],
+    deps = [
+        ":activity_v1_proto",
+        ":common_v1_proto",
+        ":deployment_v1_proto",
+        ":enums_v1_proto",
+        ":failure_v1_proto",
+        ":sdk_v1_proto",
+        ":taskqueue_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:empty_proto",
+        "@protobuf//:field_mask_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "history_v1_proto",
+    srcs = ["temporal/api/history/v1/message.proto"],
+    deps = [
+        ":common_v1_proto",
+        ":deployment_v1_proto",
+        ":enums_v1_proto",
+        ":failure_v1_proto",
+        ":sdk_v1_proto",
+        ":taskqueue_v1_proto",
+        ":update_v1_proto",
+        ":workflow_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "command_v1_proto",
+    srcs = ["temporal/api/command/v1/message.proto"],
+    deps = [
+        ":common_v1_proto",
+        ":enums_v1_proto",
+        ":failure_v1_proto",
+        ":sdk_v1_proto",
+        ":taskqueue_v1_proto",
+        ":workflow_v1_proto",
+        "@protobuf//:duration_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "filter_v1_proto",
+    srcs = ["temporal/api/filter/v1/message.proto"],
+    deps = [
+        ":enums_v1_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "protocol_v1_proto",
+    srcs = ["temporal/api/protocol/v1/message.proto"],
+    deps = ["@protobuf//:any_proto"],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "namespace_v1_proto",
+    srcs = ["temporal/api/namespace/v1/message.proto"],
+    deps = [
+        ":enums_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "query_v1_proto",
+    srcs = ["temporal/api/query/v1/message.proto"],
+    deps = [
+        ":common_v1_proto",
+        ":enums_v1_proto",
+        ":failure_v1_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "replication_v1_proto",
+    srcs = ["temporal/api/replication/v1/message.proto"],
+    deps = [
+        ":enums_v1_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "rules_v1_proto",
+    srcs = ["temporal/api/rules/v1/message.proto"],
+    deps = ["@protobuf//:timestamp_proto"],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "schedule_v1_proto",
+    srcs = ["temporal/api/schedule/v1/message.proto"],
+    deps = [
+        ":common_v1_proto",
+        ":enums_v1_proto",
+        ":workflow_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "version_v1_proto",
+    srcs = ["temporal/api/version/v1/message.proto"],
+    deps = [
+        ":enums_v1_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "worker_v1_proto",
+    srcs = ["temporal/api/worker/v1/message.proto"],
+    deps = [
+        ":deployment_v1_proto",
+        ":enums_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "batch_v1_proto",
+    srcs = ["temporal/api/batch/v1/message.proto"],
+    deps = [
+        ":activity_v1_proto",
+        ":common_v1_proto",
+        ":enums_v1_proto",
+        ":rules_v1_proto",
+        ":workflow_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:field_mask_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "nexus_v1_proto",
+    srcs = ["temporal/api/nexus/v1/message.proto"],
+    deps = [
+        ":common_v1_proto",
+        ":enums_v1_proto",
+        ":failure_v1_proto",
+        ":sdk_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "workflowservice_request_response_v1_proto",
+    srcs = ["temporal/api/workflowservice/v1/request_response.proto"],
+    deps = [
+        ":activity_v1_proto",
+        ":batch_v1_proto",
+        ":command_v1_proto",
+        ":common_v1_proto",
+        ":compute_v1_proto",
+        ":deployment_v1_proto",
+        ":enums_v1_proto",
+        ":failure_v1_proto",
+        ":filter_v1_proto",
+        ":history_v1_proto",
+        ":namespace_v1_proto",
+        ":nexus_v1_proto",
+        ":protocol_v1_proto",
+        ":query_v1_proto",
+        ":replication_v1_proto",
+        ":rules_v1_proto",
+        ":schedule_v1_proto",
+        ":sdk_v1_proto",
+        ":taskqueue_v1_proto",
+        ":update_v1_proto",
+        ":version_v1_proto",
+        ":worker_v1_proto",
+        ":workflow_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:field_mask_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
+    name = "workflowservice_v1_proto",
+    srcs = ["temporal/api/workflowservice/v1/service.proto"],
+    deps = [
+        ":google_api_annotations_proto",
+        ":nexus_annotations_v1_proto",
+        ":protometa_v1_proto",
+        ":workflowservice_request_response_v1_proto",
+    ],
+    strip_import_prefix = "/",
+)

@@ -18,18 +18,18 @@ Lake provides a project model for Lean language servers and editor tooling.
 
 The Bazel build provisions its Lean toolchain through the build rules' Nix
 integration, so `nix` must be available on the host.  Dependencies
-(`rules_lean`, `rules_lean_grpc`, the protobuf runtime modules, and
-`tls13-lean`) are currently resolved from local source checkouts next to this
-repository via `local_path_override` in `MODULE.bazel`; this is a
-development configuration, and a standalone clone will not build until those
-modules are published or vendored.
+`rules_lean` and `tls13-lean` are currently resolved from local source
+checkouts via `local_path_override` in `MODULE.bazel`; this is a development
+configuration, and a standalone clone will not build until those modules are
+published or vendored.  grpc-lean, its protobuf runtime, and the canonical
+Temporal API schema are pinned as integrity-checked archives.
 
 ## Implemented so far
 
 The layers present today are the transport stack (endpoint refinement, DNS
 resolution, trust anchors, and the certified shared gRPC channel with typed
-unary calls), hand-pinned WorkflowService wire subsets, payload and recursive
-Failure conversion, and typed clients with exact-start ownership.  The
+unary calls), generated canonical WorkflowService bindings, payload and
+recursive Failure conversion, and typed clients with exact-start ownership.  The
 high-level Client and exact-run Workflow handles cover start, result polling
 across linked runs, Signals, Queries, cancellation, termination, and describe.
 

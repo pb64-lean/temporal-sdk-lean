@@ -1,26 +1,337 @@
-"""Pinned Temporal WorkflowService wire-subset targets."""
+"""Generated Lean bindings for the canonical Temporal WorkflowService API."""
 
 load("@rules_lean//lean:defs.bzl", "lean_library")
+load("@rules_lean_grpc//:defs.bzl", "lean_proto_library")
 
 package(default_visibility = ["//visibility:public"])
 
+# The Lean protobuf runtime supplies Duration, Timestamp, and descriptors.
+# These remaining well-known messages are generated from protobuf's canonical
+# targets because Temporal's selected schema uses them directly.
+lean_proto_library(
+    name = "google_any_lean_proto",
+    module_prefix = "Google.Protobuf",
+    proto = "@protobuf//:any_proto",
+)
+
+lean_proto_library(
+    name = "google_empty_lean_proto",
+    module_prefix = "Google.Protobuf",
+    proto = "@protobuf//:empty_proto",
+)
+
+lean_proto_library(
+    name = "google_field_mask_lean_proto",
+    module_prefix = "Google.Protobuf",
+    proto = "@protobuf//:field_mask_proto",
+)
+
+lean_proto_library(
+    name = "google_wrappers_lean_proto",
+    module_prefix = "Google.Protobuf",
+    proto = "@protobuf//:wrappers_proto",
+)
+
+lean_proto_library(
+    name = "enums_v1_lean_proto",
+    module_prefix = "Temporal.Api.Enums.V1",
+    proto = "@temporal_api//:enums_v1_proto",
+)
+
+lean_proto_library(
+    name = "common_v1_lean_proto",
+    module_prefix = "Temporal.Api.Common.V1",
+    proto = "@temporal_api//:common_v1_proto",
+    proto_deps = [
+        ":enums_v1_lean_proto",
+        ":google_empty_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "compute_v1_lean_proto",
+    module_prefix = "Temporal.Api.Compute.V1",
+    proto = "@temporal_api//:compute_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":google_field_mask_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "deployment_v1_lean_proto",
+    module_prefix = "Temporal.Api.Deployment.V1",
+    proto = "@temporal_api//:deployment_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":compute_v1_lean_proto",
+        ":enums_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "failure_v1_lean_proto",
+    module_prefix = "Temporal.Api.Failure.V1",
+    proto = "@temporal_api//:failure_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "callback_v1_lean_proto",
+    module_prefix = "Temporal.Api.Callback.V1",
+    proto = "@temporal_api//:callback_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "sdk_v1_lean_proto",
+    module_prefix = "Temporal.Api.Sdk.V1",
+    proto = "@temporal_api//:sdk_v1_proto",
+    proto_deps = [":common_v1_lean_proto"],
+)
+
+lean_proto_library(
+    name = "taskqueue_v1_lean_proto",
+    module_prefix = "Temporal.Api.Taskqueue.V1",
+    proto = "@temporal_api//:taskqueue_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":deployment_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":google_wrappers_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "activity_v1_lean_proto",
+    module_prefix = "Temporal.Api.Activity.V1",
+    proto = "@temporal_api//:activity_v1_proto",
+    proto_deps = [
+        ":callback_v1_lean_proto",
+        ":common_v1_lean_proto",
+        ":deployment_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+        ":sdk_v1_lean_proto",
+        ":taskqueue_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "update_v1_lean_proto",
+    module_prefix = "Temporal.Api.Update.V1",
+    proto = "@temporal_api//:update_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "workflow_v1_lean_proto",
+    module_prefix = "Temporal.Api.Workflow.V1",
+    proto = "@temporal_api//:workflow_v1_proto",
+    proto_deps = [
+        ":activity_v1_lean_proto",
+        ":common_v1_lean_proto",
+        ":deployment_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+        ":google_empty_lean_proto",
+        ":google_field_mask_lean_proto",
+        ":sdk_v1_lean_proto",
+        ":taskqueue_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "history_v1_lean_proto",
+    module_prefix = "Temporal.Api.History.V1",
+    proto = "@temporal_api//:history_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":deployment_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+        ":sdk_v1_lean_proto",
+        ":taskqueue_v1_lean_proto",
+        ":update_v1_lean_proto",
+        ":workflow_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "command_v1_lean_proto",
+    module_prefix = "Temporal.Api.Command.V1",
+    proto = "@temporal_api//:command_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+        ":sdk_v1_lean_proto",
+        ":taskqueue_v1_lean_proto",
+        ":workflow_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "filter_v1_lean_proto",
+    module_prefix = "Temporal.Api.Filter.V1",
+    proto = "@temporal_api//:filter_v1_proto",
+    proto_deps = [":enums_v1_lean_proto"],
+)
+
+lean_proto_library(
+    name = "protocol_v1_lean_proto",
+    module_prefix = "Temporal.Api.Protocol.V1",
+    proto = "@temporal_api//:protocol_v1_proto",
+    proto_deps = [":google_any_lean_proto"],
+)
+
+lean_proto_library(
+    name = "namespace_v1_lean_proto",
+    module_prefix = "Temporal.Api.Namespace.V1",
+    proto = "@temporal_api//:namespace_v1_proto",
+    proto_deps = [":enums_v1_lean_proto"],
+)
+
+lean_proto_library(
+    name = "query_v1_lean_proto",
+    module_prefix = "Temporal.Api.Query.V1",
+    proto = "@temporal_api//:query_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "replication_v1_lean_proto",
+    module_prefix = "Temporal.Api.Replication.V1",
+    proto = "@temporal_api//:replication_v1_proto",
+    proto_deps = [":enums_v1_lean_proto"],
+)
+
+lean_proto_library(
+    name = "rules_v1_lean_proto",
+    module_prefix = "Temporal.Api.Rules.V1",
+    proto = "@temporal_api//:rules_v1_proto",
+)
+
+lean_proto_library(
+    name = "schedule_v1_lean_proto",
+    module_prefix = "Temporal.Api.Schedule.V1",
+    proto = "@temporal_api//:schedule_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":workflow_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "version_v1_lean_proto",
+    module_prefix = "Temporal.Api.Version.V1",
+    proto = "@temporal_api//:version_v1_proto",
+    proto_deps = [":enums_v1_lean_proto"],
+)
+
+lean_proto_library(
+    name = "worker_v1_lean_proto",
+    module_prefix = "Temporal.Api.Worker.V1",
+    proto = "@temporal_api//:worker_v1_proto",
+    proto_deps = [
+        ":deployment_v1_lean_proto",
+        ":enums_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "batch_v1_lean_proto",
+    module_prefix = "Temporal.Api.Batch.V1",
+    proto = "@temporal_api//:batch_v1_proto",
+    proto_deps = [
+        ":activity_v1_lean_proto",
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":google_field_mask_lean_proto",
+        ":rules_v1_lean_proto",
+        ":workflow_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "nexus_v1_lean_proto",
+    module_prefix = "Temporal.Api.Nexus.V1",
+    proto = "@temporal_api//:nexus_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+        ":sdk_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "workflowservice_request_response_v1_lean_proto",
+    module_prefix = "Temporal.Api.Workflowservice.V1",
+    proto = "@temporal_api//:workflowservice_request_response_v1_proto",
+    proto_deps = [
+        ":activity_v1_lean_proto",
+        ":batch_v1_lean_proto",
+        ":command_v1_lean_proto",
+        ":common_v1_lean_proto",
+        ":compute_v1_lean_proto",
+        ":deployment_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+        ":filter_v1_lean_proto",
+        ":google_field_mask_lean_proto",
+        ":history_v1_lean_proto",
+        ":namespace_v1_lean_proto",
+        ":nexus_v1_lean_proto",
+        ":protocol_v1_lean_proto",
+        ":query_v1_lean_proto",
+        ":replication_v1_lean_proto",
+        ":rules_v1_lean_proto",
+        ":schedule_v1_lean_proto",
+        ":sdk_v1_lean_proto",
+        ":taskqueue_v1_lean_proto",
+        ":update_v1_lean_proto",
+        ":version_v1_lean_proto",
+        ":worker_v1_lean_proto",
+        ":workflow_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "workflowservice_v1_lean_proto",
+    module_prefix = "Temporal.Api.Workflowservice.V1",
+    proto = "@temporal_api//:workflowservice_v1_proto",
+    proto_deps = [":workflowservice_request_response_v1_lean_proto"],
+)
+
+# Stable SDK import facades. These files contain no message or service schema.
 lean_library(
     name = "wire",
     srcs = ["Wire.lean"],
-    deps = [
-        "@grpc_lean_protobuf//:protobuf",
-        "@rules_lean_grpc//:grpc_lean",
-    ],
+    deps = [":workflowservice_v1_lean_proto"],
     strip_module_prefix = "lean",
 )
 
 lean_library(
     name = "worker_wire",
     srcs = ["WorkerWire.lean"],
-    deps = [
-        ":wire",
-        "@grpc_lean_protobuf//:protobuf",
-        "@rules_lean_grpc//:grpc_lean",
-    ],
+    deps = [":wire"],
     strip_module_prefix = "lean",
 )

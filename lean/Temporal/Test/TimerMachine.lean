@@ -36,11 +36,11 @@ private def timerStarted
     Event := {
   event_id := eventId
   event_type := Temporal.Proto.eventTimerStarted
-  timer_started_event_attributes := some {
+  attributes := some (.timer_started_event_attributes {
     timer_id := timerId
     start_to_fire_timeout := some { seconds }
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def timerFired
@@ -48,10 +48,10 @@ private def timerFired
     (startedEventId : Int64 := 5) : Event := {
   event_id := eventId
   event_type := Temporal.Proto.eventTimerFired
-  timer_fired_event_attributes := some {
+  attributes := some (.timer_fired_event_attributes {
     timer_id := timerId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def timerCanceled
@@ -60,11 +60,11 @@ private def timerCanceled
     (workflowTaskCompletedEventId : Int64 := 6) : Event := {
   event_id := eventId
   event_type := Temporal.Proto.eventTimerCanceled
-  timer_canceled_event_attributes := some {
+  attributes := some (.timer_canceled_event_attributes {
     timer_id := timerId
     started_event_id := startedEventId
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def fresh : IO Machine :=
@@ -305,7 +305,7 @@ private def testNondeterminism : IO Unit := do
       event_type := Temporal.Proto.eventWorkflowTaskStarted
     })
     (.nondeterminism (.illegalEvent .started 8
-      (.other Temporal.Proto.eventWorkflowTaskStarted)))
+      (.other Temporal.Proto.eventWorkflowTaskStarted.toInt32)))
     "unrouted history event"
 
 private def testMalformedHistory : IO Unit := do

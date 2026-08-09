@@ -29,32 +29,43 @@ private def getOk (detail : String) : Except RunError α → IO α
 private def bytes (values : Array UInt8) : ByteArray :=
   ByteArray.mk values
 
-private def event (eventId : Int64) (eventType : Int32) : Event := {
+private abbrev EventType :=
+  _root_.temporal.api.enums.v1.EventType
+
+private def event (eventId : Int64) (eventType : EventType) : Event := {
   event_id := eventId
   event_type := eventType
 }
 
 private def workflowStarted : Event := {
   event 1 Temporal.Proto.eventWorkflowExecutionStarted with
-  workflow_execution_started_event_attributes := some {
+  attributes := some (.workflow_execution_started_event_attributes {
     workflow_type := some { name := "DeterministicWorkflow" }
     original_execution_run_id := "run-1"
     first_execution_run_id := "run-1"
     attempt := 1
-  }
+  })
 }
 
 private def workflowTaskScheduled : Event := {
   event 2 Temporal.Proto.eventWorkflowTaskScheduled with
-  workflow_task_scheduled_event_attributes := some { attempt := 1 }
+  attributes := some (.workflow_task_scheduled_event_attributes { attempt := 1 })
 }
 
 private def workflowTaskStarted : Event := {
   event 3 Temporal.Proto.eventWorkflowTaskStarted with
   event_time := some { seconds := 1_700_000_000, nanos := 7 }
-  workflow_task_started_event_attributes := some {
+  attributes := some (.workflow_task_started_event_attributes {
     scheduled_event_id := 2
-  }
+  })
+}
+
+private def workflowTaskCompleted : Event := {
+  event 4 Temporal.Proto.eventWorkflowTaskCompleted with
+  attributes := some (.workflow_task_completed_event_attributes {
+    scheduled_event_id := 2
+    started_event_id := 3
+  })
 }
 
 private abbrev WireQuery := _root_.temporal.api.query.v1.WorkflowQuery
@@ -84,6 +95,17 @@ private def mixedQueryTask : Engine.WorkflowTask :=
     |>.insert "state-request" { query_type := "state" }
     |>.insert "unknown-request" { query_type := "unknown" }
 
+private def directQueryTask : Engine.WorkflowTask := {
+  currentTask with
+  previous_started_event_id := 3
+  started_event_id := 0
+  history := some {
+    events := #[workflowStarted, workflowTaskScheduled, workflowTaskStarted,
+      workflowTaskCompleted]
+  }
+  query := some { query_type := "state" }
+}
+
 private inductive Program where
   | begin
   | beginDetached
@@ -94,6 +116,8 @@ private inductive Program where
   | waitTimer (seq : Activation.OperationSeq)
   | completed (seq : Activation.OperationSeq)
   | failRoot
+  | queryCheckpoint
+  | completeAfterQuery
 
 private def timerAttributes : Command.StartTimerAttributes := {
   timer_id := "local-timer"
@@ -122,6 +146,8 @@ private def driver :
         | .fired => .failRoot
   | .completed seq => .complete seq.value
   | .failRoot => .fail { «message» := "root failed" }
+  | .queryCheckpoint => .quiesce .completeAfterQuery
+  | .completeAfterQuery => .complete 2
 
 private def workflowDefinition :
     Definition Program Nat DefinitionError := {
@@ -135,7 +161,7 @@ private def workflowDefinition :
     if query.name != "state" || scheduler.rootExit.isNone then
       throw .invalidQuery
     else
-      pure (.answered none)
+      pure (.answered {})
   queryFailure := fun
     | .invalidQuery => Payloads.failureOf "unknown Workflow query"
     | _ => Payloads.failureOf "Workflow query definition failed"
@@ -166,8 +192,9 @@ private def testLocalResolutionReachesOneTerminal : IO Unit := do
   | _ => fail "root result did not map to Workflow completion"
   let some queryResult := result.completion.queryResults.get? "state-request"
     | fail "read-only query result was not returned"
-  expect (queryResult.result_type == 1)
-    "read-only query used the wrong wire result variant"
+  expect (queryResult.result_type == Temporal.Proto.queryResultTypeAnswered &&
+      queryResult.answer.isSome)
+    "read-only query did not encode a valid answered result"
   expect (!result.completion.forceCreateNewWorkflowTask)
     "completed root requested a spurious follow-up task"
 
@@ -210,7 +237,8 @@ private def testStartErrorsAndPerQueryFailures : IO Unit := do
   let some missingResult :=
       missing.completion.queryResults.get? "state-request"
     | fail "missing query handler omitted its per-query result"
-  expect (missingResult.result_type == 2 && missingResult.failure.isSome)
+  expect (missingResult.result_type == Temporal.Proto.queryResultTypeFailed &&
+      missingResult.failure.isSome)
     "missing query handler did not become a failed query result"
   expect (missing.completion.intents.size == 1)
     "failed query prevented Workflow command completion"
@@ -221,9 +249,9 @@ private def testStartErrorsAndPerQueryFailures : IO Unit := do
     | fail "mixed query completion omitted the answered query"
   let some failed := mixed.completion.queryResults.get? "unknown-request"
     | fail "mixed query completion omitted the failed query"
-  expect (answered.result_type == 1)
+  expect (answered.result_type == Temporal.Proto.queryResultTypeAnswered)
     "valid keyed query changed result type beside a failed query"
-  expect (failed.result_type == 2)
+  expect (failed.result_type == Temporal.Proto.queryResultTypeFailed)
     "query handler Except.error did not become a failed query result"
   let some queryFailure := failed.failure
     | fail "failed query result omitted its Failure"
@@ -254,12 +282,51 @@ private def testRootFailureBecomesTerminalIntent : IO Unit := do
         "root failure detail changed"
   | _ => fail "root failure did not map to FailWorkflow"
 
+private def querySnapshotDefinition :
+    Definition Program Nat DefinitionError := {
+  workflowDefinition with
+  start := fun _ => pure .queryCheckpoint
+  terminal := fun _ => pure (.completeWorkflow {})
+  query := some fun scheduler query =>
+    if query.name != "state" then
+      throw .invalidQuery
+    else
+      let value := if scheduler.rootExit.isNone then "waiting" else "advanced"
+      pure (.answered {
+        payloads := #[Payloads.stringPayload value]
+      })
+}
+
+private def testDirectQueryDoesNotResumeQuiescentWorkflow : IO Unit := do
+  let result ← getOk "direct query advanced a quiescent Workflow" <|
+    Engine.run "payments" querySnapshotDefinition.frontend directQueryTask
+  expect (result.activationCount == 2)
+    "direct query did not remain an isolated ancillary activation"
+  expect (result.completion.intents.isEmpty &&
+      result.completion.commands.isEmpty &&
+      !result.completion.forceCreateNewWorkflowTask)
+    "direct query emitted ordinary Workflow completion work"
+  let some queryResult := result.completion.legacyQueryResult
+    | fail "direct query omitted its legacy result"
+  let some answer := queryResult.answer
+    | fail "direct query omitted its answer payload"
+  let answerValue ← match Payloads.stringAt answer.payloads 0 "query result" with
+    | .ok value => pure value
+    | .error error => fail s!"direct query answer was malformed: {repr error}"
+  expect (answerValue == "waiting")
+    "direct query observed state after the quiesced continuation resumed"
+  let some scheduler := result.finalState.scheduler
+    | fail "direct query lost the replayed scheduler"
+  expect (scheduler.rootExit.isNone && scheduler.quiescent.length == 1)
+    "direct query advanced or removed the replayed quiescent fiber"
+
 def runTests : IO Unit := do
   testLocalResolutionReachesOneTerminal
   testLocalTurnBound
   testRootClosureDiscardsUnobservableLocalJobs
   testStartErrorsAndPerQueryFailures
   testRootFailureBecomesTerminalIntent
+  testDirectQueryDoesNotResumeQuiescentWorkflow
   IO.println "Temporal deterministic Workflow frontend tests passed"
 
 end Temporal.Test.Deterministic

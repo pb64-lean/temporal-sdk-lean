@@ -24,6 +24,10 @@ abbrev FailWorkflowRequest :=
   _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest
 abbrev FailWorkflowResponse :=
   _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse
+abbrev CompleteQueryRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest
+abbrev CompleteQueryResponse :=
+  _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse
 abbrev PollActivityRequest :=
   _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueRequest
 abbrev PollActivityResponse :=
@@ -237,6 +241,16 @@ def failWorkflowTask
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
 
+def respondQueryTaskCompleted
+    (client : Client) (request : CompleteQueryRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.respondQueryTaskCompletedMethod
+      _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.encode
+      _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
 def completeActivityTask
     (client : Client) (request : CompleteActivityRequest) :
     IO (Except Error Unit) := do
@@ -305,6 +319,9 @@ structure Service where
   completeWorkflowTask :
     CompleteWorkflowRequest → IO (Except Error CompleteWorkflowResponse)
   failWorkflowTask : FailWorkflowRequest → IO (Except Error Unit)
+  respondQueryTaskCompleted :
+    CompleteQueryRequest → IO (Except Error Unit) :=
+      fun _ => pure (.error (.transport .channelClosed))
   completeActivityTask : CompleteActivityRequest → IO (Except Error Unit)
   failActivityTask : FailActivityRequest → IO (Except Error Unit)
   cancelActivityTask : CancelActivityRequest → IO (Except Error Unit)
@@ -320,6 +337,7 @@ def Client.service (client : Client) : Service := {
   pollActivityTask := WorkerClient.pollActivityTask client
   completeWorkflowTask := WorkerClient.completeWorkflowTask client
   failWorkflowTask := WorkerClient.failWorkflowTask client
+  respondQueryTaskCompleted := WorkerClient.respondQueryTaskCompleted client
   completeActivityTask := WorkerClient.completeActivityTask client
   failActivityTask := WorkerClient.failActivityTask client
   cancelActivityTask := WorkerClient.cancelActivityTask client

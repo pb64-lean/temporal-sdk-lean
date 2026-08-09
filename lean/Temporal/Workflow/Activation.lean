@@ -302,7 +302,7 @@ end WorkflowActivation
 -/
 
 inductive QueryOutcome where
-  | answered (result : Option Payloads := none)
+  | answered (result : Payloads := {})
   | failed (failure : Failure)
 
 structure QueryResult where

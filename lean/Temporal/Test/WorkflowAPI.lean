@@ -37,7 +37,10 @@ private def stringCodec : Payloads.Codec String := {
     Payloads.stringAt payloads.payloads 0 "workflow input"
 }
 
-private def event (eventId : Int64) (eventType : Int32) : Event := {
+private abbrev EventType :=
+  _root_.temporal.api.enums.v1.EventType
+
+private def event (eventId : Int64) (eventType : EventType) : Event := {
   event_id := eventId
   event_type := eventType
 }
@@ -45,34 +48,34 @@ private def event (eventId : Int64) (eventType : Int32) : Event := {
 private def workflowStarted
     (input : Option Activation.Payloads := none) : Event := {
   event 1 Temporal.Proto.eventWorkflowExecutionStarted with
-  workflow_execution_started_event_attributes := some {
+  attributes := some (.workflow_execution_started_event_attributes {
     input
     workflow_type := some { name := "PublicWorkflow" }
     original_execution_run_id := "run-1"
     first_execution_run_id := "run-1"
     attempt := 1
-  }
+  })
 }
 
 private def workflowSignaled : Event := {
   event 2 Temporal.Proto.eventWorkflowExecutionSignaled with
-  workflow_execution_signaled_event_attributes := some {
+  attributes := some (.workflow_execution_signaled_event_attributes {
     signal_name := "ready"
     identity := "sender"
-  }
+  })
 }
 
 private def cancellationRequested : Event := {
   event 3 Temporal.Proto.eventWorkflowExecutionCancelRequested with
-  workflow_execution_cancel_requested_event_attributes := some {
+  attributes := some (.workflow_execution_cancel_requested_event_attributes {
     cause := "operator request"
     identity := "operator"
-  }
+  })
 }
 
 private def workflowTaskScheduled (eventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskScheduled with
-  workflow_task_scheduled_event_attributes := some { attempt := 1 }
+  attributes := some (.workflow_task_scheduled_event_attributes { attempt := 1 })
 }
 
 private def workflowTaskStarted
@@ -80,31 +83,31 @@ private def workflowTaskStarted
     (nanos : Int32 := 0) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskStarted with
   event_time := some { seconds, nanos }
-  workflow_task_started_event_attributes := some {
+  attributes := some (.workflow_task_started_event_attributes {
     scheduled_event_id := scheduledEventId
-  }
+  })
 }
 
 private def workflowTaskCompleted
     (eventId scheduledEventId startedEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskCompleted with
-  workflow_task_completed_event_attributes := some {
+  attributes := some (.workflow_task_completed_event_attributes {
     scheduled_event_id := scheduledEventId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def childInitiated
     (eventId workflowTaskCompletedEventId : Int64)
     (control : String) : Event := {
   event eventId Temporal.Proto.eventStartChildWorkflowExecutionInitiated with
-  start_child_workflow_execution_initiated_event_attributes := some {
+  attributes := some (.start_child_workflow_execution_initiated_event_attributes {
     «namespace» := "payments"
     workflow_id := "child-1"
     workflow_type := some { name := "ChildWorkflow" }
     control
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private abbrev WireQuery := _root_.temporal.api.query.v1.WorkflowQuery
@@ -166,6 +169,22 @@ private def cancellationAttributes :
 
 private def markerAttributes : Command.RecordMarkerAttributes := {
   marker_name := "checkpoint"
+}
+
+private def recordedCancellation
+    (eventId workflowTaskCompletedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowExecutionCanceled with
+  attributes := some (.workflow_execution_canceled_event_attributes {
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
+private def recordedContinueAsNew
+    (eventId workflowTaskCompletedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowExecutionContinuedAsNew with
+  attributes := some (.workflow_execution_continued_as_new_event_attributes {
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
 }
 
 private def searchAttributes : Command.UpsertSearchAttributes := {}
@@ -259,7 +278,7 @@ private def timeRegistration : Registered String String := {
   workflow := timeWorkflow
   query := some fun scheduler query =>
     if query.name == "logical-time" && scheduler.workflowTime.isSome then
-      pure (.answered (some (stringCodec.encode "available")))
+      pure (.answered (stringCodec.encode "available"))
     else
       throw "unsupported query"
 }
@@ -305,7 +324,7 @@ private def testCodecsTimeAndEventWaits : IO Unit := do
   let some failedQuery :=
       result.completion.queryResults.get? "unknown-request"
     | fail "mixed query completion omitted its failed query"
-  expect (failedQuery.result_type == 2)
+  expect (failedQuery.result_type == Temporal.Proto.queryResultTypeFailed)
     "query Except.error did not become a per-query failure"
   let some queryFailure := failedQuery.failure
     | fail "failed registered query omitted its Failure"
@@ -451,6 +470,246 @@ private def testExplicitFailureAndDecodeFailure : IO Unit := do
   | .error error => fail s!"input codec error changed: {repr error}"
   | .ok _ => fail "invalid Workflow start arguments bypassed the input codec"
 
+private def cancelingWorkflow (_ : Unit) : Workflow String := do
+  Workflow.cancel {
+    details := some (stringCodec.encode "canceled by workflow")
+  }
+  -- The terminal operation must discard this continuation before it can emit.
+  Workflow.recordMarker {}
+  pure "unreachable"
+
+private def cancelingRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := cancelingWorkflow
+}
+
+private def continueAttributes : Command.ContinueAsNewAttributes := {
+  workflow_type := some { name := "NextWorkflow" }
+  input := some (stringCodec.encode "next input")
+}
+
+private def continuingWorkflow (_ : Unit) : Workflow String := do
+  Workflow.continueAsNew continueAttributes
+  -- Invalid if reached, which makes continuation reachability observable.
+  Workflow.recordMarker {}
+  pure "unreachable"
+
+private def continuingRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := continuingWorkflow
+}
+
+private def expectTerminalReplay
+    (intents : Array Command.Intent) (recorded : Event)
+    (detail : String) : IO Unit := do
+  let replayMatches ← match Replay.matchRecordedCommands intents 4 #[recorded] with
+    | .ok replayMatches => pure replayMatches
+    | .error error => fail s!"{detail}: {repr error}"
+  expect (replayMatches.size == 1)
+    s!"{detail}: replay did not consume exactly one terminal command"
+
+private def testRootTerminalOperations : IO Unit := do
+  let canceled ← getOk "public Workflow.cancel failed" <|
+    Engine.run "payments" cancelingRegistration.frontend firstTask
+  expect (canceled.completion.intents.size == 1)
+    "Workflow.cancel resumed commands after its terminal operation"
+  let some cancelIntent := canceled.completion.intents[0]?
+    | fail "Workflow.cancel omitted its terminal intent"
+  match cancelIntent with
+  | .cancelWorkflow attributes =>
+      let some details := attributes.details
+        | fail "Workflow.cancel omitted its details"
+      let detail ← match stringCodec.decode details with
+        | .ok value => pure value
+        | .error error => fail s!"Workflow.cancel details were invalid: {repr error}"
+      expect (detail == "canceled by workflow")
+        "Workflow.cancel changed its command attributes"
+  | _ => fail "Workflow.cancel selected the wrong terminal family"
+  expectTerminalReplay canceled.completion.intents
+    (recordedCancellation 5 4) "Workflow.cancel replay failed"
+
+  let continued ← getOk "public Workflow.continueAsNew failed" <|
+    Engine.run "payments" continuingRegistration.frontend firstTask
+  expect (continued.completion.intents.size == 1)
+    "Workflow.continueAsNew resumed commands after its terminal operation"
+  let some continueIntent := continued.completion.intents[0]?
+    | fail "Workflow.continueAsNew omitted its terminal intent"
+  match continueIntent with
+  | .continueAsNew attributes =>
+      expect (attributes.workflow_type.map (fun value => value.name) ==
+          some "NextWorkflow")
+        "Workflow.continueAsNew changed its Workflow type"
+      let some input := attributes.input
+        | fail "Workflow.continueAsNew omitted its input"
+      let value ← match stringCodec.decode input with
+        | .ok value => pure value
+        | .error error =>
+            fail s!"Workflow.continueAsNew input was invalid: {repr error}"
+      expect (value == "next input")
+        "Workflow.continueAsNew changed its command input"
+  | _ => fail "Workflow.continueAsNew selected the wrong terminal family"
+  expectTerminalReplay continued.completion.intents
+    (recordedContinueAsNew 5 4) "Workflow.continueAsNew replay failed"
+
+private def childFiber
+    (markerName value : String) : Workflow String := do
+  Workflow.recordMarker { marker_name := markerName }
+  Workflow.yieldNow
+  pure value
+
+private def fiberWorkflow (_ : Unit) : Workflow String := do
+  let first ← Fiber.spawn stringCodec (childFiber "fiber-first" "left")
+  let second ← Fiber.spawn stringCodec (childFiber "fiber-second" "right")
+  let left ← match ← Fiber.join first with
+    | .completed value => pure value
+    | .failed failure => Workflow.fail failure
+  let right ← Fiber.joinOrFail second
+  pure s!"{left}:{right}"
+
+private def fiberRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fiberWorkflow
+}
+
+private def testTypedFibers : IO Unit := do
+  let result ← getOk "typed deterministic fibers failed" <|
+    Engine.run "payments" fiberRegistration.frontend firstTask
+  expect (result.completion.intents.map commandKind == #[
+      .marker, .marker, .terminal
+    ]) "child fibers changed deterministic command order"
+  match result.completion.intents[0]?, result.completion.intents[1]? with
+  | some (Command.Intent.recordMarker first),
+      some (Command.Intent.recordMarker second) =>
+      expect (first.marker_name == "fiber-first" &&
+          second.marker_name == "fiber-second")
+        "child fibers did not run in deterministic FIFO order"
+  | _, _ => fail "child fiber marker commands changed family"
+  let some terminal := result.completion.intents[2]?
+    | fail "joined child fibers omitted root completion"
+  match terminal with
+  | .completeWorkflow attributes =>
+      let some payloads := attributes.result
+        | fail "joined child fibers omitted their typed result"
+      match stringCodec.decode payloads with
+      | .ok value =>
+          expect (value == "left:right")
+            "typed Fiber.join decoded the wrong child values"
+      | .error error => fail s!"joined fiber result was invalid: {repr error}"
+  | _ => fail "joined child fibers selected the wrong root terminal"
+  let some scheduler := result.finalState.scheduler
+    | fail "typed fiber execution did not retain its scheduler"
+  expect (scheduler.nextFiberValue == 3)
+    "Fiber.spawn did not use the scheduler-owned ID sequence"
+
+private def recoveringFiberWorkflow (_ : Unit) : Workflow String := do
+  let child ← Fiber.spawn stringCodec
+    (Workflow.failMessage "recoverable child failure")
+  match ← Fiber.join child with
+  | .completed _ => Workflow.failMessage "failed child completed"
+  | .failed failure => pure failure.«message»
+
+private def propagatingFiberWorkflow (_ : Unit) : Workflow String := do
+  let child ← Fiber.spawn stringCodec
+    (Workflow.failMessage "propagated child failure")
+  Fiber.joinOrFail child
+
+private def recoveringFiberRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := recoveringFiberWorkflow
+}
+
+private def propagatingFiberRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := propagatingFiberWorkflow
+}
+
+private def testFiberFailureValues : IO Unit := do
+  let recovered ← getOk "Fiber.join could not recover a child failure" <|
+    Engine.run "payments" recoveringFiberRegistration.frontend firstTask
+  let some recoveredIntent := recovered.completion.intents[0]?
+    | fail "recovered child failure omitted root completion"
+  match recoveredIntent with
+  | .completeWorkflow attributes =>
+      let some payloads := attributes.result
+        | fail "recovered child failure omitted its result"
+      match stringCodec.decode payloads with
+      | .ok value =>
+          expect (value == "recoverable child failure")
+            "Fiber.join lost the child application failure"
+      | .error error => fail s!"recovered child result was invalid: {repr error}"
+  | _ => fail "Fiber.join turned a recoverable child failure into root failure"
+
+  let propagated ← getOk "Fiber.joinOrFail rejected child failure handling" <|
+    Engine.run "payments" propagatingFiberRegistration.frontend firstTask
+  let some propagatedIntent := propagated.completion.intents[0]?
+    | fail "Fiber.joinOrFail omitted root failure"
+  match propagatedIntent with
+  | .failWorkflow attributes =>
+      let some failureValue := attributes.failure
+        | fail "Fiber.joinOrFail omitted child failure details"
+      expect (failureValue.«message» == "propagated child failure")
+        "Fiber.joinOrFail changed child failure details"
+  | _ => fail "Fiber.joinOrFail did not propagate child failure"
+
+private def rejectingStringCodec : Payloads.Codec String := {
+  encode := stringCodec.encode
+  decode := fun _ => throw (.invalidResult "fiber result")
+}
+
+private def malformedFiberWorkflow (_ : Unit) : Workflow String := do
+  let child ← Fiber.spawn rejectingStringCodec (pure "invalid")
+  Fiber.joinOrFail child
+
+private def malformedFiberRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := malformedFiberWorkflow
+}
+
+private def childTerminalWorkflow
+    (continueAsNew : Bool) (_ : Unit) : Workflow String := do
+  let child ← Fiber.spawn stringCodec <|
+    if continueAsNew then
+      Workflow.continueAsNew {}
+    else
+      Workflow.cancel {}
+  Fiber.joinOrFail child
+
+private def childTerminalRegistration
+    (continueAsNew : Bool) : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := childTerminalWorkflow continueAsNew
+}
+
+private def expectRootOnlyChildAbort
+    (continueAsNew : Bool) (label : String) : IO Unit := do
+  match Engine.run "payments"
+      (childTerminalRegistration continueAsNew).frontend firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.driverAbort (.nondeterminism detail)))) =>
+      expect (detail.contains "root-only")
+        s!"{label}: root-only diagnostic changed"
+  | .error error => fail s!"{label}: task-processing error changed: {repr error}"
+  | .ok _ => fail s!"{label}: child selected a root terminal command"
+
+private def testFiberTaskProcessingErrors : IO Unit := do
+  match Engine.run "payments" malformedFiberRegistration.frontend firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.driverAbort (.malformedData detail)))) =>
+      expect (detail.contains "fiber 1")
+        "malformed child result diagnostic omitted its fiber"
+  | .error error =>
+      fail s!"malformed child result error changed: {repr error}"
+  | .ok _ => fail "malformed child result became a Workflow application result"
+  expectRootOnlyChildAbort false "Workflow.cancel in child"
+  expectRootOnlyChildAbort true "Workflow.continueAsNew in child"
+
 def runTests : IO Unit := do
   testOperationOrdering
   testImmediateCommandValidation
@@ -458,6 +717,10 @@ def runTests : IO Unit := do
   testTypedOperationWaits
   testChildStartAndResultWaits
   testExplicitFailureAndDecodeFailure
+  testRootTerminalOperations
+  testTypedFibers
+  testFiberFailureValues
+  testFiberTaskProcessingErrors
   IO.println "Temporal public deterministic Workflow API tests passed"
 
 end Temporal.Test.WorkflowAPI

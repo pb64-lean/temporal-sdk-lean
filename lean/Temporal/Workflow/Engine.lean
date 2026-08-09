@@ -94,6 +94,8 @@ inductive Error (FrontendError : Type) where
   | undrainedFrontendJobs (startedEventId : Int64) (count : Nat)
   | machineFinalization (error : Machine.Store.Error)
   | jobsAfterFinalization (startedEventId : Int64) (count : Nat)
+  | querySnapshotMutation
+      (intentCount : Nat) (forceCreateNewWorkflowTask : Bool)
   | queryDelivery (error : QueryBoundary.Error)
   | queryCompletion (error : QueryBoundary.Error)
   | commandEncoding (error : Command.Error)
@@ -120,6 +122,14 @@ private def startedEventId (chunk : TaskChunk.Chunk) : Int64 :=
 private def firstWorkflowTaskCompletedId?
     (chunk : TaskChunk.Chunk) : Option Int64 :=
   chunk.events.findSome? fun event =>
+    if event.event_type == Temporal.Proto.eventWorkflowTaskCompleted then
+      some event.event_id
+    else
+      none
+
+private def firstWorkflowTaskCompletedIdIn?
+    (events : Array History.Event) : Option Int64 :=
+  events.findSome? fun event =>
     if event.event_type == Temporal.Proto.eventWorkflowTaskCompleted then
       some event.event_id
     else
@@ -159,6 +169,24 @@ private def matchPending
         (firstEventId chunk) (startedEventId chunk))
   let matched ← match Replay.matchRecordedCommands commands completedEventId
       chunk.events with
+    | .ok matched => pure matched
+    | .error error => throw (.commandReplay error)
+  pure {
+    cursor with
+    pendingCommands := none
+    matchedCommands := cursor.matchedCommands ++ matched
+  }
+
+private def matchPendingTail
+    (cursor : Cursor State) (events : Array History.Event) :
+    Except (Error FrontendError) (Cursor State) := do
+  let some commands := cursor.pendingCommands
+    | pure cursor
+  let some completedEventId := firstWorkflowTaskCompletedIdIn? events
+    | throw (.missingWorkflowTaskCompletion
+        (events[0]?.map (·.event_id) |>.getD 0) 0)
+  let matched ← match Replay.matchRecordedCommands commands completedEventId
+      events with
     | .ok matched => pure matched
     | .error error => throw (.commandReplay error)
   pure {
@@ -235,6 +263,18 @@ private def replaySideEffects
     | .ok indexed => pure indexed
     | .error error => throw (.sideEffectLedger error)
 
+private def replaySideEffectsFromTail
+    (firstSequence : Nat)
+    (chunk : TaskChunk.Chunk)
+    (events : Array History.Event) :
+    Except (Error FrontendError) SideEffect.Indexed := do
+  let some completedEventId := firstWorkflowTaskCompletedIdIn? events
+    | throw (.missingWorkflowTaskCompletion
+        (events[0]?.map (·.event_id) |>.getD 0) (startedEventId chunk))
+  match SideEffect.index firstSequence completedEventId events with
+  | .ok indexed => pure indexed
+  | .error error => throw (.sideEffectLedger error)
+
 private def applyChunks
     (temporalNamespace : String)
     (task : WorkflowTask)
@@ -254,6 +294,122 @@ private def applyChunks
         chunk indexed.markers
       applyChunks temporalNamespace task delivery frontend following cursor
 
+private partial def applyQueryReplayChunks
+    (temporalNamespace : String)
+    (task : WorkflowTask)
+    (delivery : QueryBoundary.Delivery)
+    (frontend : Frontend State FrontendError)
+    (tail : Array History.Event) :
+    List TaskChunk.Chunk → Cursor State →
+      Except (Error FrontendError) (Cursor State)
+  | [], cursor => pure cursor
+  | chunk :: following, cursor => do
+      let lookahead := following.head?.map (·.events) |>.getD tail
+      let indexed ← replaySideEffectsFromTail
+        cursor.nextRecordedSideEffectSequence chunk lookahead
+      let cursor := {
+        cursor with
+        nextRecordedSideEffectSequence := indexed.nextSequence
+      }
+      let cursor ← applyChunk temporalNamespace task delivery frontend cursor
+        chunk indexed.markers
+      applyQueryReplayChunks temporalNamespace task delivery frontend tail
+        following cursor
+
+private def validateQuerySnapshotChunks
+    (snapshot : History.QuerySnapshot)
+    (chunks : Array TaskChunk.Chunk) :
+    Except (Error FrontendError) Unit := do
+  if chunks.isEmpty then
+    throw .missingCurrentChunk
+  for index in [0:chunks.size] do
+    let chunk := chunks[index]!
+    unless chunk.replayActivation do
+      throw (.replayClassificationMismatch index true false)
+    match chunk.ending with
+    | .workflowExecution eventId => throw (.terminalChunk index eventId)
+    | .workflowTask eventId =>
+        unless eventId <= snapshot.previousStartedEventId do
+          throw (.invalidLogicalFrontier index eventId
+            snapshot.previousStartedEventId 0)
+  let lastStartedEventId := chunks.back?.map startedEventId |>.getD 0
+  unless lastStartedEventId == snapshot.previousStartedEventId do
+    throw (.invalidLogicalFrontier (chunks.size - 1) lastStartedEventId
+      snapshot.previousStartedEventId 0)
+
+private def applyQueryTail
+    (cursor : Cursor State) (events : Array History.Event) :
+    Except (Error FrontendError) (Cursor State) := do
+  let cursor ← matchPendingTail cursor events
+  let store ← match Machine.Store.applyEvents cursor.store events with
+  | .ok store => pure store
+  | .error error => throw (.machineHistory error)
+  let drained := Machine.Store.drainJobs store
+  unless drained.jobs.isEmpty do
+    throw (.undrainedFrontendJobs 0 drained.jobs.size)
+  pure { cursor with store := drained.store }
+
+private def runQuerySnapshot
+    (temporalNamespace : String)
+    (frontend : Frontend State FrontendError)
+    (task : WorkflowTask)
+    (delivery : QueryBoundary.Delivery) :
+    Except (Error FrontendError) (Result State) := do
+  let snapshot ← match History.normalizeQuerySnapshot task with
+  | .ok snapshot => pure snapshot
+  | .error error => throw (.history error)
+  let logical ← match TaskChunk.fromQuerySnapshot snapshot with
+  | .ok logical => pure logical
+  | .error error => throw (.taskChunk error)
+  validateQuerySnapshotChunks snapshot logical.activations
+  let cursor ← applyQueryReplayChunks temporalNamespace task delivery frontend
+    logical.tail logical.activations.toList {
+      state := frontend.initial
+      store := Machine.Store.empty
+    }
+  let cursor ← applyQueryTail cursor logical.tail
+  let some lastReplayChunk := logical.activations.back?
+    | throw .missingCurrentChunk
+  let activation ← match ActivationBuilder.buildQuerySnapshot
+      temporalNamespace task lastReplayChunk delivery.jobs with
+  | .ok activation => pure activation
+  | .error error => throw (.activationBuilder error)
+  let turn ← match frontend.activate cursor.state cursor.store activation with
+  | .ok turn => pure turn
+  | .error error => throw (.frontendFailure 0 error)
+  let frontendDrain := Machine.Store.drainJobs turn.store
+  unless frontendDrain.jobs.isEmpty do
+    throw (.undrainedFrontendJobs 0 frontendDrain.jobs.size)
+  let finalized ← match Machine.Store.finalizeCommands frontendDrain.store with
+  | .ok finalized => pure finalized
+  | .error error => throw (.machineFinalization error)
+  let finalDrain := Machine.Store.drainJobs finalized.store
+  unless finalDrain.jobs.isEmpty do
+    throw (.jobsAfterFinalization 0 finalDrain.jobs.size)
+  unless finalized.commands.isEmpty && !turn.forceCreateNewWorkflowTask do
+    throw (.querySnapshotMutation finalized.commands.size
+      turn.forceCreateNewWorkflowTask)
+  let successful : Activation.SuccessfulCompletion Command.Intent := {
+    commands := #[]
+    queryResults := turn.queryResults
+  }
+  let encodedQueries ← match QueryBoundary.encodeCompletion delivery successful with
+  | .ok encoded => pure encoded
+  | .error error => throw (.queryCompletion error)
+  pure {
+    finalState := turn.state
+    finalStore := finalDrain.store
+    completion := {
+      intents := #[]
+      commands := #[]
+      queryResults := encodedQueries.queryResults
+      legacyQueryResult := encodedQueries.legacyResult
+      forceCreateNewWorkflowTask := false
+    }
+    activationCount := cursor.activationCount + 1
+    matchedCommands := cursor.matchedCommands
+  }
+
 /--
 Replay one fully paginated, open non-sticky Workflow Task and produce only the
 wire Commands and query results belonging to its current activation.
@@ -270,6 +426,11 @@ def run
   match SemanticHistory.validateEvents history.events with
   | .ok () => pure ()
   | .error error => throw (.semanticHistory error)
+  let delivery ← match QueryBoundary.extract task with
+    | .ok delivery => pure delivery
+    | .error error => throw (.queryDelivery error)
+  if delivery.legacy then
+    return ← runQuerySnapshot temporalNamespace frontend task delivery
   let timeline ← match History.normalize task with
     | .ok timeline => pure timeline
     | .error error => throw (.history error)
@@ -277,9 +438,6 @@ def run
     | .ok chunks => pure chunks
     | .error error => throw (.taskChunk error)
   validateChunks timeline chunks
-  let delivery ← match QueryBoundary.extract task with
-    | .ok delivery => pure delivery
-    | .error error => throw (.queryDelivery error)
   let cursor ← applyChunks temporalNamespace task delivery frontend
     chunks.toList {
       state := frontend.initial

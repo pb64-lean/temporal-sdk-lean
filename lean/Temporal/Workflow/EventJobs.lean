@@ -36,7 +36,8 @@ private def sourceEventId
 
 private def workflowStarted (event : Event) : Except Error Job := do
   let sourceEventId ← sourceEventId .workflowStarted event
-  let some attributes := event.workflow_execution_started_event_attributes
+  let some (.workflow_execution_started_event_attributes attributes) :=
+      event.attributes
     | throw (.missingAttributes .workflowStarted event.event_id)
   unless attributes.attempt > 0 do
     throw (.invalidAttempt event.event_id attributes.attempt)
@@ -54,7 +55,8 @@ private def workflowStarted (event : Event) : Except Error Job := do
 
 private def workflowSignaled (event : Event) : Except Error Job := do
   let sourceEventId ← sourceEventId .workflowSignaled event
-  let some attributes := event.workflow_execution_signaled_event_attributes
+  let some (.workflow_execution_signaled_event_attributes attributes) :=
+      event.attributes
     | throw (.missingAttributes .workflowSignaled event.event_id)
   pure {
     sourceEventId := some sourceEventId
@@ -69,8 +71,8 @@ private def workflowSignaled (event : Event) : Except Error Job := do
 
 private def workflowCancelRequested (event : Event) : Except Error Job := do
   let sourceEventId ← sourceEventId .workflowCancelRequested event
-  let some attributes :=
-      event.workflow_execution_cancel_requested_event_attributes
+  let some (.workflow_execution_cancel_requested_event_attributes attributes) :=
+      event.attributes
     | throw (.missingAttributes .workflowCancelRequested event.event_id)
   pure {
     sourceEventId := some sourceEventId

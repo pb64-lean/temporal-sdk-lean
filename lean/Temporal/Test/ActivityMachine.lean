@@ -129,8 +129,10 @@ private def expectCanceledJob
   let resolution ← expectResolutionHeader job expectedSource detail
   match resolution with
   | .canceled failure =>
-      expect failure.canceled_failure_info.isSome
-        s!"{detail}: cancellation failure lacked cancellation metadata"
+      match failure.failure_info with
+      | some (.canceled_failure_info _) => pure ()
+      | _ =>
+          fail s!"{detail}: cancellation failure lacked cancellation metadata"
   | _ => fail s!"{detail}: wrong Activity resolution"
 
 private def testScheduleAndStableIdentity : IO Unit := do

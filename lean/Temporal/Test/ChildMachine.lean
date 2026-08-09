@@ -32,7 +32,8 @@ private def startAttributes
   input := some { payloads := #[{ data := "input".toUTF8 }] }
 }
 
-private def baseEvent (id : Int64) (eventType : Int32) : Event := {
+private def baseEvent
+    (id : Int64) (eventType : _root_.temporal.api.enums.v1.EventType) : Event := {
   event_id := id
   event_type := eventType
 }
@@ -42,12 +43,12 @@ private def initiatedEvent
     (workflowId : String := "child-1")
     (workflowType : String := "ChildWorkflow") : Event := {
   baseEvent eventId Temporal.Proto.eventStartChildWorkflowExecutionInitiated with
-  start_child_workflow_execution_initiated_event_attributes := some {
+  attributes := some (.start_child_workflow_execution_initiated_event_attributes {
     «namespace» := "payments"
     workflow_id := workflowId
     workflow_type := some { name := workflowType }
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def startFailedEvent
@@ -56,14 +57,15 @@ private def startFailedEvent
     (workflowId : String := "child-1")
     (workflowType : String := "ChildWorkflow") : Event := {
   baseEvent eventId Temporal.Proto.eventStartChildWorkflowExecutionFailed with
-  start_child_workflow_execution_failed_event_attributes := some {
+  attributes := some (.start_child_workflow_execution_failed_event_attributes {
     «namespace» := "payments"
     workflow_id := workflowId
     workflow_type := some { name := workflowType }
-    cause := 1
+    cause :=
+      .START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS
     initiated_event_id := initiatedEventId
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def startedEvent
@@ -72,7 +74,7 @@ private def startedEvent
     (workflowType : String := "ChildWorkflow")
     (runId : String := "child-run") : Event := {
   baseEvent eventId Temporal.Proto.eventChildWorkflowExecutionStarted with
-  child_workflow_execution_started_event_attributes := some {
+  attributes := some (.child_workflow_execution_started_event_attributes {
     «namespace» := "payments"
     initiated_event_id := initiatedEventId
     workflow_execution := some {
@@ -80,7 +82,7 @@ private def startedEvent
       run_id := runId
     }
     workflow_type := some { name := workflowType }
-  }
+  })
 }
 
 private def terminalEvent
@@ -97,58 +99,58 @@ private def terminalEvent
   match kind with
   | .completed => {
       baseEvent eventId Temporal.Proto.eventChildWorkflowExecutionCompleted with
-      child_workflow_execution_completed_event_attributes := some {
+      attributes := some (.child_workflow_execution_completed_event_attributes {
         result := some { payloads := #[{ data := "result".toUTF8 }] }
         «namespace» := "payments"
         workflow_execution := execution
         workflow_type := childType
         initiated_event_id := initiatedEventId
         started_event_id := startedEventId
-      }
+      })
     }
   | .failed => {
       baseEvent eventId Temporal.Proto.eventChildWorkflowExecutionFailed with
-      child_workflow_execution_failed_event_attributes := some {
+      attributes := some (.child_workflow_execution_failed_event_attributes {
         failure := some { «message» := "child failed" }
         «namespace» := "payments"
         workflow_execution := execution
         workflow_type := childType
         initiated_event_id := initiatedEventId
         started_event_id := startedEventId
-        retry_state := 2
-      }
+        retry_state := .RETRY_STATE_NON_RETRYABLE_FAILURE
+      })
     }
   | .timedOut => {
       baseEvent eventId Temporal.Proto.eventChildWorkflowExecutionTimedOut with
-      child_workflow_execution_timed_out_event_attributes := some {
+      attributes := some (.child_workflow_execution_timed_out_event_attributes {
         «namespace» := "payments"
         workflow_execution := execution
         workflow_type := childType
         initiated_event_id := initiatedEventId
         started_event_id := startedEventId
-        retry_state := 3
-      }
+        retry_state := .RETRY_STATE_TIMEOUT
+      })
     }
   | .canceled => {
       baseEvent eventId Temporal.Proto.eventChildWorkflowExecutionCanceled with
-      child_workflow_execution_canceled_event_attributes := some {
+      attributes := some (.child_workflow_execution_canceled_event_attributes {
         details := some { payloads := #[{ data := "cancel-details".toUTF8 }] }
         «namespace» := "payments"
         workflow_execution := execution
         workflow_type := childType
         initiated_event_id := initiatedEventId
         started_event_id := startedEventId
-      }
+      })
     }
   | .terminated => {
       baseEvent eventId Temporal.Proto.eventChildWorkflowExecutionTerminated with
-      child_workflow_execution_terminated_event_attributes := some {
+      attributes := some (.child_workflow_execution_terminated_event_attributes {
         «namespace» := "payments"
         workflow_execution := execution
         workflow_type := childType
         initiated_event_id := initiatedEventId
         started_event_id := startedEventId
-      }
+      })
     }
 
 private def terminalKinds : Array TerminalKind := #[
@@ -199,7 +201,7 @@ private def checkFailureIdentity
     (failure : Activation.Failure) (detail : String)
     (expectedStartedEventId : Int64 := 6)
     (expectedRunId : String := "child-run") : IO Unit := do
-  let some info := failure.child_workflow_execution_failure_info
+  let some (.child_workflow_execution_failure_info info) := failure.failure_info
     | fail s!"{detail}: missing child failure identity"
   expect (info.initiated_event_id == 5 &&
       info.started_event_id == expectedStartedEventId)

@@ -99,19 +99,23 @@ inductive Error where
 deriving BEq, DecidableEq, Repr
 
 def kindOfEvent (eventType : Int32) : EventKind :=
-  if eventType == Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated then
+  if eventType ==
+      Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated.toInt32 then
     .signalInitiated
-  else if eventType == Temporal.Proto.eventExternalWorkflowExecutionSignaled then
+  else if eventType ==
+      Temporal.Proto.eventExternalWorkflowExecutionSignaled.toInt32 then
     .signalSucceeded
-  else if eventType == Temporal.Proto.eventSignalExternalWorkflowExecutionFailed then
+  else if eventType ==
+      Temporal.Proto.eventSignalExternalWorkflowExecutionFailed.toInt32 then
     .signalFailed
   else if eventType ==
-      Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated then
+      Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated.toInt32 then
     .cancelInitiated
-  else if eventType == Temporal.Proto.eventExternalWorkflowExecutionCancelRequested then
+  else if eventType ==
+      Temporal.Proto.eventExternalWorkflowExecutionCancelRequested.toInt32 then
     .cancelRequested
   else if eventType ==
-      Temporal.Proto.eventRequestCancelExternalWorkflowExecutionFailed then
+      Temporal.Proto.eventRequestCancelExternalWorkflowExecutionFailed.toInt32 then
     .cancelFailed
   else
     .other eventType
@@ -185,15 +189,15 @@ private def resolvedTarget (requested observed : Target) : Target := {
 private def failure
     (operation : String) (cause : Int32) : Activation.Failure := {
   «message» := s!"{operation} failed with cause {cause}"
-  application_failure_info := some {
+  failure_info := some (.application_failure_info {
     «type» := s!"temporal.external.{operation}.{cause}"
     non_retryable := true
-  }
+  })
 }
 
 private def canceledFailure : Activation.Failure := {
   «message» := "External signal was canceled before its command was sent"
-  canceled_failure_info := some {}
+  failure_info := some (.canceled_failure_info {})
 }
 
 /-!
@@ -325,8 +329,8 @@ private def applyInitiated
     throw (.nondeterminism (.illegalEvent .signal machine.state.kind
       event.event_id .signalInitiated))
   let sourceEventId ← requireEventId .signal event
-  let some attributes :=
-      event.signal_external_workflow_execution_initiated_event_attributes
+  let some (.signal_external_workflow_execution_initiated_event_attributes
+      attributes) := event.attributes
     | throw (.malformedEvent .signal event.event_id .signalInitiated)
   let workflowTaskCompletedEventId ← requirePositiveReference .signal event
     .workflowTaskCompletedEventId attributes.workflow_task_completed_event_id
@@ -352,8 +356,8 @@ private def applySucceeded
   let (initiatedEventId, _) ←
     requireInitiatedState machine event .signalSucceeded
   let sourceEventId ← requireEventId .signal event
-  let some attributes :=
-      event.external_workflow_execution_signaled_event_attributes
+  let some (.external_workflow_execution_signaled_event_attributes
+      attributes) := event.attributes
     | throw (.malformedEvent .signal event.event_id .signalSucceeded)
   requireReference .signal event .initiatedEventId initiatedEventId
     attributes.initiated_event_id
@@ -372,8 +376,8 @@ private def applyFailed
   let (initiatedEventId, workflowTaskCompletedEventId) ←
     requireInitiatedState machine event .signalFailed
   let sourceEventId ← requireEventId .signal event
-  let some attributes :=
-      event.signal_external_workflow_execution_failed_event_attributes
+  let some (.signal_external_workflow_execution_failed_event_attributes
+      attributes) := event.attributes
     | throw (.malformedEvent .signal event.event_id .signalFailed)
   requireReference .signal event .initiatedEventId initiatedEventId
     attributes.initiated_event_id
@@ -386,12 +390,12 @@ private def applyFailed
   checkIdentity .signal event .commandId machine.commandId attributes.control
   pure {
     machine := { machine with state := .failed }
-    jobs := #[job machine (.failed (failure "signal" attributes.cause))
+    jobs := #[job machine (.failed (failure "signal" attributes.cause.toInt32))
       (some sourceEventId)]
   }
 
 def applyEvent (machine : Machine) (event : Event) : Except Error Step :=
-  match kindOfEvent event.event_type with
+  match kindOfEvent event.event_type.toInt32 with
   | .signalInitiated => applyInitiated machine event
   | .signalSucceeded => applySucceeded machine event
   | .signalFailed => applyFailed machine event
@@ -506,8 +510,8 @@ private def applyInitiated
     throw (.nondeterminism (.illegalEvent .cancelRequest machine.state.kind
       event.event_id .cancelInitiated))
   let sourceEventId ← requireEventId .cancelRequest event
-  let some attributes :=
-      event.request_cancel_external_workflow_execution_initiated_event_attributes
+  let some (.request_cancel_external_workflow_execution_initiated_event_attributes
+      attributes) := event.attributes
     | throw (.malformedEvent .cancelRequest event.event_id .cancelInitiated)
   let workflowTaskCompletedEventId ← requirePositiveReference
     .cancelRequest event .workflowTaskCompletedEventId
@@ -533,8 +537,8 @@ private def applyRequested
   let (initiatedEventId, _) ←
     requireInitiatedState machine event .cancelRequested
   let sourceEventId ← requireEventId .cancelRequest event
-  let some attributes :=
-      event.external_workflow_execution_cancel_requested_event_attributes
+  let some (.external_workflow_execution_cancel_requested_event_attributes
+      attributes) := event.attributes
     | throw (.malformedEvent .cancelRequest event.event_id .cancelRequested)
   requireReference .cancelRequest event .initiatedEventId initiatedEventId
     attributes.initiated_event_id
@@ -552,8 +556,8 @@ private def applyFailed
   let (initiatedEventId, workflowTaskCompletedEventId) ←
     requireInitiatedState machine event .cancelFailed
   let sourceEventId ← requireEventId .cancelRequest event
-  let some attributes :=
-      event.request_cancel_external_workflow_execution_failed_event_attributes
+  let some (.request_cancel_external_workflow_execution_failed_event_attributes
+      attributes) := event.attributes
     | throw (.malformedEvent .cancelRequest event.event_id .cancelFailed)
   requireReference .cancelRequest event .initiatedEventId initiatedEventId
     attributes.initiated_event_id
@@ -567,12 +571,13 @@ private def applyFailed
     attributes.control
   pure {
     machine := { machine with state := .failed }
-    jobs := #[job machine (.failed (failure "cancel-request" attributes.cause))
+    jobs := #[job machine
+      (.failed (failure "cancel-request" attributes.cause.toInt32))
       (some sourceEventId)]
   }
 
 def applyEvent (machine : Machine) (event : Event) : Except Error Step :=
-  match kindOfEvent event.event_type with
+  match kindOfEvent event.event_type.toInt32 with
   | .cancelInitiated => applyInitiated machine event
   | .cancelRequested => applyRequested machine event
   | .cancelFailed => applyFailed machine event

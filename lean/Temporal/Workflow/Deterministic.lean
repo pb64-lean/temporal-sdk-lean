@@ -58,6 +58,8 @@ inductive Error (DefinitionError : Type) where
   | action (error : Action.Error)
   | sideEffectLedgerSequenceMismatch (expected actual : Nat)
   | sideEffectLedgerConsumptionMismatch (expectedNext actualNext : Nat)
+  | invalidQuerySnapshotActivation
+      (hasWorkflowStart : Bool) (nonQueryJobs sideEffects : Nat)
   | localTurnLimitExceeded (limit : Nat)
 deriving Repr
 
@@ -220,6 +222,20 @@ private def activate
     Except (Error DefinitionError)
       (Engine.FrontendTurn (State Program Result)) := do
   let classified ← classifyJobs activation.jobs
+  if activation.metadata.workflowTaskStartedEventId.isNone then
+    unless !classified.start.isSome && classified.schedulerJobs.isEmpty &&
+        activation.sideEffects.isEmpty do
+      throw (.invalidQuerySnapshotActivation classified.start.isSome
+        classified.schedulerJobs.size activation.sideEffects.size)
+    let some scheduler := state.scheduler
+      | throw .missingWorkflowStart
+    let queryResults ← answerQueries definition scheduler classified.queries
+    return {
+      state
+      store
+      queryResults
+      forceCreateNewWorkflowTask := false
+    }
   let scheduler ← initializeScheduler definition state classified.start
   let scheduler ← match scheduler.ingestAt activation.metadata.timestamp
       classified.schedulerJobs with

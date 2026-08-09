@@ -198,61 +198,70 @@ def toProto (intent : Intent) : Except Error WireCommand := do
   pure <| match intent with
     | .scheduleActivity attributes => {
         command_type := Temporal.Proto.commandScheduleActivityTask
-        schedule_activity_task_command_attributes := some attributes
+        attributes := some (.schedule_activity_task_command_attributes attributes)
       }
     | .requestCancelActivity attributes => {
         command_type := Temporal.Proto.commandRequestCancelActivityTask
-        request_cancel_activity_task_command_attributes := some attributes
+        attributes := some
+          (.request_cancel_activity_task_command_attributes attributes)
       }
     | .startTimer attributes => {
         command_type := Temporal.Proto.commandStartTimer
-        start_timer_command_attributes := some attributes
+        attributes := some (.start_timer_command_attributes attributes)
       }
     | .cancelTimer attributes => {
         command_type := Temporal.Proto.commandCancelTimer
-        cancel_timer_command_attributes := some attributes
+        attributes := some (.cancel_timer_command_attributes attributes)
       }
     | .completeWorkflow attributes => {
         command_type := Temporal.Proto.commandCompleteWorkflowExecution
-        complete_workflow_execution_command_attributes := some attributes
+        attributes := some
+          (.complete_workflow_execution_command_attributes attributes)
       }
     | .failWorkflow attributes => {
         command_type := Temporal.Proto.commandFailWorkflowExecution
-        fail_workflow_execution_command_attributes := some attributes
+        attributes := some (.fail_workflow_execution_command_attributes attributes)
       }
     | .cancelWorkflow attributes => {
         command_type := Temporal.Proto.commandCancelWorkflowExecution
-        cancel_workflow_execution_command_attributes := some attributes
+        attributes := some
+          (.cancel_workflow_execution_command_attributes attributes)
       }
     | .continueAsNew attributes => {
         command_type := Temporal.Proto.commandContinueAsNewWorkflowExecution
-        continue_as_new_workflow_execution_command_attributes := some attributes
+        attributes := some
+          (.continue_as_new_workflow_execution_command_attributes attributes)
       }
     | .startChildWorkflow attributes => {
         command_type := Temporal.Proto.commandStartChildWorkflowExecution
-        start_child_workflow_execution_command_attributes := some attributes
+        attributes := some
+          (.start_child_workflow_execution_command_attributes attributes)
       }
     | .signalExternalWorkflow attributes => {
         command_type := Temporal.Proto.commandSignalExternalWorkflowExecution
-        signal_external_workflow_execution_command_attributes := some attributes
+        attributes := some
+          (.signal_external_workflow_execution_command_attributes attributes)
       }
     | .requestCancelExternalWorkflow attributes => {
         command_type :=
           Temporal.Proto.commandRequestCancelExternalWorkflowExecution
-        request_cancel_external_workflow_execution_command_attributes :=
-          some attributes
+        attributes := some
+          (.request_cancel_external_workflow_execution_command_attributes
+            attributes)
       }
     | .recordMarker attributes => {
         command_type := Temporal.Proto.commandRecordMarker
-        record_marker_command_attributes := some attributes
+        attributes := some (.record_marker_command_attributes attributes)
       }
     | .upsertSearchAttributes attributes => {
         command_type := Temporal.Proto.commandUpsertWorkflowSearchAttributes
-        upsert_workflow_search_attributes_command_attributes := some attributes
+        attributes := some
+          (.upsert_workflow_search_attributes_command_attributes attributes)
       }
     | .modifyWorkflowProperties attributes => {
         command_type := Temporal.Proto.commandModifyWorkflowProperties
-        modify_workflow_properties_command_attributes := some attributes
+        attributes := some
+          (.modify_workflow_properties_command_attributes attributes)
       }
 
 /-- Validate and serialize one intent using the pinned protobuf encoder. -/

@@ -28,7 +28,7 @@ private def expectError
         fail s!"{detail}: expected {repr expected}, got {repr error}"
   | .ok _ => fail s!"{detail}: invalid terminal sequence was accepted"
 
-private def event (id : Int64) (eventType : Int32) : Event := {
+private def event (id : Int64) (eventType : EventType) : Event := {
   event_id := id
   event_type := eventType
 }
@@ -45,40 +45,41 @@ private def recordedTerminal
     (id workflowTaskCompletedEventId : Int64) : LanguageFamily → Event
   | .complete => {
       event id Temporal.Proto.eventWorkflowExecutionCompleted with
-      workflow_execution_completed_event_attributes := some {
+      attributes := some (.workflow_execution_completed_event_attributes {
         workflow_task_completed_event_id := workflowTaskCompletedEventId
-      }
+      })
     }
   | .fail => {
       event id Temporal.Proto.eventWorkflowExecutionFailed with
-      workflow_execution_failed_event_attributes := some {
+      attributes := some (.workflow_execution_failed_event_attributes {
         workflow_task_completed_event_id := workflowTaskCompletedEventId
-      }
+      })
     }
   | .cancel => {
       event id Temporal.Proto.eventWorkflowExecutionCanceled with
-      workflow_execution_canceled_event_attributes := some {
+      attributes := some (.workflow_execution_canceled_event_attributes {
         workflow_task_completed_event_id := workflowTaskCompletedEventId
-      }
+      })
     }
   | .continueAsNew => {
       event id Temporal.Proto.eventWorkflowExecutionContinuedAsNew with
-      workflow_execution_continued_as_new_event_attributes := some {
+      attributes := some
+        (.workflow_execution_continued_as_new_event_attributes {
         workflow_task_completed_event_id := workflowTaskCompletedEventId
-      }
+      })
     }
 
 private def abruptTerminal (id : Int64) : CloseFamily → Event
   | .timedOut => {
       event id Temporal.Proto.eventWorkflowExecutionTimedOut with
-      workflow_execution_timed_out_event_attributes := some {}
+      attributes := some (.workflow_execution_timed_out_event_attributes {})
     }
   | .terminated => {
       event id Temporal.Proto.eventWorkflowExecutionTerminated with
-      workflow_execution_terminated_event_attributes := some {}
+      attributes := some (.workflow_execution_terminated_event_attributes {})
     }
   | _ =>
-      { event id 0 with worker_may_ignore := true }
+      { event id .EVENT_TYPE_UNSPECIFIED with worker_may_ignore := true }
 
 private def languageFamilies : Array LanguageFamily := #[
   .complete, .fail, .cancel, .continueAsNew
@@ -188,16 +189,16 @@ private def testExactRecordedEnvelope : IO Unit := do
     (.malformedRecordedTerminal 51 .completed)
     "a completion without completion attributes was accepted"
 
-  let conflicting := {
+  let wrongAttributes := {
     recordedTerminal 51 41 .complete with
-    workflow_execution_failed_event_attributes := some {
+    attributes := some (.workflow_execution_failed_event_attributes {
       workflow_task_completed_event_id := 41
-    }
+    })
   }
   expectError
-    (replay #[terminalIntent .complete] 41 #[conflicting])
+    (replay #[terminalIntent .complete] 41 #[wrongAttributes])
     (.malformedRecordedTerminal 51 .completed)
-    "conflicting terminal attributes were accepted"
+    "terminal attributes from another event family were accepted"
 
 def run : IO Unit := do
   testEveryLanguageTerminalFamily

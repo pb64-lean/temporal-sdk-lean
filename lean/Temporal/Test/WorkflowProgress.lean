@@ -22,30 +22,37 @@ private def unitCodec : Payloads.Codec Unit := {
     else throw (.payloadCount "workflow value" 0 payloads.payloads.size)
 }
 
-private def event (eventId : Int64) (eventType : Int32) : History.Event := {
+private abbrev EventType :=
+  _root_.temporal.api.enums.v1.EventType
+
+private def event (eventId : Int64) (eventType : EventType) : History.Event := {
   event_id := eventId
   event_type := eventType
 }
 
 private def scheduled (eventId : Int64) : History.Event := {
   event eventId Temporal.Proto.eventWorkflowTaskScheduled with
-  workflow_task_scheduled_event_attributes := some { attempt := 1 }
+  attributes := some (.workflow_task_scheduled_event_attributes {
+    attempt := 1
+  })
 }
 
 private def started
     (eventId scheduledEventId : Int64) : History.Event := {
   event eventId Temporal.Proto.eventWorkflowTaskStarted with
   event_time := some { seconds := 1_700_000_000 + eventId }
-  workflow_task_started_event_attributes := some { scheduled_event_id := scheduledEventId }
+  attributes := some (.workflow_task_started_event_attributes {
+    scheduled_event_id := scheduledEventId
+  })
 }
 
 private def completed
     (eventId scheduledEventId startedEventId : Int64) : History.Event := {
   event eventId Temporal.Proto.eventWorkflowTaskCompleted with
-  workflow_task_completed_event_attributes := some {
+  attributes := some (.workflow_task_completed_event_attributes {
     scheduled_event_id := scheduledEventId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def task : Engine.WorkflowTask := {
@@ -60,12 +67,12 @@ private def task : Engine.WorkflowTask := {
   history := some { events := #[
     {
       event 1 Temporal.Proto.eventWorkflowExecutionStarted with
-      workflow_execution_started_event_attributes := some {
+      attributes := some (.workflow_execution_started_event_attributes {
         workflow_type := some { name := "ProgressWorkflow" }
         original_execution_run_id := "progress-run"
         first_execution_run_id := "progress-run"
         attempt := 1
-      }
+      })
     },
     scheduled 2,
     started 3 2,

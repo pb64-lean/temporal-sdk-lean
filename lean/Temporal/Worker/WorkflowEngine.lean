@@ -35,13 +35,6 @@ private def classify [Repr FrontendError]
       fallbackFailure
         s!"Workflow Engine failure conversion failed: {repr conversionError}"
 
-private def unsupportedLegacyResult : TaskFailure :=
-  match Temporal.Workflow.TaskFailure.unsupportedFeature
-      "Legacy Workflow Query completion requires its separate response RPC" with
-  | .ok failure => failure
-  | .error error =>
-      fallbackFailure s!"Legacy Query failure conversion failed: {repr error}"
-
 /-- Build the exact callback installed in `Runtime.Handlers`. -/
 def handler [Repr FrontendError]
     (config : Config State FrontendError) : WorkflowTaskHandler :=
@@ -50,14 +43,12 @@ def handler [Repr FrontendError]
         config.frontend task with
     | .error error => pure (.error (classify error))
     | .ok result =>
-        if result.completion.legacyQueryResult.isSome then
-          pure (.error unsupportedLegacyResult)
-        else
-          pure (.ok {
-            commands := result.completion.commands
-            queryResults := result.completion.queryResults
-            forceCreateNewWorkflowTask :=
-              result.completion.forceCreateNewWorkflowTask
-          })
+        pure (.ok {
+          commands := result.completion.commands
+          queryResults := result.completion.queryResults
+          legacyQueryResult := result.completion.legacyQueryResult
+          forceCreateNewWorkflowTask :=
+            result.completion.forceCreateNewWorkflowTask
+        })
 
 end Temporal.Worker.WorkflowEngine

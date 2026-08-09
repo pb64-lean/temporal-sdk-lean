@@ -20,7 +20,10 @@ private def expectError
   | .error error => expect (predicate error) detail
   | .ok _ => fail detail
 
-private def event (id : Int64) (eventType : Int32) : Event := {
+private abbrev EventType :=
+  _root_.temporal.api.enums.v1.EventType
+
+private def event (id : Int64) (eventType : EventType) : Event := {
   event_id := id
   event_type := eventType
 }
@@ -38,13 +41,13 @@ private def activityScheduled
     (id workflowTaskCompletedEventId : Int64)
     (activityId activityType : String) (input : String := "history") : Event := {
   event id Temporal.Proto.eventActivityTaskScheduled with
-  activity_task_scheduled_event_attributes := some {
+  attributes := some (.activity_task_scheduled_event_attributes {
     activity_id := activityId
     activity_type := some { name := activityType }
     input := some { payloads := #[{ data := input.toUTF8 }] }
     start_to_close_timeout := some { seconds := 99 }
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def startTimer (timerId : String) (seconds : Int64 := 10) : Intent :=
@@ -57,11 +60,11 @@ private def timerStarted
     (id workflowTaskCompletedEventId : Int64)
     (timerId : String) (seconds : Int64 := 99) : Event := {
   event id Temporal.Proto.eventTimerStarted with
-  timer_started_event_attributes := some {
+  attributes := some (.timer_started_event_attributes {
     timer_id := timerId
     start_to_fire_timeout := some { seconds }
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def startChild
@@ -77,13 +80,13 @@ private def childInitiated
     (id workflowTaskCompletedEventId : Int64)
     (temporalNamespace workflowId workflowType control : String) : Event := {
   event id Temporal.Proto.eventStartChildWorkflowExecutionInitiated with
-  start_child_workflow_execution_initiated_event_attributes := some {
+  attributes := some (.start_child_workflow_execution_initiated_event_attributes {
     «namespace» := temporalNamespace
     workflow_id := workflowId
     workflow_type := some { name := workflowType }
     control := control
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def testOrderedMatchingAndCompatibleDrift : IO Unit := do
@@ -149,9 +152,9 @@ private def testWorkflowTaskCorrelationAndTerminalFamily : IO Unit := do
   let completed : Intent := .completeWorkflow {}
   let failedEvent := {
     event 5 Temporal.Proto.eventWorkflowExecutionFailed with
-    workflow_execution_failed_event_attributes := some {
+    attributes := some (.workflow_execution_failed_event_attributes {
       workflow_task_completed_event_id := 4
-    }
+    })
   }
   expectError (matchRecordedCommands #[completed] 4 #[failedEvent])
     (fun | .commandKindMismatch 5 0 .completeWorkflow .failWorkflow => true
@@ -166,12 +169,13 @@ private def testExternalControlIdentity : IO Unit := do
   }
   let signalEvent := {
     event 5 Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated with
-    signal_external_workflow_execution_initiated_event_attributes := some {
+    attributes := some
+      (.signal_external_workflow_execution_initiated_event_attributes {
       workflow_task_completed_event_id := 4
       workflow_execution := some { workflow_id := "target" }
       signal_name := "ready"
       control := "signal-command-2"
-    }
+    })
   }
   expectError (matchRecordedCommands #[signalIntent] 4 #[signalEvent])
     (fun
@@ -186,12 +190,12 @@ private def testExternalControlIdentity : IO Unit := do
   let cancelEvent := {
     event 5
       Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated with
-    request_cancel_external_workflow_execution_initiated_event_attributes :=
-      some {
+    attributes := some
+      (.request_cancel_external_workflow_execution_initiated_event_attributes {
         workflow_task_completed_event_id := 4
         workflow_execution := some { workflow_id := "target" }
         control := "cancel-command-2"
-      }
+      })
   }
   expectError (matchRecordedCommands #[cancelIntent] 4 #[cancelEvent])
     (fun
@@ -220,22 +224,22 @@ private def testChildCommandIdentity : IO Unit := do
 private def testImmediateCommandFamilies : IO Unit := do
   let marker := {
     event 5 Temporal.Proto.eventMarkerRecorded with
-    marker_recorded_event_attributes := some {
+    attributes := some (.marker_recorded_event_attributes {
       marker_name := "side-effect"
       workflow_task_completed_event_id := 4
-    }
+    })
   }
   let upsert := {
     event 6 Temporal.Proto.eventUpsertWorkflowSearchAttributes with
-    upsert_workflow_search_attributes_event_attributes := some {
+    attributes := some (.upsert_workflow_search_attributes_event_attributes {
       workflow_task_completed_event_id := 4
-    }
+    })
   }
   let memo := {
     event 7 Temporal.Proto.eventWorkflowPropertiesModified with
-    workflow_properties_modified_event_attributes := some {
+    attributes := some (.workflow_properties_modified_event_attributes {
       workflow_task_completed_event_id := 4
-    }
+    })
   }
   let matched ← match matchRecordedCommands #[
       .recordMarker { marker_name := "side-effect" },

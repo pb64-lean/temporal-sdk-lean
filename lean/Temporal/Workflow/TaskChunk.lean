@@ -21,6 +21,8 @@ namespace Temporal.Workflow.TaskChunk
 
 open Temporal.Workflow.History
 
+abbrev EventType := _root_.temporal.api.enums.v1.EventType
+
 inductive Ending where
   | workflowTask (startedEventId : Int64)
   | workflowExecution (eventId : Int64)
@@ -33,12 +35,23 @@ structure Chunk where
   replayActivation : Bool
 deriving Inhabited
 
+/--
+Logical replay activations plus the settlement events following the final
+successful activation in a direct-query snapshot. The tail has no activation
+boundary of its own; it exists to match and apply the final recorded Commands.
+-/
+structure QuerySnapshot where
+  activations : Array Chunk
+  tail : Array Event
+  terminalEventId : Option Int64
+deriving Inhabited
+
 inductive Error where
   | incompleteSequence (firstEventId lastEventId : Int64)
   | eventsAfterWorkflowExecutionEnd (eventId : Int64)
 deriving BEq, DecidableEq, Repr
 
-private def isFinalWorkflowEvent (eventType : Int32) : Bool :=
+private def isFinalWorkflowEvent (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventWorkflowExecutionCompleted ||
     eventType == Temporal.Proto.eventWorkflowExecutionFailed ||
     eventType == Temporal.Proto.eventWorkflowExecutionTimedOut ||
@@ -46,7 +59,7 @@ private def isFinalWorkflowEvent (eventType : Int32) : Bool :=
     eventType == Temporal.Proto.eventWorkflowExecutionTerminated ||
     eventType == Temporal.Proto.eventWorkflowExecutionContinuedAsNew
 
-private def isAbruptWorkflowEnd (eventType : Int32) : Bool :=
+private def isAbruptWorkflowEnd (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventWorkflowExecutionTimedOut ||
     eventType == Temporal.Proto.eventWorkflowExecutionTerminated ||
     eventType == Temporal.Proto.eventWorkflowExecutionCanceled
@@ -119,6 +132,39 @@ private partial def chunkList
         let ending ← endingForOpenTail events
         pure [makeChunk replayThroughStartedEventId events ending]
 
+private partial def chunkQuerySnapshotList
+    (events : List Event) : Except Error QuerySnapshot := do
+  if events.isEmpty then
+    pure { activations := #[], tail := #[], terminalEventId := none }
+  else
+    match findBoundary events with
+    | .complete index (.workflowTask startedEventId) =>
+        let (chunkEvents, suffix) := events.splitAt (index + 1)
+        let following ← chunkQuerySnapshotList suffix
+        pure {
+          following with
+          activations := #[{
+            events := chunkEvents.toArray
+            ending := .workflowTask startedEventId
+            replayActivation := true
+          }] ++ following.activations
+        }
+    | .complete index (.workflowExecution eventId) =>
+        let (tail, suffix) := events.splitAt (index + 1)
+        unless suffix.isEmpty do
+          throw (.eventsAfterWorkflowExecutionEnd eventId)
+        pure {
+          activations := #[]
+          tail := tail.toArray
+          terminalEventId := some eventId
+        }
+    | .incomplete =>
+        pure {
+          activations := #[]
+          tail := events.toArray
+          terminalEventId := none
+        }
+
 /--
 Chunk a complete history. `replayThroughStartedEventId` is the poll response's
 physical previous-start frontier. Failed and timed-out physical attempts have
@@ -135,5 +181,10 @@ def fromTimeline (timeline : Timeline) : Except Error (Array Chunk) := do
   let events := timeline.frames.foldl
     (fun accumulated frame => accumulated ++ frame.events) #[]
   chunkHistory events timeline.previousStartedEventId
+
+/-- Build replay activations and the final command-settlement tail for a direct Query. -/
+def fromQuerySnapshot
+    (snapshot : History.QuerySnapshot) : Except Error QuerySnapshot :=
+  chunkQuerySnapshotList snapshot.events.toList
 
 end Temporal.Workflow.TaskChunk

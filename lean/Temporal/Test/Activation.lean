@@ -181,7 +181,7 @@ private def testCompletionCommandMapping : IO Unit := do
     commands := #[3, 1, 2]
     queryResults := #[{
       id := .request "query-1"
-      outcome := .answered none
+      outcome := .answered {}
     }]
   }
   match successful.mapCommands (fun command => s!"command-{command}") with

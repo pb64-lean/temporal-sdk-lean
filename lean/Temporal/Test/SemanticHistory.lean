@@ -28,160 +28,174 @@ private def expectError
         fail s!"{detail}: expected {repr expected}, got {repr actual}"
   | .ok () => fail s!"{detail}: invalid history was accepted"
 
-private def baseEvent (id : Int64) (eventType : Int32) : Event := {
+private def baseEvent (id : Int64) (eventType : EventType) : Event := {
   event_id := id
   event_type := eventType
 }
 
 private def workflowStarted (id : Int64) : Event := {
   baseEvent id Temporal.Proto.eventWorkflowExecutionStarted with
-  workflow_execution_started_event_attributes := some {
+  attributes := some (.workflow_execution_started_event_attributes {
     workflow_type := some { name := "SemanticWorkflow" }
-  }
+  })
 }
 
 private def workflowTaskScheduled (id : Int64) : Event := {
   baseEvent id Temporal.Proto.eventWorkflowTaskScheduled with
-  workflow_task_scheduled_event_attributes := some {}
+  attributes := some (.workflow_task_scheduled_event_attributes {})
 }
 
 private def workflowTaskStarted
     (id scheduledEventId : Int64) : Event := {
   baseEvent id Temporal.Proto.eventWorkflowTaskStarted with
-  workflow_task_started_event_attributes := some {
+  attributes := some (.workflow_task_started_event_attributes {
     scheduled_event_id := scheduledEventId
-  }
+  })
 }
 
 private def workflowTaskCompleted
     (id scheduledEventId startedEventId : Int64) : Event := {
   baseEvent id Temporal.Proto.eventWorkflowTaskCompleted with
-  workflow_task_completed_event_attributes := some {
+  attributes := some (.workflow_task_completed_event_attributes {
     scheduled_event_id := scheduledEventId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def workflowTaskFailed
     (id scheduledEventId startedEventId : Int64) : Event := {
   baseEvent id Temporal.Proto.eventWorkflowTaskFailed with
-  workflow_task_failed_event_attributes := some {
+  attributes := some (.workflow_task_failed_event_attributes {
     scheduled_event_id := scheduledEventId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def workflowTaskTimedOut
     (id scheduledEventId startedEventId : Int64) : Event := {
   baseEvent id Temporal.Proto.eventWorkflowTaskTimedOut with
-  workflow_task_timed_out_event_attributes := some {
+  attributes := some (.workflow_task_timed_out_event_attributes {
     scheduled_event_id := scheduledEventId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def signal (id : Int64) (name : String := "wake") : Event := {
   baseEvent id Temporal.Proto.eventWorkflowExecutionSignaled with
-  workflow_execution_signaled_event_attributes := some { signal_name := name }
+  attributes := some (.workflow_execution_signaled_event_attributes {
+    signal_name := name
+  })
 }
 
 private def workflowCompleted
     (id workflowTaskCompletedEventId : Int64) : Event := {
   baseEvent id Temporal.Proto.eventWorkflowExecutionCompleted with
-  workflow_execution_completed_event_attributes := some {
+  attributes := some (.workflow_execution_completed_event_attributes {
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def attributedKnownEvents : Array Event := #[
   workflowStarted 41,
   { baseEvent 41 Temporal.Proto.eventWorkflowExecutionCompleted with
-    workflow_execution_completed_event_attributes := some {} },
+    attributes := some (.workflow_execution_completed_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventWorkflowExecutionFailed with
-    workflow_execution_failed_event_attributes := some {} },
+    attributes := some (.workflow_execution_failed_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventWorkflowExecutionTimedOut with
-    workflow_execution_timed_out_event_attributes := some {} },
+    attributes := some (.workflow_execution_timed_out_event_attributes {}) },
   workflowTaskScheduled 41,
   workflowTaskStarted 41 40,
   workflowTaskCompleted 41 39 40,
   workflowTaskTimedOut 41 39 40,
   workflowTaskFailed 41 39 40,
   { baseEvent 41 Temporal.Proto.eventActivityTaskScheduled with
-    activity_task_scheduled_event_attributes := some {} },
+    attributes := some (.activity_task_scheduled_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventActivityTaskStarted with
-    activity_task_started_event_attributes := some {} },
+    attributes := some (.activity_task_started_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventActivityTaskCompleted with
-    activity_task_completed_event_attributes := some {} },
+    attributes := some (.activity_task_completed_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventActivityTaskFailed with
-    activity_task_failed_event_attributes := some {} },
+    attributes := some (.activity_task_failed_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventActivityTaskTimedOut with
-    activity_task_timed_out_event_attributes := some {} },
+    attributes := some (.activity_task_timed_out_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventActivityTaskCancelRequested with
-    activity_task_cancel_requested_event_attributes := some {} },
+    attributes := some (.activity_task_cancel_requested_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventActivityTaskCanceled with
-    activity_task_canceled_event_attributes := some {} },
+    attributes := some (.activity_task_canceled_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventTimerStarted with
-    timer_started_event_attributes := some {} },
+    attributes := some (.timer_started_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventTimerFired with
-    timer_fired_event_attributes := some {} },
+    attributes := some (.timer_fired_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventTimerCanceled with
-    timer_canceled_event_attributes := some {} },
+    attributes := some (.timer_canceled_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventWorkflowExecutionCancelRequested with
-    workflow_execution_cancel_requested_event_attributes := some {} },
+    attributes := some (.workflow_execution_cancel_requested_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventWorkflowExecutionCanceled with
-    workflow_execution_canceled_event_attributes := some {} },
+    attributes := some (.workflow_execution_canceled_event_attributes {}) },
   { baseEvent 41
       Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated with
-    request_cancel_external_workflow_execution_initiated_event_attributes :=
-      some {} },
+    attributes := some
+      (.request_cancel_external_workflow_execution_initiated_event_attributes {}) },
   { baseEvent 41
       Temporal.Proto.eventRequestCancelExternalWorkflowExecutionFailed with
-    request_cancel_external_workflow_execution_failed_event_attributes :=
-      some {} },
+    attributes := some
+      (.request_cancel_external_workflow_execution_failed_event_attributes {}) },
   { baseEvent 41
       Temporal.Proto.eventExternalWorkflowExecutionCancelRequested with
-    external_workflow_execution_cancel_requested_event_attributes := some {} },
+    attributes := some
+      (.external_workflow_execution_cancel_requested_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventMarkerRecorded with
-    marker_recorded_event_attributes := some {} },
+    attributes := some (.marker_recorded_event_attributes {}) },
   signal 41,
   { baseEvent 41 Temporal.Proto.eventWorkflowExecutionTerminated with
-    workflow_execution_terminated_event_attributes := some {} },
+    attributes := some (.workflow_execution_terminated_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventWorkflowExecutionContinuedAsNew with
-    workflow_execution_continued_as_new_event_attributes := some {} },
+    attributes := some
+      (.workflow_execution_continued_as_new_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventStartChildWorkflowExecutionInitiated with
-    start_child_workflow_execution_initiated_event_attributes := some {} },
+    attributes := some
+      (.start_child_workflow_execution_initiated_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventStartChildWorkflowExecutionFailed with
-    start_child_workflow_execution_failed_event_attributes := some {} },
+    attributes := some
+      (.start_child_workflow_execution_failed_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventChildWorkflowExecutionStarted with
-    child_workflow_execution_started_event_attributes := some {} },
+    attributes := some (.child_workflow_execution_started_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventChildWorkflowExecutionCompleted with
-    child_workflow_execution_completed_event_attributes := some {} },
+    attributes := some
+      (.child_workflow_execution_completed_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventChildWorkflowExecutionFailed with
-    child_workflow_execution_failed_event_attributes := some {} },
+    attributes := some (.child_workflow_execution_failed_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventChildWorkflowExecutionCanceled with
-    child_workflow_execution_canceled_event_attributes := some {} },
+    attributes := some
+      (.child_workflow_execution_canceled_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventChildWorkflowExecutionTimedOut with
-    child_workflow_execution_timed_out_event_attributes := some {} },
+    attributes := some
+      (.child_workflow_execution_timed_out_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventChildWorkflowExecutionTerminated with
-    child_workflow_execution_terminated_event_attributes := some {} },
+    attributes := some
+      (.child_workflow_execution_terminated_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated with
-    signal_external_workflow_execution_initiated_event_attributes := some {} },
+    attributes := some
+      (.signal_external_workflow_execution_initiated_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventSignalExternalWorkflowExecutionFailed with
-    signal_external_workflow_execution_failed_event_attributes := some {} },
+    attributes := some
+      (.signal_external_workflow_execution_failed_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventExternalWorkflowExecutionSignaled with
-    external_workflow_execution_signaled_event_attributes := some {} },
+    attributes := some
+      (.external_workflow_execution_signaled_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventUpsertWorkflowSearchAttributes with
-    upsert_workflow_search_attributes_event_attributes := some {} },
+    attributes := some
+      (.upsert_workflow_search_attributes_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventWorkflowPropertiesModified with
-    workflow_properties_modified_event_attributes := some {} }
+    attributes := some (.workflow_properties_modified_event_attributes {}) }
 ]
 
 private def testEveryKnownEventAcceptsItsExactAttribute : IO Unit := do
   for event in attributedKnownEvents do
     expectEq (knownAttributeCount event) 1
-      s!"known event {event.event_type} did not carry exactly one attribute"
+      s!"known event {event.event_type.toInt32} did not carry exactly one attribute"
     expectOk (validateEventShape event)
-      s!"known event {event.event_type} rejected its matching attribute"
+      s!"known event {event.event_type.toInt32} rejected its matching attribute"
 
 private def testAttributedHappyPaths : IO Unit := do
   expectOk (validateEvents #[
@@ -213,14 +227,15 @@ private def testStartEnvelope : IO Unit := do
     (.historyDoesNotBeginAtOne 2)
     "history starting after event one was accepted"
   expectError (validateEvents #[workflowTaskScheduled 1])
-    (.firstEventIsNotWorkflowStart Temporal.Proto.eventWorkflowTaskScheduled)
+    (.firstEventIsNotWorkflowStart
+      Temporal.Proto.eventWorkflowTaskScheduled.toInt32)
     "event one was not required to be Workflow start"
   expectError (validateEvents #[workflowStarted 1, workflowStarted 2])
     (.duplicateWorkflowStart 2)
     "a second Workflow start was accepted"
 
 private def testAttributeEnvelope : IO Unit := do
-  let unspecified := baseEvent 2 0
+  let unspecified := baseEvent 2 .EVENT_TYPE_UNSPECIFIED
   expectError (validateEvents #[workflowStarted 1, unspecified])
     (.unspecifiedEventType 2)
     "event type zero was accepted"
@@ -228,37 +243,31 @@ private def testAttributeEnvelope : IO Unit := do
   let missing := baseEvent 2 Temporal.Proto.eventWorkflowExecutionSignaled
   expectError (validateEvents #[workflowStarted 1, missing])
     (.missingExpectedAttributes 2
-      Temporal.Proto.eventWorkflowExecutionSignaled)
+      Temporal.Proto.eventWorkflowExecutionSignaled.toInt32)
     "known event without attributes was accepted"
 
   let wrong := {
     baseEvent 2 Temporal.Proto.eventWorkflowExecutionSignaled with
-    timer_fired_event_attributes := some {}
+    attributes := some (.timer_fired_event_attributes {})
   }
   expectError (validateEvents #[workflowStarted 1, wrong])
     (.missingExpectedAttributes 2
-      Temporal.Proto.eventWorkflowExecutionSignaled)
+      Temporal.Proto.eventWorkflowExecutionSignaled.toInt32)
     "known event carrying only another event's attributes was accepted"
 
-  let conflicting := {
-    signal 2 with
-    timer_fired_event_attributes := some {}
-  }
-  expectError (validateEvents #[workflowStarted 1, conflicting])
-    (.conflictingKnownAttributes 2
-      Temporal.Proto.eventWorkflowExecutionSignaled 2)
-    "conflicting decoded oneof attributes were accepted"
-
 private def testUnknownEventPolicy : IO Unit := do
-  let ignored := { baseEvent 2 9001 with worker_may_ignore := true }
+  let ignored := {
+    baseEvent 2 (.«Unknown.Value» 9001) with worker_may_ignore := true
+  }
   expectOk (validateEvents #[workflowStarted 1, ignored])
     "ignorable unknown event was rejected"
-  expectError (validateEvents #[workflowStarted 1, baseEvent 2 9001])
+  expectError (validateEvents #[workflowStarted 1,
+      baseEvent 2 (.«Unknown.Value» 9001)])
     (.unknownEventIsNotIgnorable 2 9001)
     "required unknown event was ignored"
   let contradictory := {
     ignored with
-    workflow_execution_signaled_event_attributes := some {}
+    attributes := some (.workflow_execution_signaled_event_attributes {})
   }
   expectError (validateEvents #[workflowStarted 1, contradictory])
     (.unexpectedKnownAttributes 2 9001 1)
@@ -300,7 +309,7 @@ private def testWorkflowTaskReferences : IO Unit := do
       workflowStarted 1,
       workflowTaskCompleted 2 90 91
     ]) (.workflowTaskOutcomeWithoutStart 2
-      Temporal.Proto.eventWorkflowTaskCompleted)
+      Temporal.Proto.eventWorkflowTaskCompleted.toInt32)
     "Workflow Task outcome without a start was accepted"
   expectError (validateEvents #[
       workflowStarted 1,
@@ -321,20 +330,22 @@ private def testTerminalMustBeLast : IO Unit := do
   let terminals : Array Event := #[
     workflowCompleted 2 1,
     { baseEvent 2 Temporal.Proto.eventWorkflowExecutionFailed with
-      workflow_execution_failed_event_attributes := some {} },
+      attributes := some (.workflow_execution_failed_event_attributes {}) },
     { baseEvent 2 Temporal.Proto.eventWorkflowExecutionTimedOut with
-      workflow_execution_timed_out_event_attributes := some {} },
+      attributes := some (.workflow_execution_timed_out_event_attributes {}) },
     { baseEvent 2 Temporal.Proto.eventWorkflowExecutionTerminated with
-      workflow_execution_terminated_event_attributes := some {} },
+      attributes := some
+        (.workflow_execution_terminated_event_attributes {}) },
     { baseEvent 2 Temporal.Proto.eventWorkflowExecutionCanceled with
-      workflow_execution_canceled_event_attributes := some {} },
+      attributes := some (.workflow_execution_canceled_event_attributes {}) },
     { baseEvent 2 Temporal.Proto.eventWorkflowExecutionContinuedAsNew with
-      workflow_execution_continued_as_new_event_attributes := some {} }
+      attributes := some
+        (.workflow_execution_continued_as_new_event_attributes {}) }
   ]
   for terminal in terminals do
     expectError (validateEvents #[workflowStarted 1, terminal, signal 3])
-      (.terminalEventIsNotLast 2 terminal.event_type)
-      s!"history continued after terminal event {terminal.event_type}"
+      (.terminalEventIsNotLast 2 terminal.event_type.toInt32)
+      s!"history continued after terminal event {terminal.event_type.toInt32}"
 
 def run : IO Unit := do
   testEveryKnownEventAcceptsItsExactAttribute

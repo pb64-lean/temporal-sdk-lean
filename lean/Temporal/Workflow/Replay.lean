@@ -50,34 +50,38 @@ def kindOfIntent : Intent → CommandKind
   | .modifyWorkflowProperties _ => .modifyWorkflowProperties
 
 def kindOfEvent? (eventType : Int32) : Option CommandKind :=
-  if eventType == Temporal.Proto.eventActivityTaskScheduled then
+  if eventType == Temporal.Proto.eventActivityTaskScheduled.toInt32 then
     some .scheduleActivity
-  else if eventType == Temporal.Proto.eventActivityTaskCancelRequested then
+  else if eventType == Temporal.Proto.eventActivityTaskCancelRequested.toInt32 then
     some .requestCancelActivity
-  else if eventType == Temporal.Proto.eventTimerStarted then
+  else if eventType == Temporal.Proto.eventTimerStarted.toInt32 then
     some .startTimer
-  else if eventType == Temporal.Proto.eventTimerCanceled then
+  else if eventType == Temporal.Proto.eventTimerCanceled.toInt32 then
     some .cancelTimer
-  else if eventType == Temporal.Proto.eventWorkflowExecutionCompleted then
+  else if eventType == Temporal.Proto.eventWorkflowExecutionCompleted.toInt32 then
     some .completeWorkflow
-  else if eventType == Temporal.Proto.eventWorkflowExecutionFailed then
+  else if eventType == Temporal.Proto.eventWorkflowExecutionFailed.toInt32 then
     some .failWorkflow
-  else if eventType == Temporal.Proto.eventWorkflowExecutionCanceled then
+  else if eventType == Temporal.Proto.eventWorkflowExecutionCanceled.toInt32 then
     some .cancelWorkflow
-  else if eventType == Temporal.Proto.eventWorkflowExecutionContinuedAsNew then
+  else if eventType ==
+      Temporal.Proto.eventWorkflowExecutionContinuedAsNew.toInt32 then
     some .continueAsNew
-  else if eventType == Temporal.Proto.eventStartChildWorkflowExecutionInitiated then
+  else if eventType ==
+      Temporal.Proto.eventStartChildWorkflowExecutionInitiated.toInt32 then
     some .startChildWorkflow
-  else if eventType == Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated then
+  else if eventType ==
+      Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated.toInt32 then
     some .signalExternalWorkflow
   else if eventType ==
-      Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated then
+      Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated.toInt32 then
     some .requestCancelExternalWorkflow
-  else if eventType == Temporal.Proto.eventMarkerRecorded then
+  else if eventType == Temporal.Proto.eventMarkerRecorded.toInt32 then
     some .recordMarker
-  else if eventType == Temporal.Proto.eventUpsertWorkflowSearchAttributes then
+  else if eventType ==
+      Temporal.Proto.eventUpsertWorkflowSearchAttributes.toInt32 then
     some .upsertSearchAttributes
-  else if eventType == Temporal.Proto.eventWorkflowPropertiesModified then
+  else if eventType == Temporal.Proto.eventWorkflowPropertiesModified.toInt32 then
     some .modifyWorkflowProperties
   else
     none
@@ -129,48 +133,50 @@ private def identityFieldMismatch?
     (intent : Intent) (event : Event) : Option String :=
   match intent with
   | .scheduleActivity expected =>
-      match event.activity_task_scheduled_event_attributes with
-      | none => some "attributes"
-      | some actual =>
+      match event.attributes with
+      | some (.activity_task_scheduled_event_attributes actual) =>
           if expected.activity_id != actual.activity_id then some "activity_id"
           else if activityTypeName expected.activity_type !=
               activityTypeName actual.activity_type then
             some "activity_type"
           else none
+      | _ => some "attributes"
   | .requestCancelActivity expected =>
-      match event.activity_task_cancel_requested_event_attributes with
-      | none => some "attributes"
-      | some actual =>
+      match event.attributes with
+      | some (.activity_task_cancel_requested_event_attributes actual) =>
           if expected.scheduled_event_id != actual.scheduled_event_id then
             some "scheduled_event_id"
           else none
+      | _ => some "attributes"
   | .startTimer expected =>
-      match event.timer_started_event_attributes with
-      | none => some "attributes"
-      | some actual =>
+      match event.attributes with
+      | some (.timer_started_event_attributes actual) =>
           if expected.timer_id != actual.timer_id then some "timer_id" else none
+      | _ => some "attributes"
   | .cancelTimer expected =>
-      match event.timer_canceled_event_attributes with
-      | none => some "attributes"
-      | some actual =>
+      match event.attributes with
+      | some (.timer_canceled_event_attributes actual) =>
           if expected.timer_id != actual.timer_id then some "timer_id" else none
+      | _ => some "attributes"
   | .completeWorkflow _ =>
-      if event.workflow_execution_completed_event_attributes.isSome then none
-      else some "attributes"
+      match event.attributes with
+      | some (.workflow_execution_completed_event_attributes _) => none
+      | _ => some "attributes"
   | .failWorkflow _ =>
-      if event.workflow_execution_failed_event_attributes.isSome then none
-      else some "attributes"
+      match event.attributes with
+      | some (.workflow_execution_failed_event_attributes _) => none
+      | _ => some "attributes"
   | .cancelWorkflow _ =>
-      if event.workflow_execution_canceled_event_attributes.isSome then none
-      else some "attributes"
+      match event.attributes with
+      | some (.workflow_execution_canceled_event_attributes _) => none
+      | _ => some "attributes"
   | .continueAsNew _ =>
-      if event.workflow_execution_continued_as_new_event_attributes.isSome then
-        none
-      else some "attributes"
+      match event.attributes with
+      | some (.workflow_execution_continued_as_new_event_attributes _) => none
+      | _ => some "attributes"
   | .startChildWorkflow expected =>
-      match event.start_child_workflow_execution_initiated_event_attributes with
-      | none => some "attributes"
-      | some actual =>
+      match event.attributes with
+      | some (.start_child_workflow_execution_initiated_event_attributes actual) =>
           if !optionalTextMatches expected.«namespace» actual.«namespace» then
             some "namespace"
           else if expected.workflow_id != actual.workflow_id then
@@ -181,10 +187,11 @@ private def identityFieldMismatch?
           else if !optionalTextMatches expected.control actual.control then
             some "control"
           else none
+      | _ => some "attributes"
   | .signalExternalWorkflow expected =>
-      match event.signal_external_workflow_execution_initiated_event_attributes with
-      | none => some "attributes"
-      | some actual =>
+      match event.attributes with
+      | some (.signal_external_workflow_execution_initiated_event_attributes
+          actual) =>
           if !optionalTextMatches expected.«namespace» actual.«namespace» then
             some "namespace"
           else if !executionMatches expected.execution actual.workflow_execution then
@@ -195,10 +202,11 @@ private def identityFieldMismatch?
           else if expected.child_workflow_only != actual.child_workflow_only then
             some "child_workflow_only"
           else none
+      | _ => some "attributes"
   | .requestCancelExternalWorkflow expected =>
-      match event.request_cancel_external_workflow_execution_initiated_event_attributes with
-      | none => some "attributes"
-      | some actual =>
+      match event.attributes with
+      | some (.request_cancel_external_workflow_execution_initiated_event_attributes
+          actual) =>
           if !optionalTextMatches expected.«namespace» actual.«namespace» then
             some "namespace"
           else
@@ -215,68 +223,65 @@ private def identityFieldMismatch?
                     actual.child_workflow_only then
                   some "child_workflow_only"
                 else none
+      | _ => some "attributes"
   | .recordMarker expected =>
-      match event.marker_recorded_event_attributes with
-      | none => some "attributes"
-      | some actual =>
+      match event.attributes with
+      | some (.marker_recorded_event_attributes actual) =>
           if expected.marker_name != actual.marker_name then some "marker_name"
           else none
+      | _ => some "attributes"
   | .upsertSearchAttributes _ =>
-      if event.upsert_workflow_search_attributes_event_attributes.isSome then
-        none
-      else
-        some "attributes"
+      match event.attributes with
+      | some (.upsert_workflow_search_attributes_event_attributes _) => none
+      | _ => some "attributes"
   | .modifyWorkflowProperties _ =>
-      if event.workflow_properties_modified_event_attributes.isSome then
-        none
-      else
-        some "attributes"
+      match event.attributes with
+      | some (.workflow_properties_modified_event_attributes _) => none
+      | _ => some "attributes"
 
 private def originatingCompletionId?
     (kind : CommandKind) (event : Event) : Option Int64 :=
-  match kind with
-  | .scheduleActivity =>
-      event.activity_task_scheduled_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .requestCancelActivity =>
-      event.activity_task_cancel_requested_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .startTimer =>
-      event.timer_started_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .cancelTimer =>
-      event.timer_canceled_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .completeWorkflow =>
-      event.workflow_execution_completed_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .failWorkflow =>
-      event.workflow_execution_failed_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .cancelWorkflow =>
-      event.workflow_execution_canceled_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .continueAsNew =>
-      event.workflow_execution_continued_as_new_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .startChildWorkflow =>
-      event.start_child_workflow_execution_initiated_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .signalExternalWorkflow =>
-      event.signal_external_workflow_execution_initiated_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .requestCancelExternalWorkflow =>
-      event.request_cancel_external_workflow_execution_initiated_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .recordMarker =>
-      event.marker_recorded_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .upsertSearchAttributes =>
-      event.upsert_workflow_search_attributes_event_attributes.map
-        (·.workflow_task_completed_event_id)
-  | .modifyWorkflowProperties =>
-      event.workflow_properties_modified_event_attributes.map
-        (·.workflow_task_completed_event_id)
+  match kind, event.attributes with
+  | .scheduleActivity, some (.activity_task_scheduled_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .requestCancelActivity,
+      some (.activity_task_cancel_requested_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .startTimer, some (.timer_started_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .cancelTimer, some (.timer_canceled_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .completeWorkflow,
+      some (.workflow_execution_completed_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .failWorkflow, some (.workflow_execution_failed_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .cancelWorkflow,
+      some (.workflow_execution_canceled_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .continueAsNew,
+      some (.workflow_execution_continued_as_new_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .startChildWorkflow,
+      some (.start_child_workflow_execution_initiated_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .signalExternalWorkflow,
+      some (.signal_external_workflow_execution_initiated_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .requestCancelExternalWorkflow,
+      some
+        (.request_cancel_external_workflow_execution_initiated_event_attributes
+          value) =>
+      some value.workflow_task_completed_event_id
+  | .recordMarker, some (.marker_recorded_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .upsertSearchAttributes,
+      some (.upsert_workflow_search_attributes_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .modifyWorkflowProperties,
+      some (.workflow_properties_modified_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | _, _ => none
 
 private structure Cursor where
   commandIndex : Nat := 0
@@ -286,7 +291,7 @@ private def consumeEvent
     (commands : Array Intent)
     (workflowTaskCompletedEventId : Int64)
     (cursor : Cursor) (event : Event) : Except Error Cursor := do
-  let some actualKind := kindOfEvent? event.event_type
+  let some actualKind := kindOfEvent? event.event_type.toInt32
     | pure cursor
   let some expected := commands[cursor.commandIndex]?
     | throw (.unexpectedRecordedCommand event.event_id actualKind

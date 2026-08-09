@@ -323,7 +323,7 @@ private def startRequest : StartRequest := {
   workflow_type := some { name := exampleWorkflowType }
   task_queue := some {
     name := "client-instance"
-    kind := 1
+    kind := Temporal.Proto.taskQueueKindNormal
     normal_name := "normalized"
   }
   input := some {
@@ -473,10 +473,10 @@ private def resultPayloads : Payloads := {
 private def completedEvent : HistoryEvent := {
   event_id := 23
   event_type := Temporal.Proto.eventWorkflowExecutionCompleted
-  workflow_execution_completed_event_attributes := some {
+  attributes := some (.workflow_execution_completed_event_attributes {
     result := some resultPayloads
     workflow_task_completed_event_id := 22
-  }
+  })
 }
 
 private def startHistoryRequest : HistoryRequest := {
@@ -487,13 +487,14 @@ private def startHistoryRequest : HistoryRequest := {
   }
   maximum_page_size := 1
   wait_new_event := false
-  history_event_filter_type := 0
+  history_event_filter_type :=
+    _root_.temporal.api.enums.v1.HistoryEventFilterType.HISTORY_EVENT_FILTER_TYPE_UNSPECIFIED
 }
 
 private def startedEvent : HistoryEvent := {
   event_id := 1
   event_type := Temporal.Proto.eventWorkflowExecutionStarted
-  workflow_execution_started_event_attributes := some {
+  attributes := some (.workflow_execution_started_event_attributes {
     workflow_type := startRequest.workflow_type
     task_queue := startRequest.task_queue
     input := startRequest.input
@@ -501,7 +502,7 @@ private def startedEvent : HistoryEvent := {
     identity := startRequest.identity
     first_execution_run_id := "run-7"
     attempt := 1
-  }
+  })
 }
 
 private def testStartOwnershipEvidence : IO Unit := do
@@ -717,7 +718,8 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     | .error error => fail s!"start failed: {repr error}"
   expectEq startOutcome.disposition .freshlyStarted
     "start response lost its fresh-start disposition"
-  expectEq startOutcome.status Temporal.Proto.workflowExecutionStatusRunning
+  expectEq startOutcome.status
+    Temporal.Proto.workflowExecutionStatusRunning.toInt32
     "start response lost its raw workflow status"
   let execution := startOutcome.execution
   expectEq execution.workflowId "workflow-7"
@@ -746,7 +748,8 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     "detailed Describe changed the current execution"
   expectEq detailed.firstRunId "run-7"
     "detailed Describe lost the stable first-run identity"
-  expectEq detailed.status Temporal.Proto.workflowExecutionStatusRunning
+  expectEq detailed.status
+    Temporal.Proto.workflowExecutionStatusRunning.toInt32
     "detailed Describe lost workflow status"
 
   match ← WorkflowClient.requestCancel client cancelRequest with
@@ -791,10 +794,12 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   expect page.nextPageToken.isEmpty
     "terminal history response fabricated a continuation token"
   match page.event with
-  | some (.completed result "") =>
-      expectEq result.payloads.size 1
+  | some (.completed close) =>
+      expect close.newExecutionRunId.isEmpty
+        "completed close event fabricated a linked run"
+      expectEq close.result.payloads.size 1
         "completed result payload count changed"
-      expect (result.payloads[0]!.data == "terminal-result".toUTF8)
+      expect (close.result.payloads[0]!.data == "terminal-result".toUTF8)
         "completed result payload changed"
   | _ => fail "completed history did not map to a completed close event"
 
@@ -914,7 +919,8 @@ private def testQueryValidationAndResponseShape : IO Unit := do
   match ← WorkflowClient.query (Harness.client h)
       (← Temporal.Cancellation.create) queryRequest with
   | .ok (.rejected status) =>
-      expectEq status Temporal.Proto.workflowExecutionStatusCompleted
+      expectEq status
+        Temporal.Proto.workflowExecutionStatusCompleted.toInt32
         "Query rejection lost its exact Workflow status"
   | .ok (.answered _) => fail "rejected Query was mapped to an answer"
   | .error error => fail s!"rejected Query failed: {repr error}"
@@ -990,15 +996,17 @@ private def testEmptyAndTerminalHistoryMapping : IO Unit := do
     history := some { events := #[{
       event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionFailed
-      workflow_execution_failed_event_attributes := some {
+      attributes := some (.workflow_execution_failed_event_attributes {
         failure := some { «message» := "worker failed" }
         new_execution_run_id := "run-failed-next"
-      }
+      })
     }] }
   }
   match failed with
-  | .ok { event := some (.failed failure "run-failed-next"), .. } =>
-      expectEq failure.«message» "worker failed"
+  | .ok { event := some (.failed close), .. } =>
+      expectEq close.newExecutionRunId "run-failed-next"
+        "failed history lost its linked run"
+      expectEq close.failure.«message» "worker failed"
         "failed history lost its complete wire failure"
   | _ => fail "failed history event mapping changed"
 
@@ -1006,28 +1014,32 @@ private def testEmptyAndTerminalHistoryMapping : IO Unit := do
     history := some { events := #[{
       event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionTimedOut
-      workflow_execution_timed_out_event_attributes := some {
+      attributes := some (.workflow_execution_timed_out_event_attributes {
         new_execution_run_id := "run-timeout-next"
-      }
+      })
     }] }
   }
   match timedOut with
-  | .ok { event := some (.timedOut "run-timeout-next"), .. } => pure ()
+  | .ok { event := some (.timedOut close), .. } =>
+      expectEq close.newExecutionRunId "run-timeout-next"
+        "timed-out history lost its linked run"
   | _ => fail "timed-out history event mapping changed"
 
   let completedWithNext ← getPage h {
     history := some { events := #[{
       event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionCompleted
-      workflow_execution_completed_event_attributes := some {
+      attributes := some (.workflow_execution_completed_event_attributes {
         result := some resultPayloads
         new_execution_run_id := "run-completed-next"
-      }
+      })
     }] }
   }
   match completedWithNext with
-  | .ok { event := some (.completed result "run-completed-next"), .. } =>
-      expectEq result.payloads.size 1
+  | .ok { event := some (.completed close), .. } =>
+      expectEq close.newExecutionRunId "run-completed-next"
+        "completed history changed its linked run"
+      expectEq close.result.payloads.size 1
         "completed history lost its linked-run result"
   | _ => fail "completed history lost its linked next run"
 
@@ -1035,33 +1047,35 @@ private def testEmptyAndTerminalHistoryMapping : IO Unit := do
     history := some { events := #[{
       event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionCanceled
-      workflow_execution_canceled_event_attributes := some {}
+      attributes := some (.workflow_execution_canceled_event_attributes {})
     }] }
   }
   match canceled with
-  | .ok { event := some .canceled, .. } => pure ()
+  | .ok { event := some (.canceled _), .. } => pure ()
   | _ => fail "canceled history event mapping changed"
 
   let terminated ← getPage h {
     history := some { events := #[{
       event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionTerminated
-      workflow_execution_terminated_event_attributes := some {
+      attributes := some (.workflow_execution_terminated_event_attributes {
         reason := "operator request"
-      }
+      })
     }] }
   }
   match terminated with
-  | .ok { event := some (.terminated "operator request"), .. } => pure ()
+  | .ok { event := some (.terminated close), .. } =>
+      expectEq close.reason "operator request"
+        "terminated history changed its reason"
   | _ => fail "terminated history event mapping changed"
 
   let continued ← getPage h {
     history := some { events := #[{
       event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionContinuedAsNew
-      workflow_execution_continued_as_new_event_attributes := some {
+      attributes := some (.workflow_execution_continued_as_new_event_attributes {
         new_execution_run_id := "run-8"
-      }
+      })
     }] }
   }
   match continued with
@@ -1088,19 +1102,11 @@ private def testCloseEnvelopeValidation : IO Unit := do
   } "close event without an attribute arm"
   expectInvalidClosePage h {
     history := some { events := #[{
-      completedEvent with
-      workflow_execution_failed_event_attributes := some {
-        failure := some { «message» := "conflicting arm" }
-      }
-    }] }
-  } "close event with multiple attribute arms"
-  expectInvalidClosePage h {
-    history := some { events := #[{
       event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionCompleted
-      workflow_execution_failed_event_attributes := some {
+      attributes := some (.workflow_execution_failed_event_attributes {
         failure := some { «message» := "wrong arm" }
-      }
+      })
     }] }
   } "close event whose type and attribute arm disagree"
   expectInvalidClosePage h {
@@ -1124,7 +1130,8 @@ private def testInvalidResponsesAndPeerStatus : IO Unit := do
   | .ok outcome =>
       expectEq outcome.disposition .existingOrDeduplicated
         "idempotent Start replay was not distinguished from a fresh start"
-      expectEq outcome.status Temporal.Proto.workflowExecutionStatusRunning
+      expectEq outcome.status
+        Temporal.Proto.workflowExecutionStatusRunning.toInt32
         "idempotent Start replay lost its running status"
   | other => fail s!"idempotent Start replay was rejected: {repr other}"
 
@@ -1137,7 +1144,8 @@ private def testInvalidResponsesAndPeerStatus : IO Unit := do
   | .ok outcome =>
       expectEq outcome.disposition .existingOrDeduplicated
         "terminal de-dup response was not classified as a replay"
-      expectEq outcome.status Temporal.Proto.workflowExecutionStatusCompleted
+      expectEq outcome.status
+        Temporal.Proto.workflowExecutionStatusCompleted.toInt32
         "terminal de-dup response lost its terminal status"
   | other => fail s!"terminal Start replay was rejected: {repr other}"
 
@@ -1151,7 +1159,7 @@ private def testInvalidResponsesAndPeerStatus : IO Unit := do
       expectEq outcome.disposition .existingOrDeduplicated
         "run-ID-only Start response fabricated a fresh start"
       expectEq outcome.status
-        Temporal.Proto.workflowExecutionStatusUnspecified
+        Temporal.Proto.workflowExecutionStatusUnspecified.toInt32
         "run-ID-only Start response fabricated workflow status"
   | other => fail s!"run-ID-only Start response was rejected: {repr other}"
 
@@ -1164,7 +1172,8 @@ private def testInvalidResponsesAndPeerStatus : IO Unit := do
   | .ok outcome =>
       expectEq outcome.disposition .freshlyStarted
         "fresh terminal response lost the server's started bit"
-      expectEq outcome.status Temporal.Proto.workflowExecutionStatusCompleted
+      expectEq outcome.status
+        Temporal.Proto.workflowExecutionStatusCompleted.toInt32
         "fresh terminal response lost its terminal status"
   | other => fail s!"fresh terminal Start response was rejected: {repr other}"
 
@@ -1267,11 +1276,13 @@ private def testInvalidResponsesAndPeerStatus : IO Unit := do
       history := some { events := #[{
         event_id := 23
         event_type := Temporal.Proto.eventWorkflowExecutionCompleted
-        workflow_execution_completed_event_attributes := some {}
+        attributes := some (.workflow_execution_completed_event_attributes {})
       }] }
     } with
-  | .ok { event := some (.completed result ""), .. } =>
-      expect result.payloads.isEmpty
+  | .ok { event := some (.completed close), .. } =>
+      expect close.newExecutionRunId.isEmpty
+        "empty completed event fabricated a linked run"
+      expect close.result.payloads.isEmpty
         "completed event without a result was not mapped to empty Payloads"
   | _ => fail "completed event without a result was not accepted"
 

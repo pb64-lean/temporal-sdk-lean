@@ -13,78 +13,83 @@ private def fail (detail : String) : IO α :=
 private def expect (condition : Bool) (detail : String) : IO Unit :=
   unless condition do fail detail
 
-private def event (id : Int64) (eventType : Int32) : Event := {
+private abbrev EventType :=
+  _root_.temporal.api.enums.v1.EventType
+
+private def event (id : Int64) (eventType : EventType) : Event := {
   event_id := id
   event_type := eventType
 }
 
 private def workflowStart : Event := {
   event 1 Temporal.Proto.eventWorkflowExecutionStarted with
-  workflow_execution_started_event_attributes := some {
+  attributes := some (.workflow_execution_started_event_attributes {
     workflow_type := some { name := "ReplayWorkflow" }
-  }
+  })
 }
 
 private def wftScheduled (id : Int64) : Event := {
   event id Temporal.Proto.eventWorkflowTaskScheduled with
-  workflow_task_scheduled_event_attributes := some {}
+  attributes := some (.workflow_task_scheduled_event_attributes {})
 }
 
 private def wftStarted (id scheduled : Int64) : Event := {
   event id Temporal.Proto.eventWorkflowTaskStarted with
-  workflow_task_started_event_attributes := some { scheduled_event_id := scheduled }
+  attributes := some (.workflow_task_started_event_attributes {
+    scheduled_event_id := scheduled
+  })
 }
 
 private def wftCompleted
     (id scheduled started : Int64) : Event := {
   event id Temporal.Proto.eventWorkflowTaskCompleted with
-  workflow_task_completed_event_attributes := some {
+  attributes := some (.workflow_task_completed_event_attributes {
     scheduled_event_id := scheduled
     started_event_id := started
-  }
+  })
 }
 
 private def wftFailed
     (id scheduled started : Int64) : Event := {
   event id Temporal.Proto.eventWorkflowTaskFailed with
-  workflow_task_failed_event_attributes := some {
+  attributes := some (.workflow_task_failed_event_attributes {
     scheduled_event_id := scheduled
     started_event_id := started
-  }
+  })
 }
 
 private def wftTimedOut
     (id scheduled started : Int64) : Event := {
   event id Temporal.Proto.eventWorkflowTaskTimedOut with
-  workflow_task_timed_out_event_attributes := some {
+  attributes := some (.workflow_task_timed_out_event_attributes {
     scheduled_event_id := scheduled
     started_event_id := started
-  }
+  })
 }
 
 private def timerStarted
     (id workflowTaskCompletedEventId : Int64)
     (timerId : String := "timer") : Event := {
   event id Temporal.Proto.eventTimerStarted with
-  timer_started_event_attributes := some {
+  attributes := some (.timer_started_event_attributes {
     timer_id := timerId
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def timerFired
     (id startedEventId : Int64)
     (timerId : String := "timer") : Event := {
   event id Temporal.Proto.eventTimerFired with
-  timer_fired_event_attributes := some {
+  attributes := some (.timer_fired_event_attributes {
     timer_id := timerId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def workflowTerminated (id : Int64) : Event := {
   event id Temporal.Proto.eventWorkflowExecutionTerminated with
-  workflow_execution_terminated_event_attributes := some {}
+  attributes := some (.workflow_execution_terminated_event_attributes {})
 }
 
 private def closedActivityHistory : Array Event := #[
@@ -93,27 +98,27 @@ private def closedActivityHistory : Array Event := #[
   wftStarted 3 2,
   wftCompleted 4 2 3,
   { event 5 Temporal.Proto.eventActivityTaskScheduled with
-    activity_task_scheduled_event_attributes := some {
+    attributes := some (.activity_task_scheduled_event_attributes {
       activity_id := "a"
       activity_type := some { name := "Activity" }
       workflow_task_completed_event_id := 4
-    } },
+    }) },
   { event 6 Temporal.Proto.eventActivityTaskStarted with
-    activity_task_started_event_attributes := some {
+    attributes := some (.activity_task_started_event_attributes {
       scheduled_event_id := 5
-    } },
+    }) },
   { event 7 Temporal.Proto.eventActivityTaskCompleted with
-    activity_task_completed_event_attributes := some {
+    attributes := some (.activity_task_completed_event_attributes {
       scheduled_event_id := 5
       started_event_id := 6
-    } },
+    }) },
   wftScheduled 8,
   wftStarted 9 8,
   wftCompleted 10 8 9,
   { event 11 Temporal.Proto.eventWorkflowExecutionCompleted with
-    workflow_execution_completed_event_attributes := some {
+    attributes := some (.workflow_execution_completed_event_attributes {
       workflow_task_completed_event_id := 10
-    } }
+    }) }
 ]
 
 private def endingStartedId (chunk : Chunk) : Int64 :=
@@ -398,7 +403,7 @@ private def testClosedAndContiguousRequirements : IO Unit := do
   | .error error => fail s!"open-history classification changed: {repr error}"
   | .ok _ => fail "closed replayer accepted an open history"
   let ignored := {
-    event 3 9001 with
+    event 3 (_root_.temporal.api.enums.v1.EventType.fromInt32 9001) with
     worker_may_ignore := true
   }
   let noCalls : Frontend Unit := {
@@ -413,7 +418,7 @@ private def testClosedAndContiguousRequirements : IO Unit := do
 private def testAbruptExternalCloseDoesNotActivate : IO Unit := do
   let terminated := {
     event 4 Temporal.Proto.eventWorkflowExecutionTerminated with
-    workflow_execution_terminated_event_attributes := some {}
+    attributes := some (.workflow_execution_terminated_event_attributes {})
   }
   let frontend : Frontend Unit := {
     initial := ()

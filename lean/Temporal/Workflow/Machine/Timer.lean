@@ -18,6 +18,7 @@ namespace Temporal.Workflow.Machine.Timer
 open Temporal.Workflow
 
 abbrev Event := _root_.temporal.api.history.v1.HistoryEvent
+abbrev EventType := _root_.temporal.api.enums.v1.EventType
 
 /-- The durable lifecycle states of one timer operation. -/
 inductive State where
@@ -93,7 +94,7 @@ structure Transition where
   /-- The buffered start command must be removed instead of being sent. -/
   elidePendingStart : Bool := false
 
-private def eventKind (eventType : Int32) : EventKind :=
+private def eventKind (eventType : EventType) : EventKind :=
   if eventType == Temporal.Proto.eventTimerStarted then
     .timerStarted
   else if eventType == Temporal.Proto.eventTimerFired then
@@ -101,7 +102,7 @@ private def eventKind (eventType : Int32) : EventKind :=
   else if eventType == Temporal.Proto.eventTimerCanceled then
     .timerCanceled
   else
-    .other eventType
+    .other eventType.toInt32
 
 private def timerJob
     (machine : Machine) (resolution : Activation.TimerResolution)
@@ -202,7 +203,7 @@ private def applyTimerStarted
     throw (.nondeterminism (.illegalEvent machine.state event.event_id
       .timerStarted))
   let eventId ← requireEventId event
-  let some attributes := event.timer_started_event_attributes
+  let some (.timer_started_event_attributes attributes) := event.attributes
     | throw (.malformedEvent event.event_id .timerStarted)
   requireTimerId machine event attributes.timer_id
   requirePositiveReference event .workflowTaskCompletedEventId
@@ -221,7 +222,7 @@ private def applyTimerFired
     throw (.nondeterminism (.illegalEvent machine.state event.event_id
       .timerFired))
   let eventId ← requireEventId event
-  let some attributes := event.timer_fired_event_attributes
+  let some (.timer_fired_event_attributes attributes) := event.attributes
     | throw (.malformedEvent event.event_id .timerFired)
   requireTimerId machine event attributes.timer_id
   requireStartedReference machine event attributes.started_event_id
@@ -236,7 +237,7 @@ private def applyTimerCanceled
     throw (.nondeterminism (.illegalEvent machine.state event.event_id
       .timerCanceled))
   let _ ← requireEventId event
-  let some attributes := event.timer_canceled_event_attributes
+  let some (.timer_canceled_event_attributes attributes) := event.attributes
     | throw (.malformedEvent event.event_id .timerCanceled)
   requireTimerId machine event attributes.timer_id
   requireStartedReference machine event attributes.started_event_id

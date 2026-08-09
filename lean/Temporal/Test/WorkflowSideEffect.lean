@@ -37,42 +37,45 @@ private def stringCodec : Payloads.Codec String := {
     Payloads.stringAt payloads.payloads 0 "side effect"
 }
 
-private def event (eventId : Int64) (eventType : Int32) : Event := {
+private def event
+    (eventId : Int64) (eventType : History.EventType) : Event := {
   event_id := eventId
   event_type := eventType
 }
 
 private def workflowStarted : Event := {
   event 1 Temporal.Proto.eventWorkflowExecutionStarted with
-  workflow_execution_started_event_attributes := some {
+  attributes := some (.workflow_execution_started_event_attributes {
     workflow_type := some { name := "SideEffectWorkflow" }
     original_execution_run_id := "run-1"
     first_execution_run_id := "run-1"
     attempt := 1
-  }
+  })
 }
 
 private def workflowTaskScheduled (eventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskScheduled with
-  workflow_task_scheduled_event_attributes := some { attempt := 1 }
+  attributes := some (.workflow_task_scheduled_event_attributes {
+    attempt := 1
+  })
 }
 
 private def workflowTaskStarted
     (eventId scheduledEventId seconds : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskStarted with
   event_time := some { seconds, nanos := 7 }
-  workflow_task_started_event_attributes := some {
+  attributes := some (.workflow_task_started_event_attributes {
     scheduled_event_id := scheduledEventId
-  }
+  })
 }
 
 private def workflowTaskCompleted
     (eventId scheduledEventId startedEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskCompleted with
-  workflow_task_completed_event_attributes := some {
+  attributes := some (.workflow_task_completed_event_attributes {
     scheduled_event_id := scheduledEventId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def markerRecorded
@@ -80,11 +83,11 @@ private def markerRecorded
     (name : String)
     (details : Std.HashMap String Activation.Payloads) : Event := {
   event eventId Temporal.Proto.eventMarkerRecorded with
-  marker_recorded_event_attributes := some {
+  attributes := some (.marker_recorded_event_attributes {
     marker_name := name
     details
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def sideEffectMarker
@@ -101,17 +104,17 @@ private def compatibleSideEffectMarker
 
 private def upsertRecorded (eventId : Int64) : Event := {
   event eventId Temporal.Proto.eventUpsertWorkflowSearchAttributes with
-  upsert_workflow_search_attributes_event_attributes := some {
+  attributes := some (.upsert_workflow_search_attributes_event_attributes {
     workflow_task_completed_event_id := 4
-  }
+  })
 }
 
 private def timerStarted (eventId : Int64) : Event := {
   event eventId Temporal.Proto.eventTimerStarted with
-  timer_started_event_attributes := some {
+  attributes := some (.timer_started_event_attributes {
     timer_id := "timer-1"
     workflow_task_completed_event_id := 4
-  }
+  })
 }
 
 private def task

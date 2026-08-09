@@ -79,7 +79,7 @@ private def matchPending
   let some completedEventId := firstWorkflowTaskCompletedId? chunk
     | if commands.isEmpty &&
           chunk.events.all (fun event =>
-            (Replay.kindOfEvent? event.event_type).isNone) then
+            (Replay.kindOfEvent? event.event_type.toInt32).isNone) then
         pure { cursor with pendingCommands := none }
       else
         throw (.missingWorkflowTaskCompletion (firstEventId chunk))

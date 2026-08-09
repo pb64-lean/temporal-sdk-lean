@@ -69,8 +69,8 @@ private def boundary (chunk : Chunk) : Except Error Boundary := do
     | throw (.missingStartedEvent startedEventIdValue)
   unless startedEvent.event_type == Temporal.Proto.eventWorkflowTaskStarted do
     throw (.malformedStartedEvent startedEventIdValue)
-  let some startedAttributes :=
-      startedEvent.workflow_task_started_event_attributes
+  let some (.workflow_task_started_event_attributes startedAttributes) :=
+      startedEvent.attributes
     | throw (.malformedStartedEvent startedEventIdValue)
   let some startedEventId := EventId.ofInt64? startedEventIdValue
     | throw (.malformedStartedEvent startedEventIdValue)
@@ -84,8 +84,8 @@ private def boundary (chunk : Chunk) : Except Error Boundary := do
   unless scheduledEvent.event_type ==
       Temporal.Proto.eventWorkflowTaskScheduled do
     throw (.malformedScheduledEvent scheduledEventId)
-  let some scheduledAttributes :=
-      scheduledEvent.workflow_task_scheduled_event_attributes
+  let some (.workflow_task_scheduled_event_attributes scheduledAttributes) :=
+      scheduledEvent.attributes
     | throw (.malformedScheduledEvent scheduledEventId)
   let attempt := scheduledAttributes.attempt.toNatClampNeg
   pure {
@@ -127,6 +127,45 @@ def build
     historyLength := history.events.size
   }
   match WorkflowActivation.create? metadata jobs sideEffects with
+  | some activation => pure activation
+  | none => throw .unorderedJobs
+
+/--
+Build the isolated ancillary activation used after a direct-query snapshot has
+been completely replayed. Its deterministic time comes from the last committed
+Workflow Task, but it deliberately owns no Workflow Task Started Event ID.
+-/
+def buildQuerySnapshot
+    (temporalNamespace : String)
+    (task : WorkflowTask)
+    (lastReplayChunk : Chunk)
+    (jobs : Array Job) : Except Error WorkflowActivation := do
+  let temporalNamespace ← requireIdentity .temporalNamespace temporalNamespace
+  let some execution := task.workflow_execution
+    | throw (.missingIdentity .workflowId)
+  let workflowId ← requireIdentity .workflowId execution.workflow_id
+  let runId ← requireIdentity .runId execution.run_id
+  let some workflowTypeProto := task.workflow_type
+    | throw (.missingIdentity .workflowType)
+  let workflowType ← requireIdentity .workflowType workflowTypeProto.name
+  let some history := task.history
+    | throw .missingHistory
+  let replayBoundary ← boundary lastReplayChunk
+  if let some eventId := jobs.findSome? (fun job =>
+      job.sourceEventId.map (·.toInt64)) then
+    throw (.jobOutsideChunk eventId)
+  let metadata : Metadata := {
+    temporalNamespace
+    workflowId
+    runId
+    workflowType
+    workflowTaskStartedEventId := none
+    timestamp := replayBoundary.timestamp
+    replaying := false
+    workflowTaskAttempt := 1
+    historyLength := history.events.size
+  }
+  match WorkflowActivation.create? metadata jobs with
   | some activation => pure activation
   | none => throw .unorderedJobs
 

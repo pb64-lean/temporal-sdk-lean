@@ -64,62 +64,62 @@ private def cancelAttributes
   control := control
 }
 
-private def event (eventId : Int64) (eventType : Int32) : Event := {
+private def event (eventId : Int64) (eventType : EventType) : Event := {
   event_id := eventId
   event_type := eventType
 }
 
 private def workflowTaskCompleted (eventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskCompleted with
-  workflow_task_completed_event_attributes := some {}
+  attributes := some (.workflow_task_completed_event_attributes {})
 }
 
 private def activityScheduled
     (eventId : Int64) (activityId : String := "activity-1")
     (workflowTaskCompletedEventId : Int64 := 4) : Event := {
   event eventId Temporal.Proto.eventActivityTaskScheduled with
-  activity_task_scheduled_event_attributes := some {
+  attributes := some (.activity_task_scheduled_event_attributes {
     activity_id := activityId
     activity_type := some { name := "ExampleActivity" }
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def activityStarted
     (eventId scheduledEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventActivityTaskStarted with
-  activity_task_started_event_attributes := some {
+  attributes := some (.activity_task_started_event_attributes {
     scheduled_event_id := scheduledEventId
-  }
+  })
 }
 
 private def activityCompleted
     (eventId scheduledEventId startedEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventActivityTaskCompleted with
-  activity_task_completed_event_attributes := some {
+  attributes := some (.activity_task_completed_event_attributes {
     result := some { payloads := #[] }
     scheduled_event_id := scheduledEventId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def timerStarted
     (eventId : Int64) (timerId : String := "timer-1")
     (workflowTaskCompletedEventId : Int64 := 4) : Event := {
   event eventId Temporal.Proto.eventTimerStarted with
-  timer_started_event_attributes := some {
+  attributes := some (.timer_started_event_attributes {
     timer_id := timerId
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def timerFired
     (eventId startedEventId : Int64) (timerId : String := "timer-1") : Event := {
   event eventId Temporal.Proto.eventTimerFired with
-  timer_fired_event_attributes := some {
+  attributes := some (.timer_fired_event_attributes {
     timer_id := timerId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def childInitiated
@@ -127,19 +127,19 @@ private def childInitiated
     (workflowTaskCompletedEventId : Int64 := 4)
     (temporalNamespace : String := "payments") : Event := {
   event eventId Temporal.Proto.eventStartChildWorkflowExecutionInitiated with
-  start_child_workflow_execution_initiated_event_attributes := some {
+  attributes := some (.start_child_workflow_execution_initiated_event_attributes {
     «namespace» := temporalNamespace
     workflow_id := "child-1"
     workflow_type := some { name := "ChildWorkflow" }
     control := control
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private def childStarted
     (eventId initiatedEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventChildWorkflowExecutionStarted with
-  child_workflow_execution_started_event_attributes := some {
+  attributes := some (.child_workflow_execution_started_event_attributes {
     «namespace» := "payments"
     initiated_event_id := initiatedEventId
     workflow_execution := some {
@@ -147,13 +147,13 @@ private def childStarted
       run_id := "child-run"
     }
     workflow_type := some { name := "ChildWorkflow" }
-  }
+  })
 }
 
 private def childCompleted
     (eventId initiatedEventId startedEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventChildWorkflowExecutionCompleted with
-  child_workflow_execution_completed_event_attributes := some {
+  attributes := some (.child_workflow_execution_completed_event_attributes {
     result := some { payloads := #[] }
     «namespace» := "payments"
     workflow_execution := some {
@@ -163,14 +163,15 @@ private def childCompleted
     workflow_type := some { name := "ChildWorkflow" }
     initiated_event_id := initiatedEventId
     started_event_id := startedEventId
-  }
+  })
 }
 
 private def signalInitiated
     (eventId : Int64) (control : String)
     (workflowTaskCompletedEventId : Int64 := 4) : Event := {
   event eventId Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated with
-  signal_external_workflow_execution_initiated_event_attributes := some {
+  attributes := some
+    (.signal_external_workflow_execution_initiated_event_attributes {
     workflow_task_completed_event_id := workflowTaskCompletedEventId
     «namespace» := "payments"
     workflow_execution := some {
@@ -179,13 +180,13 @@ private def signalInitiated
     }
     signal_name := "wake"
     control := control
-  }
+  })
 }
 
 private def signalSucceeded
     (eventId initiatedEventId : Int64) (control : String) : Event := {
   event eventId Temporal.Proto.eventExternalWorkflowExecutionSignaled with
-  external_workflow_execution_signaled_event_attributes := some {
+  attributes := some (.external_workflow_execution_signaled_event_attributes {
     initiated_event_id := initiatedEventId
     «namespace» := "payments"
     workflow_execution := some {
@@ -193,7 +194,7 @@ private def signalSucceeded
       run_id := "external-run"
     }
     control := control
-  }
+  })
 }
 
 private def cancelInitiated
@@ -201,8 +202,8 @@ private def cancelInitiated
     (workflowTaskCompletedEventId : Int64 := 4) : Event := {
   event eventId
     Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated with
-  request_cancel_external_workflow_execution_initiated_event_attributes :=
-    some {
+  attributes := some
+    (.request_cancel_external_workflow_execution_initiated_event_attributes {
       workflow_task_completed_event_id := workflowTaskCompletedEventId
       «namespace» := "payments"
       workflow_execution := some {
@@ -211,28 +212,29 @@ private def cancelInitiated
       }
       control := control
       child_workflow_only := workflowId == "child-1"
-    }
+    })
 }
 
 private def cancelRequested
     (eventId initiatedEventId : Int64) (workflowId runId : String) : Event := {
   event eventId Temporal.Proto.eventExternalWorkflowExecutionCancelRequested with
-  external_workflow_execution_cancel_requested_event_attributes := some {
+  attributes := some
+    (.external_workflow_execution_cancel_requested_event_attributes {
     initiated_event_id := initiatedEventId
     «namespace» := "payments"
     workflow_execution := some {
       workflow_id := workflowId
       run_id := runId
     }
-  }
+  })
 }
 
 private def workflowCompleted
     (eventId workflowTaskCompletedEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowExecutionCompleted with
-  workflow_execution_completed_event_attributes := some {
+  attributes := some (.workflow_execution_completed_event_attributes {
     workflow_task_completed_event_id := workflowTaskCompletedEventId
-  }
+  })
 }
 
 private inductive CommandKind where
@@ -589,20 +591,22 @@ private def testDuplicateIdsAndMissingRoutes : IO Unit := do
   expectError
     (applyEvents empty #[activityScheduled 1])
     (.unroutableKnownMachineEvent 1
-      Temporal.Proto.eventActivityTaskScheduled)
+      Temporal.Proto.eventActivityTaskScheduled.toInt32)
     "missing History operation route"
   expectError
     (applyEvents empty #[event 1 Temporal.Proto.eventMarkerRecorded])
-    (.unroutableKnownMachineEvent 1 Temporal.Proto.eventMarkerRecorded)
+    (.unroutableKnownMachineEvent 1
+      Temporal.Proto.eventMarkerRecorded.toInt32)
     "malformed persisted marker was accepted"
   let immediate ← getOk "persisted immediate commands were rejected" <|
     applyEvents empty #[
       { event 1 Temporal.Proto.eventMarkerRecorded with
-        marker_recorded_event_attributes := some {} },
+        attributes := some (.marker_recorded_event_attributes {}) },
       { event 2 Temporal.Proto.eventUpsertWorkflowSearchAttributes with
-        upsert_workflow_search_attributes_event_attributes := some {} },
+        attributes := some
+          (.upsert_workflow_search_attributes_event_attributes {}) },
       { event 3 Temporal.Proto.eventWorkflowPropertiesModified with
-        workflow_properties_modified_event_attributes := some {} }
+        attributes := some (.workflow_properties_modified_event_attributes {}) }
     ]
   expect (immediate.lastHistoryEventId.map (·.toInt64) == some 3)
     "immediate command history did not advance the durable cursor"
@@ -611,7 +615,8 @@ private def testDuplicateIdsAndMissingRoutes : IO Unit := do
       event 1 Temporal.Proto.eventMarkerRecorded with
       worker_may_ignore := true
     }])
-    (.unroutableKnownMachineEvent 1 Temporal.Proto.eventMarkerRecorded)
+    (.unroutableKnownMachineEvent 1
+      Temporal.Proto.eventMarkerRecorded.toInt32)
     "ignorable flag bypassed malformed known command history"
   expectError
     (applyEvents empty #[event 2 Temporal.Proto.eventWorkflowTaskScheduled,
@@ -621,21 +626,23 @@ private def testDuplicateIdsAndMissingRoutes : IO Unit := do
 
 private def workflowStarted (eventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowExecutionStarted with
-  workflow_execution_started_event_attributes := some { attempt := 1 }
+  attributes := some (.workflow_execution_started_event_attributes {
+    attempt := 1
+  })
 }
 
 private def workflowSignal (eventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowExecutionSignaled with
-  workflow_execution_signaled_event_attributes := some {
+  attributes := some (.workflow_execution_signaled_event_attributes {
     signal_name := "ready"
-  }
+  })
 }
 
 private def workflowCancelRequested (eventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowExecutionCancelRequested with
-  workflow_execution_cancel_requested_event_attributes := some {
+  attributes := some (.workflow_execution_cancel_requested_event_attributes {
     cause := "stop"
-  }
+  })
 }
 
 private def testMergedHistoryJobOrder : IO Unit := do

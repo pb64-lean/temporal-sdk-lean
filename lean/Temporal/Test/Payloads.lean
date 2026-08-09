@@ -386,6 +386,20 @@ private def testFailureConversion : IO Unit := do
   expect (truncated.«message».endsWith "… [failure detail truncated]")
     "a truncated failure message lost its truncation marker"
 
+  let structured := failureOfError <| ActivityError.application {
+    «type» := "InventoryError"
+    «message» := "inventory unavailable"
+    nonRetryable := true
+    details := some { payloads := #[stringPayload "sku-1"] }
+  }
+  match structured.failure_info with
+  | some (.application_failure_info info) =>
+      expect (structured.«message» == "inventory unavailable" &&
+          info.«type» == "InventoryError" && info.non_retryable &&
+          info.details.isSome)
+        "structured activity failure changed its canonical oneof"
+  | _ => fail "structured activity failure omitted ApplicationFailureInfo"
+
 def run : IO Unit := do
   testExactInputEnvelope
   testRoundTrip

@@ -9,6 +9,7 @@ private abbrev ActivitySnapshot :=
   Temporal.Worker.Runtime.ActivitySupervisorSnapshot
 private abbrev WorkflowQueryResult :=
   _root_.temporal.api.query.v1.WorkflowQueryResult
+private abbrev Failure := _root_.temporal.api.failure.v1.Failure
 
 private def fail (detail : String) : IO α :=
   throw (IO.userError detail)
@@ -20,6 +21,20 @@ private def expectEq [BEq α] [Repr α]
     (actual expected : α) (detail : String) : IO Unit :=
   unless actual == expected do
     fail s!"{detail}: expected {repr expected}, got {repr actual}"
+
+private def applicationInfo?
+    (failure : Failure) :
+    Option _root_.temporal.api.failure.v1.ApplicationFailureInfo :=
+  match failure.failure_info with
+  | some (.application_failure_info info) => some info
+  | _ => none
+
+private def canceledInfo?
+    (failure : Failure) :
+    Option _root_.temporal.api.failure.v1.CanceledFailureInfo :=
+  match failure.failure_info with
+  | some (.canceled_failure_info info) => some info
+  | _ => none
 
 private def exampleWorkflowType : String := "ExampleWorkflow"
 private def reportWorkflowType : String := "ReportWorkflow"
@@ -59,7 +74,10 @@ private def workflowTask
     run_id := "run-1"
   }
   workflow_type := some { name := exampleWorkflowType }
-  history := some { events := #[{ event_id := 1, event_type := 1 }] }
+  history := some { events := #[{
+    event_id := 1
+    event_type := Temporal.Proto.eventWorkflowExecutionStarted
+  }] }
   next_page_token := nextPageToken
 }
 
@@ -83,16 +101,16 @@ private def completeCommand :
     _root_.temporal.api.command.v1.Command := {
   command_type :=
     Temporal.Proto.commandCompleteWorkflowExecution
-  complete_workflow_execution_command_attributes := some {
+  attributes := some (.complete_workflow_execution_command_attributes {
     result := some { payloads := #[] }
-  }
+  })
 }
 
 private def eagerActivityCommand :
     _root_.temporal.api.command.v1.Command := {
   command_type :=
     Temporal.Proto.commandScheduleActivityTask
-  schedule_activity_task_command_attributes := some {
+  attributes := some (.schedule_activity_task_command_attributes {
     activity_id := "activity-eager"
     activity_type := some {
       name := exampleActivityType
@@ -102,7 +120,7 @@ private def eagerActivityCommand :
       kind := Temporal.Proto.taskQueueKindNormal
     }
     request_eager_execution := true
-  }
+  })
 }
 
 private def handlers :
@@ -430,11 +448,11 @@ private def testKeyedQueriesReachWorkflowCompletion : IO Unit := do
       let results := ({} : Std.HashMap String
         _root_.temporal.api.query.v1.WorkflowQueryResult)
         |>.insert "query-a" {
-          result_type := 1
+          result_type := .QUERY_RESULT_TYPE_ANSWERED
           answer := some { payloads := #[] }
         }
         |>.insert "query-b" {
-          result_type := 2
+          result_type := .QUERY_RESULT_TYPE_FAILED
           error_message := "query failed"
           failure := some { «message» := "query failed" }
         }
@@ -464,7 +482,7 @@ private def testKeyedQueriesReachWorkflowCompletion : IO Unit := do
     "keyed query results were dropped from Workflow completion"
   let some answer := request.query_results.get? "query-a"
     | fail "answered keyed query was omitted"
-  expectEq answer.result_type 1
+  expectEq answer.result_type.toInt32 1
     "answered keyed query changed its result type"
   let some failure := request.query_results.get? "query-b"
     | fail "failed keyed query was omitted"
@@ -605,8 +623,8 @@ private def testUnsupportedWorkflowTypesSettleExactTokens : IO Unit := do
       "unsupported workflow type did not settle its token exactly once"
     expect (requests[0]!.task_token == bad.task_token)
       "unsupported workflow failure changed the opaque task token"
-    expectEq requests[0]!.cause
-      Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    expectEq requests[0]!.cause.toInt32
+      Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure.toInt32
       "unsupported workflow type changed its generic Temporal failure cause"
     let completions ← completedRequests.get
     expectEq completions.size 1
@@ -956,7 +974,10 @@ private def testHistoryAndImmutableReplyRetry : IO Unit := do
       expect (request.next_page_token == ByteArray.mk #[9])
         "history continuation changed its token"
       pure (.ok {
-        history := some { events := #[{ event_id := 2, event_type := 5 }] }
+        history := some { events := #[{
+          event_id := 2
+          event_type := Temporal.Proto.eventWorkflowTaskScheduled
+        }] }
       })
     completeWorkflowTask := fun request => do
       expectWorkflowResourceId request.resource_id
@@ -1006,7 +1027,7 @@ private structure TaskLocalWorkflowFailureCase where
   badHandler : Temporal.Worker.Runtime.WorkflowTaskHandler
   expectedHandlerCalls : Nat
   expectedCause : Int32 :=
-    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure.toInt32
   expectedFailureType : Option String := none
   expectedNonRetryable : Option Bool := none
 
@@ -1019,6 +1040,139 @@ private def rawQueryResultHandler
       queryResults := ({} : Std.HashMap String WorkflowQueryResult)
         |>.insert "query-1" result
     })
+
+private def runLegacyQuerySettlementCase
+    (name : String) (token : ByteArray)
+    (handlerResult : Except
+      Temporal.Worker.Runtime.WorkflowHandlerError
+      Temporal.Worker.Runtime.WorkflowReply)
+    (expectedType : Int32)
+    (expectedPayload : Option ByteArray := none)
+    (expectedFailureMessage : Option String := none)
+    (expectedCause : Int32 := 0) : IO Unit := do
+  let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityCalls ← IO.mkRef (0 : Nat)
+  let delivered ← IO.mkRef false
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let handlerCalls ← IO.mkRef (0 : Nat)
+  let queryRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest)
+  let workflowCompletions ← IO.mkRef (0 : Nat)
+  let workflowFailures ← IO.mkRef (0 : Nat)
+  let exact := {
+    workflowTask with
+    task_token := token
+    query := some { query_type := "legacy-status" }
+    poller_group_id := s!"{name}-poller-group"
+  }
+  let pollWorkflow := fun cancellation _ => do
+    if !(← delivered.get) then
+      delivered.set true
+      awaitSignal activityEntered
+      pure (.ok (some exact))
+    else
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService pollWorkflow
+    (blockingActivityPoll activityEntered activityExited activityCalls)
+  let service : Service := {
+    base with
+    respondQueryTaskCompleted := fun request => do
+      queryRequests.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+    completeWorkflowTask := fun _ => do
+      workflowCompletions.modify (· + 1)
+      pure (.ok {})
+    failWorkflowTask := fun _ => do
+      workflowFailures.modify (· + 1)
+      pure (.ok ())
+  }
+  let queryHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    workflow := fun _ => do
+      handlerCalls.modify (· + 1)
+      pure handlerResult
+  }
+  let owner ← match ← (runtime service queryHandlers).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"{name} legacy-query worker start failed: {repr error}"
+  awaitSignal settled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"{name} legacy-query worker failed: {repr error}"
+  awaitSignal activityExited
+  expectEq (← handlerCalls.get) 1
+    s!"{name} legacy query crossed the handler boundary more than once"
+  expectEq (← workflowCompletions.get) 0
+    s!"{name} legacy query used RespondWorkflowTaskCompleted"
+  expectEq (← workflowFailures.get) 0
+    s!"{name} legacy query used RespondWorkflowTaskFailed"
+  let requests ← queryRequests.get
+  expectEq requests.size 1
+    s!"{name} legacy query was not settled exactly once"
+  let request := requests[0]!
+  expect (request.task_token == token)
+    s!"{name} legacy query changed its opaque task token"
+  expectEq request.poller_group_id exact.poller_group_id
+    s!"{name} legacy query changed its poller group"
+  expectEq request.«namespace» "default"
+    s!"{name} legacy query changed its namespace"
+  expectEq request.completed_type.toInt32 expectedType
+    s!"{name} legacy query changed its result type"
+  let payload := request.query_result.bind
+    (fun result => result.payloads[0]?) |>.map (·.data)
+  expect (payload == expectedPayload)
+    s!"{name} legacy query changed its result payload"
+  expectEq (request.failure.map (·.«message»)) expectedFailureMessage
+    s!"{name} legacy query changed its structured failure"
+  expectEq request.cause.toInt32 expectedCause
+    s!"{name} legacy query changed its failure cause"
+
+private def testLegacyQuerySettlesThroughDirectRpc : IO Unit := do
+  runLegacyQuerySettlementCase "answered"
+    (ByteArray.mk #[0xd1, 0x00, 0xff, 0xd2])
+    (.ok {
+      commands := #[]
+      legacyQueryResult := some {
+        result_type := .QUERY_RESULT_TYPE_ANSWERED
+        answer := some { payloads := #[{ data := ByteArray.mk #[0x41] }] }
+      }
+    })
+    Temporal.Proto.queryResultTypeAnswered.toInt32
+    (expectedPayload := some (ByteArray.mk #[0x41]))
+
+  runLegacyQuerySettlementCase "failed"
+    (ByteArray.mk #[0xd3, 0x00, 0xff, 0xd4])
+    (.ok {
+      commands := #[]
+      legacyQueryResult := some {
+        result_type := .QUERY_RESULT_TYPE_FAILED
+        error_message := "query failed"
+        failure := some { «message» := "query failed" }
+      }
+    })
+    Temporal.Proto.queryResultTypeFailed.toInt32
+    (expectedFailureMessage := some "query failed")
+
+  let nondeterminism ← match
+      Temporal.Workflow.TaskFailure.nondeterminism
+        "legacy query replay was nondeterministic" with
+    | .ok failure => pure failure
+    | .error error =>
+        fail s!"could not construct legacy-query failure: {repr error}"
+  runLegacyQuerySettlementCase "engine-error"
+    (ByteArray.mk #[0xd5, 0x00, 0xff, 0xd6])
+    (.error (.taskFailure nondeterminism))
+    Temporal.Proto.queryResultTypeFailed.toInt32
+    (expectedFailureMessage :=
+      some "legacy query replay was nondeterministic")
+    (expectedCause :=
+      Temporal.Proto.workflowTaskFailedCauseNonDeterministic.toInt32)
 
 private def assertTaskLocalWorkflowFailureContinues
     (scenario : TaskLocalWorkflowFailureCase) : IO Unit := do
@@ -1093,14 +1247,14 @@ private def assertTaskLocalWorkflowFailureContinues
     s!"{scenario.name} did not fail exactly one Workflow Task"
   expect (failures[0]!.task_token == scenario.badTask.task_token)
     s!"{scenario.name} changed the failed task's opaque token"
-  expectEq failures[0]!.cause scenario.expectedCause
+  expectEq failures[0]!.cause.toInt32 scenario.expectedCause
     s!"{scenario.name} changed its Temporal failure cause"
   expectEq (failures[0]!.failure.bind fun failure =>
-      failure.application_failure_info.map (·.«type»))
+      applicationInfo? failure |>.map (·.«type»))
     scenario.expectedFailureType
     s!"{scenario.name} changed its structured failure type"
   expectEq (failures[0]!.failure.bind fun failure =>
-      failure.application_failure_info.map (·.non_retryable))
+      applicationInfo? failure |>.map (·.non_retryable))
     scenario.expectedNonRetryable
     s!"{scenario.name} changed its structured retry policy"
   let completions ← completedRequests.get
@@ -1116,11 +1270,6 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
     | .ok failure => pure failure
     | .error error =>
         fail s!"could not construct a typed nondeterminism failure: {repr error}"
-  let legacyQuery := {
-    workflowTask with
-    task_token := ByteArray.mk #[0xa0, 0x00, 0xff, 0xa1]
-    query := some { query_type := "legacy-status" }
-  }
   let invalidKeyedQuery := {
     workflowTask with
     task_token := ByteArray.mk #[0xa2, 0x00, 0xff, 0xa3]
@@ -1141,17 +1290,18 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
   }
   let invalidCommand :
       _root_.temporal.api.command.v1.Command := {
-    command_type := 999
+    command_type := .«Unknown.Value» 999
   }
   let scenarios : Array TaskLocalWorkflowFailureCase := #[
     {
-      name := "legacy-query work"
-      badTask := legacyQuery
-      -- Legacy query tasks are rejected before the keyed WFT-completion seam;
-      -- this malformed keyed envelope must therefore never reach validation.
-      badHandler := rawQueryResultHandler {
-        result_type := 1
+      name := "protocol-message work"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xa0, 0x00, 0xff, 0xa1]
+        messages := #[{ id := "update-1" }]
       }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok { commands := #[completeCommand] })
       expectedHandlerCalls := 1
     },
     {
@@ -1172,7 +1322,7 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       name := "unspecified keyed-query result type"
       badTask := malformedQueryResult
       badHandler := rawQueryResultHandler {
-        result_type := 0
+        result_type := .QUERY_RESULT_TYPE_UNSPECIFIED
         answer := some { payloads := #[] }
       }
       expectedHandlerCalls := 2
@@ -1181,7 +1331,7 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       name := "unknown keyed-query result type"
       badTask := malformedQueryResult
       badHandler := rawQueryResultHandler {
-        result_type := 99
+        result_type := .«Unknown.Value» 99
         failure := some { «message» := "unknown result type" }
       }
       expectedHandlerCalls := 2
@@ -1190,7 +1340,7 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       name := "answered keyed query without an answer"
       badTask := malformedQueryResult
       badHandler := rawQueryResultHandler {
-        result_type := 1
+        result_type := .QUERY_RESULT_TYPE_ANSWERED
       }
       expectedHandlerCalls := 2
     },
@@ -1198,7 +1348,7 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       name := "answered keyed query with the failure arm"
       badTask := malformedQueryResult
       badHandler := rawQueryResultHandler {
-        result_type := 1
+        result_type := .QUERY_RESULT_TYPE_ANSWERED
         failure := some { «message» := "wrong arm" }
       }
       expectedHandlerCalls := 2
@@ -1207,7 +1357,7 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       name := "answered keyed query with both arms"
       badTask := malformedQueryResult
       badHandler := rawQueryResultHandler {
-        result_type := 1
+        result_type := .QUERY_RESULT_TYPE_ANSWERED
         answer := some { payloads := #[] }
         failure := some { «message» := "extra arm" }
       }
@@ -1217,7 +1367,7 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       name := "answered keyed query with an error message"
       badTask := malformedQueryResult
       badHandler := rawQueryResultHandler {
-        result_type := 1
+        result_type := .QUERY_RESULT_TYPE_ANSWERED
         error_message := "incompatible failure text"
         answer := some { payloads := #[] }
       }
@@ -1227,7 +1377,7 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       name := "failed keyed query without a failure"
       badTask := malformedQueryResult
       badHandler := rawQueryResultHandler {
-        result_type := 2
+        result_type := .QUERY_RESULT_TYPE_FAILED
       }
       expectedHandlerCalls := 2
     },
@@ -1235,7 +1385,7 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       name := "failed keyed query without an error message"
       badTask := malformedQueryResult
       badHandler := rawQueryResultHandler {
-        result_type := 2
+        result_type := .QUERY_RESULT_TYPE_FAILED
         failure := some { «message» := "structured failure" }
       }
       expectedHandlerCalls := 2
@@ -1244,7 +1394,7 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       name := "failed keyed query with the answer arm"
       badTask := malformedQueryResult
       badHandler := rawQueryResultHandler {
-        result_type := 2
+        result_type := .QUERY_RESULT_TYPE_FAILED
         answer := some { payloads := #[] }
       }
       expectedHandlerCalls := 2
@@ -1253,7 +1403,7 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       name := "failed keyed query with both arms"
       badTask := malformedQueryResult
       badHandler := rawQueryResultHandler {
-        result_type := 2
+        result_type := .QUERY_RESULT_TYPE_FAILED
         answer := some { payloads := #[] }
         failure := some { «message» := "expected arm" }
       }
@@ -1280,7 +1430,7 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
           fun _ => pure (.error nondeterminism)
       expectedHandlerCalls := 2
       expectedCause :=
-        Temporal.Proto.workflowTaskFailedCauseNonDeterministic
+        Temporal.Proto.workflowTaskFailedCauseNonDeterministic.toInt32
       expectedFailureType := some Temporal.Failure.nondeterminismFailureType
       expectedNonRetryable := some true
     }
@@ -1360,8 +1510,8 @@ private def testHandlerFailureFailsLeaseAndContinues : IO Unit := do
     "handler failure did not fail its task token exactly once"
   expect (failures[0]!.task_token == bad.task_token)
     "handler failure changed the opaque task token"
-  expectEq failures[0]!.cause
-    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+  expectEq failures[0]!.cause.toInt32
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure.toInt32
     "handler failure changed its generic Temporal failure cause"
   expectEq (failures[0]!.failure.map (·.«message»))
     (some "deterministic replay failed")
@@ -1447,8 +1597,8 @@ private def testWorkflowFailureSettlementFailureStaysFatal : IO Unit := do
     "a rejected Workflow Task failure was retried or repeated"
   expect (failures[0]!.task_token == bad.task_token)
     "a rejected Workflow Task failure changed its opaque task token"
-  expectEq failures[0]!.cause
-    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+  expectEq failures[0]!.cause.toInt32
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure.toInt32
     "a rejected legacy handler failure changed its generic cause"
   expectEq (← completedRequests.get).size 0
     "a successor completed after its failed lease settlement killed the worker"
@@ -1521,8 +1671,8 @@ private def testMalformedWorkflowTaskSettlesAndContinues : IO Unit := do
     "malformed workflow task was not settled exactly once"
   expect (requests[0]!.task_token == token)
     "malformed workflow settlement changed the opaque task token"
-  expectEq requests[0]!.cause
-    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+  expectEq requests[0]!.cause.toInt32
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure.toInt32
     "malformed workflow task changed its generic Temporal failure cause"
   let completions ← completedRequests.get
   expectEq completions.size 1
@@ -1832,8 +1982,8 @@ private def testHistoryFailureSettlesAndContinues : IO Unit := do
     "history failure did not settle its workflow token exactly once"
   expect (requests[0]!.task_token == token)
     "history failure settlement changed the opaque task token"
-  expectEq requests[0]!.cause
-    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+  expectEq requests[0]!.cause.toInt32
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure.toInt32
     "history failure changed its generic Temporal failure cause"
   let completions ← completedRequests.get
   expectEq completions.size 1
@@ -3049,8 +3199,8 @@ private def testTaskLocalWorkflowFailureContinuesWithoutRebuild :
     "the malformed workflow task was not settled exactly once"
   expect (failures[0]!.task_token == token)
     "the malformed workflow settlement changed the opaque task token"
-  expectEq failures[0]!.cause
-    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+  expectEq failures[0]!.cause.toInt32
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure.toInt32
     "the malformed workflow task changed its generic Temporal failure cause"
   let completions ← completedRequests.get
   expectEq completions.size 1
@@ -3471,7 +3621,7 @@ private def testRegistryTaskLocalFailureShapes : IO Unit := do
 
 /--
 A plain `String` handler error stays a message-only wire failure: no
-`application_failure_info` is attached, exactly the pre-structured shape.
+application failure-info oneof is attached, exactly the pre-structured shape.
 -/
 private def testRegistryPlainStringFailureStaysMessageOnly : IO Unit := do
   let registry := Temporal.Worker.Runtime.Registry.empty
@@ -3491,14 +3641,14 @@ private def testRegistryPlainStringFailureStaysMessageOnly : IO Unit := do
   | .failed failure =>
       expectEq failure.«message» "plain failure detail"
         "the plain failure message changed"
-      expect failure.application_failure_info.isNone
-        "a plain String failure gained application_failure_info"
+      expect (applicationInfo? failure).isNone
+        "a plain String failure gained application failure metadata"
   | .completed _ => fail "a failed plain body reported completion"
   | .canceled _ => fail "a failed plain body settled as canceled"
 
 /--
 A structured `ActivityFailure` reaches the wire: the runtime's
-RespondActivityTaskFailed request carries `application_failure_info` with the
+RespondActivityTaskFailed request carries application failure metadata with the
 handler's failure type, non-retryable flag, and details payloads.
 -/
 private def testRegistryStructuredFailureReachesWire : IO Unit := do
@@ -3570,8 +3720,8 @@ private def testRegistryStructuredFailureReachesWire : IO Unit := do
     | fail "the structured settlement omitted its wire failure"
   expectEq failure.«message» "order-41 is invalid"
     "the structured failure message changed on the wire"
-  let some info := failure.application_failure_info
-    | fail "the structured settlement lost application_failure_info"
+  let some info := applicationInfo? failure
+    | fail "the structured settlement lost application failure metadata"
   expectEq info.«type» "InvalidOrder"
     "the structured failure type changed on the wire"
   expectEq info.non_retryable true
@@ -3734,7 +3884,7 @@ private def testRegistryFreshCancellationAndLocalInterruption : IO Unit := do
         expect ((failure.«message».splitOn
             "interrupted by local worker shutdown").length > 1)
           "a locally interrupted body lost its interruption message"
-        expect failure.canceled_failure_info.isSome
+        expect (canceledInfo? failure).isSome
           "a locally interrupted body lost its canceled provenance"
     | .canceled _ =>
         fail "a worker-local interruption settled as CANCELED without a \
@@ -3961,17 +4111,18 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
       _root_.temporal.api.command.v1.Command := #[
     {
       command_type := Temporal.Proto.commandRecordMarker
-      record_marker_command_attributes := some {
+      attributes := some (.record_marker_command_attributes {
         marker_name := "checkpoint"
-      }
+      })
     },
     {
       command_type := Temporal.Proto.commandUpsertWorkflowSearchAttributes
-      upsert_workflow_search_attributes_command_attributes := some {}
+      attributes := some
+        (.upsert_workflow_search_attributes_command_attributes {})
     },
     {
       command_type := Temporal.Proto.commandModifyWorkflowProperties
-      modify_workflow_properties_command_attributes := some {}
+      attributes := some (.modify_workflow_properties_command_attributes {})
     }
   ]
   let workflowHandler :=
@@ -4024,6 +4175,7 @@ def main : IO Unit := do
   testCloseCancelsAndJoinsBothExactPolls
   testRejectedClaimDrainsPublishedOwner
   testHistoryAndImmutableReplyRetry
+  testLegacyQuerySettlesThroughDirectRpc
   testWorkflowTaskLocalValidationFailuresContinue
   testHandlerFailureFailsLeaseAndContinues
   testWorkflowFailureSettlementFailureStaysFatal

@@ -14,14 +14,17 @@ private def expectEq [BEq α] [Repr α]
   unless actual == expected do
     fail s!"{detail}: expected {repr expected}, got {repr actual}"
 
-private def event (eventId : Int64) (eventType : Int32) : Event := {
+private abbrev EventType :=
+  _root_.temporal.api.enums.v1.EventType
+
+private def event (eventId : Int64) (eventType : EventType) : Event := {
   event_id := eventId
   event_type := eventType
 }
 
 private def scheduled (eventId : Int64) (attempt : Int32 := 1) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskScheduled with
-  workflow_task_scheduled_event_attributes := some { attempt }
+  attributes := some (.workflow_task_scheduled_event_attributes { attempt })
 }
 
 private def started
@@ -29,9 +32,9 @@ private def started
     (seconds : Int64 := 1_700_000_000) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskStarted with
   event_time := some { seconds, nanos := 123 }
-  workflow_task_started_event_attributes := some {
+  attributes := some (.workflow_task_started_event_attributes {
     scheduled_event_id := scheduledEventId
-  }
+  })
 }
 
 private def task (events : Array Event) : WorkflowTask := {

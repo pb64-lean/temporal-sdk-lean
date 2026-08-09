@@ -37,6 +37,20 @@ private def payloads (value : UInt8) : Payloads := {
 private def firstData (value : Option Payloads) : Option ByteArray :=
   value.bind fun payloads => payloads.payloads[0]?.map (·.data)
 
+private def applicationInfo?
+    (wire : WireFailure) :
+    Option _root_.temporal.api.failure.v1.ApplicationFailureInfo :=
+  match wire.failure_info with
+  | some (.application_failure_info info) => some info
+  | _ => none
+
+private def canceledInfo?
+    (wire : WireFailure) :
+    Option _root_.temporal.api.failure.v1.CanceledFailureInfo :=
+  match wire.failure_info with
+  | some (.canceled_failure_info info) => some info
+  | _ => none
+
 private def unknownFields (value : UInt8) : UnknownFields :=
   (Std.HashMap.emptyWithCapacity 1).insert 99
     #[Protobuf.Encoding.ProtoVal.LEN (bytes #[value])]
@@ -61,73 +75,78 @@ private def applicationWire : WireFailure := {
   source := "activity-worker"
   stack_trace := "app:10"
   encoded_attributes := some (payload 0x10)
-  application_failure_info := some {
+  failure_info := some (.application_failure_info {
     «type» := "InventoryError"
     non_retryable := true
     details := some (payloads 0x11)
     next_retry_delay := some { seconds := 7, nanos := 8 }
-    category := 2
+    category := .APPLICATION_ERROR_CATEGORY_BENIGN
     «Unknown.Fields» := unknownFields 0xa1
-  }
+  })
   «Unknown.Fields» := unknownFields 0xa0
 }
 
 private def timeoutWire : WireFailure := {
   «message» := "heartbeat timed out"
-  timeout_failure_info := some {
-    timeout_type := 4
+  failure_info := some (.timeout_failure_info {
+    timeout_type := .TIMEOUT_TYPE_HEARTBEAT
     last_heartbeat_details := some (payloads 0x20)
-  }
+  })
 }
 
 private def canceledWire : WireFailure := {
   «message» := "canceled"
-  canceled_failure_info := some { details := some (payloads 0x30) }
+  failure_info := some (.canceled_failure_info {
+    details := some (payloads 0x30)
+    identity := "cancellation-worker"
+  })
 }
 
 private def terminatedWire : WireFailure := {
   «message» := "terminated"
-  terminated_failure_info := some {}
+  failure_info := some (.terminated_failure_info {
+    identity := "termination-worker"
+  })
 }
 
 private def serverWire : WireFailure := {
   «message» := "server failure"
-  server_failure_info := some { non_retryable := true }
+  failure_info := some (.server_failure_info { non_retryable := true })
 }
 
 private def resetWire : WireFailure := {
   «message» := "reset"
-  reset_workflow_failure_info := some {
+  failure_info := some (.reset_workflow_failure_info {
     last_heartbeat_details := some (payloads 0x40)
-  }
+  })
 }
 
 private def activityWire : WireFailure := {
   «message» := "Activity failed"
-  activity_failure_info := some {
+  failure_info := some (.activity_failure_info {
     scheduled_event_id := 10
     started_event_id := 11
     identity := "worker-1"
     activity_type := some { name := "ChargeCard" }
     activity_id := "activity-1"
-    retry_state := 4
-  }
+    retry_state := .RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED
+  })
 }
 
 private def neverStartedActivityWire : WireFailure := {
   «message» := "Activity schedule-to-start timeout"
-  activity_failure_info := some {
+  failure_info := some (.activity_failure_info {
     scheduled_event_id := 10
     started_event_id := 0
     activity_type := some { name := "ChargeCard" }
     activity_id := "activity-never-started"
-    retry_state := 3
-  }
+    retry_state := .RETRY_STATE_TIMEOUT
+  })
 }
 
 private def childWire : WireFailure := {
   «message» := "Child Workflow failed"
-  child_workflow_execution_failure_info := some {
+  failure_info := some (.child_workflow_execution_failure_info {
     «namespace» := "payments"
     workflow_execution := some {
       workflow_id := "child-1"
@@ -136,13 +155,13 @@ private def childWire : WireFailure := {
     workflow_type := some { name := "ChildWorkflow" }
     initiated_event_id := 20
     started_event_id := 21
-    retry_state := 5
-  }
+    retry_state := .RETRY_STATE_RETRY_POLICY_NOT_SET
+  })
 }
 
 private def neverStartedChildWire : WireFailure := {
   «message» := "Child Workflow start failed"
-  child_workflow_execution_failure_info := some {
+  failure_info := some (.child_workflow_execution_failure_info {
     «namespace» := ""
     workflow_execution := some {
       workflow_id := "child-never-started"
@@ -151,8 +170,28 @@ private def neverStartedChildWire : WireFailure := {
     workflow_type := some { name := "ChildWorkflow" }
     initiated_event_id := 20
     started_event_id := 0
-    retry_state := 2
-  }
+    retry_state := .RETRY_STATE_NON_RETRYABLE_FAILURE
+  })
+}
+
+private def nexusOperationWire : WireFailure := {
+  «message» := "Nexus operation failed"
+  failure_info := some (.nexus_operation_execution_failure_info {
+    scheduled_event_id := 30
+    endpoint := "billing"
+    service := "payments"
+    operation := "charge"
+    operation_id := "legacy-operation-id"
+    operation_token := "operation-token"
+  })
+}
+
+private def nexusHandlerWire : WireFailure := {
+  «message» := "Nexus handler failed"
+  failure_info := some (.nexus_handler_failure_info {
+    «type» := "HandlerUnavailable"
+    retry_behavior := .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE
+  })
 }
 
 private def testEveryFailureFamily : IO Unit := do
@@ -175,7 +214,7 @@ private def testEveryFailureFamily : IO Unit := do
   match application.info with
   | .application info =>
       expect (info.typeName == "InventoryError" && info.nonRetryable &&
-          info.category == 2)
+          info.category == .APPLICATION_ERROR_CATEGORY_BENIGN)
         "application provenance changed"
       expect (firstData info.details == some (bytes #[0x11]))
         "application details changed"
@@ -188,7 +227,7 @@ private def testEveryFailureFamily : IO Unit := do
 
   let foreignApplication ← roundTrip "foreign empty application type" {
     «message» := "foreign application failure"
-    application_failure_info := some {}
+    failure_info := some (.application_failure_info {})
   }
   match foreignApplication.info with
   | .application info =>
@@ -199,29 +238,32 @@ private def testEveryFailureFamily : IO Unit := do
   let timeout ← roundTrip "timeout" timeoutWire
   match timeout.info with
   | .timeout info =>
-      expect (info.timeoutType == 4 &&
+      expect (info.timeoutType == .TIMEOUT_TYPE_HEARTBEAT &&
           firstData info.lastHeartbeatDetails == some (bytes #[0x20]))
         "timeout provenance or heartbeat details changed"
   | _ => fail "timeout failure used the wrong typed family"
   let unspecifiedTimeout ← roundTrip "unspecified timeout provenance" {
-    timeout_failure_info := some {}
+    failure_info := some (.timeout_failure_info {})
   }
   match unspecifiedTimeout.info with
   | .timeout info =>
-      expect (info.timeoutType == 0)
+      expect (info.timeoutType == .TIMEOUT_TYPE_UNSPECIFIED)
         "unspecified timeout provenance was rewritten"
   | _ => fail "unspecified timeout used the wrong typed family"
 
   let canceled ← roundTrip "canceled" canceledWire
   match canceled.info with
   | .canceled info =>
-      expect (firstData info.details == some (bytes #[0x30]))
-        "cancellation details changed"
+      expect (firstData info.details == some (bytes #[0x30]) &&
+          info.identity == "cancellation-worker")
+        "cancellation details or identity changed"
   | _ => fail "canceled failure used the wrong typed family"
 
   let terminated ← roundTrip "terminated" terminatedWire
   match terminated.info with
-  | .terminated _ => pure ()
+  | .terminated info =>
+      expect (info.identity == "termination-worker")
+        "termination identity changed"
   | _ => fail "terminated failure used the wrong typed family"
 
   let server ← roundTrip "server" serverWire
@@ -243,7 +285,8 @@ private def testEveryFailureFamily : IO Unit := do
       expect (info.scheduledEventId == 10 && info.startedEventId == 11 &&
           info.identity == "worker-1" &&
           info.activityType.name == "ChargeCard" &&
-          info.activityId == "activity-1" && info.retryState == 4)
+          info.activityId == "activity-1" &&
+          info.retryState == .RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED)
         "Activity identity, references, or retry state changed"
   | _ => fail "Activity failure used the wrong typed family"
 
@@ -264,7 +307,7 @@ private def testEveryFailureFamily : IO Unit := do
           info.workflowExecution.run_id == "run-1" &&
           info.workflowType.name == "ChildWorkflow" &&
           info.initiatedEventId == 20 && info.startedEventId == 21 &&
-          info.retryState == 5)
+          info.retryState == .RETRY_STATE_RETRY_POLICY_NOT_SET)
         "Child Workflow identity, references, or retry state changed"
   | _ => fail "Child Workflow failure used the wrong typed family"
 
@@ -278,15 +321,46 @@ private def testEveryFailureFamily : IO Unit := do
         "never-started Child Workflow provenance changed"
   | _ => fail "never-started Child Workflow used the wrong typed family"
 
+  let nexusOperation ← roundTrip "Nexus operation" nexusOperationWire
+  match nexusOperation.info with
+  | .nexusOperation info =>
+      expect (info.scheduledEventId == 30 && info.endpoint == "billing" &&
+          info.service == "payments" && info.operation == "charge" &&
+          info.operationId == "legacy-operation-id" &&
+          info.operationToken == "operation-token")
+        "Nexus operation provenance changed"
+  | _ => fail "Nexus operation failure used the wrong typed family"
+
+  let nexusHandler ← roundTrip "Nexus handler" nexusHandlerWire
+  match nexusHandler.info with
+  | .nexusHandler info =>
+      expect (info.typeName == "HandlerUnavailable" &&
+          info.retryBehavior ==
+            .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE)
+        "Nexus handler provenance changed"
+  | _ => fail "Nexus handler failure used the wrong typed family"
+
+  let unknownEnum ← roundTrip "unknown application category" {
+    failure_info := some (.application_failure_info {
+      «type» := "FutureCategory"
+      category := .«Unknown.Value» 37
+    })
+  }
+  match unknownEnum.info with
+  | .application info =>
+      expect (info.category == .«Unknown.Value» 37)
+        "unknown application category was not preserved"
+  | _ => fail "unknown application category changed failure family"
+
 private def nestedWire : WireFailure := {
   «message» := "outer Activity"
   source := "workflow"
   stack_trace := "outer:1"
   encoded_attributes := some (payload 0x60)
-  activity_failure_info := activityWire.activity_failure_info
+  failure_info := activityWire.failure_info
   cause := some {
     «message» := "middle timeout"
-    timeout_failure_info := timeoutWire.timeout_failure_info
+    failure_info := timeoutWire.failure_info
     cause := some applicationWire
   }
 }
@@ -300,106 +374,88 @@ private def testNestedRoundTrip : IO Unit := do
   match typed.info, middle.info, inner.info with
   | .activity activity, .timeout timeout, .application application =>
       expect (activity.activityId == "activity-1" &&
-          timeout.timeoutType == 4 &&
+          timeout.timeoutType == .TIMEOUT_TYPE_HEARTBEAT &&
           application.typeName == "InventoryError")
         "nested causes lost their structured info families"
   | _, _, _ => fail "nested cause families changed"
   expect (inner.unknownFields.size == 1)
     "nested cause lost retained unknown fields"
 
-private def testConflictingInfoVariants : IO Unit := do
-  expectError
-    (fromWire {
-      application_failure_info := applicationWire.application_failure_info
-      timeout_failure_info := timeoutWire.timeout_failure_info
-    })
-    (.conflictingInfoVariants #[.application, .timeout])
-    "two populated failure-info variants"
-  expectError
-    (fromWire {
-      canceled_failure_info := canceledWire.canceled_failure_info
-      server_failure_info := serverWire.server_failure_info
-      child_workflow_execution_failure_info :=
-        childWire.child_workflow_execution_failure_info
-    })
-    (.conflictingInfoVariants #[.canceled, .server, .childWorkflow])
-    "three populated failure-info variants"
-
 private def testMalformedIdentitiesAndReferences : IO Unit := do
   expectError
     (fromWire {
-      application_failure_info := some { «type» := "  " }
+      failure_info := some (.application_failure_info { «type» := "  " })
     })
     (.invalidIdentity .applicationType "  ")
     "blank application failure type"
   expectError
     (fromWire {
-      activity_failure_info := some {
+      failure_info := some (.activity_failure_info {
         scheduled_event_id := 10
         started_event_id := 11
         activity_id := "activity-1"
-      }
+      })
     })
     (.missingIdentity .activityType)
     "missing Activity type"
   expectError
     (fromWire {
-      activity_failure_info := some {
+      failure_info := some (.activity_failure_info {
         scheduled_event_id := 0
         started_event_id := 11
         activity_type := some { name := "ChargeCard" }
         activity_id := "activity-1"
-      }
+      })
     })
     (.nonpositiveReference .activityScheduledEventId 0)
     "nonpositive Activity schedule reference"
   expectError
     (fromWire {
-      activity_failure_info := some {
+      failure_info := some (.activity_failure_info {
         scheduled_event_id := 10
         started_event_id := -1
         activity_type := some { name := "ChargeCard" }
         activity_id := "activity-1"
-      }
+      })
     })
     (.negativeReference .activityStartedEventId (-1))
     "negative Activity started reference"
   expectError
     (fromWire {
-      activity_failure_info := some {
+      failure_info := some (.activity_failure_info {
         scheduled_event_id := 11
         started_event_id := 10
         activity_type := some { name := "ChargeCard" }
         activity_id := "activity-1"
-      }
+      })
     })
     (.referenceOutOfOrder .activityScheduledEventId 11
       .activityStartedEventId 10)
     "out-of-order Activity references"
   expectError
     (fromWire {
-      activity_failure_info := some {
+      failure_info := some (.activity_failure_info {
         scheduled_event_id := 10
         started_event_id := 11
         activity_type := some { name := "ChargeCard" }
-      }
+      })
     })
     (.missingIdentity .activityId)
     "missing Activity ID"
   expectError
     (fromWire {
-      child_workflow_execution_failure_info := some {
+      failure_info := some (.child_workflow_execution_failure_info {
         «namespace» := "payments"
         workflow_type := some { name := "ChildWorkflow" }
         initiated_event_id := 20
         started_event_id := 21
-      }
+      })
     })
     (.missingIdentity .childWorkflowExecution)
     "missing Child Workflow execution"
   expectError
     (fromWire {
-      child_workflow_execution_failure_info := some {
+      failure_info := some (.child_workflow_execution_failure_info {
         «namespace» := "payments"
         workflow_execution := some {
           workflow_id := "child-1"
@@ -408,13 +464,13 @@ private def testMalformedIdentitiesAndReferences : IO Unit := do
         workflow_type := some { name := "ChildWorkflow" }
         initiated_event_id := 20
         started_event_id := 21
-      }
+      })
     })
     (.invalidIdentity .childRunId "\n")
     "unsafe Child Workflow run ID"
   expectError
     (fromWire {
-      child_workflow_execution_failure_info := some {
+      failure_info := some (.child_workflow_execution_failure_info {
         «namespace» := "payments"
         workflow_execution := some {
           workflow_id := "child-1"
@@ -422,13 +478,13 @@ private def testMalformedIdentitiesAndReferences : IO Unit := do
         }
         initiated_event_id := 20
         started_event_id := 21
-      }
+      })
     })
     (.missingIdentity .childWorkflowType)
     "missing Child Workflow type"
   expectError
     (fromWire {
-      child_workflow_execution_failure_info := some {
+      failure_info := some (.child_workflow_execution_failure_info {
         «namespace» := "payments"
         workflow_execution := some {
           workflow_id := "child-1"
@@ -437,13 +493,13 @@ private def testMalformedIdentitiesAndReferences : IO Unit := do
         workflow_type := some { name := "ChildWorkflow" }
         initiated_event_id := 20
         started_event_id := 21
-      }
+      })
     })
     (.missingIdentity .childRunId)
     "started Child Workflow without a run ID"
   expectError
     (fromWire {
-      child_workflow_execution_failure_info := some {
+      failure_info := some (.child_workflow_execution_failure_info {
         «namespace» := "payments"
         workflow_execution := some {
           workflow_id := "child-1"
@@ -452,13 +508,13 @@ private def testMalformedIdentitiesAndReferences : IO Unit := do
         workflow_type := some { name := "ChildWorkflow" }
         initiated_event_id := 0
         started_event_id := 0
-      }
+      })
     })
     (.nonpositiveReference .childInitiatedEventId 0)
     "nonpositive Child Workflow initiated reference"
   expectError
     (fromWire {
-      child_workflow_execution_failure_info := some {
+      failure_info := some (.child_workflow_execution_failure_info {
         «namespace» := "payments"
         workflow_execution := some {
           workflow_id := "child-1"
@@ -467,7 +523,7 @@ private def testMalformedIdentitiesAndReferences : IO Unit := do
         workflow_type := some { name := "ChildWorkflow" }
         initiated_event_id := 21
         started_event_id := 21
-      }
+      })
     })
     (.referenceOutOfOrder .childInitiatedEventId 21
       .childStartedEventId 21)
@@ -535,10 +591,10 @@ private def testBoundedHelpersAndStructuredCauses : IO Unit := do
     (details := some (payloads 0x71))
     (nonRetryable := true)
     (nextRetryDelay := some { seconds := 3 })
-    (category := 2)
+    (category := .APPLICATION_ERROR_CATEGORY_BENIGN)
   let applicationWire ← getOk "application helper encoding failed"
     (toWire application)
-  expect (applicationWire.cause.bind (·.canceled_failure_info) |>.isSome)
+  expect (applicationWire.cause.bind canceledInfo? |>.isSome)
     "application helper erased its structured cancellation cause"
 
   let handler ← getOk "handler helper failed" <|
@@ -569,9 +625,9 @@ private def testBoundedHelpersAndStructuredCauses : IO Unit := do
   | _ => fail "nondeterminism helper did not produce ApplicationFailureInfo"
   let encoded ← getOk "nondeterminism helper encoding failed"
     (toWire nondeterminism)
-  expect ((encoded.cause.bind (·.application_failure_info)).isSome &&
+  expect ((encoded.cause.bind applicationInfo?).isSome &&
       (((encoded.cause.bind (·.cause)).bind (·.cause)).bind
-        (·.canceled_failure_info)).isSome)
+        canceledInfo?).isSome)
     "helper nesting erased a structured cause"
 
   expectError
@@ -595,7 +651,6 @@ private def testBoundedHelpersAndStructuredCauses : IO Unit := do
 def main : IO Unit := do
   testEveryFailureFamily
   testNestedRoundTrip
-  testConflictingInfoVariants
   testMalformedIdentitiesAndReferences
   testResourceBounds
   testBoundedHelpersAndStructuredCauses

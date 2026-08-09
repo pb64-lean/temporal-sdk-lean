@@ -7,52 +7,66 @@ namespace Temporal.Workflow
 namespace Internal
 
 /-!
-The instruction language interpreted by `Scheduler`. Public workflows are represented
-in continuation-passing style below, so this result type is always the result of the
-root workflow rather than the result of an individual operation.
+The instruction language interpreted by `Scheduler`. Every fiber uses the same
+encoded result envelope, which lets the scheduler remain untyped internally while
+the public `Fiber` API restores the child result type through its codec.
 -/
-inductive Program (Result : Type) where
-  | done (result : Result)
+inductive RootTerminal where
+  | cancel (attributes : Command.CancelWorkflowAttributes)
+  | continueAsNew (attributes : Command.ContinueAsNewAttributes)
+
+inductive ResultEnvelope where
+  | value (payloads : Activation.Payloads)
+  | terminal (terminal : RootTerminal)
+
+inductive Program where
+  | done (result : ResultEnvelope)
   | fail (failure : Activation.Failure)
+  | abort (abort : Scheduler.DriverAbort)
+  | rootTerminal (terminal : RootTerminal)
   | sideEffect
       (snapshot : Unit → Activation.Payloads)
       (resume : Activation.Payloads →
-        Except Payloads.Error (Program Result))
+        Except Payloads.Error Program)
   | sideEffectAt
       (sequence : Nat)
       (snapshot : Unit → Activation.Payloads)
       (resume : Activation.Payloads →
-        Except Payloads.Error (Program Result))
-  | now (resume : Activation.WorkflowTimestamp → Program Result)
-  | yieldNow (next : Program Result)
-  | quiesce (next : Program Result)
+        Except Payloads.Error Program)
+  | now (resume : Activation.WorkflowTimestamp → Program)
+  | yieldNow (next : Program)
+  | quiesce (next : Program)
   | allocateOperation
       (family : Scheduler.OperationFamily)
-      (resume : Activation.OperationSeq → Program Result)
-  | emit (action : Action.Action) (next : Program Result)
+      (resume : Activation.OperationSeq → Program)
+  | emit (action : Action.Action) (next : Program)
+  | spawn (child : Program) (resume : Scheduler.FiberId → Program)
+  | join
+      (fiberId : Scheduler.FiberId)
+      (resume : Scheduler.FiberExit ResultEnvelope → Program)
   | waitSignal
       (name : String)
-      (resume : Activation.WorkflowSignal → Program Result)
+      (resume : Activation.WorkflowSignal → Program)
   | waitCancellation
-      (resume : Activation.WorkflowCancellation → Program Result)
+      (resume : Activation.WorkflowCancellation → Program)
   | waitActivity
       (seq : Activation.OperationSeq)
-      (resume : Activation.ActivityResolution → Program Result)
+      (resume : Activation.ActivityResolution → Program)
   | waitTimer
       (seq : Activation.OperationSeq)
-      (resume : Activation.TimerResolution → Program Result)
+      (resume : Activation.TimerResolution → Program)
   | waitChildStart
       (seq : Activation.OperationSeq)
-      (resume : Activation.ChildStartResolution → Program Result)
+      (resume : Activation.ChildStartResolution → Program)
   | waitChildResult
       (seq : Activation.OperationSeq)
-      (resume : Activation.ChildResolution → Program Result)
+      (resume : Activation.ChildResolution → Program)
   | waitExternalSignal
       (seq : Activation.OperationSeq)
-      (resume : Activation.ExternalResolution → Program Result)
+      (resume : Activation.ExternalResolution → Program)
   | waitExternalCancellation
       (seq : Activation.OperationSeq)
-      (resume : Activation.ExternalResolution → Program Result)
+      (resume : Activation.ExternalResolution → Program)
 
 private def unavailableTimeFailure : Activation.Failure := {
   «message» := "workflow time is unavailable"
@@ -70,11 +84,18 @@ private def recordedMarker?
 
 def driver
     (context : Context) :
-    Scheduler.Driver (Program Result) Action.Action Result :=
-  fun _fiberId timestamp program =>
+    Scheduler.Driver Program Action.Action ResultEnvelope :=
+  fun fiberId timestamp program =>
     match program with
     | .done result => .complete result
     | .fail failure => .fail failure
+    | .abort abort => .abort abort
+    | .rootTerminal terminal =>
+        if fiberId == Scheduler.FiberId.root then
+          .complete (.terminal terminal)
+        else
+          .abort (.nondeterminism
+            s!"fiber {fiberId.value} attempted a root-only terminal operation")
     | .sideEffect snapshot resume =>
         .allocateSideEffect fun sequence =>
           .sideEffectAt sequence snapshot resume
@@ -114,6 +135,8 @@ def driver
     | .quiesce next => .quiesce next
     | .allocateOperation family resume => .allocateOperation family resume
     | .emit action next => .emit action next
+    | .spawn child resume => .spawn child resume
+    | .join fiberId resume => .join fiberId resume
     | .waitSignal name resume => .waitSignal name resume
     | .waitCancellation resume => .waitCancellation resume
     | .waitActivity seq resume => .waitActivity seq resume
@@ -131,7 +154,7 @@ and interpreted only by the workflow scheduler.
 -/
 structure Workflow (α : Type) where
   private mk ::
-  run : {Result : Type} → (α → Internal.Program Result) → Internal.Program Result
+  run : (α → Internal.Program) → Internal.Program
 
 namespace Workflow
 
@@ -166,6 +189,16 @@ def fail (failure : Activation.Failure) : Workflow α :=
 def failMessage (detail : String) : Workflow α :=
   fail { «message» := detail }
 
+/-- Cancel this Workflow execution. This terminal operation never resumes. -/
+def cancel
+    (attributes : Command.CancelWorkflowAttributes := {}) : Workflow α :=
+  ⟨fun _next => .rootTerminal (.cancel attributes)⟩
+
+/-- Continue this Workflow as a new execution. This terminal operation never resumes. -/
+def continueAsNew
+    (attributes : Command.ContinueAsNewAttributes) : Workflow α :=
+  ⟨fun _next => .rootTerminal (.continueAsNew attributes)⟩
+
 /--
 Lazily snapshot one pure value into durable `SideEffect` marker data. The
 default provider evaluates `snapshot` exactly once during current execution.
@@ -193,6 +226,57 @@ def modifyProperties
     .emit (.emitImmediate (.modifyWorkflowProperties attributes)) (next ())⟩
 
 end Workflow
+
+namespace Fiber
+
+/-- A typed handle to a deterministic child fiber. -/
+structure Handle (α : Type) where
+  private mk ::
+  id : Scheduler.FiberId
+  codec : Payloads.Codec α
+
+/-- The application-level result of joining a child fiber. -/
+inductive Exit (α : Type) where
+  | completed (value : α)
+  | failed (failure : Activation.Failure)
+
+/-- Spawn a child workflow and enqueue it deterministically. -/
+def spawn (codec : Payloads.Codec α) (child : Workflow α) :
+    Workflow (Handle α) :=
+  ⟨fun next =>
+    .spawn
+      (child.run fun value => .done (.value (codec.encode value)))
+      (fun id => next ⟨id, codec⟩)⟩
+
+private def malformedResult
+    (fiberId : Scheduler.FiberId) (error : Payloads.Error) : Internal.Program :=
+  .abort (.malformedData
+    s!"fiber {fiberId.value}: result data is invalid: {repr error}")
+
+private def invalidTerminalResult
+    (fiberId : Scheduler.FiberId) : Internal.Program :=
+  .abort (.nondeterminism
+    s!"fiber {fiberId.value} returned a root-only terminal result")
+
+/-- Join a child fiber, preserving an application failure as a typed value. -/
+def join (handle : Handle α) : Workflow (Exit α) :=
+  ⟨fun next =>
+    .join handle.id fun exit =>
+      match exit with
+      | .failed failure => next (.failed failure)
+      | .completed (.value payloads) =>
+          match handle.codec.decode payloads with
+          | .ok value => next (.completed value)
+          | .error error => malformedResult handle.id error
+      | .completed (.terminal _) => invalidTerminalResult handle.id⟩
+
+/-- Join a child fiber and propagate its application failure in this fiber. -/
+def joinOrFail (handle : Handle α) : Workflow α := do
+  match ← join handle with
+  | .completed value => pure value
+  | .failed failure => Workflow.fail failure
+
+end Fiber
 
 namespace Timer
 
@@ -314,8 +398,8 @@ inductive RegistrationError where
   | query (detail : String)
 deriving Repr
 
-abbrev QueryHandler (Result : Type) :=
-  Scheduler.Scheduler (Internal.Program Result) Result →
+abbrev QueryHandler :=
+  Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
     Activation.WorkflowQuery →
     Except String Activation.QueryOutcome
 
@@ -327,7 +411,7 @@ structure Registered (Input Result : Type) where
   inputCodec : Payloads.Codec Input
   resultCodec : Payloads.Codec Result
   workflow : Input → Workflow Result
-  query : Option (QueryHandler Result) := none
+  query : Option QueryHandler := none
   sideEffectProvider : SideEffect.Provider := SideEffect.Provider.pure
   schedulerConfig : Scheduler.Config := {}
   maxLocalTurns : Nat := 100
@@ -336,22 +420,27 @@ namespace Registered
 
 def definition
     (registered : Registered Input Result) :
-    Deterministic.Definition (Internal.Program Result) Result RegistrationError := {
+    Deterministic.Definition
+      Internal.Program Internal.ResultEnvelope RegistrationError := {
   start := fun start => do
     let arguments := start.arguments.getD { payloads := #[] }
     let input ← registered.inputCodec.decode arguments
       |>.mapError RegistrationError.inputDecode
-    pure ((registered.workflow input).run .done)
+    pure ((registered.workflow input).run fun result =>
+      .done (.value (registered.resultCodec.encode result)))
   driver := Internal.driver { provider := registered.sideEffectProvider }
   driverForActivation := some fun activation => Internal.driver {
     replaying := activation.metadata.replaying
     markers := activation.sideEffects
     provider := registered.sideEffectProvider
   }
-  terminal := fun result =>
-    pure (.completeWorkflow {
-      result := some (registered.resultCodec.encode result)
-    })
+  terminal := fun
+    | .value payloads =>
+        pure (.completeWorkflow { result := some payloads })
+    | .terminal (.cancel attributes) =>
+        pure (.cancelWorkflow attributes)
+    | .terminal (.continueAsNew attributes) =>
+        pure (.continueAsNew attributes)
   query := registered.query.map fun handler scheduler query =>
     handler scheduler query |>.mapError RegistrationError.query
   queryFailure := fun
@@ -365,7 +454,7 @@ def definition
 def frontend
     (registered : Registered Input Result) :
     Engine.Frontend
-      (Deterministic.State (Internal.Program Result) Result)
+      (Deterministic.State Internal.Program Internal.ResultEnvelope)
       (Deterministic.Error RegistrationError) :=
   registered.definition.frontend
 

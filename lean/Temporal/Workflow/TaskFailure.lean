@@ -16,6 +16,7 @@ cause used when failing that task lease.
 namespace Temporal.Workflow.TaskFailure
 
 abbrev WireFailure := _root_.temporal.api.failure.v1.Failure
+abbrev WireCause := _root_.temporal.api.enums.v1.WorkflowTaskFailedCause
 
 inductive Kind where
   | nondeterminism
@@ -47,7 +48,7 @@ structure TaskFailure where
   failure : WireFailure
 
 /-- The Temporal `WORKFLOW_TASK_FAILED_CAUSE` for this processing failure. -/
-def TaskFailure.cause (failure : TaskFailure) : Int32 :=
+def TaskFailure.cause (failure : TaskFailure) : WireCause :=
   match failure.kind with
   | .nondeterminism => Temporal.Proto.workflowTaskFailedCauseNonDeterministic
   | .handler | .malformedHistory | .unsupportedFeature =>
@@ -201,6 +202,7 @@ def ofEngineError [Repr FrontendError]
   | .undrainedFrontendJobs _ _
   | .machineFinalization _
   | .jobsAfterFinalization _ _
+  | .querySnapshotMutation _ _
   | .queryCompletion _
   | .commandEncoding _ => handler detail
 

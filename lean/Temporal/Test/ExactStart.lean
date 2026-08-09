@@ -73,7 +73,7 @@ private def currentDescription :
     runId := currentRunId
   }
   firstRunId
-  status := Temporal.Proto.workflowExecutionStatusRunning
+  status := Temporal.Proto.workflowExecutionStatusRunning.toInt32
 }
 
 private def firstDescription
@@ -84,9 +84,9 @@ private def firstDescription
     runId := firstRunId
   }
   firstRunId
-  status := Temporal.Proto.workflowExecutionStatusCompleted
+  status := Temporal.Proto.workflowExecutionStatusCompleted.toInt32
   requestIds := [(requestId, {
-    eventType := Temporal.Proto.eventWorkflowExecutionStarted
+    eventType := Temporal.Proto.eventWorkflowExecutionStarted.toInt32
     eventId := 1
     buffered := false
   })]
@@ -244,7 +244,9 @@ private def testInvalidPreflightMakesNoRpc : IO Unit := do
     ({ validRequest with
         workflow_id_reuse_policy :=
           Temporal.Proto.workflowIdReuseAllowDuplicate }, temporalNamespace),
-    ({ validRequest with workflow_id_conflict_policy := 0 }, temporalNamespace),
+    ({ validRequest with workflow_id_conflict_policy :=
+        _root_.temporal.api.enums.v1.WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED },
+      temporalNamespace),
     (validRequest, "different-temporal-namespace")
   ]
   for (candidate, scopeNamespace) in cases do
@@ -531,21 +533,21 @@ private def testAlreadyExistsRequiresCompleteProof : IO Unit := do
     ("wrong request ID", firstDescription "foreign-request-id"),
     ("wrong request event type", { firstDescription with
       requestIds := [(validRequest.request_id, {
-        eventType := Temporal.Proto.eventWorkflowExecutionCompleted
+        eventType := Temporal.Proto.eventWorkflowExecutionCompleted.toInt32
         eventId := 1
         buffered := false
       })]
     }),
     ("wrong request event ID", { firstDescription with
       requestIds := [(validRequest.request_id, {
-        eventType := Temporal.Proto.eventWorkflowExecutionStarted
+        eventType := Temporal.Proto.eventWorkflowExecutionStarted.toInt32
         eventId := 2
         buffered := false
       })]
     }),
     ("buffered request event", { firstDescription with
       requestIds := [(validRequest.request_id, {
-        eventType := Temporal.Proto.eventWorkflowExecutionStarted
+        eventType := Temporal.Proto.eventWorkflowExecutionStarted.toInt32
         eventId := 1
         buffered := true
       })]

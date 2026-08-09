@@ -77,7 +77,7 @@ private def testLegacyExtractionAndCompletion : IO Unit := do
   let completion : Activation.SuccessfulCompletion Unit := {
     queryResults := #[{
       id := .legacy
-      outcome := .answered (some (payloads 0x21))
+      outcome := .answered (payloads 0x21)
     }]
   }
   let encoded ← getOk "legacy query completion failed"
@@ -86,7 +86,8 @@ private def testLegacyExtractionAndCompletion : IO Unit := do
     "legacy query leaked into the Workflow Task query-result map"
   let some result := encoded.legacyResult
     | fail "legacy query result was not retained for its response RPC"
-  expect (result.result_type == 1 && result.failure.isNone)
+  expect (result.result_type == Temporal.Proto.queryResultTypeAnswered &&
+      result.failure.isNone)
     "legacy success used the wrong wire result variant"
   expect (firstPayloadData result.answer == some (bytes #[0x21]))
     "legacy result payload changed"
@@ -162,11 +163,11 @@ private def failure : Activation.Failure := {
   source := "lean-sdk"
   stack_trace := "handler:42"
   cause := some { «message» := "inner failure" }
-  application_failure_info := some {
+  failure_info := some (.application_failure_info {
     «type» := "QueryHandlerError"
     non_retryable := true
     details := some (payloads 0x41)
-  }
+  })
 }
 
 private def keyedDelivery : IO Delivery :=
@@ -184,7 +185,7 @@ private def testLosslessKeyedResults : IO Unit := do
     queryResults := #[
       {
         id := .request "b-request"
-        outcome := .answered (some (payloads 0x51))
+        outcome := .answered (payloads 0x51)
       },
       {
         id := .request "a-request"
@@ -201,14 +202,16 @@ private def testLosslessKeyedResults : IO Unit := do
 
   let some answered := encoded.queryResults.get? "b-request"
     | fail "answered keyed query was absent"
-  expect (answered.result_type == 1 && answered.failure.isNone)
+  expect (answered.result_type == Temporal.Proto.queryResultTypeAnswered &&
+      answered.failure.isNone)
     "answered keyed query used the wrong wire result variant"
   expect (firstPayloadData answered.answer == some (bytes #[0x51]))
     "answered keyed query payload changed"
 
   let some failed := encoded.queryResults.get? "a-request"
     | fail "failed keyed query was absent"
-  expect (failed.result_type == 2 && failed.answer.isNone &&
+  expect (failed.result_type == Temporal.Proto.queryResultTypeFailed &&
+      failed.answer.isNone &&
       failed.error_message == "query failed")
     "failed keyed query populated incompatible wire fields"
   let some returnedFailure := failed.failure
@@ -219,7 +222,7 @@ private def testLosslessKeyedResults : IO Unit := do
     "failed keyed query changed top-level Failure fields"
   expect (returnedFailure.cause.map (·.«message») == some "inner failure")
     "failed keyed query discarded its Failure cause"
-  let some info := returnedFailure.application_failure_info
+  let some (.application_failure_info info) := returnedFailure.failure_info
     | fail "failed keyed query discarded ApplicationFailureInfo"
   expect (info.«type» == "QueryHandlerError" && info.non_retryable)
     "failed keyed query changed ApplicationFailureInfo"
@@ -233,10 +236,10 @@ private def testFailureCompatibilityMessage : IO Unit := do
     (Temporal.Payloads.maximumFailureBytes + 128) 'x')
   let structured : Activation.Failure := {
     «message» := oversized
-    application_failure_info := some {
+    failure_info := some (.application_failure_info {
       «type» := "OversizedQueryFailure"
       non_retryable := true
-    }
+    })
   }
   let encoded ← getOk "oversized query failure encoding failed" <|
     encodeCompletion delivery ({
@@ -257,7 +260,7 @@ private def testFailureCompatibilityMessage : IO Unit := do
     | fail "bounded query failure dropped its structured Failure"
   expect (retained.«message» == oversized)
     "bounding the compatibility message rewrote the Failure message"
-  let some retainedInfo := retained.application_failure_info
+  let some (.application_failure_info retainedInfo) := retained.failure_info
     | fail "bounded query failure dropped its ApplicationFailureInfo"
   expect (retainedInfo.«type» == "OversizedQueryFailure" &&
       retainedInfo.non_retryable)
@@ -284,7 +287,7 @@ private def completion
 private def answered
     (id : Activation.QueryId) : Activation.QueryResult := {
   id
-  outcome := .answered none
+  outcome := .answered {}
 }
 
 private def testExactCompletionCorrelation : IO Unit := do

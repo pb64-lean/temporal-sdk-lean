@@ -54,14 +54,14 @@ private def signalInitiated
     (hasTarget : Bool := true) : Event := {
   event_id := eventId
   event_type := Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated
-  signal_external_workflow_execution_initiated_event_attributes := some {
+  attributes := some (.signal_external_workflow_execution_initiated_event_attributes {
     workflow_task_completed_event_id := workflowTaskCompletedEventId
     «namespace» := temporalNamespace
     workflow_execution :=
       if hasTarget then some (execution workflowId runId) else none
     signal_name := signalName
     control := commandId
-  }
+  })
 }
 
 private def signalSucceeded
@@ -73,13 +73,13 @@ private def signalSucceeded
     (hasTarget : Bool := true) : Event := {
   event_id := eventId
   event_type := Temporal.Proto.eventExternalWorkflowExecutionSignaled
-  external_workflow_execution_signaled_event_attributes := some {
+  attributes := some (.external_workflow_execution_signaled_event_attributes {
     initiated_event_id := initiatedEventId
     «namespace» := temporalNamespace
     workflow_execution :=
       if hasTarget then some (execution workflowId runId) else none
     control := commandId
-  }
+  })
 }
 
 private def signalFailed
@@ -89,10 +89,12 @@ private def signalFailed
     (workflowId : String := "target-workflow")
     (runId : String := "target-run")
     (commandId : String := "signal-command-41")
-    (cause : Int32 := 1) (hasTarget : Bool := true) : Event := {
+    (cause : _root_.temporal.api.enums.v1.SignalExternalWorkflowExecutionFailedCause :=
+      .SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND)
+    (hasTarget : Bool := true) : Event := {
   event_id := eventId
   event_type := Temporal.Proto.eventSignalExternalWorkflowExecutionFailed
-  signal_external_workflow_execution_failed_event_attributes := some {
+  attributes := some (.signal_external_workflow_execution_failed_event_attributes {
     cause
     workflow_task_completed_event_id := workflowTaskCompletedEventId
     «namespace» := temporalNamespace
@@ -100,7 +102,7 @@ private def signalFailed
       if hasTarget then some (execution workflowId runId) else none
     initiated_event_id := initiatedEventId
     control := commandId
-  }
+  })
 }
 
 private def cancelAttributes
@@ -126,15 +128,15 @@ private def cancelInitiated
   event_id := eventId
   event_type :=
     Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated
-  request_cancel_external_workflow_execution_initiated_event_attributes :=
-    some {
+  attributes := some
+    (.request_cancel_external_workflow_execution_initiated_event_attributes {
       workflow_task_completed_event_id := workflowTaskCompletedEventId
       «namespace» := temporalNamespace
       workflow_execution :=
         if hasTarget then some (execution workflowId runId) else none
       control := commandId
       reason := "server-normalized reason"
-    }
+    })
 }
 
 private def cancelRequested
@@ -145,12 +147,12 @@ private def cancelRequested
     (hasTarget : Bool := true) : Event := {
   event_id := eventId
   event_type := Temporal.Proto.eventExternalWorkflowExecutionCancelRequested
-  external_workflow_execution_cancel_requested_event_attributes := some {
+  attributes := some (.external_workflow_execution_cancel_requested_event_attributes {
     initiated_event_id := initiatedEventId
     «namespace» := temporalNamespace
     workflow_execution :=
       if hasTarget then some (execution workflowId runId) else none
-  }
+  })
 }
 
 private def cancelFailed
@@ -160,11 +162,13 @@ private def cancelFailed
     (workflowId : String := "target-workflow")
     (runId : String := "target-run")
     (commandId : String := "cancel-command-42")
-    (cause : Int32 := 1) (hasTarget : Bool := true) : Event := {
+    (cause : _root_.temporal.api.enums.v1.CancelExternalWorkflowExecutionFailedCause :=
+      .CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND)
+    (hasTarget : Bool := true) : Event := {
   event_id := eventId
   event_type :=
     Temporal.Proto.eventRequestCancelExternalWorkflowExecutionFailed
-  request_cancel_external_workflow_execution_failed_event_attributes := some {
+  attributes := some (.request_cancel_external_workflow_execution_failed_event_attributes {
     cause
     workflow_task_completed_event_id := workflowTaskCompletedEventId
     «namespace» := temporalNamespace
@@ -172,7 +176,7 @@ private def cancelFailed
       if hasTarget then some (execution workflowId runId) else none
     initiated_event_id := initiatedEventId
     control := commandId
-  }
+  })
 }
 
 private def freshSignal : IO Signal.Machine :=
@@ -219,11 +223,13 @@ private def checkResolution
   | .succeeded, .succeeded => pure ()
   | .failed failure, .failed => do
       expect (!failure.«message».isEmpty) s!"{detail}: empty failure message"
-      expect failure.application_failure_info.isSome
-        s!"{detail}: missing application failure details"
+      match failure.failure_info with
+      | some (.application_failure_info _) => pure ()
+      | _ => fail s!"{detail}: missing application failure details"
   | .canceled failure, .canceled =>
-      expect failure.canceled_failure_info.isSome
-        s!"{detail}: missing canceled failure details"
+      match failure.failure_info with
+      | some (.canceled_failure_info _) => pure ()
+      | _ => fail s!"{detail}: missing canceled failure details"
   | _, _ => fail s!"{detail}: wrong external resolution"
 
 private def checkSignalJob
@@ -296,7 +302,9 @@ private def testSignalLifecycle : IO Unit := do
   | none => fail "Signal success omitted its resolution"
 
   let failed ← getOk "Signal failure transition failed"
-    (Signal.applyEvent initiated.machine (signalFailed (cause := 3)))
+    (Signal.applyEvent initiated.machine (signalFailed
+      (cause :=
+        .SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_SIGNAL_COUNT_LIMIT_EXCEEDED)))
   expect (failed.machine.state == .failed && Signal.isTerminal failed.machine)
     "Signal failure was not terminal"
   expect (failed.jobs.size == 1)
@@ -411,7 +419,9 @@ private def testCancelLifecycle : IO Unit := do
   | none => fail "external cancellation success omitted its resolution"
 
   let failed ← getOk "external cancellation failure failed"
-    (CancelRequest.applyEvent initiated.machine (cancelFailed (cause := 2)))
+    (CancelRequest.applyEvent initiated.machine (cancelFailed
+      (cause :=
+        .CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_NAMESPACE_NOT_FOUND)))
   expect (failed.machine.state == .failed &&
       CancelRequest.isTerminal failed.machine)
     "external cancellation failure was not terminal"
@@ -426,14 +436,14 @@ private def expectSignalIllegal
     (machine : Signal.Machine) (event : Event) (detail : String) : IO Unit :=
   expectError (Signal.applyEvent machine event)
     (.nondeterminism (.illegalEvent .signal machine.state.kind event.event_id
-      (kindOfEvent event.event_type))) detail
+      (kindOfEvent event.event_type.toInt32))) detail
 
 private def expectCancelIllegal
     (machine : CancelRequest.Machine) (event : Event)
     (detail : String) : IO Unit :=
   expectError (CancelRequest.applyEvent machine event)
     (.nondeterminism (.illegalEvent .cancelRequest machine.state.kind
-      event.event_id (kindOfEvent event.event_type))) detail
+      event.event_id (kindOfEvent event.event_type.toInt32))) detail
 
 private def testSignalTransitionMatrix : IO Unit := do
   let created ← freshSignal

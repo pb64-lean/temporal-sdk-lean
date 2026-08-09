@@ -57,6 +57,11 @@ private def encodeResponse
     pure <|
       (_root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode
         {}).mapError fun _ => .responseDecoding
+  else if method ==
+      Temporal.Proto.respondQueryTaskCompletedMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.encode
+        {}).mapError fun _ => .responseDecoding
   else if method == Temporal.Proto.pollActivityTaskQueueMethod then
     pure <|
       (_root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode
@@ -202,6 +207,17 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
     } with
   | .ok () => pure ()
   | .error error => fail s!"workflow failure response failed: {repr error}"
+  match ← client.service.respondQueryTaskCompleted {
+      task_token := ByteArray.mk #[5, 0, 6]
+      completed_type := Temporal.Proto.queryResultTypeFailed
+      error_message := "query failed"
+      «namespace» := "default"
+      failure := some { «message» := "query failed" }
+      cause := Temporal.Proto.workflowTaskFailedCauseNonDeterministic
+      poller_group_id := "pollers-1"
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"query completion response failed: {repr error}"
   match ← completeActivityTask client {
       task_token := ByteArray.mk #[3, 4]
       result := some { payloads := #[] }
@@ -254,7 +270,7 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
     "history continuation did not carry shutdown cancellation"
 
   let requests ← h.requests.get
-  expectEq requests.size 9
+  expectEq requests.size 10
     "worker request-shape capture count changed"
   let workflowCompleted ← match
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode
@@ -266,24 +282,29 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
         requests[3]! with
     | .ok request => pure request
     | .error _ => fail "workflow failure request did not decode"
+  let queryCompleted ← match
+      _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.decode
+        requests[4]! with
+    | .ok request => pure request
+    | .error _ => fail "query completion request did not decode"
   let activityCompleted ← match
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.decode
-        requests[4]! with
+        requests[5]! with
     | .ok request => pure request
     | .error _ => fail "activity completion request did not decode"
   let activityFailed ← match
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode
-        requests[5]! with
+        requests[6]! with
     | .ok request => pure request
     | .error _ => fail "activity failure request did not decode"
   let activityCanceled ← match
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.decode
-        requests[6]! with
+        requests[7]! with
     | .ok request => pure request
     | .error _ => fail "activity cancellation request did not decode"
   let activityHeartbeat ← match
       _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.decode
-        requests[7]! with
+        requests[8]! with
     | .ok request => pure request
     | .error _ => fail "activity heartbeat request did not decode"
   for resourceId in #[
@@ -295,6 +316,16 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
       activityHeartbeat.resource_id] do
     expectEq resourceId "workflow-1"
       "token-based worker request lost its workflow resource ID on the wire"
+  expect (queryCompleted.task_token == ByteArray.mk #[5, 0, 6] &&
+      queryCompleted.completed_type == Temporal.Proto.queryResultTypeFailed &&
+      queryCompleted.query_result.isNone &&
+      queryCompleted.error_message == "query failed" &&
+      queryCompleted.«namespace» == "default" &&
+      queryCompleted.failure.map (·.«message») == some "query failed" &&
+      queryCompleted.cause ==
+        Temporal.Proto.workflowTaskFailedCauseNonDeterministic &&
+      queryCompleted.poller_group_id == "pollers-1")
+    "query completion changed its exact terminal response envelope"
 
   expectEq (← h.calls.get) #[
     {
@@ -318,6 +349,12 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
     {
       path :=
         "/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskFailed"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondQueryTaskCompleted"
       deadlineSeconds := none
       cancellation := false
     },
@@ -399,7 +436,7 @@ private def testProtocolFieldNumbersAndPeerStatus : IO Unit := do
     0x0a, 0x02, 0x6e, 0x73,
     0x12, 0x03, 0x0a, 0x01, 0x71,
     0x1a, 0x02, 0x69, 0x64
-  ]) "worker poll field numbers diverged from Temporal API 1.36.1"
+  ]) "worker poll field numbers diverged from the canonical Temporal API schema"
 
   let workflowCompleted ← match
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode

@@ -12,15 +12,23 @@ private def expectEq [BEq α] [Repr α]
   unless actual == expected do
     fail s!"{detail}: expected {repr expected}, got {repr actual}"
 
+private def applicationInfo?
+    (failure : _root_.temporal.api.failure.v1.Failure) :
+    Option _root_.temporal.api.failure.v1.ApplicationFailureInfo :=
+  match failure.failure_info with
+  | some (.application_failure_info info) => some info
+  | _ => none
+
 private def expectTask
     (actual : Except Temporal.Failure.Error TaskFailure)
-    (kind : Kind) (cause : Int32) (typeName : String) : IO TaskFailure := do
+    (kind : Kind) (cause : WireCause) (typeName : String) : IO TaskFailure := do
   let task ← match actual with
     | .ok task => pure task
     | .error error => fail s!"Task failure construction failed: {repr error}"
   expectEq task.kind kind "Task failure kind changed"
-  expectEq task.cause cause "Workflow Task failure cause changed"
-  expectEq (task.failure.application_failure_info.map (·.«type»))
+  expectEq task.cause.toInt32 cause.toInt32
+    "Workflow Task failure cause changed"
+  expectEq (applicationInfo? task.failure |>.map (·.«type»))
     (some typeName) "structured Task failure type changed"
   pure task
 
@@ -43,11 +51,12 @@ private def testReplayClassification : IO Unit := do
       (.commandKindMismatch 5 0 .startTimer .scheduleActivity)))
     .nondeterminism Temporal.Proto.workflowTaskFailedCauseNonDeterministic
     Temporal.Failure.nondeterminismFailureType
-  expectEq (mismatch.failure.application_failure_info.map
+  expectEq (applicationInfo? mismatch.failure |>.map
       (fun info => info.non_retryable))
     (some true) "nondeterminism became retryable"
   let _ ← expectTask (ofReplayerError (.commandReplay
-      (.unsupportedRecordedCommand 8 Temporal.Proto.eventMarkerRecorded)))
+      (.unsupportedRecordedCommand 8
+        Temporal.Proto.eventMarkerRecorded.toInt32)))
     .unsupportedFeature
     Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     "UnsupportedWorkflowFeatureError"
@@ -79,7 +88,7 @@ private def testEngineClassification : IO Unit := do
     Temporal.Failure.nondeterminismFailureType
   let _ ← expectTask (ofEngineError (FrontendError := String)
       (.machineHistory (.unsupportedSemanticEvent 7
-        Temporal.Proto.eventMarkerRecorded)))
+        Temporal.Proto.eventMarkerRecorded.toInt32)))
     .unsupportedFeature
     Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     "UnsupportedWorkflowFeatureError"

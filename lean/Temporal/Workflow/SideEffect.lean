@@ -66,7 +66,7 @@ private def indexEvent
   if event.event_type != Temporal.Proto.eventMarkerRecorded then
     pure cursor
   else
-    let some attributes := event.marker_recorded_event_attributes
+    let some (.marker_recorded_event_attributes attributes) := event.attributes
       | throw (.missingAttributes event.event_id)
     if attributes.marker_name != markerName then
       pure cursor

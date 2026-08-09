@@ -21,6 +21,7 @@ the current physical task.
 namespace Temporal.Workflow.History
 
 abbrev Event := _root_.temporal.api.history.v1.HistoryEvent
+abbrev EventType := _root_.temporal.api.enums.v1.EventType
 abbrev WorkflowTask :=
   _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse
 
@@ -40,6 +41,15 @@ structure Timeline where
   previousStartedEventId : Int64
   currentStartedEventId : Int64
 
+/--
+A validated direct-query snapshot. Unlike a normal poll, the snapshot has no
+open current Workflow Task: every successfully completed activation is replay
+history and `previousStartedEventId` names the latest such activation.
+-/
+structure QuerySnapshot where
+  events : Array Event
+  previousStartedEventId : Int64
+
 inductive Error where
   | missingHistory
   | emptyHistory
@@ -55,6 +65,8 @@ inductive Error where
   | duplicateCurrentWorkflowTask (eventId : Int64)
   | historyDoesNotEndAtCurrentWorkflowTask
   | previousStartedEventMismatch (expected actual : Int64)
+  | querySnapshotNotStable
+  | eventsAfterWorkflowExecutionEnd (eventId : Int64)
 deriving BEq, DecidableEq, Repr
 
 private inductive Boundary where
@@ -71,7 +83,7 @@ private structure Cursor where
   lastStartedEventId : Option Int64 := none
   sawCurrent : Bool := false
 
-private def isWorkflowTaskOutcome (eventType : Int32) : Bool :=
+private def isWorkflowTaskOutcome (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventWorkflowTaskCompleted ||
     eventType == Temporal.Proto.eventWorkflowTaskFailed ||
     eventType == Temporal.Proto.eventWorkflowTaskTimedOut
@@ -178,6 +190,92 @@ def normalize (task : WorkflowTask) : Except Error Timeline := do
     frames := cursor.frames
     previousStartedEventId := task.previous_started_event_id
     currentStartedEventId := task.started_event_id
+  }
+
+private def isFinalWorkflowEvent (eventType : EventType) : Bool :=
+  eventType == Temporal.Proto.eventWorkflowExecutionCompleted ||
+    eventType == Temporal.Proto.eventWorkflowExecutionFailed ||
+    eventType == Temporal.Proto.eventWorkflowExecutionTimedOut ||
+    eventType == Temporal.Proto.eventWorkflowExecutionCanceled ||
+    eventType == Temporal.Proto.eventWorkflowExecutionTerminated ||
+    eventType == Temporal.Proto.eventWorkflowExecutionContinuedAsNew
+
+private structure QueryCursor where
+  boundary : Boundary := .idle
+  lastCompletedStartedEventId : Option Int64 := none
+  terminalEventId : Option Int64 := none
+
+private def consumeQueryEvent
+    (cursor : QueryCursor) (event : Event) : Except Error QueryCursor := do
+  if let some terminalEventId := cursor.terminalEventId then
+    throw (.eventsAfterWorkflowExecutionEnd terminalEventId)
+  if isFinalWorkflowEvent event.event_type then
+    pure { cursor with boundary := .idle, terminalEventId := some event.event_id }
+  else if event.event_type == Temporal.Proto.eventWorkflowTaskScheduled then
+    match cursor.boundary with
+    | .idle => pure { cursor with boundary := .scheduled event.event_id }
+    | .scheduled _ => throw (.duplicateWorkflowTaskSchedule event.event_id)
+    | .started _ => throw (.eventInsideOpenWorkflowTask event.event_id)
+  else if event.event_type == Temporal.Proto.eventWorkflowTaskStarted then
+    match cursor.boundary with
+    | .scheduled _ => pure { cursor with boundary := .started event.event_id }
+    | .idle | .started _ =>
+        throw (.workflowTaskStartedWithoutSchedule event.event_id)
+  else if isWorkflowTaskOutcome event.event_type then
+    match cursor.boundary with
+    | .started startedEventId =>
+        pure {
+          cursor with
+          boundary := .idle
+          lastCompletedStartedEventId :=
+            if event.event_type == Temporal.Proto.eventWorkflowTaskCompleted then
+              some startedEventId
+            else
+              cursor.lastCompletedStartedEventId
+        }
+    | .idle | .scheduled _ =>
+        throw (.workflowTaskOutcomeWithoutStart event.event_id)
+  else
+    match cursor.boundary with
+    | .started _ => throw (.eventInsideOpenWorkflowTask event.event_id)
+    | .idle | .scheduled _ => pure cursor
+
+private partial def consumeQueryEvents
+    (expectedEventId : Int64) (cursor : QueryCursor) :
+    List Event → Except Error QueryCursor
+  | [] => pure cursor
+  | event :: rest => do
+      unless event.event_id == expectedEventId do
+        throw (.noncontiguousEventId expectedEventId event.event_id)
+      let cursor ← consumeQueryEvent cursor event
+      consumeQueryEvents (expectedEventId + 1) cursor rest
+
+/--
+Validate the full-history shape carried by a direct legacy Query poll. Temporal
+sets `started_event_id` to zero because no Workflow Task lease is open. Running
+executions are quiescent; closed executions may end from an idle, scheduled, or
+started physical-task state. In every case the previous-start frontier names
+the latest successfully completed Workflow Task, not a failed physical attempt.
+-/
+def normalizeQuerySnapshot (task : WorkflowTask) : Except Error QuerySnapshot := do
+  let some history := task.history
+    | throw .missingHistory
+  if history.events.isEmpty then
+    throw .emptyHistory
+  unless task.started_event_id == 0 && task.previous_started_event_id >= 0 do
+    throw (.invalidReplayFrontier task.previous_started_event_id
+      task.started_event_id)
+  let cursor ← consumeQueryEvents 1 {} history.events.toList
+  if cursor.terminalEventId.isNone then
+    match cursor.boundary with
+    | .idle => pure ()
+    | .scheduled _ | .started _ => throw .querySnapshotNotStable
+  let actual := cursor.lastCompletedStartedEventId.getD 0
+  unless actual == task.previous_started_event_id do
+    throw (.previousStartedEventMismatch task.previous_started_event_id actual)
+  pure {
+    events := history.events
+    previousStartedEventId := task.previous_started_event_id
   }
 
 end Temporal.Workflow.History

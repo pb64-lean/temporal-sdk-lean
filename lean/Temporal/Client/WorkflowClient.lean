@@ -56,6 +56,8 @@ inductive Error where
   | invalidQueryRequest
   | invalidQueryResponse
   | invalidHistoryResponse
+  | invalidRawHistory
+  | unsupportedHistoryEncoding (encoding : Int32)
 deriving Repr
 
 namespace Error
@@ -94,7 +96,7 @@ test suite; the real wire adapter always fills both evidence fields explicitly.
 -/
 structure StartOutcome extends Execution where
   disposition : StartDisposition := .freshlyStarted
-  status : Int32 := Temporal.Proto.workflowExecutionStatusRunning
+  status : Int32 := Temporal.Proto.workflowExecutionStatusRunning.toInt32
 deriving BEq, Repr
 
 instance : Coe Execution StartOutcome where
@@ -131,7 +133,7 @@ def Description.hasStartedRequest
   description.requestIds.any fun (recordedId, evidence) =>
     recordedId == requestId &&
       evidence.eventType ==
-        Temporal.Proto.eventWorkflowExecutionStarted &&
+        Temporal.Proto.eventWorkflowExecutionStarted.toInt32 &&
       evidence.eventId == 1 &&
       !evidence.buffered
 
@@ -147,14 +149,38 @@ structure StartEvidence where
   firstExecutionRunId : String
   attempt : Int32
 
-inductive CloseEvent where
-  | completed (result : Payloads) (newExecutionRunId : String)
+structure CompletedClose where
+  result : Payloads
+  workflowTaskCompletedEventId : Int64
+  newExecutionRunId : String
+
+structure FailedClose where
   /-- The complete recursive wire failure; language-facing validation lives
   in `Temporal.Failure`. -/
-  | failed (failure : WireFailure) (newExecutionRunId : String)
-  | timedOut (newExecutionRunId : String)
-  | canceled
-  | terminated (reason : String)
+  failure : WireFailure
+  retryState : Int32
+  workflowTaskCompletedEventId : Int64
+  newExecutionRunId : String
+
+structure TimedOutClose where
+  retryState : Int32
+  newExecutionRunId : String
+
+structure CanceledClose where
+  workflowTaskCompletedEventId : Int64
+  details : Option Payloads
+
+structure TerminatedClose where
+  reason : String
+  details : Option Payloads
+  identity : String
+
+inductive CloseEvent where
+  | completed (close : CompletedClose)
+  | failed (close : FailedClose)
+  | timedOut (close : TimedOutClose)
+  | canceled (close : CanceledClose)
+  | terminated (close : TerminatedClose)
   | continuedAsNew (runId : String)
 
 structure ClosePage where
@@ -284,7 +310,7 @@ private def startUsing
         .freshlyStarted
       else
         .existingOrDeduplicated
-      status := response.status
+      status := response.status.toInt32
     })
 
 /--
@@ -398,7 +424,7 @@ def describeDetailed
       response.workflow_extended_info
         |>.map (·.request_id_infos.toList.map fun (requestId, evidence) =>
           (requestId, {
-            eventType := evidence.event_type
+            eventType := evidence.event_type.toInt32
             eventId := evidence.event_id
             buffered := evidence.buffered
           }))
@@ -409,7 +435,7 @@ def describeDetailed
         runId := execution.run_id
       }
       firstRunId := info.first_run_id
-      status := info.status
+      status := info.status.toInt32
       requestIds
     })
 
@@ -473,12 +499,48 @@ def query
     | .error error => return .error error
   match response.query_result, response.query_rejected with
   | some result, none => pure (.ok (.answered result))
-  | none, some rejection => pure (.ok (.rejected rejection.status))
+  | none, some rejection => pure (.ok (.rejected rejection.status.toInt32))
   | _, _ => pure (.error .invalidQueryResponse)
 
 def closeEventDeadline : Temporal.Transport.RpcDeadline :=
   (Temporal.Transport.RpcDeadline.ofSeconds? 70).getD
     Temporal.Transport.RpcDeadline.default
+
+private structure HistoryEvents where
+  events : Array HistoryEvent
+  fromRawHistory : Bool
+
+/--
+Normalize the two mutually-exclusive history response encodings. `DataBlob`
+describes protobuf serialization only; compression, when used by a transport,
+is handled below this API boundary rather than inferred from the encoding
+enum. JSON raw-history batches are rejected until the SDK has a schema-aware
+Temporal history JSON decoder.
+-/
+private def historyEventsOf
+    (response : HistoryResponse) : Except Error HistoryEvents := do
+  if response.history.isSome && !response.raw_history.isEmpty then
+    throw .invalidHistoryResponse
+  if response.raw_history.isEmpty then
+    pure {
+      events := response.history.map (·.events) |>.getD #[]
+      fromRawHistory := false
+    }
+  else
+    let mut events : Array HistoryEvent := #[]
+    for blob in response.raw_history do
+      if blob.encoding_type != Temporal.Proto.encodingTypeProto3 then
+        throw (.unsupportedHistoryEncoding blob.encoding_type.toInt32)
+      if blob.data.isEmpty then
+        throw .invalidRawHistory
+      let history ← match
+          _root_.temporal.api.history.v1.History.decode blob.data with
+        | .ok history => pure history
+        | .error _ => throw .invalidRawHistory
+      if history.events.isEmpty then
+        throw .invalidRawHistory
+      events := events ++ history.events
+    pure { events, fromRawHistory := true }
 
 /--
 Fetch and validate event 1 of one exact workflow run. Ambiguous Start recovery
@@ -496,15 +558,18 @@ def getStartEvidence
       (some closeEventDeadline) none request with
     | .ok response => pure response
     | .error error => return .error error
-  let events := response.history.map (·.events) |>.getD #[]
+  let normalized ← match historyEventsOf response with
+    | .ok normalized => pure normalized
+    | .error error => return .error error
+  let events := normalized.events
   let some event := events[0]?
     | return .error .invalidHistoryResponse
   if events.size != 1 ||
       event.event_id != 1 ||
       event.event_type != Temporal.Proto.eventWorkflowExecutionStarted then
     return .error .invalidHistoryResponse
-  let some attributes :=
-      event.workflow_execution_started_event_attributes
+  let some (.workflow_execution_started_event_attributes attributes) :=
+      event.attributes
     | return .error .invalidHistoryResponse
   pure (.ok {
     workflowType := attributes.workflow_type
@@ -521,54 +586,83 @@ private def present : Option α → Nat
   | none => 0
 
 private def closeAttributeCount (event : HistoryEvent) : Nat :=
-  present event.workflow_execution_completed_event_attributes +
-    present event.workflow_execution_failed_event_attributes +
-    present event.workflow_execution_timed_out_event_attributes +
-    present event.workflow_execution_canceled_event_attributes +
-    present event.workflow_execution_terminated_event_attributes +
-    present event.workflow_execution_continued_as_new_event_attributes
+  match event.attributes with
+  | some (.workflow_execution_completed_event_attributes _)
+  | some (.workflow_execution_failed_event_attributes _)
+  | some (.workflow_execution_timed_out_event_attributes _)
+  | some (.workflow_execution_canceled_event_attributes _)
+  | some (.workflow_execution_terminated_event_attributes _)
+  | some (.workflow_execution_continued_as_new_event_attributes _) => 1
+  | _ => 0
 
 private def closeEventOf (event : HistoryEvent) : Except Error CloseEvent := do
   if event.event_id <= 0 || closeAttributeCount event != 1 then
     throw .invalidHistoryResponse
   if event.event_type == Temporal.Proto.eventWorkflowExecutionCompleted then
-    let attributes ← match
-        event.workflow_execution_completed_event_attributes with
-      | some attributes => pure attributes
+    let attributes ← match event.attributes with
+      | some (.workflow_execution_completed_event_attributes attributes) =>
+          pure attributes
       | none => throw .invalidHistoryResponse
-    pure (.completed (attributes.result.getD {})
-      attributes.new_execution_run_id)
+      | _ => throw .invalidHistoryResponse
+    pure (.completed {
+      result := attributes.result.getD {}
+      workflowTaskCompletedEventId :=
+        attributes.workflow_task_completed_event_id
+      newExecutionRunId := attributes.new_execution_run_id
+    })
   else if event.event_type == Temporal.Proto.eventWorkflowExecutionFailed then
-    let attributes ← match event.workflow_execution_failed_event_attributes with
-      | some attributes => pure attributes
+    let attributes ← match event.attributes with
+      | some (.workflow_execution_failed_event_attributes attributes) =>
+          pure attributes
       | none => throw .invalidHistoryResponse
+      | _ => throw .invalidHistoryResponse
     let some failure := attributes.failure
       | throw .invalidHistoryResponse
-    pure (.failed failure attributes.new_execution_run_id)
+    pure (.failed {
+      failure
+      retryState := attributes.retry_state.toInt32
+      workflowTaskCompletedEventId :=
+        attributes.workflow_task_completed_event_id
+      newExecutionRunId := attributes.new_execution_run_id
+    })
   else if event.event_type == Temporal.Proto.eventWorkflowExecutionTimedOut then
-    let some attributes := event.workflow_execution_timed_out_event_attributes
+    let some (.workflow_execution_timed_out_event_attributes attributes) :=
+        event.attributes
       | throw .invalidHistoryResponse
-    pure (.timedOut attributes.new_execution_run_id)
+    pure (.timedOut {
+      retryState := attributes.retry_state.toInt32
+      newExecutionRunId := attributes.new_execution_run_id
+    })
   else if event.event_type == Temporal.Proto.eventWorkflowExecutionCanceled then
-    if event.workflow_execution_canceled_event_attributes.isSome then
-      pure .canceled
-    else
-      throw .invalidHistoryResponse
+    let some (.workflow_execution_canceled_event_attributes attributes) :=
+        event.attributes
+      | throw .invalidHistoryResponse
+    pure (.canceled {
+      workflowTaskCompletedEventId :=
+        attributes.workflow_task_completed_event_id
+      details := attributes.details
+    })
   else if event.event_type == Temporal.Proto.eventWorkflowExecutionTerminated then
-    let reason ← match event.workflow_execution_terminated_event_attributes with
-      | some attributes => pure attributes.reason
+    let attributes ← match event.attributes with
+      | some (.workflow_execution_terminated_event_attributes attributes) =>
+          pure attributes
       | none => throw .invalidHistoryResponse
-    pure (.terminated reason)
+      | _ => throw .invalidHistoryResponse
+    pure (.terminated {
+      reason := attributes.reason
+      details := attributes.details
+      identity := attributes.identity
+    })
   else if event.event_type ==
       Temporal.Proto.eventWorkflowExecutionContinuedAsNew then
     let runId ← match
-        event.workflow_execution_continued_as_new_event_attributes with
-      | some attributes =>
+        event.attributes with
+      | some (.workflow_execution_continued_as_new_event_attributes attributes) =>
           if attributes.new_execution_run_id.isEmpty then
             throw .invalidHistoryResponse
           else
             pure attributes.new_execution_run_id
-      | none => throw .invalidHistoryResponse
+      | _ => throw .invalidHistoryResponse
     pure (.continuedAsNew runId)
   else
     throw .invalidHistoryResponse
@@ -589,25 +683,27 @@ def getClosePage
       (some closeEventDeadline) (some cancellation) request with
     | .ok response => pure response
     | .error error => return .error error
-  let events := response.history.map (·.events) |>.getD #[]
-  if 1 < events.size then
-    pure (.error .invalidHistoryResponse)
-  else
-    match events[0]? with
-    | some event =>
-        if !response.next_page_token.isEmpty then
-          pure (.error .invalidHistoryResponse)
-        else
-          match closeEventOf event with
-          | .ok event => pure (.ok {
-              event := some event
-              nextPageToken := response.next_page_token
-            })
-          | .error error => pure (.error error)
-    | none => pure (.ok {
-        event := none
-        nextPageToken := response.next_page_token
-      })
+  let normalized ← match historyEventsOf response with
+    | .ok normalized => pure normalized
+    | .error error => return .error error
+  let events := normalized.events
+  if !normalized.fromRawHistory && 1 < events.size then
+    return .error .invalidHistoryResponse
+  match events[events.size - 1]? with
+  | some event =>
+      if !response.next_page_token.isEmpty then
+        pure (.error .invalidHistoryResponse)
+      else
+        match closeEventOf event with
+        | .ok event => pure (.ok {
+            event := some event
+            nextPageToken := response.next_page_token
+          })
+        | .error error => pure (.error error)
+  | none => pure (.ok {
+      event := none
+      nextPageToken := response.next_page_token
+    })
 
 /--
 Universe-small capability surface retained by effectful runtime owners.  The
