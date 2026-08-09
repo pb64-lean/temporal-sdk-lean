@@ -43,6 +43,10 @@ private def encodeResponse
           name := "default"
           id := "00000000-0000-0000-0000-0000000000cc"
         }
+        poller_groups_info := some {
+          version := 7
+          poller_groups := #[{ id := "group-a", weight := 1.0 }]
+        }
       }).mapError fun _ => .responseDecoding
   else if method == Temporal.Proto.getSystemInfoMethod then
     let sdkMetadata ← h.sdkMetadata.get
@@ -183,6 +187,20 @@ private def testNamespaceIdentityUsesWorkerInvoker : IO Unit := do
     deadlineSeconds := none
     cancellation := false
   }] "worker namespace evidence did not use the selected invoker"
+
+private def testNamespaceDescriptionCarriesInitialRouting : IO Unit := do
+  let h ← harness
+  match ← namespaceDescription (Harness.client h) "default" with
+  | .error error => fail s!"worker namespace description failed: {repr error}"
+  | .ok description =>
+      expectEq description.identity
+        "00000000-0000-0000-0000-0000000000cc"
+        "namespace description changed the immutable identity"
+      let some groups := description.pollerGroupsInfo
+        | fail "namespace description omitted initial poller groups"
+      expect (groups.version == 7 && groups.poller_groups.size == 1 &&
+          groups.poller_groups[0]!.id == "group-a")
+        "namespace description changed initial poller routing"
 
 private def testSdkMetadataCapabilityUsesWorkerInvoker : IO Unit := do
   let h ← harness
@@ -521,6 +539,19 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
       workflowPollRequest with
   | .ok none => pure ()
   | _ => fail "empty workflow long poll fabricated a task"
+  h.workflowResponse.set {
+    poller_groups_info := some {
+      version := 8
+      poller_groups := #[{ id := "group-b", weight := 2.0 }]
+    }
+  }
+  match ← pollWorkflowTask client (← Temporal.Cancellation.create)
+      workflowPollRequest with
+  | .ok (some response) =>
+      expect (response.task_token.isEmpty &&
+          response.poller_groups_info.map (·.version) == some 8)
+        "workflow poll discarded its routing-only response"
+  | _ => fail "workflow poll discarded a routing-only response"
   h.workflowResponse.set { task_token := ByteArray.mk #[1] }
   match ← pollWorkflowTask client (← Temporal.Cancellation.create)
       workflowPollRequest with
@@ -536,6 +567,19 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
       activityPollRequest with
   | .ok none => pure ()
   | _ => fail "empty activity long poll fabricated a task"
+  h.activityResponse.set {
+    poller_groups_info := some {
+      version := 9
+      poller_groups := #[{ id := "group-c", weight := 3.0 }]
+    }
+  }
+  match ← pollActivityTask client (← Temporal.Cancellation.create)
+      activityPollRequest with
+  | .ok (some response) =>
+      expect (response.task_token.isEmpty &&
+          response.poller_groups_info.map (·.version) == some 9)
+        "activity poll discarded its routing-only response"
+  | _ => fail "activity poll discarded a routing-only response"
   h.activityResponse.set { task_token := ByteArray.mk #[2] }
   match ← pollActivityTask client (← Temporal.Cancellation.create)
       activityPollRequest with
@@ -619,6 +663,7 @@ private def testProtocolFieldNumbersAndPeerStatus : IO Unit := do
 
 def main : IO Unit := do
   testNamespaceIdentityUsesWorkerInvoker
+  testNamespaceDescriptionCarriesInitialRouting
   testSdkMetadataCapabilityUsesWorkerInvoker
   testWorkerMethodsAndOwnership
   testStickyControlMethods

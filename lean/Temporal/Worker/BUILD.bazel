@@ -30,6 +30,13 @@ lean_library(
 )
 
 lean_library(
+    name = "poller_groups",
+    srcs = ["PollerGroups.lean"],
+    deps = ["//lean/Temporal/Proto:worker_wire"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "connection",
     srcs = ["Connection.lean"],
     deps = [
@@ -69,6 +76,7 @@ lean_library(
         ":capabilities",
         ":connection",
         ":liveness",
+        ":poller_groups",
         ":workflow_cache",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:payloads",

@@ -27,6 +27,7 @@ lean_library(
         "//lean/Temporal/Worker:capabilities",
         "//lean/Temporal/Worker:connection",
         "//lean/Temporal/Worker:liveness",
+        "//lean/Temporal/Worker:poller_groups",
         "//lean/Temporal/Worker:runtime",
         "//lean/Temporal/Worker:workflow_cache",
         "//lean/Temporal/Worker:workflow_engine",

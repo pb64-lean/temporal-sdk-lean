@@ -62,6 +62,16 @@ abbrev ShutdownWorkerRequest :=
   _root_.temporal.api.workflowservice.v1.ShutdownWorkerRequest
 abbrev ShutdownWorkerResponse :=
   _root_.temporal.api.workflowservice.v1.ShutdownWorkerResponse
+abbrev PollerGroupInfo :=
+  _root_.temporal.api.taskqueue.v1.PollerGroupInfo
+abbrev PollerGroupsInfo :=
+  _root_.temporal.api.taskqueue.v1.PollerGroupsInfo
+
+/-- Validated namespace identity together with its initial poll-routing view. -/
+structure NamespaceDescription where
+  identity : String
+  pollerGroupsInfo : Option PollerGroupsInfo := none
+  legacyPollerGroups : Array PollerGroupInfo := #[]
 
 inductive Error where
   | transport (error : Temporal.Transport.CallError)
@@ -171,10 +181,13 @@ private def invoke
   pure ((← client.invoker.invoke method encode decode deadline cancellation request)
     |>.mapError .transport)
 
-/-- Resolve the immutable server identity of the worker's namespace. -/
-def namespaceIdentity
+/--
+Resolve the immutable namespace identity and the server's initial poller-group
+snapshot through one strong-consistency DescribeNamespace call.
+-/
+def namespaceDescription
     (client : Client) (temporalNamespace : String) :
-    IO (Except Error String) := do
+    IO (Except Error NamespaceDescription) := do
   if temporalNamespace.isEmpty then
     return .error .invalidNamespaceResponse
   let response ← match ← invoke client
@@ -183,6 +196,9 @@ def namespaceIdentity
       _root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse.decode
       none none {
         «namespace» := temporalNamespace
+        -- This call also fences the immutable namespace ID across reconnects.
+        -- A strong read prevents a stale pre-recreation identity from being
+        -- accepted merely to optimize startup capability discovery.
         weak_consistency := false
       } with
     | .ok response => pure response
@@ -193,7 +209,17 @@ def namespaceIdentity
       256 < info.id.toUTF8.size then
     pure (.error .invalidNamespaceResponse)
   else
-    pure (.ok info.id)
+    pure (.ok {
+      identity := info.id
+      pollerGroupsInfo := response.poller_groups_info
+      legacyPollerGroups := response.poller_group_infos
+    })
+
+/-- Resolve only the immutable server identity of the worker's namespace. -/
+def namespaceIdentity
+    (client : Client) (temporalNamespace : String) :
+    IO (Except Error String) := do
+  pure ((← namespaceDescription client temporalNamespace).map (·.identity))
 
 /-- Probe whether Workflow Task completion SDK metadata is supported. -/
 def sdkMetadataSupported (client : Client) : IO (Except Error Bool) := do
@@ -220,7 +246,8 @@ def pollWorkflowTask
       (some pollDeadline) (some cancellation) request with
     | .ok response => pure response
     | .error error => return .error error
-  if response.task_token.isEmpty then
+  if response.task_token.isEmpty && response.poller_groups_info.isNone &&
+      response.poller_group_infos.isEmpty then
     pure (.ok none)
   else
     pure (.ok (some response))
@@ -237,7 +264,8 @@ def pollActivityTask
       (some pollDeadline) (some cancellation) request with
     | .ok response => pure response
     | .error error => return .error error
-  if response.task_token.isEmpty then
+  if response.task_token.isEmpty && response.poller_groups_info.isNone &&
+      response.poller_group_infos.isEmpty then
     pure (.ok none)
   else
     pure (.ok (some response))
@@ -346,6 +374,9 @@ def getHistoryPage
     none (some cancellation) request
 
 structure Service where
+  /-- Present on production clients; optional only for deterministic seams. -/
+  namespaceDescription? : Option
+    (String → IO (Except Error NamespaceDescription)) := none
   namespaceIdentity :
     String → IO (Except Error String) :=
       fun _ => pure (.error (.transport .channelClosed))
@@ -384,6 +415,7 @@ structure Service where
       HistoryRequest → IO (Except Error HistoryResponse)
 
 def Client.service (client : Client) : Service := {
+  namespaceDescription? := some (WorkerClient.namespaceDescription client)
   namespaceIdentity := WorkerClient.namespaceIdentity client
   sdkMetadataSupported := WorkerClient.sdkMetadataSupported client
   pollWorkflowTask := WorkerClient.pollWorkflowTask client

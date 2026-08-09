@@ -59,6 +59,25 @@ lean_test(
 )
 
 lean_test(
+    name = "poller_groups_test",
+    srcs = ["PollerGroups.lean"],
+    deps = ["//lean/Temporal/Worker:poller_groups"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "poller_group_runtime_test",
+    srcs = ["PollerGroupRuntime.lean"],
+    deps = ["//lean/Temporal/Worker:runtime"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
     name = "sticky_runtime_test",
     srcs = ["StickyRuntime.lean"],
     deps = ["//lean/Temporal/Worker:runtime"],

@@ -34,16 +34,25 @@ high-level Client and exact-run Workflow handles cover start, result polling
 across linked runs, Signals, Queries, Workflow Update start/poll/execute,
 cancellation, termination, and describe.
 
-The Activity Worker owns polling, concurrency backpressure, heartbeat
-liveness, cancellation settlement, registration and dispatch, graceful
-shutdown, and reconnect supervision.  Workflow Task polling and execution
-support a configurable bounded set of task owners.  With multiple slots, one
-slow Workflow Task does not monopolize the worker; every accepted task is still
-joined before shutdown completes.  The Worker's current full-history path
-validates and chunks complete histories, constructs typed activations, runs a
-deterministic Lean Workflow scheduler, and checks ordered command replay.  Its
-opaque retained sessions can advance the same typed state through validated
-incremental History, including failed physical attempts and replay catch-up,
+The Activity Worker owns configurable bounded polling, concurrency
+backpressure, heartbeat liveness, cancellation settlement, registration and
+dispatch, graceful shutdown, and reconnect supervision.  Workflow Task polling
+and execution support a configurable bounded set of task owners.  With multiple
+slots, one slow Workflow Task does not monopolize the worker; all accepted tasks
+are still joined before shutdown completes.
+
+Workers keep independent versioned poller-group routing state for normal
+Workflow, sticky Workflow, and Activity polls. They seed it from namespace
+capabilities, retain the highest version across connection generations, and
+honor the deprecated unversioned response as a fallback. Routing updates are
+applied atomically with long-poll ownership, and the configured poller count
+fails closed if it cannot cover every advised group.
+
+The Worker's current full-history path validates and chunks complete histories,
+constructs typed activations, runs a deterministic Lean Workflow scheduler, and
+checks ordered command replay.  Its opaque retained sessions can advance the
+same typed state through validated incremental History, including failed
+physical attempts and replay catch-up,
 without rerunning a cached activation. The Worker can opt into canonical
 sticky queue polling with a bounded, per-run LRU session cache. Candidate
 sessions publish only after Temporal accepts the corresponding completion;
@@ -93,6 +102,11 @@ normal and sticky queues (`0 < pollerCount < maxConcurrentWorkflowTasks`).
 Sticky mode requires registry-backed typed Workflow Engine handlers; opaque
 handlers retain the non-sticky full-replay path and are rejected by sticky
 startup validation.
+
+Set `maxConcurrentActivityPollers` on `Runtime.ofConnection` to own more than
+one Activity long poll. It must be positive and no greater than
+`maxConcurrentActivities`; enough pollers must be configured to cover every
+server-advised poller group.
 
 Workflow patches require a staged rollout: first deploy the guarded branch
 with `patched`; after every relevant execution has advanced through that call,

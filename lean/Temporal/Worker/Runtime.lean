@@ -3,6 +3,7 @@ import Temporal.Payloads
 import Temporal.Worker.Capabilities
 import Temporal.Worker.Connection
 import Temporal.Worker.Liveness
+import Temporal.Worker.PollerGroups
 import Temporal.Worker.WorkflowCache
 import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.TaskFailure
@@ -11,8 +12,8 @@ import Std.Sync.Mutex
 /-!
 # Owned Temporal worker poll supervisor
 
-This runtime owns a bounded mix of normal and sticky Workflow poll/execute
-loops, one Activity poll loop, and every task token they receive.
+This runtime owns bounded sets of normal and sticky Workflow poll/execute
+loops, Activity poll loops, and every task token they receive.
 The workflow-task handler and activity implementations remain injected: a
 workflow task reaches one `WorkflowTaskHandler`, and activity tasks are routed
 by activity type through a caller-built `Registry`.  A body is executed once;
@@ -39,6 +40,12 @@ abbrev Payloads := _root_.temporal.api.common.v1.Payloads
 abbrev Failure := _root_.temporal.api.failure.v1.Failure
 abbrev WorkflowExecution :=
   _root_.temporal.api.common.v1.WorkflowExecution
+private abbrev PollerGroupRouter :=
+  Temporal.Worker.PollerGroups.Router
+private abbrev PollerGroupReservation :=
+  Temporal.Worker.PollerGroups.Reservation
+private abbrev PollerGroupUpdate :=
+  Temporal.Worker.PollerGroups.PollResponseUpdate
 
 inductive Phase where
   | configuration
@@ -586,6 +593,13 @@ structure Effects where
       Nat → IO (Except Error Unit) →
         IO (Task (Except IO.Error (Except Error Unit))) :=
     fun _ action => IO.asTask action Task.Priority.dedicated
+  /-- Observation before one configured Activity poller publishes readiness. -/
+  beforeActivityPollerStart : Nat → IO Unit := fun _ => pure ()
+  /-- Allocate one indexed Activity poller behind the worker publication gate. -/
+  spawnActivityPoller :
+      Nat → IO (Except Error Unit) →
+        IO (Task (Except IO.Error (Except Error Unit))) :=
+    fun _ action => IO.asTask action Task.Priority.dedicated
   spawnActivity :
       IO (Except Error Unit) →
         IO (Task (Except IO.Error (Except Error Unit))) :=
@@ -687,6 +701,8 @@ structure Runtime where
   handlers : Handlers
   effects : Effects := {}
   maxConcurrentActivities : Nat := 512
+  /-- Number of Activity long polls owned concurrently by this Worker. -/
+  maxConcurrentActivityPollers : Nat := 1
   /-- Maximum concurrently polled or executing Workflow Tasks. -/
   maxConcurrentWorkflowTasks : Nat := 1
   /-- Optional retained-session and sticky-routing configuration. -/
@@ -694,6 +710,21 @@ structure Runtime where
   private workflowPollKind : WorkflowPollKind := .normal
   private workflowCache : Option
     (Temporal.Worker.WorkflowCache.Cache RetainedWorkflow) := none
+  /-- Initial versioned poll-routing snapshot from this connection generation. -/
+  private initialPollerGroupsInfo : Option
+    Temporal.WorkerClient.PollerGroupsInfo := none
+  /-- Deprecated unversioned fallback used only until a versioned view arrives. -/
+  private initialLegacyPollerGroups : Array
+    Temporal.WorkerClient.PollerGroupInfo := #[]
+  /-- Process-lifetime routing state for normal Workflow polls. -/
+  private normalWorkflowPollerGroups : Option
+    Temporal.Worker.PollerGroups.Router := none
+  /-- Process-lifetime routing state for sticky Workflow polls. -/
+  private stickyWorkflowPollerGroups : Option
+    Temporal.Worker.PollerGroups.Router := none
+  /-- Process-lifetime routing state for normal Activity polls. -/
+  private activityPollerGroups : Option
+    Temporal.Worker.PollerGroups.Router := none
 
 /--
 Build a production runtime over one connection owner.  The immutable server
@@ -709,7 +740,8 @@ def Runtime.ofConnection
     (maxConcurrentActivities : Nat := 512)
     (expectedNamespaceIdentity : Option String := none)
     (maxConcurrentWorkflowTasks : Nat := 1)
-    (sticky : Option StickyConfig := none) : Runtime := {
+    (sticky : Option StickyConfig := none)
+    (maxConcurrentActivityPollers : Nat := 1) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -719,6 +751,7 @@ def Runtime.ofConnection
   handlers
   effects
   maxConcurrentActivities
+  maxConcurrentActivityPollers
   maxConcurrentWorkflowTasks
   sticky
 }
@@ -733,7 +766,8 @@ def Runtime.createForTest
     (sdkMetadataSupported : Bool := true)
     (runWorkerGenerationForTest : Option GenerationRunner := none)
     (maxConcurrentWorkflowTasks : Nat := 1)
-    (sticky : Option StickyConfig := none) : Runtime := {
+    (sticky : Option StickyConfig := none)
+    (maxConcurrentActivityPollers : Nat := 1) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -744,9 +778,82 @@ def Runtime.createForTest
   handlers
   effects
   maxConcurrentActivities
+  maxConcurrentActivityPollers
   maxConcurrentWorkflowTasks
   sticky
 }
+
+private def normalWorkflowPollerCount (runtime : Runtime) : Nat :=
+  match runtime.sticky with
+  | none => runtime.maxConcurrentWorkflowTasks
+  | some sticky => runtime.maxConcurrentWorkflowTasks - sticky.pollerCount
+
+private def ensureRouter
+    (enabled : Bool) (maximum : Nat)
+    (existing : Option Temporal.Worker.PollerGroups.Router) :
+    IO (Option Temporal.Worker.PollerGroups.Router) := do
+  if !enabled then
+    pure none
+  else
+    match existing with
+    | some router => pure (some router)
+    | none => pure (some (← Temporal.Worker.PollerGroups.Router.create maximum))
+
+/-- Allocate process-lifetime per-stream routers before any generation starts. -/
+private def Runtime.ensurePollerGroupRouters
+    (runtime : Runtime) : IO (Except Error Runtime) := do
+  let routed : Except IO.Error Runtime ← try
+    let normal ← ensureRouter runtime.handlers.pollerMode.pollsWorkflow
+      (normalWorkflowPollerCount runtime) runtime.normalWorkflowPollerGroups
+    let sticky ← ensureRouter (runtime.sticky.isSome &&
+        runtime.handlers.pollerMode.pollsWorkflow)
+      (runtime.sticky.map (·.pollerCount) |>.getD 0)
+      runtime.stickyWorkflowPollerGroups
+    let activity ← ensureRouter runtime.handlers.pollerMode.pollsActivity
+      runtime.maxConcurrentActivityPollers runtime.activityPollerGroups
+    pure (Except.ok {
+      runtime with
+      normalWorkflowPollerGroups := normal
+      stickyWorkflowPollerGroups := sticky
+      activityPollerGroups := activity
+    })
+  catch error => pure (Except.error error)
+  match routed with
+  | .ok routed => pure (.ok routed)
+  | .error _ => pure (.error (.localFailure .supervisor
+      "could not allocate Temporal poller-group routing"))
+
+private def seedPollerGroupRouter
+    (runtime : Runtime)
+    (router : Option Temporal.Worker.PollerGroups.Router) :
+    IO (Except Error Unit) := do
+  let some router := router | return .ok ()
+  let before ← router.snapshot
+  unless before.valid && before.reservations.isEmpty do
+    return .error (.localFailure .supervisor
+      "a Temporal poller-group router retained an old generation reservation")
+  let applied ← match runtime.initialPollerGroupsInfo with
+    | some versioned => router.apply versioned
+    | none =>
+        if runtime.initialLegacyPollerGroups.isEmpty then
+          pure (.ok .ignored)
+        else
+          router.applyLegacy runtime.initialLegacyPollerGroups
+  match applied with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error (.localFailure .configuration
+      s!"Temporal poller-group seed is invalid: {repr error}"))
+
+private def Runtime.seedPollerGroupRouters
+    (runtime : Runtime) : IO (Except Error Unit) := do
+  for router in #[
+      runtime.normalWorkflowPollerGroups,
+      runtime.stickyWorkflowPollerGroups,
+      runtime.activityPollerGroups] do
+    match ← seedPollerGroupRouter runtime router with
+    | .ok () => pure ()
+    | .error error => return .error error
+  pure (.ok ())
 
 structure Owner where
   private mk ::
@@ -817,13 +924,6 @@ private def awaitPollReadiness
     | pure (.error (.localFailure .supervisor
         s!"{context} readiness notification was dropped"))
   pure result
-
-private def awaitOptionalPollReadiness
-    (readiness : Option PollReadiness)
-    (context : String) : IO (Except Error Unit) := do
-  match readiness with
-  | some readiness => awaitPollReadiness readiness context
-  | none => pure (.ok ())
 
 private def awaitPollReadinesses
     (readinesses : Array PollReadiness)
@@ -1445,8 +1545,92 @@ private partial def replyWithRetry
       else
         pure (.error (.remote phase context error))
 
+private def workflowPollerGroupRouter?
+    (runtime : Runtime) : Option PollerGroupRouter :=
+  match runtime.workflowPollKind with
+  | .normal => runtime.normalWorkflowPollerGroups
+  | .sticky _ => runtime.stickyWorkflowPollerGroups
+
+private def pollerGroupFailure
+    (context : String) (error : Temporal.Worker.PollerGroups.Error) : Error :=
+  let phase := match error with
+    | .tooManyGroups .. | .invalidGroupId .. | .duplicateGroupId .. |
+        .invalidWeight .. => Phase.configuration
+    | .invariantViolation .. | .staleReservation .. => Phase.supervisor
+  .localFailure phase s!"{context}: {repr error}"
+
+private def reservePollerGroup
+    (context : String) (router? : Option PollerGroupRouter) :
+    IO (Except Error PollerGroupReservation) := do
+  let some router := router?
+    | return .error (.localFailure .supervisor
+        s!"{context} has no routing owner")
+  let attempted : Except IO.Error
+      (Except Temporal.Worker.PollerGroups.Error PollerGroupReservation) ← try
+    pure (Except.ok (← router.reserve))
+  catch error =>
+    pure (Except.error error)
+  match attempted with
+  | .error _ => pure (.error (.localFailure .supervisor
+      s!"{context} routing reservation threw unexpectedly"))
+  | .ok (.error error) => pure (.error
+      (pollerGroupFailure s!"{context} routing reservation failed" error))
+  | .ok (.ok reservation) => pure (.ok reservation)
+
+private def releasePollerGroup
+    (context : String)
+    (reservation : PollerGroupReservation) : IO (Except Error Unit) := do
+  let attempted : Except IO.Error
+      (Except Temporal.Worker.PollerGroups.Error Unit) ← try
+    pure (Except.ok (← reservation.release))
+  catch error =>
+    pure (Except.error error)
+  match attempted with
+  | .error _ => pure (.error (.localFailure .supervisor
+      s!"{context} routing release threw unexpectedly"))
+  | .ok (.error error) => pure (.error
+      (pollerGroupFailure s!"{context} routing release failed" error))
+  | .ok (.ok ()) => pure (.ok ())
+
+private def settlePollerGroup
+    (context : String)
+    (reservation : PollerGroupReservation)
+    (update : Option PollerGroupUpdate) : IO (Except Error Unit) := do
+  let attempted : Except IO.Error
+      (Except Temporal.Worker.PollerGroups.Error
+        (Option Temporal.Worker.PollerGroups.ApplyResult)) ← try
+    pure (Except.ok (← reservation.settle update))
+  catch error =>
+    pure (Except.error error)
+  match attempted with
+  | .error _ => pure (.error (.localFailure .supervisor
+      s!"{context} routing settlement threw unexpectedly"))
+  | .ok (.error error) => pure (.error
+      (pollerGroupFailure s!"{context} routing update failed" error))
+  | .ok (.ok _) => pure (.ok ())
+
+private def workflowPollerGroupUpdate?
+    (response : WorkflowTask) : Option PollerGroupUpdate :=
+  match response.poller_groups_info with
+  | some versioned => some { versioned := some versioned }
+  | none =>
+      if response.poller_group_infos.isEmpty then
+        none
+      else
+        some { legacy := some response.poller_group_infos }
+
+private def activityPollerGroupUpdate?
+    (response : ActivityTask) : Option PollerGroupUpdate :=
+  match response.poller_groups_info with
+  | some versioned => some { versioned := some versioned }
+  | none =>
+      if response.poller_group_infos.isEmpty then
+        none
+      else
+        some { legacy := some response.poller_group_infos }
+
 private def workflowPollRequest
-    (runtime : Runtime) :
+    (runtime : Runtime) (pollerGroupId : String) :
     _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest := {
   «namespace» := runtime.temporalNamespace
   task_queue := some <| match runtime.workflowPollKind with
@@ -1459,18 +1643,20 @@ private def workflowPollRequest
         kind := Temporal.Proto.taskQueueKindSticky
         normal_name := runtime.taskQueue
       }
+  poller_group_id := pollerGroupId
   identity := runtime.identity
   worker_instance_key := runtime.identity
 }
 
 private def activityPollRequest
-    (runtime : Runtime) :
+    (runtime : Runtime) (pollerGroupId : String) :
     _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueRequest := {
   «namespace» := runtime.temporalNamespace
   task_queue := some {
     name := runtime.taskQueue
     kind := Temporal.Proto.taskQueueKindNormal
   }
+  poller_group_id := pollerGroupId
   identity := runtime.identity
   worker_instance_key := runtime.identity
 }
@@ -2819,17 +3005,31 @@ private partial def workflowLoop
     readiness.resolve (.error (.localFailure .workflowPoll
       "Temporal workflow poller stopped before its first poll"))
     return .ok ()
+  let reservation ← match ← reservePollerGroup
+      "Temporal workflow poll" (workflowPollerGroupRouter? runtime) with
+    | .ok reservation => pure reservation
+    | .error error =>
+        readiness.resolve (.error error)
+        return .error error
   -- `Promise.resolve` is idempotent, so recursive polls preserve the first
   -- exact signal while keeping this instruction adjacent to the RPC.
   readiness.resolve (.ok ())
   let polled ← try
     runtime.service.pollWorkflowTask signals.workflowPoll
-      (workflowPollRequest runtime)
+      (workflowPollRequest runtime reservation.groupId)
   catch _ =>
-    return .error (.localFailure .workflowPoll
-      "Temporal workflow polling threw unexpectedly")
+    match ← releasePollerGroup "Temporal workflow poll"
+        reservation with
+    | .error cleanup => return .error cleanup
+    | .ok () =>
+        return .error (.localFailure .workflowPoll
+          "Temporal workflow polling threw unexpectedly")
   match polled with
   | .error error =>
+      match ← releasePollerGroup "Temporal workflow poll"
+          reservation with
+      | .error cleanup => return .error cleanup
+      | .ok () => pure ()
       if ← signals.shutdown.isCancelled then
         pure (.ok ())
       else match error with
@@ -2860,11 +3060,31 @@ private partial def workflowLoop
               pure (.error (.remote .workflowPoll
                 "Temporal workflow polling failed" error))
   | .ok none =>
-      workflowLoop runtime signals activities readiness .clear
+      match ← settlePollerGroup "Temporal workflow poll"
+          reservation none with
+      | .error error => pure (.error error)
+      | .ok () => workflowLoop runtime signals activities readiness .clear
   | .ok (some task) =>
+      let update := workflowPollerGroupUpdate? task
+      let routing ← settlePollerGroup
+        "Temporal workflow poll" reservation update
       if task.task_token.isEmpty then
-        return .error (.localFailure .workflowPoll
-          "Temporal returned a workflow task without a task token")
+        match routing with
+        | .error error => return .error error
+        | .ok () =>
+            if update.isSome then
+              return ← workflowLoop runtime signals activities readiness .clear
+            else
+              return .error (.localFailure .workflowPoll
+                "Temporal returned a workflow task without a task token")
+      match routing with
+      | .ok () => pure ()
+      | .error error =>
+          let resourceId :=
+            (workflowResourceId? task.workflow_execution).getD ""
+          match ← failTaskLease runtime task resourceId error.detail with
+          | .ok () => return .error error
+          | .error cleanup => return .error cleanup
       let legacyQuery := task.query.isSome
       let resourceId? := workflowResourceId? task.workflow_execution
       if !legacyQuery && resourceId?.isNone then
@@ -3036,6 +3256,13 @@ private partial def workflowLoop
             | .ok () => pure (.error error)
             | .error cleanup => pure (.error cleanup)
 
+private def finishActivityPollReservation
+    (activities : ActivitySupervisor) (slot : ActivitySlot)
+    (routing : Except Error Unit) : IO (Except Error Unit) := do
+  match ← activities.releaseReserved slot with
+  | .error error => pure (.error error)
+  | .ok () => pure routing
+
 private partial def activityLoop
     (runtime : Runtime) (signals : StopSignals)
     (activities : ActivitySupervisor)
@@ -3061,20 +3288,34 @@ private partial def activityLoop
     readiness.resolve (.error (.localFailure .activityPoll
       "Temporal activity poller stopped before its first poll"))
     return released
+  let reservation ← match ← reservePollerGroup
+      "Temporal activity poll" runtime.activityPollerGroups with
+    | .ok reservation => pure reservation
+    | .error error =>
+        let released ← activities.releaseReserved slot
+        let failure := match released with
+          | .ok () => error
+          | .error cleanup => cleanup
+        readiness.resolve (.error failure)
+        return .error failure
   readiness.resolve (.ok ())
   let polled ← try
     runtime.service.pollActivityTask signals.activityPoll
-      (activityPollRequest runtime)
+      (activityPollRequest runtime reservation.groupId)
   catch _ =>
-    match ← activities.releaseReserved slot with
-    | .error error => return .error error
+    let routing ← releasePollerGroup
+      "Temporal activity poll" reservation
+    match ← finishActivityPollReservation activities slot routing with
+    | .error cleanup => return .error cleanup
     | .ok () =>
         return .error (.localFailure .activityPoll
           "Temporal activity polling threw unexpectedly")
   match polled with
   | .error error =>
-      match ← activities.releaseReserved slot with
-      | .error releaseError => return .error releaseError
+      let routing ← releasePollerGroup
+        "Temporal activity poll" reservation
+      match ← finishActivityPollReservation activities slot routing with
+      | .error cleanup => return .error cleanup
       | .ok () => pure ()
       if ← signals.shutdown.isCancelled then
         pure (.ok ())
@@ -3106,10 +3347,33 @@ private partial def activityLoop
               pure (.error (.remote .activityPoll
                 "Temporal activity polling failed" error))
   | .ok none =>
-      match ← activities.releaseReserved slot with
+      let routing ← settlePollerGroup
+        "Temporal activity poll" reservation none
+      match ← finishActivityPollReservation activities slot routing with
       | .error error => pure (.error error)
       | .ok () => activityLoop runtime signals activities readiness .clear
   | .ok (some task) =>
+      let update := activityPollerGroupUpdate? task
+      let routing ← settlePollerGroup
+        "Temporal activity poll" reservation update
+      if task.task_token.isEmpty then
+        match ← finishActivityPollReservation activities slot routing with
+        | .error error => return .error error
+        | .ok () =>
+            if update.isSome then
+              return ← activityLoop runtime signals activities readiness .clear
+            else
+              return .error (.localFailure .activityPoll
+                "Temporal returned an activity task without a task token")
+      match routing with
+      | .ok () => pure ()
+      | .error error =>
+          let settled ← settleUnstartedActivity runtime task error.detail
+          let released ← activities.releaseReserved slot
+          match settled, released with
+          | .error cleanup, _ => return .error cleanup
+          | .ok (), .error cleanup => return .error cleanup
+          | .ok (), .ok () => return .error error
       match ← activities.submitReserved task (.admitted slot) with
       | .ok () =>
           activityLoop runtime signals activities readiness .clear
@@ -3138,13 +3402,6 @@ private def joinTask
   | .ok result => pure result
   | .error _ => pure (.error (.localFailure .supervisor
       s!"{context} could not be joined"))
-
-private def joinOptionalTask
-    (task : Option PollTask) (context : String) :
-    IO (Except Error Unit) := do
-  match task with
-  | some task => joinTask task context
-  | none => pure (.ok ())
 
 private def joinTasks
     (tasks : Array PollTask) (context : String) :
@@ -3214,16 +3471,60 @@ private def spawnWorkflowPollers
     | .error _ => return .failed pollers
   pure (.complete pollers)
 
+private inductive ActivityPollerAllocation where
+  | complete (pollers : Array PollTask)
+  | failed (pollers : Array PollTask)
+
+private def spawnActivityPollers
+    (runtime : Runtime)
+    (signals : StopSignals)
+    (activities : ActivitySupervisor)
+    (startGate : PollerStartGate)
+    (readinesses : Array PollReadiness) :
+    IO ActivityPollerAllocation := do
+  let mut pollers : Array PollTask := #[]
+  let mut pollerIndex := 0
+  for readiness in readinesses do
+    let index := pollerIndex
+    pollerIndex := pollerIndex + 1
+    let spawned : Except IO.Error PollTask ← try
+      pure (Except.ok (← runtime.effects.spawnActivityPoller index
+        (supervised activities
+          (do
+            match ← awaitPollerStart startGate readiness
+                s!"Temporal activity poller {index + 1}" with
+            | .error error => pure (.error error)
+            | .ok false => pure (.ok ())
+            | .ok true =>
+                let observed : Except Error Unit ← try
+                  runtime.effects.beforeActivityPollerStart index
+                  pure (Except.ok ())
+                catch _ =>
+                  pure (Except.error (.localFailure .supervisor
+                    s!"Temporal activity poller {index + 1} start observation failed"))
+                match observed with
+                | .ok () =>
+                    activityLoop runtime signals activities readiness
+                | .error error =>
+                    readiness.resolve (.error error)
+                    pure (.error error)))))
+    catch error =>
+      pure (Except.error error)
+    match spawned with
+    | .ok task => pollers := pollers.push task
+    | .error _ => return .failed pollers
+  pure (.complete pollers)
+
 private def cleanupBeforeWorkerPublication
     (activities : ActivitySupervisor)
     (startGate : PollerStartGate)
     (workflow : Array PollTask)
-    (activity : Option PollTask)
+    (activity : Array PollTask)
     (reaper : PollTask) : IO (Option Error) := do
   startGate.resolve (some false)
   activities.requestClose
   let workflowResult ← joinTasks workflow "Temporal workflow poller"
-  let activityResult ← joinOptionalTask activity "Temporal activity poller"
+  let activityResult ← joinTasks activity "Temporal activity poller"
   let reaperResult ← joinTask reaper "Temporal activity supervisor"
   match workflowResult with
   | .error error => pure (some error)
@@ -3238,7 +3539,7 @@ private def cleanupBeforeWorkerPublication
 private def joinOwned
     (activities : ActivitySupervisor)
     (workflow : Array PollTask)
-    (activity : Option PollTask)
+    (activity : Array PollTask)
     (reaper : PollTask) : IO (Except Error Unit) := do
   let workflowResult ←
     joinTasks workflow "Temporal workflow poller"
@@ -3250,7 +3551,7 @@ private def joinOwned
   | .ok () => pure ()
   | .error error => activities.recordFailure error
   let activityResult ←
-    joinOptionalTask activity "Temporal activity poller"
+    joinTasks activity "Temporal activity poller"
   match activityResult with
   | .ok () => pure ()
   | .error error => activities.recordFailure error
@@ -3299,9 +3600,14 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       (runtime.handlers.pollerMode.pollsWorkflow &&
         (!runtime.sdkMetadataSupported ||
           runtime.maxConcurrentWorkflowTasks == 0)) ||
-      runtime.maxConcurrentActivities == 0 then
+      runtime.maxConcurrentActivities == 0 ||
+      runtime.maxConcurrentActivityPollers == 0 ||
+      runtime.maxConcurrentActivityPollers > runtime.maxConcurrentActivities then
     return .error (.localFailure .configuration
       "Temporal worker settings are incomplete")
+  match ← runtime.seedPollerGroupRouters with
+  | .ok () => pure ()
+  | .error error => return .error error
   let runtime ← match runtime.sticky with
     | none => pure runtime
     | some sticky =>
@@ -3336,19 +3642,18 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         "could not allocate the Temporal activity supervisor")
   let readinessResult :
       Except IO.Error
-        (PollerStartGate × Array PollReadiness × Option PollReadiness) ← try
+        (PollerStartGate × Array PollReadiness × Array PollReadiness) ← try
     let startGate : PollerStartGate ← IO.Promise.new
     let mut workflowReadiness : Array PollReadiness := #[]
     if runtime.handlers.pollerMode.pollsWorkflow then
       for _ in [0:runtime.maxConcurrentWorkflowTasks] do
         let readiness : PollReadiness ← IO.Promise.new
         workflowReadiness := workflowReadiness.push readiness
-    let activityReadiness ←
-      if runtime.handlers.pollerMode.pollsActivity then
+    let mut activityReadiness : Array PollReadiness := #[]
+    if runtime.handlers.pollerMode.pollsActivity then
+      for _ in [0:runtime.maxConcurrentActivityPollers] do
         let readiness : PollReadiness ← IO.Promise.new
-        pure (some readiness)
-      else
-        pure none
+        activityReadiness := activityReadiness.push readiness
     pure (Except.ok (startGate, workflowReadiness, activityReadiness))
   catch error =>
     pure (Except.error error)
@@ -3375,38 +3680,24 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     | .complete tasks => pure tasks
     | .failed tasks =>
         let cleanup ← cleanupBeforeWorkerPublication activities startGate
-          tasks none reaper
+          tasks #[] reaper
         match cleanup with
         | some error => return .error error
         | none =>
             return .error (.localFailure .supervisor
               "could not allocate a Temporal workflow poller")
-  let activityResult : Except IO.Error (Option PollTask) ← try
-    match activityReadiness with
-    | none => pure (Except.ok none)
-    | some readiness =>
-        pure (Except.ok (some (← IO.asTask
-          (supervised activities
-            (do
-              match ← awaitPollerStart startGate readiness
-                  "Temporal activity poller" with
-              | .error error => pure (.error error)
-              | .ok false => pure (.ok ())
-              | .ok true =>
-                  activityLoop runtime signals activities readiness))
-          Task.Priority.dedicated)))
-  catch error =>
-    pure (Except.error error)
+  let activityResult ←
+    spawnActivityPollers runtime signals activities startGate activityReadiness
   let activity ← match activityResult with
-    | Except.ok task => pure task
-    | Except.error _ =>
+    | .complete tasks => pure tasks
+    | .failed tasks =>
         let cleanup ← cleanupBeforeWorkerPublication activities startGate
-          workflow none reaper
+          workflow tasks reaper
         match cleanup with
         | some error => return .error error
         | none =>
             return .error (.localFailure .supervisor
-              "could not allocate the Temporal activity poller")
+              "could not allocate a Temporal activity poller")
   let coordinatorResult : Except IO.Error PollTask ← try
     pure (Except.ok (← IO.asTask
       (joinOwned activities workflow activity reaper)
@@ -3430,7 +3721,7 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
           "Temporal workflow poller" with
       | .error error => pure (.error error)
       | .ok () =>
-          awaitOptionalPollReadiness activityReadiness
+          awaitPollReadinesses activityReadiness
             "Temporal activity poller"
     requestClose := activities.requestClose
     close := do
@@ -3451,27 +3742,32 @@ mismatch check stays fail-closed.
 private def resolveNamespaceGeneration
     (runtime : Runtime) (service : Service)
     (pinnedIdentity : IO.Ref (Option String)) :
-    IO (Except Error String) := do
+    IO (Except Error Temporal.WorkerClient.NamespaceDescription) := do
   let observed ← try
-    service.namespaceIdentity runtime.temporalNamespace
+    match service.namespaceDescription? with
+    | some describe => describe runtime.temporalNamespace
+    | none =>
+        pure ((← service.namespaceIdentity runtime.temporalNamespace).map
+          fun identity => ({ identity } :
+            Temporal.WorkerClient.NamespaceDescription))
   catch _ =>
     pure (.error (.transport .actionFailed))
   match observed with
   | .error error =>
       pure (.error (.remote .configuration
         "could not prove the Temporal worker namespace generation" error))
-  | .ok identity =>
+  | .ok description =>
       match ← pinnedIdentity.get with
       | some expected =>
-          if identity == expected then
-            pure (.ok expected)
+          if description.identity == expected then
+            pure (.ok { description with identity := expected })
           else
             pure (.error (.remote .configuration
               "Temporal worker generation belongs to a different namespace"
               .invalidNamespaceResponse))
       | none =>
-          pinnedIdentity.set (some identity)
-          pure (.ok identity)
+          pinnedIdentity.set (some description.identity)
+          pure (.ok description)
 
 private def resolveSdkMetadataGeneration
     (service : Service) : IO (Except Error Unit) := do
@@ -3695,7 +3991,7 @@ private def Runtime.startOnGeneration
             if publishReadiness then
               ready.resolve (some (Except.error error))
             pure (Except.error error)
-        | .ok namespaceIdentity =>
+        | .ok namespaceDescription =>
             let sdkMetadata ←
               if runtime.handlers.pollerMode.pollsWorkflow then
                 resolveSdkMetadataGeneration service
@@ -3713,7 +4009,11 @@ private def Runtime.startOnGeneration
                   service
                   connection := none
                   runWorkerGenerationForTest := none
-                  namespaceIdentity
+                  namespaceIdentity := namespaceDescription.identity
+                  initialPollerGroupsInfo :=
+                    namespaceDescription.pollerGroupsInfo
+                  initialLegacyPollerGroups :=
+                    namespaceDescription.legacyPollerGroups
                   sdkMetadataSupported := true
                   exactGeneration := true
                 }
@@ -3823,6 +4123,9 @@ available for protocol/supervisor tests; an optional test selector exercises
 the same fail-closed retry and namespace checks without owning a real socket.
 -/
 def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
+  let runtime ← match ← runtime.ensurePollerGroupRouters with
+    | .ok runtime => pure runtime
+    | .error error => return .error error
   match runtime.connection with
   | some connection => runtime.startOnConnection connection
   | none =>

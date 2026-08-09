@@ -22,6 +22,7 @@ import Temporal.Worker.Client
 import Temporal.Worker.Capabilities
 import Temporal.Worker.Liveness
 import Temporal.Worker.Connection
+import Temporal.Worker.PollerGroups
 import Temporal.Worker.Runtime
 import Temporal.Worker.WorkflowCache
 import Temporal.Worker.WorkflowEngine
