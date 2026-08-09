@@ -4,12 +4,14 @@ import Temporal.Proto.WorkerWire
 # Workflow Task history normalization
 
 A non-sticky Worker receives the complete Event History ending at the exact
-`WORKFLOW_TASK_STARTED` event represented by the poll response.  This module
-validates that boundary and partitions the history into physical Workflow Task
-frames.  Frame zero contains the Workflow start preamble through the first
-Workflow Task start.  Every later frame contains the preceding Workflow Task
-outcome, the command and external events that followed it, and the next
-scheduled/started preamble.
+`WORKFLOW_TASK_STARTED` event represented by the poll response. A sticky
+Worker receives only the events after its retained open Workflow Task. This
+module validates both forms and partitions them into physical Workflow Task
+frames. In a complete History, frame zero contains the Workflow start preamble
+through the first Workflow Task start. Every later frame, including the first
+frame of a sticky delta, contains the preceding Workflow Task outcome, the
+command and external events that followed it, and the next scheduled/started
+preamble.
 
 These frames are a structural representation, not replay activations. Frames
 ending at or before `previous_started_event_id` carry a physical-frontier hint,
@@ -26,7 +28,7 @@ abbrev EventType := _root_.temporal.api.enums.v1.EventType
 abbrev WorkflowTask :=
   _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse
 
-/-- One physical Workflow Task boundary in a complete Event History. -/
+/-- One physical Workflow Task boundary in a normalized History slice. -/
 structure Frame where
   /-- Events after the preceding frame's Started event through this Started. -/
   events : Array Event
@@ -36,11 +38,36 @@ structure Frame where
   replay : Bool
 deriving Inhabited
 
-/-- A validated non-sticky history ending at one open, current Workflow Task. -/
+/-- A validated History slice ending at one open, current Workflow Task. -/
 structure Timeline where
+  private mk ::
   frames : Array Frame
+  /-- The physical start frontier through which activations must be replayed. -/
   previousStartedEventId : Int64
   currentStartedEventId : Int64
+
+/--
+The exact open Workflow Task boundary retained with a cached Workflow
+execution. The private constructor ensures sticky deltas can only be based on
+a boundary derived from a validated timeline.
+-/
+structure Continuation where
+  private mk ::
+  scheduledEventId : Int64
+  startedEventId : Int64
+  lastEventId : Int64
+deriving BEq, Repr
+
+/-- Derive the cache boundary represented by a validated open timeline. -/
+def Timeline.continuation? (timeline : Timeline) : Option Continuation := do
+  let frame ← timeline.frames.back?
+  let last ← frame.events.back?
+  if frame.startedEventId == timeline.currentStartedEventId &&
+      last.event_id == frame.startedEventId &&
+      last.event_type == Temporal.Proto.eventWorkflowTaskStarted then
+    some (.mk frame.scheduledEventId frame.startedEventId last.event_id)
+  else
+    none
 
 /--
 A validated direct-query snapshot. Unlike a normal poll, the snapshot has no
@@ -66,6 +93,8 @@ inductive Error where
   | duplicateCurrentWorkflowTask (eventId : Int64)
   | historyDoesNotEndAtCurrentWorkflowTask
   | previousStartedEventMismatch (expected actual : Int64)
+  | incrementalHistoryDoesNotBeginWithWorkflowTaskCompletion
+      (eventId : Int64) (eventType : Int32)
   | querySnapshotNotStable
   | historyNotClosed
   | eventsAfterWorkflowExecutionEnd (eventId : Int64)
@@ -188,6 +217,56 @@ def normalize (task : WorkflowTask) : Except Error Timeline := do
     unless actual == task.previous_started_event_id do
       throw (.previousStartedEventMismatch
         task.previous_started_event_id actual)
+  pure {
+    frames := cursor.frames
+    previousStartedEventId := task.previous_started_event_id
+    currentStartedEventId := task.started_event_id
+  }
+
+/--
+Validate and partition the partial History carried by a sticky poll. The
+retained continuation supplies the open Workflow Task immediately before the
+delta. Its successful completion must be the first new event. Later failed or
+timed-out physical attempts and any intervening committed activations are
+checked against the poll response's exact previous-start frontier.
+-/
+def normalizeIncremental
+    (task : WorkflowTask) (continuation : Continuation) :
+    Except Error Timeline := do
+  let some history := task.history
+    | throw .missingHistory
+  if history.events.isEmpty then
+    throw .emptyHistory
+  if task.started_event_id <= 0 ||
+      task.previous_started_event_id < continuation.startedEventId ||
+      task.started_event_id <= task.previous_started_event_id then
+    throw (.invalidReplayFrontier task.previous_started_event_id
+      task.started_event_id)
+  let some first := history.events[0]?
+    | throw .emptyHistory
+  unless first.event_type == Temporal.Proto.eventWorkflowTaskCompleted do
+    throw (.incrementalHistoryDoesNotBeginWithWorkflowTaskCompletion
+      first.event_id first.event_type.toInt32)
+  let cursor ← consumeAll task.previous_started_event_id task.started_event_id
+    (continuation.lastEventId + 1) {
+      boundary := .started continuation.startedEventId
+      lastStartedEventId := some continuation.startedEventId
+    } history.events.toList
+  match cursor.boundary, cursor.lastStartedEventId with
+  | .started openEventId, some lastStartedEventId =>
+      unless openEventId == task.started_event_id &&
+          lastStartedEventId == task.started_event_id &&
+          cursor.sawCurrent do
+        throw .historyDoesNotEndAtCurrentWorkflowTask
+  | _, _ => throw .historyDoesNotEndAtCurrentWorkflowTask
+  let actualPreviousStartedEventId :=
+    if cursor.frames.size < 2 then
+      continuation.startedEventId
+    else
+      cursor.frames[cursor.frames.size - 2]!.startedEventId
+  unless actualPreviousStartedEventId == task.previous_started_event_id do
+    throw (.previousStartedEventMismatch task.previous_started_event_id
+      actualPreviousStartedEventId)
   pure {
     frames := cursor.frames
     previousStartedEventId := task.previous_started_event_id

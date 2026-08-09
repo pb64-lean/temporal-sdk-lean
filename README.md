@@ -39,9 +39,13 @@ liveness, cancellation settlement, registration and dispatch, graceful
 shutdown, and reconnect supervision.  Workflow Task polling and execution
 support a configurable bounded set of task owners.  With multiple slots, one
 slow Workflow Task does not monopolize the worker; every accepted task is still
-joined before shutdown completes.  The non-sticky Workflow engine validates
-and chunks complete histories, constructs typed activations, runs a
+joined before shutdown completes.  The Worker's current full-history path
+validates and chunks complete histories, constructs typed activations, runs a
 deterministic Lean Workflow scheduler, and checks ordered command replay.  Its
+opaque retained sessions can advance the same typed state through validated
+incremental History, including failed physical attempts and replay catch-up,
+without rerunning a cached activation. Sticky queue polling, cache ownership,
+eviction, and server reset/fallback remain Worker-level follow-up work. Its
 explicit state machines cover Activities, Timers, Child Workflows, external
 operations, markers, and terminal lifecycles; its canonical protocol boundary
 covers retained Workflow Update admission, rejection, acceptance, and
@@ -58,7 +62,8 @@ Workflow Task handler adapter, production closed-history replay, and a
 lower-level scripted command-matching replayer are available. Offline replay
 accepts an explicitly bounded canonical protobuf encoding of
 `temporal.api.history.v1.History`; Temporal JSON exports are not decoded.
-The replay conformance test losslessly hex-encodes one persisted Timer History
+The replay conformance test consumes a lossless hexadecimal representation of
+one persisted Timer History
 from Temporal's official SDK Core repository at an exact upstream commit,
 checks its SHA-256, replays it through the production engine, and verifies that
 a changed Workflow reports nondeterminism. This fixture does not yet establish

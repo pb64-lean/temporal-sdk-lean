@@ -212,12 +212,18 @@ def ofEngineError [Repr FrontendError]
   | .missingWorkflowTaskCompletion _ _
   | .activationBuilder _
   | .queryDelivery _ => malformedHistory detail
+  | .retainedLegacyQuery => unsupportedFeature detail
   | .updateDelivery updateError => fromUpdateDeliveryError updateError
   | .frontendFailure _ frontendError =>
       match FrontendErrorClassification.kind? frontendError with
       | some kind => classified kind detail
       | none => handler detail
   | .replayQueryResults _ _
+  | .sessionNamespaceMismatch _ _
+  | .sessionWorkflowIdMismatch _ _
+  | .sessionRunIdMismatch _ _
+  | .sessionWorkflowTypeMismatch _ _
+  | .missingSessionContinuation
   | .undrainedFrontendJobs _ _
   | .machineFinalization _
   | .jobsAfterFinalization _ _

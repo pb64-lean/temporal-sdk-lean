@@ -633,6 +633,18 @@ structure Registered (Input Result : Type) where
 
 namespace Registered
 
+/-- Deterministic engine state retained for this stateless registration form. -/
+abbrev EngineState :=
+  Deterministic.State Internal.Program Internal.ResultEnvelope
+
+/-- Opaque incremental execution session for a registered Workflow. -/
+abbrev Session :=
+  Engine.Session EngineState (Deterministic.Error RegistrationError)
+
+/-- One registered Workflow completion and its next retained session. -/
+abbrev SessionResult :=
+  Engine.SessionResult EngineState (Deterministic.Error RegistrationError)
+
 def definition
     (registered : Registered Input Result) :
     Deterministic.Definition
@@ -697,6 +709,29 @@ def frontend
       (Deterministic.Error RegistrationError) :=
   registered.definition.frontend
 
+/-- Execute a full-history task and retain its deterministic engine state. -/
+def startSession
+    (registered : Registered Input Result)
+    (temporalNamespace : String)
+    (task : Engine.WorkflowTask) :
+    Except
+      (Engine.Error (Deterministic.Error RegistrationError))
+      SessionResult :=
+  Engine.startSession temporalNamespace registered.frontend task
+
+/--
+Advance a retained registered Workflow with the exact frontend captured when
+the session started.
+-/
+def advanceSession
+    (temporalNamespace : String)
+    (session : Session)
+    (task : Engine.WorkflowTask) :
+    Except
+      (Engine.Error (Deterministic.Error RegistrationError))
+      SessionResult :=
+  Engine.advanceSession temporalNamespace session task
+
 /-- Replay a closed canonical History through this registered Workflow. -/
 def replayClosed
     (registered : Registered Input Result)
@@ -726,6 +761,21 @@ def replayClosedProto
 end Registered
 
 namespace StatefulRegistered
+
+/-- Deterministic engine state retained for a typed-state registration. -/
+abbrev EngineState (Shared : Type) :=
+  Deterministic.StatefulState
+    (Internal.StatefulProgram Shared) Internal.ResultEnvelope Shared
+
+/-- Opaque incremental execution session for a typed-state Workflow. -/
+abbrev Session (Shared : Type) :=
+  Engine.Session (EngineState Shared)
+    (Deterministic.Error RegistrationError)
+
+/-- One typed-state completion and its next retained session. -/
+abbrev SessionResult (Shared : Type) :=
+  Engine.SessionResult (EngineState Shared)
+    (Deterministic.Error RegistrationError)
 
 def definition
     (registered : StatefulRegistered Input Shared Result) :
@@ -797,6 +847,29 @@ def frontend
         (Internal.StatefulProgram Shared) Internal.ResultEnvelope Shared)
       (Deterministic.Error RegistrationError) :=
   registered.definition.frontend
+
+/-- Execute a full-history task and retain its typed deterministic state. -/
+def startSession
+    (registered : StatefulRegistered Input Shared Result)
+    (temporalNamespace : String)
+    (task : Engine.WorkflowTask) :
+    Except
+      (Engine.Error (Deterministic.Error RegistrationError))
+      (SessionResult Shared) :=
+  Engine.startSession temporalNamespace registered.frontend task
+
+/--
+Advance a retained typed-state Workflow with the exact frontend captured when
+the session started.
+-/
+def advanceSession
+    (temporalNamespace : String)
+    (session : Session Shared)
+    (task : Engine.WorkflowTask) :
+    Except
+      (Engine.Error (Deterministic.Error RegistrationError))
+      (SessionResult Shared) :=
+  Engine.advanceSession temporalNamespace session task
 
 /-- Replay a closed canonical History through this typed-state Workflow. -/
 def replayClosed

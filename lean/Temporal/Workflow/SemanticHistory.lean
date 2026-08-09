@@ -1,4 +1,4 @@
-import Temporal.Proto.Wire
+import Temporal.Workflow.History
 
 /-!
 # Semantic validation for Temporal Event History
@@ -6,7 +6,9 @@ import Temporal.Proto.Wire
 Physical Workflow Task chunking depends on event order, while command/event
 state machines depend on the stronger invariants carried by event attributes.
 This module validates that semantic envelope before replay mutates any
-operation state.
+operation state. Sticky deltas are seeded with the exact open Workflow Task
+boundary retained by the cache so the recorded completion must refer to that
+schedule/start pair.
 
 The canonical Temporal schema represents event attributes as a generated
 `oneof`. Validation requires that the selected alternative agree with the
@@ -46,6 +48,10 @@ inductive Error where
   | workflowTaskOutcomeStartMismatch
       (eventId expectedStartedEventId actualStartedEventId : Int64)
   | terminalEventIsNotLast (eventId : Int64) (eventType : Int32)
+  | emptyIncrementalHistory
+  | incrementalHistoryDoesNotBeginWithWorkflowTaskCompletion
+      (eventId : Int64) (eventType : Int32)
+  | incrementalHistoryDoesNotEndAtWorkflowTaskStart
 deriving BEq, DecidableEq, Repr
 
 /-- A generated protobuf `oneof` contains at most one selected alternative. -/
@@ -314,8 +320,9 @@ private def applyWorkflowTaskEvent
     pure boundary
 
 private partial def validateTail
-    (boundary : WorkflowTaskBoundary) : List Event → Except Error Unit
-  | [] => pure ()
+    (boundary : WorkflowTaskBoundary) :
+    List Event → Except Error WorkflowTaskBoundary
+  | [] => pure boundary
   | event :: rest => do
       if event.event_type == Temporal.Proto.eventWorkflowExecutionStarted then
         throw (.duplicateWorkflowStart event.event_id)
@@ -338,7 +345,33 @@ def validateEvents (events : Array Event) : Except Error Unit := do
   unless first.event_type == Temporal.Proto.eventWorkflowExecutionStarted do
     throw (.firstEventIsNotWorkflowStart first.event_type.toInt32)
   validateEventShape first
-  validateTail .idle events.toList.tail
+  let _ ← validateTail .idle events.toList.tail
+
+/--
+Validate a sticky History delta against the exact open Workflow Task retained
+in cache. In particular, the first recorded Workflow Task outcome must refer
+to that cached schedule/start pair and the delta must end at a new open
+Workflow Task boundary.
+-/
+def validateIncremental
+    (continuation : Temporal.Workflow.History.Continuation)
+    (events : Array Event) : Except Error Unit := do
+  let some first := events[0]?
+    | throw .emptyIncrementalHistory
+  unless first.event_type == Temporal.Proto.eventWorkflowTaskCompleted do
+    throw (.incrementalHistoryDoesNotBeginWithWorkflowTaskCompletion
+      first.event_id first.event_type.toInt32)
+  let some last := events.back?
+    | throw .emptyIncrementalHistory
+  unless last.event_type == Temporal.Proto.eventWorkflowTaskStarted do
+    throw .incrementalHistoryDoesNotEndAtWorkflowTaskStart
+  let boundary ← validateTail
+    (.started continuation.scheduledEventId continuation.startedEventId)
+    events.toList
+  match boundary with
+  | .started _ _ => pure ()
+  | .idle | .scheduled _ =>
+      throw .incrementalHistoryDoesNotEndAtWorkflowTaskStart
 
 /-- Validate the semantic envelope of a decoded Temporal History. -/
 def validate (history : History) : Except Error Unit :=

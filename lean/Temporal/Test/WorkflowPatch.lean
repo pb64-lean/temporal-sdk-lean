@@ -17,6 +17,15 @@ private def getOk (detail : String) : Except RunError α → IO α
   | .ok value => pure value
   | .error error => fail s!"{detail}: {repr error}"
 
+private def getEngineOk (detail : String) : Except (Engine.Error String) α → IO α
+  | .ok value => pure value
+  | .error error => fail s!"{detail}: {repr error}"
+
+private def fromStore
+    (detail : String) : Except Machine.Store.Error α → Except String α
+  | .ok value => pure value
+  | .error error => throw s!"{detail}: {repr error}"
+
 private def bytes (values : Array UInt8) : ByteArray :=
   ByteArray.mk values
 
@@ -299,6 +308,29 @@ private def patchIntent?
       deprecated := attributes.deprecated
     }
   | _ => none
+
+private def retainedPatchFrontend : Engine.Frontend Nat String := {
+  initial := 0
+  activate := fun phase store _activation => do
+    let ids := match phase with
+      | 0 => #["first-change"]
+      | 1 => #["first-change", "second-change"]
+      | _ => #["first-change", "second-change", "third-change"]
+    let store ← ids.foldlM (fun store id =>
+      fromStore "retained patch emission failed" <|
+        Machine.Store.emitImmediate store (.setPatchMarker {
+          id
+          deprecated := false
+        })) store
+    pure { state := phase + 1, store }
+}
+
+private def encodeWireCommands
+    (commands : Array Engine.WireCommand) : IO (Array ByteArray) :=
+  commands.mapM fun command =>
+    match _root_.temporal.api.command.v1.Command.encode command with
+    | .ok encoded => pure encoded
+    | .error _ => fail "retained patch wire command did not encode"
 
 private def testCurrentEmissionAndMemoization : IO Unit := do
   let current ← getOk "current patch execution failed" <|
@@ -743,6 +775,73 @@ private def testCorePatchVisibilityCompatibility : IO Unit := do
       mixedFlags.matchedCommands.size == 1)
     "known and future Core flags interfered with patch flag 2"
 
+private def testRetainedPatchSession : IO Unit := do
+  let initialEvents := #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000,
+    workflowTaskCompletedWithPatchUpserts,
+    patchMarker 5 "first-change",
+    patchVisibilityUpsert 6 4 #["first-change"],
+    workflowTaskScheduled 7,
+    workflowTaskStarted 8 7 1_700_000_050
+  ]
+  let started ← getEngineOk "retained patch session start failed" <|
+    Engine.startSession "payments" retainedPatchFrontend
+      (task initialEvents 3 8)
+  expect (started.finalState == 2 &&
+      started.matchedCommands.map (·.eventId) == #[5] &&
+      started.completion.coreUsedFlags.isEmpty &&
+      started.completion.intents.filterMap patchIntent? == #[{
+        id := "second-change"
+        deprecated := false
+      }])
+    "retained patch session did not inherit the replayed patch flag and ID"
+
+  let delta := #[
+    workflowTaskCompleted 9 7 8,
+    markerRecorded 10 9
+      (Patch.markerAttributes "second-change" false).details,
+    patchVisibilityUpsert 11 9 #["first-change", "second-change"],
+    workflowTaskScheduled 12,
+    workflowTaskStarted 13 12 1_700_000_100
+  ]
+  let advanced ← getEngineOk "retained patch session advance failed" <|
+    Engine.advanceSession "payments" started.session (task delta 8 13)
+  expect (advanced.finalState == 3 && advanced.activationCount == 1 &&
+      advanced.matchedCommands.map (·.eventId) == #[10] &&
+      advanced.completion.coreUsedFlags.isEmpty &&
+      advanced.completion.intents.filterMap patchIntent? == #[{
+        id := "third-change"
+        deprecated := false
+      }] && advanced.completion.commands.size == 2)
+    "retained patch state did not deduplicate old IDs on the next task"
+  let some visibilityCommand := advanced.completion.commands[1]?
+    | fail "retained patch session omitted cumulative visibility"
+  match visibilityCommand.attributes with
+  | some (.upsert_workflow_search_attributes_command_attributes attributes) =>
+      let some searchAttributes := attributes.search_attributes
+        | fail "retained patch visibility omitted Search Attributes"
+      let some payload := searchAttributes.indexed_fields.get?
+          Patch.versionSearchAttributeKey
+        | fail "retained patch visibility omitted TemporalChangeVersion"
+      expect (payload.data ==
+          "[\"first-change\",\"second-change\",\"third-change\"]".toUTF8)
+        "retained patch visibility lost an earlier patch ID"
+  | _ => fail "retained patch visibility used the wrong command family"
+
+  let replayed ← getEngineOk "full replay of retained patches failed" <|
+    Engine.run "payments" retainedPatchFrontend
+      (task (initialEvents ++ delta) 8 13)
+  expect (replayed.finalState == advanced.finalState &&
+      replayed.completion.intents.filterMap patchIntent? ==
+        advanced.completion.intents.filterMap patchIntent? &&
+      replayed.completion.coreUsedFlags ==
+        advanced.completion.coreUsedFlags &&
+      (← encodeWireCommands replayed.completion.commands) ==
+        (← encodeWireCommands advanced.completion.commands))
+    "retained patch execution diverged from full replay current output"
+
 private def testDeletedAndWrongPatchRejectReplay : IO Unit := do
   let deletedHistory := replayTask #[patchMarker 5 "retired"] 6 7
   match Engine.run "payments" (registration removedWorkflow).frontend
@@ -801,6 +900,7 @@ def runTests : IO Unit := do
   testReservedVisibilityUpsertCompatibility
   testOrdinaryUpsertActivatesPatchCompatibility
   testCorePatchVisibilityCompatibility
+  testRetainedPatchSession
   testDeletedAndWrongPatchRejectReplay
   testMalformedAndWrongOwnerRejectReplay
   IO.println "Temporal Workflow patch/versioning tests passed"

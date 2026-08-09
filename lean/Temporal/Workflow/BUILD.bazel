@@ -21,7 +21,10 @@ lean_library(
 lean_library(
     name = "semantic_history",
     srcs = ["SemanticHistory.lean"],
-    deps = ["//lean/Temporal/Proto:wire"],
+    deps = [
+        ":history",
+        "//lean/Temporal/Proto:wire",
+    ],
     strip_module_prefix = "lean",
 )
 

@@ -146,6 +146,17 @@ private def activityAttributes
   activity_type := some { name := "Process" }
 }
 
+private def activityScheduled
+    (eventId workflowTaskCompletedEventId : Int64)
+    (activityId : String := "after-timer") : Event := {
+  event eventId Temporal.Proto.eventActivityTaskScheduled with
+  attributes := some (.activity_task_scheduled_event_attributes {
+    activity_id := activityId
+    activity_type := some { name := "Process" }
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
 private def openHistory : Array Event := #[
   workflowStarted,
   workflowTaskScheduled 2,
@@ -779,6 +790,62 @@ private def testRetainedUpdateAcrossWorkflowTasks : IO Unit := do
       replayed.completion.messages.isEmpty)
     "cross-task Update lifecycle did not replay to a quiet current activation"
 
+private def testRetainedSessionUpdateLifecycle : IO Unit := do
+  let initialHistory := #[
+    workflowStarted,
+    updateAdmitted 2 "update-live",
+    workflowTaskScheduled 3,
+    workflowTaskStarted 4 3
+  ]
+  let started ← getOk "retained Update session start failed" <|
+    Engine.startSession "payments" retainedUpdateFrontend
+      (task initialHistory 0 4)
+  expect (started.finalState.phase == 1 &&
+      started.completion.messages.map (·.id) ==
+        #["update-live/request/accept"])
+    "retained Update session did not preserve its accepted request"
+
+  let acceptanceDelta := #[
+    workflowTaskCompleted 5 3 4,
+    updateAccepted 6 2 "update-live/request" "update-live",
+    workflowTaskScheduled 7,
+    workflowTaskStarted 8 7
+  ]
+  let completed ← getOk "retained Update session completion failed" <|
+    Engine.advanceSession "payments" started.session
+      (task acceptanceDelta 4 8)
+  expect (completed.finalState.phase == 2 &&
+      completed.matchedCommands.map (·.eventId) == #[6] &&
+      completed.completion.messages.map (·.id) ==
+        #["update-live/request/complete"])
+    "retained Update acceptance ledger or request state was lost"
+
+  let completionDelta := #[
+    workflowTaskCompleted 9 7 8,
+    updateCompleted 10 6 "update-live",
+    workflowTaskScheduled 11,
+    workflowTaskStarted 12 11
+  ]
+  let settled ← getOk "retained Update session settlement failed" <|
+    Engine.advanceSession "payments" completed.session
+      (task completionDelta 8 12)
+  expect (settled.finalState.phase == 3 &&
+      settled.matchedCommands.map (·.eventId) == #[10] &&
+      settled.matchedCommands.map (·.kind) == #[.protocolMessage] &&
+      settled.completion.intents.isEmpty &&
+      settled.completion.messages.isEmpty)
+    "retained Update completion ledger did not settle on the next task"
+
+  let fullHistory := initialHistory ++ acceptanceDelta ++ completionDelta
+  let replayed ← getOk "full replay of retained Update session failed" <|
+    Engine.run "payments" retainedUpdateFrontend (task fullHistory 8 12)
+  expect (replayed.finalState.phase == settled.finalState.phase &&
+      replayed.completion.intents.isEmpty &&
+      replayed.completion.messages.isEmpty &&
+      replayed.completion.commands.isEmpty &&
+      replayed.matchedCommands.map (·.eventId) == #[6, 10])
+    "retained Update session diverged from full replay"
+
 private def mutatingQueryFrontend
     (emitIntent forceCreateNewWorkflowTask : Bool) :
     Frontend Unit String := {
@@ -887,6 +954,492 @@ private def testTerminalFinalization : IO Unit := do
   | .error error => fail s!"duplicate terminal error changed: {repr error}"
   | .ok _ => fail "duplicate terminal intents were finalized"
 
+private structure SessionState where
+  phase : Nat := 0
+  timerSeq : Option Activation.OperationSeq := none
+  startedEventIds : Array Int64 := #[]
+  historyLengths : Array Nat := #[]
+  timerResolved : Bool := false
+
+private def sessionFrontend : Frontend SessionState String := {
+  initial := {}
+  activate := fun state store activation => do
+    let some startedEventId :=
+        activation.metadata.workflowTaskStartedEventId.map (·.toInt64)
+      | throw "retained activation omitted its Started Event ID"
+    let state := {
+      state with
+      startedEventIds := state.startedEventIds.push startedEventId
+      historyLengths := state.historyLengths.push
+        activation.metadata.historyLength
+    }
+    match state.phase with
+    | 0 => do
+        unless startedEventId == 3 do
+          throw "retained Workflow start moved to another task"
+        unless activation.jobs.size == 1 do
+          throw "retained Workflow start job count changed"
+        let some startJob := activation.jobs[0]?
+          | throw "retained Workflow start job was missing"
+        match startJob.variant with
+        | .startWorkflow _ => pure ()
+        | _ => throw "retained Workflow start job changed family"
+        let allocation ← fromStore "retained Timer allocation failed" <|
+          Machine.Store.createTimer store timerAttributes
+        pure {
+          state := {
+            state with
+            phase := 1
+            timerSeq := some allocation.seq
+          }
+          store := allocation.store
+        }
+    | 1 => do
+        unless activation.jobs.size == 1 do
+          throw "retained Timer activation job count changed"
+        let some timerJob := activation.jobs[0]?
+          | throw "retained Timer resolution was missing"
+        let some expectedSeq := state.timerSeq
+          | throw "retained Timer sequence was lost"
+        match timerJob.variant with
+        | .resolveTimer resolution =>
+            unless resolution.seq == expectedSeq &&
+                resolution.resolution == .fired do
+              throw "retained Timer resolution changed"
+        | _ => throw "retained Timer resolution changed family"
+        let allocation ← fromStore "retained Activity allocation failed" <|
+          Machine.Store.createActivity store .tryCancel activityAttributes
+        pure {
+          state := {
+            state with
+            phase := 2
+            timerResolved := true
+          }
+          store := allocation.store
+          forceCreateNewWorkflowTask := true
+        }
+    | _ => do
+        unless activation.jobs.isEmpty do
+          throw "quiet retained activation received an unexpected job"
+        pure {
+          state := { state with phase := state.phase + 1 }
+          store
+        }
+}
+
+private def sessionInitialHistory : Array Event := #[
+  workflowStarted,
+  workflowTaskScheduled 2,
+  workflowTaskStarted 3 2
+]
+
+private def sessionDeltaHistory : Array Event := #[
+  workflowTaskCompleted 4 2 3,
+  timerStarted 5 4,
+  timerFired 6 5,
+  workflowTaskScheduled 7,
+  workflowTaskStarted 8 7 1_700_000_100
+]
+
+private def sessionInitialTask : WorkflowTask :=
+  task sessionInitialHistory 0 3
+
+private def sessionDeltaTask : WorkflowTask :=
+  task sessionDeltaHistory 3 8
+
+private def encodeWireCommand
+    (detail : String) (command : Engine.WireCommand) : IO ByteArray :=
+  match _root_.temporal.api.command.v1.Command.encode command with
+  | .ok encoded => pure encoded
+  | .error _ => fail detail
+
+private def assertAdvancedSessionShape
+    (result : SessionResult SessionState String) : IO Unit := do
+  expect (result.finalState.phase == 2 &&
+      result.finalState.timerResolved &&
+      result.finalState.timerSeq.map (·.value) == some 1 &&
+      result.finalState.startedEventIds == #[3, 8])
+    "retained Timer state did not advance exactly once"
+  expect (result.finalState.historyLengths == #[3, 8])
+    "incremental activation did not report the absolute History length"
+  expect (result.activationCount == 1)
+    "an incremental poll executed the wrong number of logical activations"
+  expect (result.matchedCommands.map (·.eventId) == #[5] &&
+      result.matchedCommands.map (·.kind) == #[.startTimer])
+    "incremental execution did not settle the cached Timer command"
+  expect (result.finalStore.nextOperationSeq == 3 &&
+      result.finalStore.timers.size == 1 &&
+      result.finalStore.activities.size == 1 &&
+      Machine.Store.commandPlanSize result.finalStore == 0)
+    "incremental operation-store shape diverged"
+  let some timer := result.finalStore.timers[0]?
+    | fail "incremental Timer machine was missing"
+  expect (timer.machine.state == .fired &&
+      timer.startedEventId.map (·.toInt64) == some 5)
+    "incremental Timer machine did not retain its durable identity"
+  let some activity := result.finalStore.activities[0]?
+    | fail "incremental Activity machine was missing"
+  match activity.machine.state with
+  | .scheduled none => pure ()
+  | _ => fail "incremental Activity was not finalized for the current completion"
+  expect (result.finalStore.lastHistoryEventId.map (·.toInt64) == some 8 &&
+      result.finalStore.lastWorkflowTaskCompletedEventId.map (·.toInt64) ==
+        some 4)
+    "incremental store History frontier changed"
+  expect (result.completion.intents.size == 1 &&
+      result.completion.commands.size == 1 &&
+      result.completion.messages.isEmpty &&
+      result.completion.queryResults.isEmpty &&
+      result.completion.legacyQueryResult.isNone &&
+      result.completion.forceCreateNewWorkflowTask &&
+      result.completion.coreUsedFlags.isEmpty)
+    "incremental current completion shape changed"
+  let some outgoing := result.completion.intents[0]?
+    | fail "incremental current completion lost its Activity"
+  match outgoing with
+  | .scheduleActivity attributes =>
+      expect (attributes.activity_id == "after-timer" &&
+          attributes.activity_type.map (·.name) == some "Process")
+        "incremental Activity command identity changed"
+  | _ => fail "incremental current completion lost its Activity"
+
+private def testRetainedSessionMatchesFullReplay : IO Unit := do
+  let started ← getOk "retained session start failed" <|
+    Engine.startSession "payments" sessionFrontend sessionInitialTask
+  expect (started.activationCount == 1 &&
+      started.finalState.phase == 1 &&
+      started.finalState.startedEventIds == #[3] &&
+      started.finalState.historyLengths == #[3] &&
+      started.matchedCommands.isEmpty &&
+      started.completion.intents.size == 1)
+    "retained session start result changed"
+  let some outgoing := started.completion.intents[0]?
+    | fail "retained session start did not emit its Timer"
+  match outgoing with
+  | .startTimer attributes =>
+      expect (attributes.timer_id == "wake")
+        "retained session start Timer identity changed"
+  | _ => fail "retained session start did not emit its Timer"
+
+  let advanced ← getOk "retained session advance failed" <|
+    Engine.advanceSession "payments" started.session
+      sessionDeltaTask
+  assertAdvancedSessionShape advanced
+
+  let replayed ← getOk "equivalent full replay failed" <|
+    Engine.run "payments" sessionFrontend <|
+      task (sessionInitialHistory ++ sessionDeltaHistory) 3 8
+  expect (replayed.activationCount == 2 &&
+      replayed.finalState.phase == advanced.finalState.phase &&
+      replayed.finalState.timerResolved == advanced.finalState.timerResolved &&
+      replayed.finalState.timerSeq.map (·.value) ==
+        advanced.finalState.timerSeq.map (·.value) &&
+      replayed.finalState.startedEventIds ==
+        advanced.finalState.startedEventIds &&
+      replayed.finalState.historyLengths == #[8, 8])
+    "retained execution diverged from full replay state"
+  expect (replayed.matchedCommands.map (·.eventId) == #[5] &&
+      replayed.finalStore.nextOperationSeq ==
+        advanced.finalStore.nextOperationSeq &&
+      replayed.finalStore.timers.size == advanced.finalStore.timers.size &&
+      replayed.finalStore.activities.size ==
+        advanced.finalStore.activities.size)
+    "retained execution diverged from full replay machinery"
+  let incrementalBytes ← encodeWireCommand
+    "incremental Activity command did not encode"
+    advanced.completion.commands[0]!
+  let replayBytes ← encodeWireCommand
+    "full-replay Activity command did not encode"
+    replayed.completion.commands[0]!
+  expect (incrementalBytes == replayBytes)
+    "retained execution did not produce byte-identical current output"
+  expect (replayed.completion.forceCreateNewWorkflowTask ==
+      advanced.completion.forceCreateNewWorkflowTask &&
+      replayed.completion.coreUsedFlags ==
+        advanced.completion.coreUsedFlags)
+    "retained completion flags diverged from full replay"
+
+private def testRetainedSessionValidationAndRollback : IO Unit := do
+  let started ← getOk "validation session start failed" <|
+    Engine.startSession "payments" sessionFrontend sessionInitialTask
+
+  match Engine.advanceSession "other" started.session
+      sessionDeltaTask with
+  | .error (.sessionNamespaceMismatch "payments" "other") => pure ()
+  | .error error => fail s!"session namespace error changed: {repr error}"
+  | .ok _ => fail "a retained session crossed namespaces"
+
+  let wrongWorkflowId : WorkflowTask := {
+    sessionDeltaTask with
+    workflow_execution := some {
+      workflow_id := "workflow-2"
+      run_id := "run-1"
+    }
+  }
+  match Engine.advanceSession "payments" started.session
+      wrongWorkflowId with
+  | .error (.sessionWorkflowIdMismatch "workflow-1" "workflow-2") => pure ()
+  | .error error => fail s!"session Workflow ID error changed: {repr error}"
+  | .ok _ => fail "a retained session crossed Workflow IDs"
+
+  let wrongRunId : WorkflowTask := {
+    sessionDeltaTask with
+    workflow_execution := some {
+      workflow_id := "workflow-1"
+      run_id := "run-2"
+    }
+  }
+  match Engine.advanceSession "payments" started.session
+      wrongRunId with
+  | .error (.sessionRunIdMismatch "run-1" "run-2") => pure ()
+  | .error error => fail s!"session Run ID error changed: {repr error}"
+  | .ok _ => fail "a retained session crossed Run IDs"
+
+  let wrongWorkflowType : WorkflowTask := {
+    sessionDeltaTask with
+    workflow_type := some { name := "OtherWorkflow" }
+  }
+  match Engine.advanceSession "payments" started.session
+      wrongWorkflowType with
+  | .error (.sessionWorkflowTypeMismatch
+      "EngineWorkflow" "OtherWorkflow") => pure ()
+  | .error error => fail s!"session Workflow type error changed: {repr error}"
+  | .ok _ => fail "a retained session crossed Workflow types"
+
+  let wrongFrontier := task sessionDeltaHistory 2 8
+  match Engine.advanceSession "payments" started.session
+      wrongFrontier with
+  | .error (.history (.invalidReplayFrontier 2 8)) => pure ()
+  | .error error => fail s!"session frontier error changed: {repr error}"
+  | .ok _ => fail "a retained session accepted a stale frontier"
+
+  let gapHistory := sessionDeltaHistory.set! 0
+    (workflowTaskCompleted 5 2 3)
+  match Engine.advanceSession "payments" started.session
+      (task gapHistory 3 8) with
+  | .error (.history (.noncontiguousEventId 4 5)) => pure ()
+  | .error error => fail s!"session Event ID gap error changed: {repr error}"
+  | .ok _ => fail "a retained session accepted an Event ID gap"
+
+  let failedCachedHistory := sessionDeltaHistory.set! 0
+    (workflowTaskFailed 4 2 3)
+  match Engine.advanceSession "payments" started.session
+      (task failedCachedHistory 3 8) with
+  | .error (.semanticHistory
+      (.incrementalHistoryDoesNotBeginWithWorkflowTaskCompletion 4 _)) =>
+      pure ()
+  | .error error => fail s!"failed cached-task error changed: {repr error}"
+  | .ok _ => fail "a failed cached Workflow Task advanced retained state"
+
+  match Engine.advanceSession "payments" started.session {
+      sessionDeltaTask with next_page_token := bytes #[0xaa]
+    } with
+  | .error (.incompleteHistory 1) => pure ()
+  | .error error => fail s!"incremental pagination error changed: {repr error}"
+  | .ok _ => fail "a partially paginated incremental History was executed"
+
+  match Engine.startSession "payments" sessionFrontend directQueryTask with
+  | .error .retainedLegacyQuery => pure ()
+  | .error error => fail s!"retained start Query error changed: {repr error}"
+  | .ok _ => fail "a direct Query created a retained session"
+  match Engine.advanceSession "payments" started.session {
+      sessionDeltaTask with query := some { query_type := "status" }
+    } with
+  | .error .retainedLegacyQuery => pure ()
+  | .error error => fail s!"retained advance Query error changed: {repr error}"
+  | .ok _ => fail "a direct Query advanced a retained session"
+
+  let recovered ← getOk "session did not roll back after validation error" <|
+    Engine.advanceSession "payments" started.session
+      sessionDeltaTask
+  assertAdvancedSessionShape recovered
+
+private def testRetainedSessionFoldsFailedPhysicalAttempt : IO Unit := do
+  let started ← getOk "failed-attempt session start failed" <|
+    Engine.startSession "payments" sessionFrontend sessionInitialTask
+  let delta := #[
+    workflowTaskCompleted 4 2 3,
+    timerStarted 5 4,
+    timerFired 6 5,
+    workflowTaskScheduled 7,
+    workflowTaskStarted 8 7 1_700_000_100,
+    workflowTaskFailed 9 7 8,
+    workflowTaskScheduled 10,
+    workflowTaskStarted 11 10 1_700_000_200
+  ]
+  let result ← getOk "incremental failed attempt was not folded" <|
+    Engine.advanceSession "payments" started.session
+      (task delta 8 11)
+  expect (result.activationCount == 1 &&
+      result.finalState.phase == 2 &&
+      result.finalState.startedEventIds == #[3, 11] &&
+      result.finalState.historyLengths == #[3, 11] &&
+      result.matchedCommands.map (·.eventId) == #[5])
+    "a failed physical attempt created a retained activation"
+
+private def testRetainedSessionCatchesUpSuccessfulTask : IO Unit := do
+  let started ← getOk "catch-up session start failed" <|
+    Engine.startSession "payments" sessionFrontend sessionInitialTask
+  let delta := sessionDeltaHistory ++ #[
+    workflowTaskCompleted 9 7 8,
+    activityScheduled 10 9,
+    workflowTaskScheduled 11,
+    workflowTaskStarted 12 11 1_700_000_200
+  ]
+  let advanced ← getOk "retained successful-task catch-up failed" <|
+    Engine.advanceSession "payments" started.session
+      (task delta 8 12)
+  expect (advanced.activationCount == 2 &&
+      advanced.finalState.phase == 3 &&
+      advanced.finalState.startedEventIds == #[3, 8, 12] &&
+      advanced.finalState.historyLengths == #[3, 12, 12] &&
+      advanced.matchedCommands.map (·.eventId) == #[5, 10] &&
+      advanced.matchedCommands.map (·.kind) ==
+        #[.startTimer, .scheduleActivity] &&
+      advanced.completion.intents.isEmpty)
+    "retained catch-up did not replay only the skipped successful task"
+  let replayed ← getOk "full catch-up comparison replay failed" <|
+    Engine.run "payments" sessionFrontend <|
+      task (sessionInitialHistory ++ delta) 8 12
+  expect (replayed.activationCount == 3 &&
+      replayed.finalState.phase == advanced.finalState.phase &&
+      replayed.finalState.startedEventIds ==
+        advanced.finalState.startedEventIds &&
+      replayed.finalState.historyLengths == #[12, 12, 12] &&
+      replayed.matchedCommands.map (·.eventId) == #[5, 10] &&
+      replayed.completion.intents.isEmpty)
+    "retained catch-up diverged from full replay"
+
+private def sideEffectPayload (value : UInt8) : Activation.Payloads := {
+  payloads := #[{ data := bytes #[value] }]
+}
+
+private def sideEffectRecorded
+    (eventId workflowTaskCompletedEventId : Int64)
+    (value : UInt8) : Event :=
+  let marker := SideEffect.markerAttributes (sideEffectPayload value)
+  {
+    event eventId Temporal.Proto.eventMarkerRecorded with
+    attributes := some (.marker_recorded_event_attributes {
+      marker_name := marker.marker_name
+      details := marker.details
+      workflow_task_completed_event_id := workflowTaskCompletedEventId
+    })
+  }
+
+private structure SessionSideEffectState where
+  phase : Nat := 0
+  startedEventIds : Array Int64 := #[]
+  replayedSequences : Array Nat := #[]
+
+private def emitSessionSideEffect
+    (store : Machine.Store.Store) (value : UInt8) :
+    Except String Machine.Store.Store :=
+  fromStore "retained SideEffect marker emission failed" <|
+    Machine.Store.emitImmediate store (.recordMarker
+      (SideEffect.markerAttributes (sideEffectPayload value)))
+
+private def sessionSideEffectFrontend :
+    Frontend SessionSideEffectState String := {
+  initial := {}
+  activate := fun state store activation => do
+    let some startedEventId :=
+        activation.metadata.workflowTaskStartedEventId.map (·.toInt64)
+      | throw "retained SideEffect activation omitted its Started Event ID"
+    let state := {
+      state with
+      startedEventIds := state.startedEventIds.push startedEventId
+    }
+    match state.phase with
+    | 0 => do
+        unless !activation.metadata.replaying &&
+            activation.sideEffects.isEmpty do
+          throw "initial retained SideEffect activation was not live"
+        let store ← emitSessionSideEffect store 1
+        pure { state := { state with phase := 1 }, store }
+    | 1 => do
+        unless !activation.metadata.replaying &&
+            activation.sideEffects.isEmpty do
+          throw "first retained SideEffect advance was not live"
+        let store ← emitSessionSideEffect store 2
+        pure { state := { state with phase := 2 }, store }
+    | 2 => do
+        unless activation.metadata.replaying &&
+            activation.sideEffects.size == 1 do
+          throw "committed retained activation omitted its replay marker"
+        let some marker := activation.sideEffects[0]?
+          | throw "committed retained activation lost its replay marker"
+        unless marker.sequence == 3 do
+          throw s!"retained SideEffect sequence changed: {marker.sequence}"
+        let some payload := marker.value.payloads[0]?
+          | throw "retained SideEffect marker omitted its value"
+        unless payload.data == bytes #[3] do
+          throw "retained SideEffect marker value changed"
+        let store ← fromStore "replayed SideEffect marker emission failed" <|
+          Machine.Store.emitImmediate store (.recordMarker
+            (SideEffect.markerAttributes marker.value))
+        pure {
+          state := {
+            state with
+            phase := 3
+            replayedSequences := state.replayedSequences.push marker.sequence
+          }
+          store
+        }
+    | _ => do
+        unless !activation.metadata.replaying &&
+            activation.sideEffects.isEmpty do
+          throw "current retained activation received replay SideEffects"
+        pure { state := { state with phase := state.phase + 1 }, store }
+}
+
+private def testRetainedSessionSideEffectSequence : IO Unit := do
+  let started ← getOk "SideEffect session start failed" <|
+    Engine.startSession "payments" sessionSideEffectFrontend
+      sessionInitialTask
+  expect (started.finalState.phase == 1 &&
+      started.completion.intents.map Replay.kindOfIntent == #[.recordMarker])
+    "live WFT 3 did not emit SideEffect marker sequence 1"
+
+  let firstDelta := #[
+    workflowTaskCompleted 4 2 3,
+    sideEffectRecorded 5 4 1,
+    workflowTaskScheduled 6,
+    workflowTaskStarted 7 6 1_700_000_100
+  ]
+  let first ← getOk "first SideEffect session advance failed" <|
+    Engine.advanceSession "payments" started.session (task firstDelta 3 7)
+  expect (first.activationCount == 1 &&
+      first.finalState.phase == 2 &&
+      first.finalState.startedEventIds == #[3, 7] &&
+      first.matchedCommands.map (·.eventId) == #[5] &&
+      first.matchedCommands.map (·.kind) == #[.recordMarker] &&
+      first.completion.intents.map Replay.kindOfIntent == #[.recordMarker])
+    "first retained advance did not settle sequence 1 and emit sequence 2"
+
+  let secondDelta := #[
+    workflowTaskCompleted 8 6 7,
+    sideEffectRecorded 9 8 2,
+    workflowTaskScheduled 10,
+    workflowTaskStarted 11 10 1_700_000_200,
+    workflowTaskCompleted 12 10 11,
+    sideEffectRecorded 13 12 3,
+    workflowTaskScheduled 14,
+    workflowTaskStarted 15 14 1_700_000_300
+  ]
+  let second ← getOk "SideEffect replay catch-up failed" <|
+    Engine.advanceSession "payments" first.session
+      (task secondDelta 11 15)
+  expect (second.activationCount == 2 &&
+      second.finalState.phase == 4 &&
+      second.finalState.startedEventIds == #[3, 7, 11, 15] &&
+      second.finalState.replayedSequences == #[3] &&
+      second.matchedCommands.map (·.eventId) == #[9, 13] &&
+      second.matchedCommands.map (·.kind) ==
+        #[.recordMarker, .recordMarker] &&
+      second.completion.intents.isEmpty)
+    "retained SideEffect ledger did not preserve sequence 3 across advances"
+
 private def testPollValidationBeforeFrontend : IO Unit := do
   match Engine.run "payments" countingFrontend
       (task #[workflowStarted, workflowTaskScheduled 2,
@@ -918,11 +1471,17 @@ def runTests : IO Unit := do
   testReplayUpdateProtocolSettlement
   testCurrentAdmittedUpdateSettlement
   testRetainedUpdateAcrossWorkflowTasks
+  testRetainedSessionUpdateLifecycle
   testDirectQueryMutationIsRejected
   testFailedPhysicalAttemptIsFolded
   testTerminalFinalization
+  testRetainedSessionMatchesFullReplay
+  testRetainedSessionValidationAndRollback
+  testRetainedSessionFoldsFailedPhysicalAttempt
+  testRetainedSessionCatchesUpSuccessfulTask
+  testRetainedSessionSideEffectSequence
   testPollValidationBeforeFrontend
-  IO.println "Temporal pure non-sticky Workflow engine tests passed"
+  IO.println "Temporal pure Workflow engine tests passed"
 
 end Temporal.Test.Engine
 

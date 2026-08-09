@@ -94,14 +94,19 @@ private def boundary (chunk : Chunk) : Except Error Boundary := do
     attempt := if attempt == 0 then 1 else attempt
   }
 
-/-- Build one activation from validated poll identity and logical boundary. -/
+/--
+Build one activation from validated poll identity and logical boundary.
+`absoluteHistoryLength` supplies the validated total when `task.history`
+contains only an incremental suffix.
+-/
 def build
     (temporalNamespace : String)
     (task : WorkflowTask)
     (chunk : Chunk)
     (jobs : Array Job)
     (sideEffects : Array SideEffectMarker := #[])
-    (patches : Array PatchMarker := #[]) :
+    (patches : Array PatchMarker := #[])
+    (absoluteHistoryLength : Option Nat := none) :
     Except Error WorkflowActivation := do
   let temporalNamespace ← requireIdentity .temporalNamespace temporalNamespace
   let some execution := task.workflow_execution
@@ -125,7 +130,7 @@ def build
     timestamp := boundary.timestamp
     replaying := chunk.replayActivation
     workflowTaskAttempt := boundary.attempt
-    historyLength := history.events.size
+    historyLength := absoluteHistoryLength.getD history.events.size
   }
   match WorkflowActivation.create? metadata jobs sideEffects patches with
   | some activation => pure activation

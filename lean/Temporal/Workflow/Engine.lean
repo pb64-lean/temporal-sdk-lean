@@ -10,12 +10,14 @@ import Temporal.Workflow.TaskChunk
 import Temporal.Workflow.UpdateBoundary
 
 /-!
-# Pure non-sticky Workflow engine
+# Pure Workflow engine
 
-This module turns one fully paginated Workflow Task poll into a validated
-completion.  It reconstructs both frontend and operation-machine state from
-the beginning of History on every call.  Task tokens, Worker identity, RPCs,
-caching, and sticky execution remain outside this boundary.
+This module turns validated Workflow Task polls into deterministic
+completions. A full-history call reconstructs frontend and operation-machine
+state from the beginning of History. A retained session can then advance that
+same state across strictly validated incremental History without replaying the
+cached activation. Task tokens, Worker identity, RPCs, cache ownership, and
+sticky queue routing remain outside this pure boundary.
 
 The frontend receives each logical activation and the current machine store.
 All Temporal operations must pass through that store; the frontend returns no
@@ -103,6 +105,12 @@ inductive Error (FrontendError : Type) where
   | semanticHistory (error : SemanticHistory.Error)
   | history (error : History.Error)
   | replayWorkflowTypeMismatch (expected actual : String)
+  | retainedLegacyQuery
+  | sessionNamespaceMismatch (expected actual : String)
+  | sessionWorkflowIdMismatch (expected actual : String)
+  | sessionRunIdMismatch (expected actual : String)
+  | sessionWorkflowTypeMismatch (expected actual : String)
+  | missingSessionContinuation
   | taskChunk (error : TaskChunk.Error)
   | missingCurrentChunk
   | terminalChunk (chunkIndex : Nat) (eventId : Int64)
@@ -149,6 +157,80 @@ private structure Cursor (State : Type) where
   updateState : UpdateBoundary.State := UpdateBoundary.State.empty
   currentPatchBaseIds : Option (Array String) := none
   currentIntroducesPatchUpsertFlag : Bool := false
+
+/--
+Opaque deterministic state retained after an open Workflow Task. A session is
+bound to one exact frontend, namespace, execution, Workflow type, and validated
+History continuation; callers cannot construct or mutate one independently.
+-/
+structure Session (State FrontendError : Type) where
+  private mk ::
+  private temporalNamespace : String
+  private execution : Activation.WorkflowExecution
+  private workflowType : WireWorkflowType
+  private continuation : History.Continuation
+  private cursor : Cursor State
+  /-- The exact deterministic language boundary that created `cursor`. -/
+  private frontend : Frontend State FrontendError
+
+/--
+A current-task result paired with candidate state for its next incremental
+poll. A Worker may publish this session only after the current completion RPC
+succeeds; failed settlement must leave the prior cache entry unchanged.
+-/
+structure SessionResult (State FrontendError : Type) extends Result State where
+  session : Session State FrontendError
+
+private structure TaskIdentity where
+  execution : Activation.WorkflowExecution
+  workflowType : WireWorkflowType
+
+private def taskIdentity
+    (temporalNamespace : String) (task : WorkflowTask) :
+    Except (Error FrontendError) TaskIdentity := do
+  if temporalNamespace.isEmpty then
+    throw (.activationBuilder (.missingIdentity .temporalNamespace))
+  let some execution := task.workflow_execution
+    | throw (.activationBuilder (.missingIdentity .workflowId))
+  if execution.workflow_id.isEmpty then
+    throw (.activationBuilder (.missingIdentity .workflowId))
+  if execution.run_id.isEmpty then
+    throw (.activationBuilder (.missingIdentity .runId))
+  let some workflowType := task.workflow_type
+    | throw (.activationBuilder (.missingIdentity .workflowType))
+  if workflowType.name.isEmpty then
+    throw (.activationBuilder (.missingIdentity .workflowType))
+  pure { execution, workflowType }
+
+private def validateSessionIdentity
+    (temporalNamespace : String)
+    (task : WorkflowTask) (session : Session State FrontendError) :
+    Except (Error FrontendError) Unit := do
+  let identity ← taskIdentity temporalNamespace task
+  unless temporalNamespace == session.temporalNamespace do
+    throw (.sessionNamespaceMismatch session.temporalNamespace
+      temporalNamespace)
+  unless identity.execution.workflow_id == session.execution.workflow_id do
+    throw (.sessionWorkflowIdMismatch session.execution.workflow_id
+      identity.execution.workflow_id)
+  unless identity.execution.run_id == session.execution.run_id do
+    throw (.sessionRunIdMismatch session.execution.run_id
+      identity.execution.run_id)
+  unless identity.workflowType.name == session.workflowType.name do
+    throw (.sessionWorkflowTypeMismatch session.workflowType.name
+      identity.workflowType.name)
+
+/-- Clear task-local output and metrics without discarding durable state. -/
+private def Cursor.beginIncremental (cursor : Cursor State) : Cursor State := {
+  cursor with
+  matchedCommands := #[]
+  activationCount := 0
+  currentQueryResults := none
+  currentMessages := none
+  forceCreateNewWorkflowTask := false
+  currentPatchBaseIds := none
+  currentIntroducesPatchUpsertFlag := false
+}
 
 private def firstEventId (chunk : TaskChunk.Chunk) : Int64 :=
   chunk.events[0]?.map (·.event_id) |>.getD 0
@@ -270,6 +352,13 @@ private def isSearchAttributesIntent : Command.Intent → Bool
   | .upsertSearchAttributes _ => true
   | _ => false
 
+private def liveSideEffectCount (commands : Array Command.Intent) : Nat :=
+  commands.foldl (fun count command => match command with
+    | .recordMarker attributes =>
+        if attributes.marker_name == SideEffect.markerName then count + 1
+        else count
+    | _ => count) 0
+
 private def sanitizeReservedPatchUpsert : Command.Intent → Command.Intent
   | .upsertSearchAttributes attributes =>
       .upsertSearchAttributes (Patch.sanitizeVersionSearchAttribute attributes)
@@ -355,8 +444,13 @@ private def applyChunk
   let jobs :=
     mergeUpdateJobs drained.jobs updateDelivery.jobs ++
       (if current then delivery.jobs else #[])
+  let absoluteHistoryLength :=
+    if task.started_event_id > 0 then
+      some task.started_event_id.toNatClampNeg
+    else
+      none
   let activation ← match ActivationBuilder.build temporalNamespace task chunk
-      jobs sideEffects patches with
+      jobs sideEffects patches absoluteHistoryLength with
     | .ok activation => pure activation
     | .error error => throw (.activationBuilder error)
   let turn ← match frontend.activate cursor.state drained.store activation with
@@ -395,6 +489,11 @@ private def applyChunk
     deduplicated
   let patchBaseIds := cursor.patchIds
   let patchIds := recordPatchIds patchBaseIds commands
+  let nextRecordedSideEffectSequence :=
+    if current then
+      cursor.nextRecordedSideEffectSequence + liveSideEffectCount commands
+    else
+      cursor.nextRecordedSideEffectSequence
   pure {
     cursor with
     state := turn.state
@@ -406,6 +505,7 @@ private def applyChunk
       if current then some turn.queryResults else cursor.currentQueryResults
     currentMessages :=
       if current then some finalized.messages else cursor.currentMessages
+    nextRecordedSideEffectSequence
     patchIds
     currentPatchBaseIds :=
       if current then some patchBaseIds else cursor.currentPatchBaseIds
@@ -505,6 +605,79 @@ private def applyChunks
       let cursor ← applyChunk temporalNamespace task delivery updateDelivery
         frontend cursor chunk indexed.markers patches
       applyChunks temporalNamespace task delivery frontend following cursor
+
+private structure OpenExecution (State : Type) where
+  result : Result State
+  cursor : Cursor State
+  timeline : History.Timeline
+
+private def finishCurrent
+    (delivery : QueryBoundary.Delivery) (cursor : Cursor State) :
+    Except (Error FrontendError) (Result State) := do
+  let some intents := cursor.pendingCommands
+    | throw .missingCurrentChunk
+  let some queryResults := cursor.currentQueryResults
+    | throw .missingCurrentChunk
+  let some messages := cursor.currentMessages
+    | throw .missingCurrentChunk
+  let successful : Activation.SuccessfulCompletion Command.Intent := {
+    commands := intents
+    queryResults
+    updateResults := #[]
+  }
+  let encodedQueries ← match QueryBoundary.encodeCompletion delivery
+      successful with
+    | .ok encoded => pure encoded
+    | .error error => throw (.queryCompletion error)
+  let some patchBaseIds := cursor.currentPatchBaseIds
+    | throw .missingCurrentChunk
+  let commands ← match encodeCurrentCommands intents patchBaseIds with
+    | .ok encoded => pure encoded
+    | .error error => throw (.commandEncoding error)
+  pure {
+    finalState := cursor.state
+    finalStore := cursor.store
+    completion := {
+      intents
+      commands
+      messages
+      queryResults := encodedQueries.queryResults
+      legacyQueryResult := encodedQueries.legacyResult
+      forceCreateNewWorkflowTask := cursor.forceCreateNewWorkflowTask
+      coreUsedFlags :=
+        if cursor.currentIntroducesPatchUpsertFlag then #[2] else #[]
+    }
+    activationCount := cursor.activationCount
+    matchedCommands := cursor.matchedCommands
+  }
+
+private def executeTimeline
+    (temporalNamespace : String)
+    (frontend : Frontend State FrontendError)
+    (task : WorkflowTask) (delivery : QueryBoundary.Delivery)
+    (initialCursor : Cursor State) (timeline : History.Timeline) :
+    Except (Error FrontendError) (OpenExecution State) := do
+  let chunks ← match TaskChunk.fromTimeline timeline with
+    | .ok chunks => pure chunks
+    | .error error => throw (.taskChunk error)
+  validateChunks timeline chunks
+  let cursor ← applyChunks temporalNamespace task delivery frontend
+    chunks.toList initialCursor
+  let result ← finishCurrent delivery cursor
+  pure { result, cursor, timeline }
+
+private def executeOpen
+    (temporalNamespace : String)
+    (frontend : Frontend State FrontendError)
+    (task : WorkflowTask) (delivery : QueryBoundary.Delivery) :
+    Except (Error FrontendError) (OpenExecution State) := do
+  let timeline ← match History.normalize task with
+    | .ok timeline => pure timeline
+    | .error error => throw (.history error)
+  executeTimeline temporalNamespace frontend task delivery {
+    state := frontend.initial
+    store := Machine.Store.empty
+  } timeline
 
 private partial def applyQueryReplayChunks
     (temporalNamespace : String)
@@ -721,15 +894,9 @@ def replayClosed
     terminalEventId
   }
 
-/--
-Replay one fully paginated, open non-sticky Workflow Task and produce only the
-wire Commands and query results belonging to its current activation.
--/
-def run
-    (temporalNamespace : String)
-    (frontend : Frontend State FrontendError)
+private def prepareFullTask
     (task : WorkflowTask) :
-    Except (Error FrontendError) (Result State) := do
+    Except (Error FrontendError) QueryBoundary.Delivery := do
   unless task.next_page_token.isEmpty do
     throw (.incompleteHistory task.next_page_token.size)
   let some history := task.history
@@ -740,58 +907,91 @@ def run
   let delivery ← match QueryBoundary.extract task with
     | .ok delivery => pure delivery
     | .error error => throw (.queryDelivery error)
+  pure delivery
+
+/--
+Replay one fully paginated, open Workflow Task and produce only the wire
+Commands and query results belonging to its current activation.
+-/
+def run
+    (temporalNamespace : String)
+    (frontend : Frontend State FrontendError)
+    (task : WorkflowTask) :
+    Except (Error FrontendError) (Result State) := do
+  let delivery ← prepareFullTask task
   if delivery.legacy then
     return ← runQuerySnapshot temporalNamespace frontend task delivery
-  let timeline ← match History.normalize task with
+  pure (← executeOpen temporalNamespace frontend task delivery).result
+
+/--
+Execute a complete open History once and retain its deterministic state for a
+subsequent incremental poll. Direct legacy-query snapshots are intentionally
+outside the retained-session protocol.
+-/
+def startSession
+    (temporalNamespace : String)
+    (frontend : Frontend State FrontendError)
+    (task : WorkflowTask) :
+    Except (Error FrontendError) (SessionResult State FrontendError) := do
+  let delivery ← prepareFullTask task
+  if delivery.legacy then
+    throw .retainedLegacyQuery
+  let identity ← taskIdentity temporalNamespace task
+  let executed ← executeOpen temporalNamespace frontend task delivery
+  let some continuation := executed.timeline.continuation?
+    | throw .missingSessionContinuation
+  pure {
+    toResult := executed.result
+    session := {
+      temporalNamespace
+      execution := identity.execution
+      workflowType := identity.workflowType
+      continuation
+      cursor := executed.cursor
+      frontend
+    }
+  }
+
+/--
+Advance an immutable retained session across one validated partial History.
+The cached activation is settled from the first completion event but is never
+run again. Any later committed activations are replayed from retained state
+before the new logical current activation runs.
+-/
+def advanceSession
+    (temporalNamespace : String)
+    (session : Session State FrontendError)
+    (task : WorkflowTask) :
+    Except (Error FrontendError) (SessionResult State FrontendError) := do
+  unless task.next_page_token.isEmpty do
+    throw (.incompleteHistory task.next_page_token.size)
+  let some history := task.history
+    | throw (.history .missingHistory)
+  validateSessionIdentity temporalNamespace task session
+  let delivery ← match QueryBoundary.extract task with
+    | .ok delivery => pure delivery
+    | .error error => throw (.queryDelivery error)
+  if delivery.legacy then
+    throw .retainedLegacyQuery
+  match SemanticHistory.validateIncremental session.continuation
+      history.events with
+  | .ok () => pure ()
+  | .error error => throw (.semanticHistory error)
+  let timeline ← match
+      History.normalizeIncremental task session.continuation with
     | .ok timeline => pure timeline
     | .error error => throw (.history error)
-  let chunks ← match TaskChunk.fromTimeline timeline with
-    | .ok chunks => pure chunks
-    | .error error => throw (.taskChunk error)
-  validateChunks timeline chunks
-  let cursor ← applyChunks temporalNamespace task delivery frontend
-    chunks.toList {
-      state := frontend.initial
-      store := Machine.Store.empty
-    }
-  let some intents := cursor.pendingCommands
-    | throw .missingCurrentChunk
-  let some queryResults := cursor.currentQueryResults
-    | throw .missingCurrentChunk
-  let some messages := cursor.currentMessages
-    | throw .missingCurrentChunk
-  let successful : Activation.SuccessfulCompletion Command.Intent := {
-    commands := intents
-    queryResults
-    updateResults := #[]
-  }
-  let encodedQueries ← match QueryBoundary.encodeCompletion delivery
-      successful with
-    | .ok encoded => pure encoded
-    | .error error => throw (.queryCompletion error)
-  let some patchBaseIds := cursor.currentPatchBaseIds
-    | throw .missingCurrentChunk
-  let commands ← match encodeCurrentCommands intents patchBaseIds with
-    | .ok encoded => pure encoded
-    | .error error => throw (.commandEncoding error)
+  let executed ← executeTimeline temporalNamespace session.frontend task delivery
+    session.cursor.beginIncremental timeline
+  let some continuation := executed.timeline.continuation?
+    | throw .missingSessionContinuation
   pure {
-    finalState := cursor.state
-    finalStore := cursor.store
-    completion := {
-      intents
-      commands
-      messages
-      queryResults := encodedQueries.queryResults
-      legacyQueryResult := encodedQueries.legacyResult
-      forceCreateNewWorkflowTask := cursor.forceCreateNewWorkflowTask
-      coreUsedFlags :=
-        if cursor.currentIntroducesPatchUpsertFlag then
-          #[2]
-        else
-          #[]
+    toResult := executed.result
+    session := {
+      session with
+      continuation
+      cursor := executed.cursor
     }
-    activationCount := cursor.activationCount
-    matchedCommands := cursor.matchedCommands
   }
 
 end Temporal.Workflow.Engine

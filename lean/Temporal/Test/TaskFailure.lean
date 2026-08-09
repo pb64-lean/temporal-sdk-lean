@@ -105,6 +105,15 @@ private def testEngineClassification : IO Unit := do
       (.updateCompletion (.replayLifecycleMismatch "update-1")))
     .nondeterminism Temporal.Proto.workflowTaskFailedCauseNonDeterministic
     Temporal.Failure.nondeterminismFailureType
+  let _ ← expectTask (ofEngineError (FrontendError := String)
+      (.sessionRunIdMismatch "cached-run" "polled-run"))
+    .handler Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    Temporal.Failure.handlerFailureType
+  let _ ← expectTask (ofEngineError (FrontendError := String)
+      .retainedLegacyQuery)
+    .unsupportedFeature
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "UnsupportedWorkflowFeatureError"
 
   let nondeterministicAbort : Temporal.Workflow.Engine.Error
       (Temporal.Workflow.Deterministic.Error String) :=

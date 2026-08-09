@@ -95,6 +95,24 @@ private def workflowCompleted
   })
 }
 
+private def initialContinuation : IO Temporal.Workflow.History.Continuation := do
+  let task : Temporal.Workflow.History.WorkflowTask := {
+    task_token := ByteArray.mk #[1]
+    previous_started_event_id := 0
+    started_event_id := 3
+    history := some { events := #[
+      workflowStarted 1,
+      workflowTaskScheduled 2,
+      workflowTaskStarted 3 2
+    ] }
+  }
+  let timeline ← match Temporal.Workflow.History.normalize task with
+  | .ok timeline => pure timeline
+  | .error error => fail s!"initial timeline was rejected: {repr error}"
+  let some continuation := timeline.continuation?
+    | fail "validated initial timeline did not expose a continuation"
+  pure continuation
+
 private def attributedKnownEvents : Array Event := #[
   workflowStarted 41,
   { baseEvent 41 Temporal.Proto.eventWorkflowExecutionCompleted with
@@ -358,6 +376,49 @@ private def testTerminalMustBeLast : IO Unit := do
       (.terminalEventIsNotLast 2 terminal.event_type.toInt32)
       s!"history continued after terminal event {terminal.event_type.toInt32}"
 
+private def testIncrementalValidation : IO Unit := do
+  let continuation ← initialContinuation
+  expectOk (validateIncremental continuation #[
+      workflowTaskCompleted 4 2 3,
+      signal 5,
+      workflowTaskScheduled 6,
+      workflowTaskStarted 7 6
+    ]) "valid incremental semantic history was rejected"
+  expectError (validateIncremental continuation #[])
+    .emptyIncrementalHistory
+    "empty incremental semantic history was accepted"
+  expectError (validateIncremental continuation #[
+      workflowTaskFailed 4 2 3,
+      workflowTaskScheduled 5,
+      workflowTaskStarted 6 5
+    ]) (.incrementalHistoryDoesNotBeginWithWorkflowTaskCompletion 4
+      Temporal.Proto.eventWorkflowTaskFailed.toInt32)
+    "a failed cached task was accepted as an incremental continuation"
+  expectError (validateIncremental continuation #[
+      workflowTaskCompleted 4 99 3,
+      workflowTaskScheduled 5,
+      workflowTaskStarted 6 5
+    ]) (.workflowTaskOutcomeScheduleMismatch 4 2 99)
+    "cached Workflow Task completion accepted a foreign schedule reference"
+  expectError (validateIncremental continuation #[
+      workflowTaskCompleted 4 2 99,
+      workflowTaskScheduled 5,
+      workflowTaskStarted 6 5
+    ]) (.workflowTaskOutcomeStartMismatch 4 3 99)
+    "cached Workflow Task completion accepted a foreign start reference"
+  expectError (validateIncremental continuation #[
+      workflowTaskCompleted 4 2 3,
+      workflowTaskScheduled 5
+    ]) .incrementalHistoryDoesNotEndAtWorkflowTaskStart
+    "incremental semantic history without a final open task was accepted"
+  expectError (validateIncremental continuation #[
+      workflowTaskCompleted 4 2 3,
+      workflowTaskScheduled 5,
+      workflowTaskStarted 6 5,
+      signal 7
+    ]) .incrementalHistoryDoesNotEndAtWorkflowTaskStart
+    "incremental semantic history continued after its open task"
+
 def run : IO Unit := do
   testEveryKnownEventAcceptsItsExactAttribute
   testAttributedHappyPaths
@@ -366,6 +427,7 @@ def run : IO Unit := do
   testUnknownEventPolicy
   testWorkflowTaskReferences
   testTerminalMustBeLast
+  testIncrementalValidation
   IO.println "Temporal semantic-history validation tests passed"
 
 end Temporal.Test.SemanticHistory
