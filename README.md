@@ -36,7 +36,10 @@ cancellation, termination, and describe.
 
 The Activity Worker owns polling, concurrency backpressure, heartbeat
 liveness, cancellation settlement, registration and dispatch, graceful
-shutdown, and reconnect supervision.  The non-sticky Workflow engine validates
+shutdown, and reconnect supervision.  Workflow Task polling and execution
+support a configurable bounded set of task owners.  With multiple slots, one
+slow Workflow Task does not monopolize the worker; every accepted task is still
+joined before shutdown completes.  The non-sticky Workflow engine validates
 and chunks complete histories, constructs typed activations, runs a
 deterministic Lean Workflow scheduler, and checks ordered command replay.  Its
 explicit state machines cover Activities, Timers, Child Workflows, external

@@ -10,7 +10,8 @@ import Std.Sync.Mutex
 /-!
 # Owned Temporal worker poll supervisor
 
-This runtime owns two non-sticky poll loops and every task token they receive.
+This runtime owns a bounded set of non-sticky Workflow poll/execute loops, one
+Activity poll loop, and every task token they receive.
 The workflow-task handler and activity implementations remain injected: a
 workflow task reaches one `WorkflowTaskHandler`, and activity tasks are routed
 by activity type through a caller-built `Registry`.  A body is executed once;
@@ -535,6 +536,17 @@ end ActivitySupervisorSnapshot
 structure Effects where
   sleepMs : Nat → IO Unit := fun milliseconds =>
     IO.sleep (UInt32.ofNat milliseconds)
+  /--
+  Observation before a configured Workflow poller publishes its readiness.
+  Production is inert; deterministic ownership tests may gate one indexed
+  poller to prove that aggregate readiness waits for every loop.
+  -/
+  beforeWorkflowPollerStart : Nat → IO Unit := fun _ => pure ()
+  /-- Allocate one indexed Workflow poller behind the worker publication gate. -/
+  spawnWorkflowPoller :
+      Nat → IO (Except Error Unit) →
+        IO (Task (Except IO.Error (Except Error Unit))) :=
+    fun _ action => IO.asTask action Task.Priority.dedicated
   spawnActivity :
       IO (Except Error Unit) →
         IO (Task (Except IO.Error (Except Error Unit))) :=
@@ -613,6 +625,8 @@ structure Runtime where
   handlers : Handlers
   effects : Effects := {}
   maxConcurrentActivities : Nat := 512
+  /-- Maximum concurrently polled or executing Workflow Tasks. -/
+  maxConcurrentWorkflowTasks : Nat := 1
 
 /--
 Build a production runtime over one connection owner.  The immutable server
@@ -626,7 +640,8 @@ def Runtime.ofConnection
     (handlers : Handlers)
     (effects : Effects := {})
     (maxConcurrentActivities : Nat := 512)
-    (expectedNamespaceIdentity : Option String := none) : Runtime := {
+    (expectedNamespaceIdentity : Option String := none)
+    (maxConcurrentWorkflowTasks : Nat := 1) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -636,6 +651,7 @@ def Runtime.ofConnection
   handlers
   effects
   maxConcurrentActivities
+  maxConcurrentWorkflowTasks
 }
 
 def Runtime.createForTest
@@ -646,7 +662,8 @@ def Runtime.createForTest
     (maxConcurrentActivities : Nat := 512)
     (namespaceIdentity : String := "")
     (sdkMetadataSupported : Bool := true)
-    (runWorkerGenerationForTest : Option GenerationRunner := none) : Runtime := {
+    (runWorkerGenerationForTest : Option GenerationRunner := none)
+    (maxConcurrentWorkflowTasks : Nat := 1) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -657,6 +674,7 @@ def Runtime.createForTest
   handlers
   effects
   maxConcurrentActivities
+  maxConcurrentWorkflowTasks
 }
 
 structure Owner where
@@ -694,6 +712,33 @@ private abbrev ActivityOwnedTask :=
 private abbrev PollReadiness :=
   IO.Promise (Except Error Unit)
 
+/--
+All poller tasks are allocated behind this gate. `some true` publishes the
+fully owned worker topology; `some false` aborts partial allocation before any
+Poll RPC or user handler can run.
+-/
+private abbrev PollerStartGate := IO.Promise (Option Bool)
+
+private def awaitPollerStart
+    (gate : PollerStartGate) (readiness : PollReadiness)
+    (context : String) : IO (Except Error Bool) := do
+  let some disposition ← IO.wait gate.result?
+    | let error := Error.localFailure .supervisor
+        s!"{context} start publication was dropped"
+      readiness.resolve (.error error)
+      return .error error
+  let some start := disposition
+    | let error := Error.localFailure .supervisor
+        s!"{context} start publication was empty"
+      readiness.resolve (.error error)
+      return .error error
+  if start then
+    pure (.ok true)
+  else
+    readiness.resolve (.error (.localFailure .supervisor
+      s!"{context} was aborted before worker publication"))
+    pure (.ok false)
+
 private def awaitPollReadiness
     (readiness : PollReadiness)
     (context : String) : IO (Except Error Unit) := do
@@ -708,6 +753,17 @@ private def awaitOptionalPollReadiness
   match readiness with
   | some readiness => awaitPollReadiness readiness context
   | none => pure (.ok ())
+
+private def awaitPollReadinesses
+    (readinesses : Array PollReadiness)
+    (context : String) : IO (Except Error Unit) := do
+  let mut index := 0
+  for readiness in readinesses do
+    index := index + 1
+    match ← awaitPollReadiness readiness s!"{context} {index}" with
+    | .ok () => pure ()
+    | .error error => return .error error
+  pure (.ok ())
 
 private inductive PublishedActivity where
   | spawned (task : ActivityOwnedTask)
@@ -1905,7 +1961,8 @@ private partial def fetchHistoryPages
 private def completeWorkflowLease
     (runtime : Runtime) (task : WorkflowTask)
     (resourceId : String) (reply : WorkflowReply) :
-    IO (Except Error (Array ActivityTask)) := do
+    IO (Except Error
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse) := do
   let response ← match ← replyWithRetry runtime .workflowResponse
       "could not complete the Temporal workflow task" 2 <|
       runtime.service.completeWorkflowTask {
@@ -1924,14 +1981,7 @@ private def completeWorkflowLease
       } with
     | .ok response => pure response
     | .error error => return .error error
-  if response.workflow_task.isSome then
-    pure (.error (.localFailure .workflowResponse
-      "Temporal returned an unowned follow-up workflow task"))
-  else
-    -- The command boundary currently disables eager execution, but every
-    -- unexpected returned task token still transfers to this worker and must
-    -- receive a terminal settlement before polling continues.
-    pure (.ok response.activity_tasks)
+  pure (.ok response)
 
 private def heartbeat
     (runtime : Runtime)
@@ -2015,9 +2065,14 @@ private def handleActivityTask
   if task.task_token.isEmpty then
     return .error (.localFailure .activityPoll
       "Temporal returned an activity task without a task token")
-  let some resourceId := workflowResourceId? task.workflow_execution
-    | return .error (.localFailure .activityPoll
-        "Temporal returned an activity task without a workflow resource ID")
+  let resourceId? := workflowResourceId? task.workflow_execution
+  if resourceId?.isNone then
+    let primary := Error.localFailure .activityPoll
+      "Temporal returned an activity task without a workflow resource ID"
+    settleActivityOrAbandon runtime task ""
+      (.failed { «message» := primary.detail })
+    return .error primary
+  let resourceId := resourceId?.getD ""
   if task.workflow_type.isNone || task.activity_type.isNone ||
       task.input.isNone then
     let primary := Error.localFailure .activityPoll
@@ -2057,14 +2112,13 @@ private def settleUnstartedActivity
   if task.task_token.isEmpty then
     pure (.error (.localFailure .activityPoll
       "Temporal returned an activity task without a task token"))
-  else match workflowResourceId? task.workflow_execution with
-    | none =>
-        pure (.error (.localFailure .activityPoll
-          "Temporal returned an activity task without a workflow resource ID"))
-    | some resourceId => do
-        settleActivityOrAbandon runtime task resourceId
-          (.failed { «message» := detail })
-        pure (.ok ())
+  else
+    let resourceId? := workflowResourceId? task.workflow_execution
+    let settlementDetail := if resourceId?.isSome then detail else
+      "Temporal returned an activity task without a workflow resource ID"
+    settleActivityOrAbandon runtime task (resourceId?.getD "")
+      (.failed { «message» := settlementDetail })
+    pure (.ok ())
 
 private def ActivitySupervisor.submitReserved
     (supervisor : ActivitySupervisor)
@@ -2261,8 +2315,12 @@ private partial def workflowLoop
       let legacyQuery := task.query.isSome
       let resourceId? := workflowResourceId? task.workflow_execution
       if !legacyQuery && resourceId?.isNone then
-        return .error (.localFailure .workflowPoll
-          "Temporal returned a workflow task without a workflow resource ID")
+        let detail :=
+          "Temporal returned a workflow task without a workflow resource ID"
+        match ← failTaskLease runtime task "" detail with
+        | .ok () =>
+            return ← workflowLoop runtime signals activities readiness .clear
+        | .error cleanup => return .error cleanup
       let resourceId := resourceId?.getD ""
       if task.workflow_type.isNone || task.history.isNone then
         let primary := Error.localFailure .workflowPoll
@@ -2352,11 +2410,27 @@ private partial def workflowLoop
               return ← workflowLoop runtime signals activities readiness .clear
           | .error cleanup => return .error cleanup
         match ← completeWorkflowLease runtime task resourceId reply with
-        | .ok eagerTasks =>
-            match ← handleEagerActivityTasks activities eagerTasks with
-            | .ok () =>
-                workflowLoop runtime signals activities readiness .clear
+        | .ok response =>
+            match ← handleEagerActivityTasks activities
+                response.activity_tasks with
             | .error error => pure (.error error)
+            | .ok () =>
+                match response.workflow_task with
+                | none =>
+                    workflowLoop runtime signals activities readiness .clear
+                | some followup =>
+                    let detail :=
+                      "Temporal returned an unexpected follow-up workflow task while immediate return was disabled"
+                    if followup.task_token.isEmpty then
+                      pure (.error (.localFailure .workflowResponse detail))
+                    else
+                      let followupResourceId :=
+                        (workflowResourceId? followup.workflow_execution).getD ""
+                      match ← failTaskLease runtime followup
+                          followupResourceId detail with
+                      | .ok () =>
+                          pure (.error (.localFailure .workflowResponse detail))
+                      | .error cleanup => pure (.error cleanup)
         | .error error => pure (.error error)
 
 private partial def activityLoop
@@ -2469,12 +2543,92 @@ private def joinOptionalTask
   | some task => joinTask task context
   | none => pure (.ok ())
 
+private def joinTasks
+    (tasks : Array PollTask) (context : String) :
+    IO (Except Error Unit) := do
+  let mut firstFailure : Option Error := none
+  for index in [0:tasks.size] do
+    match ← joinTask tasks[index]! s!"{context} {index + 1}" with
+    | .ok () => pure ()
+    | .error error =>
+        if firstFailure.isNone then
+          firstFailure := some error
+  match firstFailure with
+  | some error => pure (.error error)
+  | none => pure (.ok ())
+
+private inductive WorkflowPollerAllocation where
+  | complete (pollers : Array PollTask)
+  | failed (pollers : Array PollTask)
+
+private def spawnWorkflowPollers
+    (runtime : Runtime)
+    (signals : StopSignals)
+    (activities : ActivitySupervisor)
+    (startGate : PollerStartGate)
+    (readinesses : Array PollReadiness) :
+    IO WorkflowPollerAllocation := do
+  let mut pollers : Array PollTask := #[]
+  let mut pollerIndex := 0
+  for readiness in readinesses do
+    let index := pollerIndex
+    pollerIndex := pollerIndex + 1
+    let spawned : Except IO.Error PollTask ← try
+      pure (Except.ok (← runtime.effects.spawnWorkflowPoller index
+        (supervised activities
+          (do
+            match ← awaitPollerStart startGate readiness
+                s!"Temporal workflow poller {index + 1}" with
+            | .error error => pure (.error error)
+            | .ok false => pure (.ok ())
+            | .ok true =>
+                let observed : Except Error Unit ← try
+                  runtime.effects.beforeWorkflowPollerStart index
+                  pure (Except.ok ())
+                catch _ =>
+                  pure (Except.error (.localFailure .supervisor
+                    s!"Temporal workflow poller {index + 1} start observation failed"))
+                match observed with
+                | Except.ok () =>
+                    workflowLoop runtime signals activities readiness
+                | Except.error error =>
+                    readiness.resolve (.error error)
+                    pure (.error error)))))
+    catch error =>
+      pure (Except.error error)
+    match spawned with
+    | .ok task => pollers := pollers.push task
+    | .error _ => return .failed pollers
+  pure (.complete pollers)
+
+private def cleanupBeforeWorkerPublication
+    (activities : ActivitySupervisor)
+    (startGate : PollerStartGate)
+    (workflow : Array PollTask)
+    (activity : Option PollTask)
+    (reaper : PollTask) : IO (Option Error) := do
+  startGate.resolve (some false)
+  activities.requestClose
+  let workflowResult ← joinTasks workflow "Temporal workflow poller"
+  let activityResult ← joinOptionalTask activity "Temporal activity poller"
+  let reaperResult ← joinTask reaper "Temporal activity supervisor"
+  match workflowResult with
+  | .error error => pure (some error)
+  | .ok () =>
+      match activityResult with
+      | .error error => pure (some error)
+      | .ok () =>
+          match reaperResult with
+          | .error error => pure (some error)
+          | .ok () => pure none
+
 private def joinOwned
     (activities : ActivitySupervisor)
-    (workflow activity : Option PollTask)
+    (workflow : Array PollTask)
+    (activity : Option PollTask)
     (reaper : PollTask) : IO (Except Error Unit) := do
   let workflowResult ←
-    joinOptionalTask workflow "Temporal workflow poller"
+    joinTasks workflow "Temporal workflow poller"
   match workflowResult with
   | .ok () => pure ()
   | .error error => activities.recordFailure error
@@ -2509,7 +2663,8 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         (!Temporal.Identifiers.isSafeNonBlank runtime.namespaceIdentity ||
           256 < runtime.namespaceIdentity.toUTF8.size)) ||
       (runtime.handlers.pollerMode.pollsWorkflow &&
-        !runtime.sdkMetadataSupported) ||
+        (!runtime.sdkMetadataSupported ||
+          runtime.maxConcurrentWorkflowTasks == 0)) ||
       runtime.maxConcurrentActivities == 0 then
     return .error (.localFailure .configuration
       "Temporal worker settings are incomplete")
@@ -2537,23 +2692,25 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     | Except.error _ => return .error (.localFailure .supervisor
         "could not allocate the Temporal activity supervisor")
   let readinessResult :
-      Except IO.Error (Option PollReadiness × Option PollReadiness) ← try
-    let workflowReadiness ←
-      if runtime.handlers.pollerMode.pollsWorkflow then
+      Except IO.Error
+        (PollerStartGate × Array PollReadiness × Option PollReadiness) ← try
+    let startGate : PollerStartGate ← IO.Promise.new
+    let mut workflowReadiness : Array PollReadiness := #[]
+    if runtime.handlers.pollerMode.pollsWorkflow then
+      for _ in [0:runtime.maxConcurrentWorkflowTasks] do
         let readiness : PollReadiness ← IO.Promise.new
-        pure (some readiness)
-      else
-        pure none
+        workflowReadiness := workflowReadiness.push readiness
     let activityReadiness ←
       if runtime.handlers.pollerMode.pollsActivity then
         let readiness : PollReadiness ← IO.Promise.new
         pure (some readiness)
       else
         pure none
-    pure (Except.ok (workflowReadiness, activityReadiness))
+    pure (Except.ok (startGate, workflowReadiness, activityReadiness))
   catch error =>
     pure (Except.error error)
-  let (workflowReadiness, activityReadiness) ← match readinessResult with
+  let (startGate, workflowReadiness, activityReadiness) ←
+      match readinessResult with
     | Except.ok readiness => pure readiness
     | Except.error _ =>
         activities.requestClose
@@ -2569,41 +2726,44 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         activities.requestClose
         return .error (.localFailure .supervisor
           "could not allocate the Temporal activity reaper")
-  let workflowResult : Except IO.Error (Option PollTask) ← try
-    match workflowReadiness with
-    | none => pure (Except.ok none)
-    | some readiness =>
-        pure (Except.ok (some (← IO.asTask
-          (supervised activities
-            (workflowLoop runtime signals activities readiness))
-          Task.Priority.dedicated)))
-  catch error =>
-    pure (Except.error error)
+  let workflowResult ←
+    spawnWorkflowPollers runtime signals activities startGate workflowReadiness
   let workflow ← match workflowResult with
-    | Except.ok task => pure task
-    | Except.error _ =>
-        activities.requestClose
-        discard <| joinTask reaper "Temporal activity supervisor"
-        return .error (.localFailure .supervisor
-          "could not allocate the Temporal workflow poller")
+    | .complete tasks => pure tasks
+    | .failed tasks =>
+        let cleanup ← cleanupBeforeWorkerPublication activities startGate
+          tasks none reaper
+        match cleanup with
+        | some error => return .error error
+        | none =>
+            return .error (.localFailure .supervisor
+              "could not allocate a Temporal workflow poller")
   let activityResult : Except IO.Error (Option PollTask) ← try
     match activityReadiness with
     | none => pure (Except.ok none)
     | some readiness =>
         pure (Except.ok (some (← IO.asTask
           (supervised activities
-            (activityLoop runtime signals activities readiness))
+            (do
+              match ← awaitPollerStart startGate readiness
+                  "Temporal activity poller" with
+              | .error error => pure (.error error)
+              | .ok false => pure (.ok ())
+              | .ok true =>
+                  activityLoop runtime signals activities readiness))
           Task.Priority.dedicated)))
   catch error =>
     pure (Except.error error)
   let activity ← match activityResult with
     | Except.ok task => pure task
     | Except.error _ =>
-        activities.requestClose
-        discard <| joinOptionalTask workflow "Temporal workflow poller"
-        discard <| joinTask reaper "Temporal activity supervisor"
-        return .error (.localFailure .supervisor
-          "could not allocate the Temporal activity poller")
+        let cleanup ← cleanupBeforeWorkerPublication activities startGate
+          workflow none reaper
+        match cleanup with
+        | some error => return .error error
+        | none =>
+            return .error (.localFailure .supervisor
+              "could not allocate the Temporal activity poller")
   let coordinatorResult : Except IO.Error PollTask ← try
     pure (Except.ok (← IO.asTask
       (joinOwned activities workflow activity reaper)
@@ -2613,16 +2773,17 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
   let coordinator ← match coordinatorResult with
     | Except.ok task => pure task
     | Except.error _ =>
-        activities.requestClose
-        discard <| joinOptionalTask workflow "Temporal workflow poller"
-        discard <| joinOptionalTask activity "Temporal activity poller"
-        discard <| joinTask reaper "Temporal activity supervisor"
-        return .error (.localFailure .supervisor
-          "could not allocate the Temporal worker coordinator")
-  pure (.ok {
+        let cleanup ← cleanupBeforeWorkerPublication activities startGate
+          workflow activity reaper
+        match cleanup with
+        | some error => return .error error
+        | none =>
+            return .error (.localFailure .supervisor
+              "could not allocate the Temporal worker coordinator")
+  let owner : Owner := {
     await := joinTask coordinator "Temporal worker coordinator"
     awaitPollingStarted := do
-      match ← awaitOptionalPollReadiness workflowReadiness
+      match ← awaitPollReadinesses workflowReadiness
           "Temporal workflow poller" with
       | .error error => pure (.error error)
       | .ok () =>
@@ -2633,7 +2794,9 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       activities.requestClose
       joinTask coordinator "Temporal worker coordinator"
     activitySupervisorSnapshot := activities.snapshot
-  })
+  }
+  startGate.resolve (some true)
+  pure (.ok owner)
 
 /--
 Prove one fresh generation's namespace and return the pinned identity.  The
