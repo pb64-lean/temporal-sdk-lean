@@ -1,0 +1,666 @@
+import Temporal.Client.WorkflowHandle
+
+namespace Temporal.Test.WorkflowHandle
+
+open Temporal
+open Temporal.WorkflowHandle
+
+private def fail (detail : String) : IO α :=
+  throw (IO.userError detail)
+
+private def expect (condition : Bool) (detail : String) : IO Unit :=
+  unless condition do fail detail
+
+private def identity
+    (runId : String := "run-1") : IO Identity :=
+  match Identity.create "default" "workflow-1" runId with
+  | .ok identity => pure identity
+  | .error error => fail s!"valid handle identity failed: {repr error}"
+
+private def expectHandle
+    (result : Except Error (Handle String)) (detail : String) :
+    IO (Handle String) :=
+  match result with
+  | .ok handle => pure handle
+  | .error error => fail s!"{detail}: {repr error}"
+
+private def stringCodec : Temporal.Payloads.Codec String := {
+  encode := fun value => {
+    payloads := #[Temporal.Payloads.stringPayload value]
+  }
+  decode := fun payloads => do
+    let value ← Temporal.Payloads.singleDocumentValue
+      payloads "Workflow result"
+    match value with
+    | .string text => pure text
+    | _ => throw (.invalidResult "Workflow result")
+}
+
+private def unitCodec : Temporal.Payloads.Codec Unit := {
+  encode := fun _ => {}
+  decode := fun payloads =>
+    if payloads.payloads.isEmpty then
+      .ok ()
+    else
+      .error (.invalidResult "Workflow Unit result")
+}
+
+private def completedPage (value : String) :
+    Temporal.WorkflowClient.ClosePage := {
+  event := some (.completed (stringCodec.encode value) "")
+  nextPageToken := ByteArray.empty
+}
+
+private structure Captured where
+  requests : Array Temporal.WorkflowClient.HistoryRequest := #[]
+  cancellations : Array Temporal.Cancellation := #[]
+  signals : Array Temporal.WorkflowClient.SignalRequest := #[]
+  cancelRequests : Array Temporal.WorkflowClient.CancelRequest := #[]
+  terminations : Array Temporal.WorkflowClient.TerminateRequest := #[]
+  descriptions : Array Temporal.WorkflowClient.DescribeRequest := #[]
+  queries : Array Temporal.WorkflowClient.QueryRequest := #[]
+  queryCancellations : Array Temporal.Cancellation := #[]
+
+private structure Harness where
+  captured : IO.Ref Captured
+  pages : IO.Ref (List Temporal.WorkflowClient.ClosePage)
+  queryOutcomes : IO.Ref
+    (List (Except Temporal.WorkflowClient.Error
+      Temporal.WorkflowClient.QueryOutcome))
+
+private def Harness.service (harness : Harness) :
+    Temporal.WorkflowClient.Service := {
+  start := fun _ => fail "unexpected Start RPC"
+  describe := fun _ => fail "unexpected Describe RPC"
+  describeDetailed := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with descriptions := captured.descriptions.push request }
+    pure (.ok {
+      execution := {
+        workflowId := "workflow-1"
+        runId := "run-1"
+      }
+      firstRunId := "run-first"
+      status := Temporal.Proto.workflowExecutionStatusRunning
+    })
+  signal := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with signals := captured.signals.push request }
+    pure (.ok ())
+  requestCancel := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with cancelRequests := captured.cancelRequests.push request }
+    pure (.ok ())
+  terminate := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with terminations := captured.terminations.push request }
+    pure (.ok ())
+  query := fun cancellation request => do
+    harness.captured.modify fun captured => {
+      captured with
+      queries := captured.queries.push request
+      queryCancellations := captured.queryCancellations.push cancellation
+    }
+    match ← harness.queryOutcomes.get with
+    | [] => fail "fake Query service ran out of outcomes"
+    | outcome :: rest =>
+        harness.queryOutcomes.set rest
+        pure outcome
+  getClosePage := fun cancellation request => do
+    harness.captured.modify fun captured => {
+      requests := captured.requests.push request
+      cancellations := captured.cancellations.push cancellation
+    }
+    match ← harness.pages.get with
+    | [] => fail "fake close-history service ran out of pages"
+    | page :: rest =>
+        harness.pages.set rest
+        pure (.ok page)
+}
+
+private def harness
+    (pages : List Temporal.WorkflowClient.ClosePage)
+    (queryOutcomes :
+      List (Except Temporal.WorkflowClient.Error
+        Temporal.WorkflowClient.QueryOutcome) := []) : IO Harness := do
+  pure {
+    captured := ← IO.mkRef {}
+    pages := ← IO.mkRef pages
+    queryOutcomes := ← IO.mkRef queryOutcomes
+  }
+
+private def expectCompleted
+    (result : Except Error (Outcome String))
+    (expected detail : String) : IO Unit :=
+  match result with
+  | .ok (.completed actual) =>
+      expect (actual == expected) s!"{detail}: wrong decoded result"
+  | .ok _ => fail s!"{detail}: wrong terminal outcome"
+  | .error error => fail s!"{detail}: {repr error}"
+
+private def testIdentityRefinement : IO Unit := do
+  let cases : Array (String × String × String × IdentityField) := #[
+    ("", "workflow-1", "run-1", .temporalNamespace),
+    ("default", " ", "run-1", .workflowId),
+    ("default", "workflow-1", "run\u0000unsafe", .runId)
+  ]
+  for (temporalNamespace, workflowId, runId, field) in cases do
+    match Identity.create temporalNamespace workflowId runId with
+    | .error (.invalidIdentity actual _) =>
+        expect (actual == field) "identity validation blamed the wrong field"
+    | .error error => fail s!"identity validation returned {repr error}"
+    | .ok _ => fail "unsafe Workflow handle identity was accepted"
+
+  let fromStart ← match Identity.ofStartOutcome "default" {
+      workflowId := "workflow-1"
+      runId := "run-start"
+    } with
+    | .ok value => pure value
+    | .error error => fail s!"Start outcome identity failed: {repr error}"
+  expect (fromStart.runId == "run-start")
+    "Start outcome lost the exact run identity"
+
+private def testPaginationAndCancellation : IO Unit := do
+  let firstToken := ByteArray.mk #[1]
+  let secondToken := ByteArray.mk #[2]
+  let h ← harness [
+    { event := none, nextPageToken := firstToken },
+    { event := none, nextPageToken := secondToken },
+    completedPage "terminal-value"
+  ]
+  let handle : Handle String :=
+    Handle.ofService h.service (← identity) stringCodec
+  let cancellation ← Temporal.Cancellation.create
+  expectCompleted (← handle.result cancellation) "terminal-value"
+    "paginated result"
+
+  let captured ← h.captured.get
+  expect (captured.requests.size == 3)
+    "pagination did not issue exactly one request per page"
+  expect (captured.requests.map (·.next_page_token) ==
+      #[ByteArray.empty, firstToken, secondToken])
+    "pagination did not feed each returned token into the next request"
+  for request in captured.requests do
+    expect (request.«namespace» == "default" &&
+        request.maximum_page_size == 1 && request.wait_new_event &&
+        request.history_event_filter_type ==
+          Temporal.Proto.historyCloseEventFilter && request.skip_archival)
+      "close-result polling changed its History selector"
+    match request.execution with
+    | some execution =>
+        expect (execution.workflow_id == "workflow-1" &&
+            execution.run_id == "run-1")
+          "close-result polling changed handle identity"
+    | none => fail "close-result request omitted Workflow execution"
+  expect (captured.cancellations.size == 3)
+    "pagination changed the cancellation count"
+  for observed in captured.cancellations do
+    expect (← Temporal.Cancellation.same observed cancellation)
+      "pagination substituted the caller's cancellation capability"
+
+private def continuedPage (runId : String) :
+    Temporal.WorkflowClient.ClosePage := {
+  event := some (.continuedAsNew runId)
+  nextPageToken := ByteArray.mk #[99]
+}
+
+private def testContinueAsNew : IO Unit := do
+  let followed ← harness [continuedPage "run-2", completedPage "followed"]
+  let followedHandle : Handle String :=
+    Handle.ofService followed.service (← identity) stringCodec
+  let cancellation ← Temporal.Cancellation.create
+  expectCompleted (← followedHandle.result cancellation) "followed"
+    "Continue-As-New following"
+  let followedRequests := (← followed.captured.get).requests
+  expect (followedRequests.size == 2)
+    "Continue-As-New following issued the wrong request count"
+  expect (followedRequests.map
+      (fun request => request.execution.map (·.run_id)) ==
+      #[some "run-1", some "run-2"])
+    "Continue-As-New following did not move to the returned run"
+  expect (followedRequests[1]!.next_page_token.isEmpty)
+    "Continue-As-New carried an old run's page token into the new run"
+
+  let exposed ← harness [continuedPage "run-3", completedPage "later"]
+  let exposedHandle : Handle String :=
+    Handle.ofService exposed.service (← identity) stringCodec
+  let next ← match ← exposedHandle.result cancellation {
+      followRunChain := false
+    } with
+    | .ok (.continuedAsNew next) => pure next
+    | .ok _ => fail "disabled following hid Continue-As-New"
+    | .error error => fail s!"disabled following failed: {repr error}"
+  expect (next.identity.runId == "run-3")
+    "returned Continue-As-New handle had the wrong run"
+  expectCompleted (← next.result cancellation) "later"
+    "returned Continue-As-New handle"
+
+private def testLinkedRunsAndCycles : IO Unit := do
+  let linked ← harness [
+    {
+      event := some (.completed (stringCodec.encode "cron-result") "run-2")
+      nextPageToken := ByteArray.mk #[1]
+    },
+    {
+      event := some (.failed { «message» := "retryable" } "run-3")
+      nextPageToken := ByteArray.mk #[2]
+    },
+    {
+      event := some (.timedOut "run-4")
+      nextPageToken := ByteArray.mk #[3]
+    },
+    completedPage "final-result"
+  ]
+  let linkedHandle : Handle String :=
+    Handle.ofService linked.service (← identity) stringCodec
+  expectCompleted
+    (← linkedHandle.result (← Temporal.Cancellation.create))
+    "final-result" "linked retry/cron result"
+  let linkedRequests := (← linked.captured.get).requests
+  expect (linkedRequests.map
+      (fun request => request.execution.map (·.run_id)) ==
+      #[some "run-1", some "run-2", some "run-3", some "run-4"])
+    "result polling did not follow every linked run exactly"
+  for request in linkedRequests.toList.drop 1 do
+    expect request.next_page_token.isEmpty
+      "linked run inherited the previous run's page token"
+
+  let currentOnly ← harness [{
+    event := some (.completed (stringCodec.encode "current") "run-2")
+    nextPageToken := ByteArray.empty
+  }]
+  let currentOnlyHandle : Handle String :=
+    Handle.ofService currentOnly.service (← identity) stringCodec
+  expectCompleted
+    (← currentOnlyHandle.result (← Temporal.Cancellation.create) {
+      followRunChain := false
+    }) "current" "disabled linked-run following"
+
+  let sameRun ← harness [continuedPage "run-1"]
+  let sameRunHandle : Handle String :=
+    Handle.ofService sameRun.service (← identity) stringCodec
+  match ← sameRunHandle.result (← Temporal.Cancellation.create) with
+  | .error (.runChainCycle "run-1") => pure ()
+  | .error error => fail s!"same-run chain cycle returned {repr error}"
+  | .ok _ => fail "same-run chain cycle was accepted"
+
+  let cyclic ← harness [
+    continuedPage "run-2",
+    {
+      event := some (.timedOut "run-1")
+      nextPageToken := ByteArray.empty
+    }
+  ]
+  let cyclicHandle : Handle String :=
+    Handle.ofService cyclic.service (← identity) stringCodec
+  match ← cyclicHandle.result (← Temporal.Cancellation.create) with
+  | .error (.runChainCycle "run-1") => pure ()
+  | .error error => fail s!"A-to-B-to-A run cycle returned {repr error}"
+  | .ok _ => fail "A-to-B-to-A run cycle was accepted"
+
+private def testEmptyCompletedResult : IO Unit := do
+  let h ← harness [{
+    event := some (.completed {} "")
+    nextPageToken := ByteArray.empty
+  }]
+  let handle : Handle Unit :=
+    Handle.ofService h.service (← identity) unitCodec
+  match ← handle.result (← Temporal.Cancellation.create) with
+  | .ok (.completed ()) => pure ()
+  | .ok _ => fail "empty Workflow result mapped to the wrong outcome"
+  | .error error => fail s!"empty Workflow result failed: {repr error}"
+
+private def testStructuredFailure : IO Unit := do
+  let cause : _root_.temporal.api.failure.v1.Failure := {
+    «message» := "application cause"
+    source := "lean-worker"
+    stack_trace := "cause-stack"
+    application_failure_info := some {
+      «type» := "ExampleFailure"
+      non_retryable := true
+      category := 7
+    }
+  }
+  let failure : _root_.temporal.api.failure.v1.Failure := {
+    «message» := "workflow failed"
+    source := "temporal-server"
+    stack_trace := "root-stack"
+    cause := some cause
+    server_failure_info := some { non_retryable := false }
+  }
+  let h ← harness [{
+    event := some (.failed failure "")
+    nextPageToken := ByteArray.empty
+  }]
+  let handle : Handle String :=
+    Handle.ofService h.service (← identity) stringCodec
+  match ← handle.result (← Temporal.Cancellation.create) with
+  | .ok (.failed view) =>
+      expect (view.«message» == "workflow failed" &&
+          view.source == "temporal-server" &&
+          view.stackTrace == "root-stack")
+        "structured failure lost root fields"
+      match view.info with
+      | .server server =>
+          expect (!server.nonRetryable)
+            "structured failure changed root server metadata"
+      | _ => fail "structured failure lost root info family"
+      match view.cause with
+      | some nested =>
+          expect (nested.«message» == "application cause" &&
+              nested.stackTrace == "cause-stack")
+            "structured failure lost its recursive cause"
+          match nested.info with
+          | .application application =>
+              expect (application.typeName == "ExampleFailure" &&
+                  application.nonRetryable && application.category == 7)
+                "structured failure lost application metadata"
+          | _ => fail "structured failure lost cause info family"
+      | none => fail "structured failure collapsed its cause tree"
+  | .ok _ => fail "Workflow failure mapped to the wrong outcome"
+  | .error error => fail s!"structured Workflow failure failed: {repr error}"
+
+private def testTypedErrors : IO Unit := do
+  let defaultOptions : ResultOptions := {}
+  expect (defaultOptions.maxEmptyPages == 1024)
+    "result polling changed its default empty-page bound"
+
+  let repeatedToken := ByteArray.mk #[7]
+  let repeated ← harness [
+    { event := none, nextPageToken := repeatedToken },
+    { event := none, nextPageToken := repeatedToken },
+    completedPage "after-repeated-token"
+  ]
+  let repeatedHandle : Handle String :=
+    Handle.ofService repeated.service (← identity) stringCodec
+  expectCompleted
+    (← repeatedHandle.result (← Temporal.Cancellation.create))
+    "after-repeated-token" "repeated opaque page token"
+  expect ((← repeated.captured.get).requests.map (·.next_page_token) ==
+      #[ByteArray.empty, repeatedToken, repeatedToken])
+    "repeated opaque page token was not fed back exactly"
+
+  let bounded ← harness [
+    { event := none, nextPageToken := ByteArray.empty },
+    { event := none, nextPageToken := ByteArray.empty }
+  ]
+  let boundedHandle : Handle String :=
+    Handle.ofService bounded.service (← identity) stringCodec
+  match ← boundedHandle.result (← Temporal.Cancellation.create) {
+      maxEmptyPages := 2
+    } with
+  | .error (.paginationLimitExceeded 2) => pure ()
+  | .error error => fail s!"empty-page limit returned {repr error}"
+  | .ok _ => fail "empty-page limit was not enforced"
+  expect ((← bounded.captured.get).requests.size == 2)
+    "empty-page limit issued the wrong number of long polls"
+
+  let malformed ← harness [{
+    event := some (.failed {
+      «message» := "conflicting failure"
+      application_failure_info := some { «type» := "A" }
+      server_failure_info := some {}
+    } "")
+    nextPageToken := ByteArray.empty
+  }]
+  let malformedHandle : Handle String :=
+    Handle.ofService malformed.service (← identity) stringCodec
+  match ← malformedHandle.result (← Temporal.Cancellation.create) with
+  | .error (.failureDecoding (.conflictingInfoVariants variants)) =>
+      expect (variants == #[.application, .server])
+        "failure decoding changed conflicting variants"
+  | .error error => fail s!"malformed failure returned {repr error}"
+  | .ok _ => fail "malformed failure tree was accepted"
+
+  let undecodable ← harness [{
+    event := some (.completed {} "")
+    nextPageToken := ByteArray.empty
+  }]
+  let undecodableHandle : Handle String :=
+    Handle.ofService undecodable.service (← identity) stringCodec
+  match ← undecodableHandle.result (← Temporal.Cancellation.create) with
+  | .error (.resultDecoding (.payloadCount "Workflow result" 1 0)) => pure ()
+  | .error error => fail s!"result decoding returned {repr error}"
+  | .ok _ => fail "empty result bypassed its typed codec"
+
+private def exactExecution
+    (execution : Option _root_.temporal.api.common.v1.WorkflowExecution) :
+    Bool :=
+  match execution with
+  | some execution =>
+      execution.workflow_id == "workflow-1" && execution.run_id == "run-1"
+  | none => false
+
+private def testTypedQuery : IO Unit := do
+  let answered ← harness [] [
+    .ok (.answered (stringCodec.encode "available"))
+  ]
+  let handle : Handle String :=
+    Handle.ofService answered.service (← identity) stringCodec
+  let cancellation ← Temporal.Cancellation.create
+  match ← handle.query cancellation "state" "query-input"
+      stringCodec stringCodec { rejectCondition := .notOpen } with
+  | .ok value =>
+      expect (value == "available") "typed Query decoded the wrong answer"
+  | .error error => fail s!"typed Query failed: {repr error}"
+
+  let captured ← answered.captured.get
+  expect (captured.queries.size == 1 &&
+      captured.queryCancellations.size == 1)
+    "typed Query issued the wrong fake-service call count"
+  let some observedCancellation := captured.queryCancellations[0]?
+    | fail "typed Query lost the captured cancellation capability"
+  expect (← Temporal.Cancellation.same
+      observedCancellation cancellation)
+    "typed Query substituted the caller's cancellation capability"
+  let request := captured.queries[0]!
+  expect (request.«namespace» == "default" &&
+      exactExecution request.execution &&
+      request.query_reject_condition ==
+        Temporal.Proto.queryRejectConditionNotOpen)
+    "typed Query changed exact identity or rejection policy"
+  let some query := request.query
+    | fail "typed Query omitted the WorkflowQuery message"
+  expect (query.query_type == "state")
+    "typed Query changed the handler name"
+  let some arguments := query.query_args
+    | fail "typed Query omitted codec-produced arguments"
+  match stringCodec.decode arguments with
+  | .ok value =>
+      expect (value == "query-input")
+        "typed Query changed its codec-produced input"
+  | .error error => fail s!"Query input did not decode: {repr error}"
+
+  let rejected ← harness [] [
+    .ok (.rejected Temporal.Proto.workflowExecutionStatusTerminated)
+  ]
+  let rejectedHandle : Handle String :=
+    Handle.ofService rejected.service (← identity) stringCodec
+  match ← rejectedHandle.query (← Temporal.Cancellation.create)
+      "state" "input" stringCodec stringCodec with
+  | .error (.queryRejected status) =>
+      expect (status == Temporal.Proto.workflowExecutionStatusTerminated)
+        "typed Query rejection changed Workflow status"
+  | .error error => fail s!"typed Query rejection returned {repr error}"
+  | .ok _ => fail "typed Query rejection was accepted as an answer"
+  let rejectedRequests := (← rejected.captured.get).queries
+  expect (rejectedRequests.size == 1 &&
+      rejectedRequests[0]!.query_reject_condition ==
+        Temporal.Proto.queryRejectConditionNone)
+    "default Query rejection policy was not NONE"
+
+  let undecodable ← harness [] [.ok (.answered {})]
+  let undecodableHandle : Handle String :=
+    Handle.ofService undecodable.service (← identity) stringCodec
+  match ← undecodableHandle.query (← Temporal.Cancellation.create)
+      "state" "input" stringCodec stringCodec with
+  | .error (.queryDecoding
+      (.payloadCount "Workflow result" 1 0)) => pure ()
+  | .error error => fail s!"Query decoding returned {repr error}"
+  | .ok _ => fail "undecodable Query answer bypassed its result codec"
+
+private def testQueryValidationAndClientError : IO Unit := do
+  let invalid ← harness []
+  let invalidHandle : Handle String :=
+    Handle.ofService invalid.service (← identity) stringCodec
+  match ← invalidHandle.query (← Temporal.Cancellation.create)
+      " " "input" stringCodec stringCodec with
+  | .error (.invalidRequest .queryName _) => pure ()
+  | .error error => fail s!"invalid Query name returned {repr error}"
+  | .ok _ => fail "blank Query name was accepted"
+  expect ((← invalid.captured.get).queries.isEmpty)
+    "invalid Query name reached the service"
+
+  let rejecting ← harness [] [.error .invalidQueryResponse]
+  let rejectingHandle : Handle String :=
+    Handle.ofService rejecting.service (← identity) stringCodec
+  match ← rejectingHandle.query (← Temporal.Cancellation.create)
+      "state" "input" stringCodec stringCodec with
+  | .error (.client .invalidQueryResponse) => pure ()
+  | .error error => fail s!"Query client error changed: {repr error}"
+  | .ok _ => fail "Query client error was accepted"
+
+private def testLifecycleRequests : IO Unit := do
+  let h ← harness []
+  let handle : Handle String :=
+    Handle.ofService h.service (← identity) stringCodec "lean-client@test"
+  match ← handle.signal "ready" "signal-request" "signal-input" stringCodec with
+  | .ok () => pure ()
+  | .error error => fail s!"typed Signal failed: {repr error}"
+  match ← handle.requestCancel "cancel-request" "operator requested" with
+  | .ok () => pure ()
+  | .error error => fail s!"request cancellation failed: {repr error}"
+  match ← handle.terminate "operator terminated" with
+  | .ok () => pure ()
+  | .error error => fail s!"termination failed: {repr error}"
+  match ← handle.terminateWithDetails
+      "operator terminated with details" "termination-detail" stringCodec with
+  | .ok () => pure ()
+  | .error error => fail s!"typed termination failed: {repr error}"
+  let description ← match ← handle.describe with
+    | .ok description => pure description
+    | .error error => fail s!"exact Describe failed: {repr error}"
+  expect (description.execution.workflowId == "workflow-1" &&
+      description.execution.runId == "run-1" &&
+      description.firstRunId == "run-first")
+    "Describe changed the exact execution response"
+
+  let captured ← h.captured.get
+  expect (captured.signals.size == 1 && captured.cancelRequests.size == 1 &&
+      captured.terminations.size == 2 && captured.descriptions.size == 1)
+    "lifecycle conveniences issued the wrong RPC counts"
+  let signal := captured.signals[0]!
+  expect (signal.«namespace» == "default" &&
+      exactExecution signal.workflow_execution && signal.signal_name == "ready" &&
+      signal.identity == "lean-client@test" &&
+      signal.request_id == "signal-request")
+    "Signal request changed exact identity or idempotency fields"
+  match signal.input with
+  | some input =>
+      match stringCodec.decode input with
+      | .ok value =>
+          expect (value == "signal-input") "Signal codec changed its input"
+      | .error error => fail s!"Signal input did not decode: {repr error}"
+  | none => fail "Signal request omitted typed input"
+
+  let cancellation := captured.cancelRequests[0]!
+  expect (cancellation.«namespace» == "default" &&
+      exactExecution cancellation.workflow_execution &&
+      cancellation.identity == "lean-client@test" &&
+      cancellation.request_id == "cancel-request" &&
+      cancellation.reason == "operator requested" &&
+      cancellation.first_execution_run_id.isEmpty)
+    "cancellation request changed exact identity or request ID"
+
+  let plainTermination := captured.terminations[0]!
+  expect (plainTermination.«namespace» == "default" &&
+      exactExecution plainTermination.workflow_execution &&
+      plainTermination.identity == "lean-client@test" &&
+      plainTermination.reason == "operator terminated" &&
+      plainTermination.details.isNone &&
+      plainTermination.first_execution_run_id.isEmpty)
+    "plain termination request changed exact fields"
+  let detailedTermination := captured.terminations[1]!
+  match detailedTermination.details with
+  | some details =>
+      match stringCodec.decode details with
+      | .ok value =>
+          expect (value == "termination-detail")
+            "termination details changed across the codec"
+      | .error error =>
+          fail s!"termination details did not decode: {repr error}"
+  | none => fail "typed termination omitted details"
+  expect (exactExecution captured.descriptions[0]!.execution)
+    "Describe request did not target the exact handle run"
+
+private def expectInvalidLifecycle
+    (actual : IO (Except Error Unit))
+    (expected : RequestField)
+    (detail : String) : IO Unit := do
+  match ← actual with
+  | .error (.invalidRequest field _) =>
+      expect (field == expected) s!"{detail}: wrong validation field"
+  | .error error => fail s!"{detail}: {repr error}"
+  | .ok () => fail s!"{detail}: invalid request was accepted"
+
+private def testLifecycleValidationAndErrors : IO Unit := do
+  let h ← harness []
+  let handle : Handle String :=
+    Handle.ofService h.service (← identity) stringCodec "lean-client@test"
+  expectInvalidLifecycle
+    (handle.signal " " "request" "input" stringCodec)
+    .signalName "blank Signal name"
+  expectInvalidLifecycle
+    (handle.signal "ready" "bad\u0000request" "input" stringCodec)
+    .requestId "unsafe Signal request ID"
+  expectInvalidLifecycle
+    (handle.requestCancel "" "")
+    .requestId "blank cancellation request ID"
+  expectInvalidLifecycle
+    (handle.requestCancel "request" "bad\u0000reason")
+    .cancellationReason "unsafe cancellation reason"
+  expectInvalidLifecycle
+    (handle.terminate " ")
+    .terminationReason "blank termination reason"
+
+  let unsafeHandle : Handle String :=
+    Handle.ofService h.service (← identity) stringCodec "bad\u0000identity"
+  match ← unsafeHandle.signal "ready" "request" "input" stringCodec with
+  | .error (.invalidIdentity .clientIdentity _) => pure ()
+  | .error error => fail s!"unsafe client identity: {repr error}"
+  | .ok () => fail "unsafe client identity was accepted"
+  let captured ← h.captured.get
+  expect (captured.signals.isEmpty && captured.cancelRequests.isEmpty &&
+      captured.terminations.isEmpty)
+    "lifecycle validation issued an RPC"
+
+  let rejectingService := {
+    h.service with
+    signal := fun _ => pure (.error .invalidHistoryResponse)
+  }
+  let rejectingHandle : Handle String :=
+    Handle.ofService rejectingService (← identity) stringCodec
+  match ← rejectingHandle.signal
+      "ready" "request" "input" stringCodec with
+  | .error (.client .invalidHistoryResponse) => pure ()
+  | .error error => fail s!"Signal client error changed: {repr error}"
+  | .ok () => fail "Signal client error was accepted"
+
+def run : IO Unit := do
+  testIdentityRefinement
+  testPaginationAndCancellation
+  testContinueAsNew
+  testLinkedRunsAndCycles
+  testEmptyCompletedResult
+  testStructuredFailure
+  testTypedErrors
+  testTypedQuery
+  testQueryValidationAndClientError
+  testLifecycleRequests
+  testLifecycleValidationAndErrors
+  IO.println "Temporal Workflow handle tests passed"
+
+end Temporal.Test.WorkflowHandle
+
+def main : IO Unit :=
+  Temporal.Test.WorkflowHandle.run

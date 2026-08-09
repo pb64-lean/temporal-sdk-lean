@@ -17,12 +17,6 @@ public section
 open Protobuf Encoding
 open scoped Protobuf.Notation
 
-message temporal.api.query.v1.WorkflowQuery {
-  string query_type = 1 ;
-  temporal.api.common.v1.Payloads query_args = 2 ;
-  temporal.api.common.v1.Header header = 3 ;
-}
-
 message temporal.api.query.v1.WorkflowQueryResult {
   int32 result_type = 1 ;
   temporal.api.common.v1.Payloads answer = 2 ;

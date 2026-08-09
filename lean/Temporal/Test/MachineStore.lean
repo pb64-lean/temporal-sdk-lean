@@ -456,6 +456,10 @@ private def testChildCancellationAuxiliary : IO Unit := do
   expect (localDrain.jobs.size == 2 &&
       sourceIds localDrain.jobs == #[none, none])
     "pre-start Child cancellation did not settle both awaits"
+  let nextTimer ← getOk "post-cancellation Timer allocation failed"
+    (createTimer localDrain.store (timerAttributes "timer-after-child-cancel"))
+  expect (nextTimer.seq.value == child.seq.value + 1)
+    "internal Child cancellation consumed a public operation sequence"
   match localDrain.jobs[0]?, localDrain.jobs[1]? with
   | some first, some second =>
       match first.variant, second.variant with
@@ -589,15 +593,26 @@ private def testDuplicateIdsAndMissingRoutes : IO Unit := do
     "missing History operation route"
   expectError
     (applyEvents empty #[event 1 Temporal.Proto.eventMarkerRecorded])
-    (.unsupportedSemanticEvent 1 Temporal.Proto.eventMarkerRecorded)
-    "unsupported persisted command event was ignored"
+    (.unroutableKnownMachineEvent 1 Temporal.Proto.eventMarkerRecorded)
+    "malformed persisted marker was accepted"
+  let immediate ← getOk "persisted immediate commands were rejected" <|
+    applyEvents empty #[
+      { event 1 Temporal.Proto.eventMarkerRecorded with
+        marker_recorded_event_attributes := some {} },
+      { event 2 Temporal.Proto.eventUpsertWorkflowSearchAttributes with
+        upsert_workflow_search_attributes_event_attributes := some {} },
+      { event 3 Temporal.Proto.eventWorkflowPropertiesModified with
+        workflow_properties_modified_event_attributes := some {} }
+    ]
+  expect (immediate.lastHistoryEventId.map (·.toInt64) == some 3)
+    "immediate command history did not advance the durable cursor"
   expectError
     (applyEvents empty #[{
       event 1 Temporal.Proto.eventMarkerRecorded with
       worker_may_ignore := true
     }])
-    (.unsupportedSemanticEvent 1 Temporal.Proto.eventMarkerRecorded)
-    "ignorable flag bypassed a known unsupported semantic event"
+    (.unroutableKnownMachineEvent 1 Temporal.Proto.eventMarkerRecorded)
+    "ignorable flag bypassed malformed known command history"
   expectError
     (applyEvents empty #[event 2 Temporal.Proto.eventWorkflowTaskScheduled,
       event 1 Temporal.Proto.eventWorkflowTaskStarted])

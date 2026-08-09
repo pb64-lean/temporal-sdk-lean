@@ -14,7 +14,7 @@ the full surface.  These declarations are the exact protobuf fields needed by
 a workflow lifecycle client:
 
 * start a workflow on a caller-selected task queue;
-* signal, cancel, terminate, and inspect the exact workflow execution chain;
+* signal, query, cancel, terminate, and inspect the exact workflow execution chain;
   and
 * long-poll the close event and decode its terminal result.
 
@@ -52,6 +52,16 @@ message temporal.api.common.v1.Payloads {
 
 message temporal.api.common.v1.Header {
   map<string, temporal.api.common.v1.Payload> fields = 1 ;
+}
+
+message temporal.api.query.v1.WorkflowQuery {
+  string query_type = 1 ;
+  temporal.api.common.v1.Payloads query_args = 2 ;
+  temporal.api.common.v1.Header header = 3 ;
+}
+
+message temporal.api.query.v1.QueryRejected {
+  int32 status = 1 ;
 }
 
 message temporal.api.common.v1.SearchAttributes {
@@ -731,6 +741,18 @@ message temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest {
 
 message temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse {}
 
+message temporal.api.workflowservice.v1.QueryWorkflowRequest {
+  string «namespace» = 1 ;
+  temporal.api.common.v1.WorkflowExecution execution = 2 ;
+  temporal.api.query.v1.WorkflowQuery query = 3 ;
+  int32 query_reject_condition = 4 ;
+}
+
+message temporal.api.workflowservice.v1.QueryWorkflowResponse {
+  temporal.api.common.v1.Payloads query_result = 1 ;
+  temporal.api.query.v1.QueryRejected query_rejected = 2 ;
+}
+
 message temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
   string «namespace» = 1 ;
   temporal.api.common.v1.WorkflowExecution execution = 2 ;
@@ -782,6 +804,11 @@ def signalWorkflowExecutionMethod : Grpc.MethodName := {
   method := "SignalWorkflowExecution"
 }
 
+def queryWorkflowMethod : Grpc.MethodName := {
+  service := workflowServiceName
+  method := "QueryWorkflow"
+}
+
 def getWorkflowExecutionHistoryMethod : Grpc.MethodName := {
   service := workflowServiceName
   method := "GetWorkflowExecutionHistory"
@@ -790,6 +817,10 @@ def getWorkflowExecutionHistoryMethod : Grpc.MethodName := {
 def taskQueueKindNormal : Int32 := 1
 
 def historyCloseEventFilter : Int32 := 2
+
+def queryRejectConditionNone : Int32 := 1
+def queryRejectConditionNotOpen : Int32 := 2
+def queryRejectConditionNotCompletedCleanly : Int32 := 3
 
 def workflowIdReuseAllowDuplicate : Int32 := 1
 

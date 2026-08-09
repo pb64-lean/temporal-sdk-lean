@@ -217,7 +217,7 @@ private def testChildCommandIdentity : IO Unit := do
       | _ => false)
     "Child Workflow control-ID drift was accepted"
 
-private def testUnsupportedCommandEventFailsClosed : IO Unit := do
+private def testImmediateCommandFamilies : IO Unit := do
   let marker := {
     event 5 Temporal.Proto.eventMarkerRecorded with
     marker_recorded_event_attributes := some {
@@ -225,12 +225,35 @@ private def testUnsupportedCommandEventFailsClosed : IO Unit := do
       workflow_task_completed_event_id := 4
     }
   }
-  expectError (matchRecordedCommands #[] 4 #[marker])
+  let upsert := {
+    event 6 Temporal.Proto.eventUpsertWorkflowSearchAttributes with
+    upsert_workflow_search_attributes_event_attributes := some {
+      workflow_task_completed_event_id := 4
+    }
+  }
+  let memo := {
+    event 7 Temporal.Proto.eventWorkflowPropertiesModified with
+    workflow_properties_modified_event_attributes := some {
+      workflow_task_completed_event_id := 4
+    }
+  }
+  let matched ← match matchRecordedCommands #[
+      .recordMarker { marker_name := "side-effect" },
+      .upsertSearchAttributes {},
+      .modifyWorkflowProperties {}
+    ] 4 #[marker, upsert, memo] with
+    | .ok matched => pure matched
+    | .error error => fail s!"immediate commands failed replay: {repr error}"
+  expect (matched.map (·.kind) == #[
+      .recordMarker, .upsertSearchAttributes, .modifyWorkflowProperties
+    ]) "immediate command order changed during replay"
+  expectError (matchRecordedCommands #[
+      .recordMarker { marker_name := "different" }
+    ] 4 #[marker])
     (fun
-      | .unsupportedRecordedCommand 5 eventType =>
-          eventType == Temporal.Proto.eventMarkerRecorded
+      | .operationIdentityMismatch 5 0 .recordMarker "marker_name" => true
       | _ => false)
-    "unsupported persisted marker was silently ignored"
+    "marker-name drift was accepted"
 
 def run : IO Unit := do
   testOrderedMatchingAndCompatibleDrift
@@ -239,7 +262,7 @@ def run : IO Unit := do
   testWorkflowTaskCorrelationAndTerminalFamily
   testExternalControlIdentity
   testChildCommandIdentity
-  testUnsupportedCommandEventFailsClosed
+  testImmediateCommandFamilies
   IO.println "Temporal Workflow replay command-matching tests passed"
 
 end Temporal.Test.Replay

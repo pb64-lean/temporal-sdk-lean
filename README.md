@@ -28,19 +28,22 @@ modules are published or vendored.
 
 The layers present today are the transport stack (endpoint refinement, DNS
 resolution, trust anchors, and the certified shared gRPC channel with typed
-unary calls), the hand-pinned WorkflowService wire subsets, the typed workflow
-and worker service clients with exactly-once start ownership, payload
-conversion (the JSON/null payload envelopes and the typed codec seam), and the
-activity worker runtime: the dual poll loops, the proof-carrying activity
-ownership supervisor, activity heartbeat liveness with the exact cancellation
-settlement contract, the activity registry/router, and reconnect supervision
-of worker connection generations with exponential backoff.  The non-sticky
-Workflow foundation validates and chunks complete histories, constructs typed
-activations, checks ordered command replay, and models Activity, Timer, Child
-Workflow, external-operation, and terminal lifecycles with explicit state
-machines.  An offline replayer and keyed-query completion boundary exercise
-that layer.  The deterministic Lean Workflow frontend and its live
-workflow-task-handler adapter are still under development.
+unary calls), hand-pinned WorkflowService wire subsets, payload and recursive
+Failure conversion, and typed clients with exact-start ownership.  The
+high-level Client and exact-run Workflow handles cover start, result polling
+across linked runs, Signals, Queries, cancellation, termination, and describe.
+
+The Activity Worker owns polling, concurrency backpressure, heartbeat
+liveness, cancellation settlement, registration and dispatch, graceful
+shutdown, and reconnect supervision.  The non-sticky Workflow engine validates
+and chunks complete histories, constructs typed activations, runs a
+deterministic Lean Workflow scheduler, and checks ordered command replay.  Its
+explicit state machines cover Activities, Timers, Child Workflows, external
+operations, markers, and terminal lifecycles.  The public Workflow layer
+provides deterministic time, suspension, typed operation handles, Signals,
+Queries, generic marker/Search Attribute/Memo commands, and replay-safe side
+effects.  The same engine is available through an offline replayer and a live
+Workflow Task handler adapter.
 
 ## Error taxonomy
 

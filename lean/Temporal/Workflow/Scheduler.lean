@@ -42,6 +42,15 @@ inductive OperationKind where
   | externalCancellation
 deriving BEq, DecidableEq, Repr
 
+/-- Public operation families allocated in one global deterministic sequence. -/
+inductive OperationFamily where
+  | activity
+  | timer
+  | child
+  | externalSignal
+  | externalCancellation
+deriving BEq, DecidableEq, Repr
+
 /-- Terminal resolution shape, retained to diagnose repeated history input. -/
 inductive ResolutionKind where
   | activityCompleted
@@ -95,6 +104,13 @@ inductive UnsupportedJobKind where
   | queryWorkflow
 deriving BEq, DecidableEq, Repr
 
+/-- A language driver rejection which must fail the Workflow Task, not the Workflow. -/
+inductive DriverAbort where
+  | nondeterminism (detail : String)
+  | malformedData (detail : String)
+  | handlerFailure (detail : String)
+deriving BEq, DecidableEq, Repr
+
 /-- All scheduler rejections are deterministic data. -/
 inductive Error where
   | unorderedActivationJobs
@@ -116,6 +132,7 @@ inductive Error where
   | selfJoin (fiberId : FiberId)
   | unknownFiber (fiberId : FiberId)
   | stepLimitExceeded (limit : Nat)
+  | driverAbort (abort : DriverAbort)
 deriving BEq, DecidableEq, Repr
 
 /-!
@@ -129,6 +146,11 @@ later command/machine layer can place its language-neutral actions.
 -/
 inductive Step (Program Action Result : Type) where
   | emit (action : Action) (next : Program)
+  /-- Allocate and declare a future before emitting its machine action. -/
+  | allocateOperation
+      (family : OperationFamily) (resume : OperationSeq → Program)
+  /-- Allocate one deterministic side-effect call-site sequence. -/
+  | allocateSideEffect (resume : Nat → Program)
   /-- Declare a future before emitting work which may resolve it. -/
   | trackOperation
       (kind : OperationKind) (seq : OperationSeq) (next : Program)
@@ -161,6 +183,8 @@ inductive Step (Program Action Result : Type) where
   | quiesce (next : Program)
   | complete (result : Result)
   | fail (failure : Activation.Failure)
+  /-- Reject this Workflow Task without selecting an application terminal. -/
+  | abort (abort : DriverAbort)
 
 /-- A frontend is invoked with deterministic Workflow time, never host time. -/
 abbrev Driver (Program Action Result : Type) :=
@@ -274,6 +298,8 @@ structure Scheduler (Program Result : Type) where
   ready : List (Fiber Program)
   quiescent : List (Fiber Program)
   nextFiberValue : Nat
+  nextOperationValue : Nat
+  nextSideEffectValue : Nat
   workflowTime : Option WorkflowTimestamp
   signalWaiters : List (SignalWaiter Program)
   signalBuffer : List Activation.WorkflowSignal
@@ -302,6 +328,8 @@ def create (root : Program) : Scheduler Program Result :=
     ready := [{ id := FiberId.root, program := root }]
     quiescent := []
     nextFiberValue := 1
+    nextOperationValue := 1
+    nextSideEffectValue := 1
     workflowTime := none
     signalWaiters := []
     signalBuffer := []
@@ -389,7 +417,8 @@ private def findIncompatibleKnownOperation
   findWhere
     (fun registration =>
       registration.seq == seq && registration.kind != requested &&
-        !(registration.kind == .childStart && requested == .childResult))
+        !((registration.kind == .childStart && requested == .childResult) ||
+          (registration.kind == .childResult && requested == .childStart)))
     scheduler.knownOperations
 
 private def removeKnownOperation
@@ -428,6 +457,19 @@ private def trackOperation
       scheduler with
       knownOperations := scheduler.knownOperations ++ [{ seq, kind }]
     }
+
+private def trackFamily
+    (scheduler : Scheduler Program Result)
+    (seq : OperationSeq) : OperationFamily →
+    Except Error (Scheduler Program Result)
+  | .activity => trackOperation scheduler seq .activity
+  | .timer => trackOperation scheduler seq .timer
+  | .child => do
+      let scheduler ← trackOperation scheduler seq .childStart
+      trackOperation scheduler seq .childResult
+  | .externalSignal => trackOperation scheduler seq .externalSignal
+  | .externalCancellation =>
+      trackOperation scheduler seq .externalCancellation
 
 private def registerOperation
     (scheduler : Scheduler Program Result)
@@ -685,6 +727,19 @@ private def applyStep
   | .emit action next =>
       pure (enqueue scheduler { fiber with program := next },
         actions.push action)
+  | .allocateOperation family resume => do
+      let seq := Activation.OperationSeq.ofNat scheduler.nextOperationValue
+      let scheduler := {
+        scheduler with nextOperationValue := scheduler.nextOperationValue + 1
+      }
+      let scheduler ← trackFamily scheduler seq family
+      pure (enqueue scheduler { fiber with program := resume seq }, actions)
+  | .allocateSideEffect resume =>
+      let sequence := scheduler.nextSideEffectValue
+      let scheduler := {
+        scheduler with nextSideEffectValue := sequence + 1
+      }
+      pure (enqueue scheduler { fiber with program := resume sequence }, actions)
   | .trackOperation kind seq next => do
       let scheduler ← trackOperation scheduler seq kind
       pure (enqueue scheduler { fiber with program := next }, actions)
@@ -754,6 +809,7 @@ private def applyStep
       pure (finishFiber scheduler fiber.id (.completed result), actions)
   | .fail failure =>
       pure (finishFiber scheduler fiber.id (.failed failure), actions)
+  | .abort abort => throw (.driverAbort abort)
 
 private def settledResult
     (scheduler : Scheduler Program Result)

@@ -166,7 +166,7 @@ private def testManyFailedAttemptsInitializeOnce : IO Unit := do
   expect (!chunks[0]!.replayActivation)
     "the current activation after multiple failures became replay"
 
-private def testReplayHeartbeatsAreFolded : IO Unit := do
+private def testEverySuccessfulTaskFormsBoundary : IO Unit := do
   let chunks ← match chunkHistory #[
       event 1 Temporal.Proto.eventWorkflowExecutionStarted,
       event 2 Temporal.Proto.eventWorkflowTaskScheduled,
@@ -199,16 +199,16 @@ private def testReplayHeartbeatsAreFolded : IO Unit := do
       event 29 Temporal.Proto.eventWorkflowExecutionCompleted
     ] 27 with
     | .ok chunks => pure chunks
-    | .error error => fail s!"heartbeat history rejected: {repr error}"
-  expect (chunks.size == 6) "heartbeat logical chunk count changed"
-  let expected : Array (Int64 × Int64) := #[(1, 6), (7, 10), (11, 19),
-    (20, 23), (24, 27), (28, 29)]
+    | .error error => fail s!"successful-task history rejected: {repr error}"
+  expect (chunks.size == 9) "successful task boundary count changed"
+  let expected : Array (Int64 × Int64) := #[(1, 3), (4, 6), (7, 10),
+    (11, 13), (14, 16), (17, 19), (20, 23), (24, 27), (28, 29)]
   for index in [0:expected.size] do
     let (first, last) := expected[index]!
     expect (ids chunks[index]! == idRange first last)
-      s!"heartbeat chunk {index} changed"
+      s!"successful task chunk {index} changed"
 
-private def testOpenCurrentHeartbeatAlwaysActivates : IO Unit := do
+private def testOneEmptySuccessfulTaskFormsReplayActivation : IO Unit := do
   let chunks ← chunksForTask #[
     event 1 Temporal.Proto.eventWorkflowExecutionStarted,
     event 2 Temporal.Proto.eventWorkflowTaskScheduled,
@@ -217,9 +217,39 @@ private def testOpenCurrentHeartbeatAlwaysActivates : IO Unit := do
     event 5 Temporal.Proto.eventWorkflowTaskScheduled,
     event 6 Temporal.Proto.eventWorkflowTaskStarted
   ] 3 6
-  expect (chunks.size == 1) "open empty task was discarded"
-  expect (ids chunks[0]! == idRange 1 6) "open empty task was split"
-  expect (!chunks[0]!.replayActivation) "open empty task became replay"
+  expect (chunks.size == 2) "empty successful task was folded"
+  expect (ids chunks[0]! == idRange 1 3)
+    "empty successful task lost its activation boundary"
+  expect (ids chunks[1]! == idRange 4 6)
+    "open current task did not begin after the successful task"
+  expect chunks[0]!.replayActivation
+    "empty successful task was not replayed"
+  expect (!chunks[1]!.replayActivation) "open current task became replay"
+
+private def testRepeatedEmptySuccessfulTasksFormReplayActivations : IO Unit := do
+  let chunks ← chunksForTask #[
+    event 1 Temporal.Proto.eventWorkflowExecutionStarted,
+    event 2 Temporal.Proto.eventWorkflowTaskScheduled,
+    event 3 Temporal.Proto.eventWorkflowTaskStarted,
+    event 4 Temporal.Proto.eventWorkflowTaskCompleted,
+    event 5 Temporal.Proto.eventWorkflowTaskScheduled,
+    event 6 Temporal.Proto.eventWorkflowTaskStarted,
+    event 7 Temporal.Proto.eventWorkflowTaskCompleted,
+    event 8 Temporal.Proto.eventWorkflowTaskScheduled,
+    event 9 Temporal.Proto.eventWorkflowTaskStarted,
+    event 10 Temporal.Proto.eventWorkflowTaskCompleted,
+    event 11 Temporal.Proto.eventWorkflowTaskScheduled,
+    event 12 Temporal.Proto.eventWorkflowTaskStarted
+  ] 9 12
+  expect (chunks.size == 4) "repeated empty successful tasks were folded"
+  let expected : Array (Int64 × Int64) :=
+    #[(1, 3), (4, 6), (7, 9), (10, 12)]
+  for index in [0:expected.size] do
+    let (first, last) := expected[index]!
+    expect (ids chunks[index]! == idRange first last)
+      s!"repeated empty task chunk {index} changed"
+    expect (chunks[index]!.replayActivation == (index < 3))
+      s!"repeated empty task replay ownership changed at chunk {index}"
 
 private def testAbruptTerminalAfterFailedAttempt : IO Unit := do
   let chunks ← match chunkHistory #[
@@ -245,8 +275,9 @@ def run : IO Unit := do
   testTimedOutAttemptKeepsBufferedEvents
   testInitialFailedAttemptsInitializeOnce
   testManyFailedAttemptsInitializeOnce
-  testReplayHeartbeatsAreFolded
-  testOpenCurrentHeartbeatAlwaysActivates
+  testEverySuccessfulTaskFormsBoundary
+  testOneEmptySuccessfulTaskFormsReplayActivation
+  testRepeatedEmptySuccessfulTasksFormReplayActivations
   testAbruptTerminalAfterFailedAttempt
   IO.println "Temporal logical Workflow Task chunking tests passed"
 

@@ -95,7 +95,10 @@ private def alreadyExists : ClientError → Bool
 private def ambiguousStart : ClientError → Bool
   | .invalidStartResponse => true
   | .invalidNamespaceResponse
-  | .invalidDescribeResponse | .invalidHistoryResponse => false
+  | .invalidDescribeResponse
+  | .invalidQueryRequest
+  | .invalidQueryResponse
+  | .invalidHistoryResponse => false
   | .transport .requestEncoding
   | .transport .channelDraining
   | .transport .channelClosed

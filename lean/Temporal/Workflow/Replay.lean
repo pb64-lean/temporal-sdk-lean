@@ -28,6 +28,9 @@ inductive CommandKind where
   | startChildWorkflow
   | signalExternalWorkflow
   | requestCancelExternalWorkflow
+  | recordMarker
+  | upsertSearchAttributes
+  | modifyWorkflowProperties
 deriving BEq, DecidableEq, Repr
 
 def kindOfIntent : Intent → CommandKind
@@ -42,6 +45,9 @@ def kindOfIntent : Intent → CommandKind
   | .startChildWorkflow _ => .startChildWorkflow
   | .signalExternalWorkflow _ => .signalExternalWorkflow
   | .requestCancelExternalWorkflow _ => .requestCancelExternalWorkflow
+  | .recordMarker _ => .recordMarker
+  | .upsertSearchAttributes _ => .upsertSearchAttributes
+  | .modifyWorkflowProperties _ => .modifyWorkflowProperties
 
 def kindOfEvent? (eventType : Int32) : Option CommandKind :=
   if eventType == Temporal.Proto.eventActivityTaskScheduled then
@@ -67,13 +73,14 @@ def kindOfEvent? (eventType : Int32) : Option CommandKind :=
   else if eventType ==
       Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated then
     some .requestCancelExternalWorkflow
+  else if eventType == Temporal.Proto.eventMarkerRecorded then
+    some .recordMarker
+  else if eventType == Temporal.Proto.eventUpsertWorkflowSearchAttributes then
+    some .upsertSearchAttributes
+  else if eventType == Temporal.Proto.eventWorkflowPropertiesModified then
+    some .modifyWorkflowProperties
   else
     none
-
-private def isKnownUnsupportedCommandEvent (eventType : Int32) : Bool :=
-  eventType == Temporal.Proto.eventMarkerRecorded ||
-    eventType == Temporal.Proto.eventUpsertWorkflowSearchAttributes ||
-    eventType == Temporal.Proto.eventWorkflowPropertiesModified
 
 inductive Error where
   | unexpectedRecordedCommand
@@ -208,6 +215,22 @@ private def identityFieldMismatch?
                     actual.child_workflow_only then
                   some "child_workflow_only"
                 else none
+  | .recordMarker expected =>
+      match event.marker_recorded_event_attributes with
+      | none => some "attributes"
+      | some actual =>
+          if expected.marker_name != actual.marker_name then some "marker_name"
+          else none
+  | .upsertSearchAttributes _ =>
+      if event.upsert_workflow_search_attributes_event_attributes.isSome then
+        none
+      else
+        some "attributes"
+  | .modifyWorkflowProperties _ =>
+      if event.workflow_properties_modified_event_attributes.isSome then
+        none
+      else
+        some "attributes"
 
 private def originatingCompletionId?
     (kind : CommandKind) (event : Event) : Option Int64 :=
@@ -245,6 +268,15 @@ private def originatingCompletionId?
   | .requestCancelExternalWorkflow =>
       event.request_cancel_external_workflow_execution_initiated_event_attributes.map
         (·.workflow_task_completed_event_id)
+  | .recordMarker =>
+      event.marker_recorded_event_attributes.map
+        (·.workflow_task_completed_event_id)
+  | .upsertSearchAttributes =>
+      event.upsert_workflow_search_attributes_event_attributes.map
+        (·.workflow_task_completed_event_id)
+  | .modifyWorkflowProperties =>
+      event.workflow_properties_modified_event_attributes.map
+        (·.workflow_task_completed_event_id)
 
 private structure Cursor where
   commandIndex : Nat := 0
@@ -254,8 +286,6 @@ private def consumeEvent
     (commands : Array Intent)
     (workflowTaskCompletedEventId : Int64)
     (cursor : Cursor) (event : Event) : Except Error Cursor := do
-  if isKnownUnsupportedCommandEvent event.event_type then
-    throw (.unsupportedRecordedCommand event.event_id event.event_type)
   let some actualKind := kindOfEvent? event.event_type
     | pure cursor
   let some expected := commands[cursor.commandIndex]?

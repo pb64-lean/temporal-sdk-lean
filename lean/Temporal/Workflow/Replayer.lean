@@ -128,10 +128,10 @@ private def physicalStartedFrontier
       frontier) {}
 
 /--
-Logical chunking deliberately hides failed, timed-out, and replay-empty
-physical attempts.  The poll frontier is nevertheless a physical Started
-Event ID, so validate it against the two latest physical starts before relying
-on the logical boundaries.
+Logical chunking deliberately hides failed and timed-out physical attempts.
+The poll frontier is nevertheless a physical Started Event ID, so validate it
+against the two latest physical starts before relying on the logical
+boundaries.
 -/
 private def validatePhysicalOpenFrontier
     (events : Array Event) (previousStartedEventId currentStartedEventId : Int64) :

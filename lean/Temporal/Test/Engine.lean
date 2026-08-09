@@ -1,0 +1,543 @@
+import Temporal.Workflow.Engine
+
+namespace Temporal.Test.Engine
+
+open Temporal.Workflow
+open Temporal.Workflow.Engine
+
+abbrev Event := History.Event
+
+private def fail (detail : String) : IO α :=
+  throw (IO.userError detail)
+
+private def expect (condition : Bool) (detail : String) : IO Unit :=
+  unless condition do fail detail
+
+private def getOk
+    (detail : String) : Except (Engine.Error String) α → IO α
+  | .ok value => pure value
+  | .error error => fail s!"{detail}: {repr error}"
+
+private def fromStore
+    (detail : String) : Except Machine.Store.Error α → Except String α
+  | .ok value => pure value
+  | .error error => throw s!"{detail}: {repr error}"
+
+private def bytes (values : Array UInt8) : ByteArray :=
+  ByteArray.mk values
+
+private def event (eventId : Int64) (eventType : Int32) : Event := {
+  event_id := eventId
+  event_type := eventType
+}
+
+private def workflowStarted : Event := {
+  event 1 Temporal.Proto.eventWorkflowExecutionStarted with
+  workflow_execution_started_event_attributes := some {
+    workflow_type := some { name := "EngineWorkflow" }
+    original_execution_run_id := "run-1"
+    first_execution_run_id := "run-1"
+    attempt := 1
+  }
+}
+
+private def workflowTaskScheduled
+    (eventId : Int64) (attempt : Int32 := 1) : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskScheduled with
+  workflow_task_scheduled_event_attributes := some { attempt }
+}
+
+private def workflowTaskStarted
+    (eventId scheduledEventId : Int64)
+    (seconds : Int64 := 1_700_000_000) : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskStarted with
+  event_time := some { seconds, nanos := 123 }
+  workflow_task_started_event_attributes := some {
+    scheduled_event_id := scheduledEventId
+  }
+}
+
+private def workflowTaskCompleted
+    (eventId scheduledEventId startedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskCompleted with
+  workflow_task_completed_event_attributes := some {
+    scheduled_event_id := scheduledEventId
+    started_event_id := startedEventId
+  }
+}
+
+private def workflowTaskFailed
+    (eventId scheduledEventId startedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskFailed with
+  workflow_task_failed_event_attributes := some {
+    scheduled_event_id := scheduledEventId
+    started_event_id := startedEventId
+  }
+}
+
+private def timerStarted
+    (eventId workflowTaskCompletedEventId : Int64)
+    (timerId : String := "wake") : Event := {
+  event eventId Temporal.Proto.eventTimerStarted with
+  timer_started_event_attributes := some {
+    timer_id := timerId
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  }
+}
+
+private def timerFired
+    (eventId startedEventId : Int64)
+    (timerId : String := "wake") : Event := {
+  event eventId Temporal.Proto.eventTimerFired with
+  timer_fired_event_attributes := some {
+    timer_id := timerId
+    started_event_id := startedEventId
+  }
+}
+
+private def markerRecorded
+    (eventId workflowTaskCompletedEventId : Int64)
+    (markerName : String) : Event := {
+  event eventId Temporal.Proto.eventMarkerRecorded with
+  marker_recorded_event_attributes := some {
+    marker_name := markerName
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  }
+}
+
+private def workflowSignaled (eventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowExecutionSignaled with
+  workflow_execution_signaled_event_attributes := some {
+    signal_name := "notice"
+    identity := "sender"
+  }
+}
+
+private abbrev WireQuery := _root_.temporal.api.query.v1.WorkflowQuery
+
+private def task
+    (events : Array Event)
+    (previousStartedEventId currentStartedEventId : Int64)
+    (queries : Std.HashMap String WireQuery := {})
+    (nextPageToken : ByteArray := ByteArray.empty) : WorkflowTask := {
+  task_token := bytes #[0x01, 0x02]
+  workflow_execution := some {
+    workflow_id := "workflow-1"
+    run_id := "run-1"
+  }
+  workflow_type := some { name := "EngineWorkflow" }
+  previous_started_event_id := previousStartedEventId
+  started_event_id := currentStartedEventId
+  history := some { events }
+  next_page_token := nextPageToken
+  queries
+}
+
+private def timerAttributes : Command.StartTimerAttributes := {
+  timer_id := "wake"
+  start_to_fire_timeout := some { seconds := 5 }
+}
+
+private def activityAttributes
+    (activityId : String := "after-timer") :
+    Command.ScheduleActivityAttributes := {
+  activity_id := activityId
+  activity_type := some { name := "Process" }
+}
+
+private def openHistory : Array Event := #[
+  workflowStarted,
+  workflowTaskScheduled 2,
+  workflowTaskStarted 3 2,
+  workflowTaskCompleted 4 2 3,
+  timerStarted 5 4,
+  timerFired 6 5,
+  workflowSignaled 7,
+  workflowTaskScheduled 8,
+  workflowTaskStarted 9 8 1_700_000_100
+]
+
+private def keyedQueries : Std.HashMap String WireQuery :=
+  (Std.HashMap.emptyWithCapacity 1).insert "status-request" {
+    query_type := "status"
+  }
+
+private structure HappyState where
+  replaySeq : Option Activation.OperationSeq := none
+  currentSeq : Option Activation.OperationSeq := none
+  replaying : Array Bool := #[]
+  sawTimer : Bool := false
+  sawSignal : Bool := false
+  sawQuery : Bool := false
+
+private def happyFrontend : Frontend HappyState String := {
+  initial := {}
+  activate := fun state store activation => do
+    let state := {
+      state with replaying := state.replaying.push activation.metadata.replaying
+    }
+    if activation.metadata.replaying then
+      unless activation.metadata.workflowTaskStartedEventId.map
+          (·.toInt64) == some 3 do
+        throw "replay activation used the wrong Workflow Task boundary"
+      unless activation.jobs.size == 1 do
+        throw "replay activation did not contain only Workflow start"
+      let some replayJob := activation.jobs[0]?
+        | throw "replay activation omitted Workflow start"
+      match replayJob.variant with
+      | .startWorkflow _ => pure ()
+      | _ => throw "replay activation omitted Workflow start"
+      let allocation ← fromStore "Timer allocation failed" <|
+        Machine.Store.createTimer store timerAttributes
+      pure {
+        state := { state with replaySeq := some allocation.seq }
+        store := allocation.store
+      }
+    else
+      unless activation.metadata.workflowTaskStartedEventId.map
+          (·.toInt64) == some 9 do
+        throw "current activation used the wrong Workflow Task boundary"
+      unless activation.jobs.size == 3 do
+        throw "current activation job count changed"
+      let expectedSeq ← match state.replaySeq with
+        | some seq => pure seq
+        | none => throw "Timer sequence was not retained across replay"
+      let some timerJob := activation.jobs[0]?
+        | throw "Timer resolution was not first"
+      let sawTimer ← match timerJob.variant with
+        | .resolveTimer resolution =>
+            if resolution.seq == expectedSeq &&
+                resolution.resolution == .fired then
+              pure true
+            else
+              throw "Timer resolution identity changed"
+        | _ => throw "Timer resolution was not first"
+      let some signalJob := activation.jobs[1]?
+        | throw "Signal job was not second"
+      let sawSignal ← match signalJob.variant with
+        | .signalWorkflow signal =>
+            if signal.name == "notice" then pure true
+            else throw "Signal name changed"
+        | _ => throw "Signal job was not second"
+      let some queryJob := activation.jobs[2]?
+        | throw "Query job was not appended last"
+      let sawQuery ← match queryJob.variant with
+        | .queryWorkflow query =>
+            if query.id == .request "status-request" &&
+                query.name == "status" then
+              pure true
+            else
+              throw "Query identity changed"
+        | _ => throw "Query job was not appended last"
+      let allocation ← fromStore "Activity allocation failed" <|
+        Machine.Store.createActivity store .tryCancel activityAttributes
+      pure {
+        state := {
+          state with
+          currentSeq := some allocation.seq
+          sawTimer
+          sawSignal
+          sawQuery
+        }
+        store := allocation.store
+        queryResults := #[{
+          id := .request "status-request"
+          outcome := .answered none
+        }]
+        forceCreateNewWorkflowTask := true
+      }
+}
+
+private def testReplayToValidatedCurrentCompletion : IO Unit := do
+  let polled := task openHistory 3 9 keyedQueries
+  let result ← getOk "valid non-sticky execution failed" <|
+    Engine.run "payments" happyFrontend polled
+  expect (result.activationCount == 2)
+    "logical activation count changed"
+  expect (result.finalState.replaying == #[true, false])
+    "replay/current activation classification changed"
+  expect (result.finalState.sawTimer && result.finalState.sawSignal &&
+      result.finalState.sawQuery)
+    "current activation lost an ordered job"
+  expect (result.finalState.replaySeq.map (·.value) == some 1 &&
+      result.finalState.currentSeq.map (·.value) == some 2)
+    "global operation sequence did not continue through replay"
+  expect (result.matchedCommands.map (·.eventId) == #[5] &&
+      result.matchedCommands.map (·.kind) == #[.startTimer])
+    "the replay Timer command was not matched exactly once"
+  expect (result.completion.intents.size == 1 &&
+      result.completion.commands.size == 1)
+    "the current Activity command was not the sole outgoing command"
+  let some outgoing := result.completion.intents[0]?
+    | fail "the current completion command was missing"
+  match outgoing with
+  | .scheduleActivity attributes =>
+      expect (attributes.activity_id == "after-timer")
+        "the current Activity identity changed"
+  | _ => fail "the replay Timer leaked into the outgoing completion"
+  let some queryResult :=
+      result.completion.queryResults.get? "status-request"
+    | fail "the keyed query result was not encoded"
+  expect (queryResult.result_type == 1)
+    "the keyed query result used the wrong wire variant"
+  expect result.completion.legacyQueryResult.isNone
+    "a keyed query produced a legacy result"
+  expect result.completion.forceCreateNewWorkflowTask
+    "the current follow-up request was lost"
+  let second ← getOk "identical non-sticky rerun failed" <|
+    Engine.run "payments" happyFrontend polled
+  let firstBytes ← match
+      _root_.temporal.api.command.v1.Command.encode
+        result.completion.commands[0]! with
+    | .ok value => pure value
+    | .error _ => fail "first completion command did not encode"
+  let secondBytes ← match
+      _root_.temporal.api.command.v1.Command.encode
+        second.completion.commands[0]! with
+    | .ok value => pure value
+    | .error _ => fail "second completion command did not encode"
+  expect (firstBytes == secondBytes)
+    "fresh non-sticky replay did not produce byte-identical output"
+
+private def changedFrontend : Frontend Unit String := {
+  initial := ()
+  activate := fun _ store activation => do
+    if activation.metadata.replaying then
+      let allocation ← fromStore "changed Activity allocation failed" <|
+        Machine.Store.createActivity store .tryCancel
+          (activityAttributes "changed")
+      pure { state := (), store := allocation.store }
+    else
+      throw "current activation ran after replay nondeterminism"
+}
+
+private def testReplayMismatchPrecedesMachineRouting : IO Unit := do
+  match Engine.run "payments" changedFrontend (task openHistory 3 9) with
+  | .error (.commandReplay (.commandKindMismatch 5 0
+      .scheduleActivity .startTimer)) => pure ()
+  | .error error => fail s!"replay mismatch changed: {repr error}"
+  | .ok _ => fail "changed replay decisions reached the current activation"
+
+private def immediateFrontend
+    (replayMarkerName : String) : Frontend Unit String := {
+  initial := ()
+  activate := fun _ store activation => do
+    if activation.metadata.replaying then
+      let store ← fromStore "replay marker emission failed" <|
+        Machine.Store.emitImmediate store (.recordMarker {
+          marker_name := replayMarkerName
+        })
+      pure { state := (), store }
+    else
+      let store ← fromStore "current Search Attribute emission failed" <|
+        Machine.Store.emitImmediate store (.upsertSearchAttributes {})
+      pure { state := (), store }
+}
+
+private def testImmediateCommandReplay : IO Unit := do
+  let history := #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2,
+    workflowTaskCompleted 4 2 3,
+    markerRecorded 5 4 "checkpoint",
+    workflowTaskScheduled 6,
+    workflowTaskStarted 7 6
+  ]
+  let polled := task history 3 7
+  let result ← getOk "marker replay and current upsert failed" <|
+    Engine.run "payments" (immediateFrontend "checkpoint") polled
+  expect (result.matchedCommands.map (·.kind) == #[.recordMarker])
+    "persisted marker was not replay-matched"
+  expect (result.completion.intents.map Replay.kindOfIntent ==
+      #[.upsertSearchAttributes])
+    "the replay marker leaked or the current upsert was lost"
+  match Engine.run "payments" (immediateFrontend "changed") polled with
+  | .error (.commandReplay (.operationIdentityMismatch
+      5 0 .recordMarker "marker_name")) => pure ()
+  | .error error => fail s!"marker nondeterminism changed: {repr error}"
+  | .ok _ => fail "a changed replay marker name was accepted"
+
+private def testTypedMachineHistoryFailure : IO Unit := do
+  let malformed := openHistory.set! 5 (timerFired 6 5 "wrong-timer")
+  match Engine.run "payments" happyFrontend
+      (task malformed 3 9 keyedQueries) with
+  | .error (.machineHistory (.timer (.nondeterminism
+      (.timerIdMismatch 6 "wake" "wrong-timer")))) => pure ()
+  | .error error => fail s!"typed Timer history failure changed: {repr error}"
+  | .ok _ => fail "mismatched Timer History reached Workflow code"
+
+private def cancelTimerTurn
+    (drainLocal : Bool) : Frontend Unit String := {
+  initial := ()
+  activate := fun _ store _ => do
+    let allocation ← fromStore "local Timer allocation failed" <|
+      Machine.Store.createTimer store timerAttributes
+    let store ← fromStore "local Timer cancellation failed" <|
+      Machine.Store.cancelTimer allocation.store allocation.seq
+    if drainLocal then
+      let drained := Machine.Store.drainJobs store
+      unless drained.jobs.size == 1 do
+        throw "local Timer cancellation did not resolve exactly once"
+      let some localJob := drained.jobs[0]?
+        | throw "local Timer cancellation emitted no job"
+      match localJob.variant with
+      | .resolveTimer resolution =>
+          unless resolution.seq == allocation.seq &&
+              resolution.resolution == .canceled do
+            throw "local Timer cancellation resolution changed"
+      | _ => throw "local Timer cancellation emitted the wrong job"
+      pure { state := (), store := drained.store }
+    else
+      pure { state := (), store }
+}
+
+private def currentOnlyTask : WorkflowTask :=
+  task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2
+  ] 0 3
+
+private def testLocalJobQuiescenceAndElision : IO Unit := do
+  let result ← getOk "quiescent same-turn cancellation failed" <|
+    Engine.run "payments" (cancelTimerTurn true) currentOnlyTask
+  expect (result.completion.intents.isEmpty &&
+      result.completion.commands.isEmpty)
+    "same-turn Timer cancellation was not elided"
+  match Engine.run "payments" (cancelTimerTurn false) currentOnlyTask with
+  | .error (.undrainedFrontendJobs 3 1) => pure ()
+  | .error error => fail s!"local-job quiescence error changed: {repr error}"
+  | .ok _ => fail "frontend returned with an undelivered local job"
+
+private def queryOnReplayFrontend : Frontend Unit String := {
+  initial := ()
+  activate := fun _ store activation =>
+    if activation.metadata.replaying then
+      pure {
+        state := ()
+        store
+        queryResults := #[{
+          id := .request "status-request"
+          outcome := .answered none
+        }]
+      }
+    else
+      pure { state := (), store }
+}
+
+private def testReplayQueryMisuse : IO Unit := do
+  match Engine.run "payments" queryOnReplayFrontend
+      (task openHistory 3 9 keyedQueries) with
+  | .error (.replayQueryResults 3 1) => pure ()
+  | .error error => fail s!"replay query-result error changed: {repr error}"
+  | .ok _ => fail "a replay activation returned a query result"
+
+private structure CountState where
+  calls : Nat := 0
+  startedEventId : Int64 := 0
+
+private def countingFrontend : Frontend CountState String := {
+  initial := {}
+  activate := fun state store activation =>
+    pure {
+      state := {
+        calls := state.calls + 1
+        startedEventId := activation.metadata.workflowTaskStartedEventId.map
+          (·.toInt64) |>.getD 0
+      }
+      store
+    }
+}
+
+private def testFailedPhysicalAttemptIsFolded : IO Unit := do
+  let history := #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2,
+    workflowTaskFailed 4 2 3,
+    workflowTaskScheduled 5,
+    workflowTaskStarted 6 5
+  ]
+  let result ← getOk "failed physical attempt was not folded" <|
+    Engine.run "payments" countingFrontend (task history 3 6)
+  expect (result.activationCount == 1 &&
+      result.finalState.calls == 1 &&
+      result.finalState.startedEventId == 6)
+    "a failed physical attempt created a frontend activation"
+
+private def terminalFrontend (duplicate : Bool) : Frontend Unit String := {
+  initial := ()
+  activate := fun _ store _ => do
+    let allocation ← fromStore "terminal Timer allocation failed" <|
+      Machine.Store.createTimer store {
+        timer_id := "before-close"
+      }
+    let store ← fromStore "terminal selection failed" <|
+      Machine.Store.selectTerminal allocation.store (.completeWorkflow {})
+    let store ←
+      if duplicate then
+        fromStore "duplicate terminal selection failed early" <|
+          Machine.Store.selectTerminal store (.cancelWorkflow {})
+      else
+        pure store
+    pure { state := (), store }
+}
+
+private def testTerminalFinalization : IO Unit := do
+  let result ← getOk "ordered terminal completion failed" <|
+    Engine.run "payments" (terminalFrontend false) currentOnlyTask
+  expect (result.completion.intents.size == 2)
+    "terminal completion command count changed"
+  let some first := result.completion.intents[0]?
+    | fail "the command before terminal was missing"
+  let some second := result.completion.intents[1]?
+    | fail "the terminal command was missing"
+  match first, second with
+  | .startTimer attributes, .completeWorkflow _ =>
+      expect (attributes.timer_id == "before-close")
+        "the command before terminal changed"
+  | _, _ => fail "terminal command was not final"
+  match Engine.run "payments" (terminalFrontend true) currentOnlyTask with
+  | .error (.machineFinalization (.terminal
+      (.duplicateTerminalIntent 1 2))) => pure ()
+  | .error error => fail s!"duplicate terminal error changed: {repr error}"
+  | .ok _ => fail "duplicate terminal intents were finalized"
+
+private def testPollValidationBeforeFrontend : IO Unit := do
+  match Engine.run "payments" countingFrontend
+      (task #[workflowStarted, workflowTaskScheduled 2,
+        workflowTaskStarted 3 2] 0 3 {} (bytes #[0xaa])) with
+  | .error (.incompleteHistory 1) => pure ()
+  | .error error => fail s!"partial History error changed: {repr error}"
+  | .ok _ => fail "a partially paginated poll was executed"
+  let noTimestamp := { workflowTaskStarted 3 2 with event_time := none }
+  match Engine.run "payments" countingFrontend
+      (task #[workflowStarted, workflowTaskScheduled 2, noTimestamp] 0 3) with
+  | .error (.activationBuilder (.invalidStartedTimestamp 3)) => pure ()
+  | .error error => fail s!"activation metadata error changed: {repr error}"
+  | .ok _ => fail "a Workflow Task without deterministic time was executed"
+  let missingAttributes := event 1 Temporal.Proto.eventWorkflowExecutionStarted
+  match Engine.run "payments" countingFrontend
+      (task #[missingAttributes, workflowTaskScheduled 2,
+        workflowTaskStarted 3 2] 0 3) with
+  | .error (.semanticHistory (.missingExpectedAttributes 1 _)) => pure ()
+  | .error error => fail s!"semantic History error changed: {repr error}"
+  | .ok _ => fail "malformed semantic History reached the frontend"
+
+def runTests : IO Unit := do
+  testReplayToValidatedCurrentCompletion
+  testReplayMismatchPrecedesMachineRouting
+  testImmediateCommandReplay
+  testTypedMachineHistoryFailure
+  testLocalJobQuiescenceAndElision
+  testReplayQueryMisuse
+  testFailedPhysicalAttemptIsFolded
+  testTerminalFinalization
+  testPollValidationBeforeFrontend
+  IO.println "Temporal pure non-sticky Workflow engine tests passed"
+
+end Temporal.Test.Engine
+
+def main : IO Unit :=
+  Temporal.Test.Engine.runTests

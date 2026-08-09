@@ -37,6 +37,9 @@ private def eventId (value : Int64) : Activation.EventId :=
 /-! A tiny declarative frontend used only to exercise the generic boundary. -/
 private inductive Program where
   | emit (action : String) (next : Program)
+  | allocate
+      (family : OperationFamily)
+      (resume : Activation.OperationSeq → Program)
   | track
       (kind : OperationKind) (seq : Activation.OperationSeq) (next : Program)
   | spawn (child : Program) (resume : FiberId → Program)
@@ -62,8 +65,9 @@ private inductive Program where
 
 private def driver
     (_ : FiberId) (_ : Option Activation.WorkflowTimestamp) :
-    Program → Step Program String String
+  Program → Step Program String String
   | .emit action next => .emit action next
+  | .allocate family resume => .allocateOperation family resume
   | .track kind operationSeq next =>
       .trackOperation kind operationSeq next
   | .spawn child resume => .spawn child resume
@@ -128,6 +132,30 @@ private def testSignalBuffering : IO Unit := do
   expect (result.actions == #["first", "second"])
     "signal buffering was not FIFO"
   expectCompleted result "signals" "buffered signal run"
+
+private def testGlobalOperationAllocation : IO Unit := do
+  let root : Program :=
+    .allocate .activity fun activitySeq =>
+    .allocate .timer fun timerSeq =>
+    .allocate .child fun childSeq =>
+    .allocate .externalSignal fun signalSeq =>
+    .allocate .externalCancellation fun cancelSeq =>
+      .emit s!"activity-{activitySeq.value}" <|
+      .emit s!"timer-{timerSeq.value}" <|
+      .emit s!"child-{childSeq.value}" <|
+      .emit s!"signal-{signalSeq.value}" <|
+      .emit s!"cancel-{cancelSeq.value}" <|
+      .quiesce (.complete "allocated")
+  let allocated ← runOk "global operation allocation failed"
+    (Scheduler.create root)
+  expect (allocated.actions == #[
+      "activity-1", "timer-2", "child-3", "signal-4", "cancel-5"
+    ]) "operation families did not share one monotone sequence"
+  expect (allocated.scheduler.knownOperations.length == 6)
+    "Child allocation did not declare both of its typed future phases"
+  match allocated.outcome with
+  | .quiescent => pure ()
+  | _ => fail "operation allocation did not reach its quiescent boundary"
 
 private def testExactOperationRouting : IO Unit := do
   let activitySeq := seq 10
@@ -215,6 +243,47 @@ private def testChildPhasesShareSequence : IO Unit := do
     (completed.scheduler.ingestAt (timestamp 40) #[signalJob "late"])
     (.jobsAfterRootClosure 1)
     "job after root closure"
+
+private def testAllocatedChildCanAwaitBothPhases : IO Unit := do
+  let root : Program :=
+    .allocate .child fun childSeq =>
+      .childStart childSeq fun startResult =>
+        match startResult with
+        | .started runId =>
+            .emit s!"started-{runId}" <| .childResult childSeq fun result =>
+              match result with
+              | .completed _ => .complete "allocated-child"
+              | _ => .complete "wrong-child-result"
+        | _ => .complete "wrong-child-start"
+  let waiting ← runOk "allocated Child start wait conflicted with its result phase"
+    (Scheduler.create root)
+  match waiting.outcome with
+  | .blocked => pure ()
+  | _ => fail "allocated Child did not wait for its start result"
+  let some childRegistration := waiting.scheduler.knownOperations.head?
+    | fail "allocated Child lost its operation registration"
+  let childSeq := childRegistration.seq
+  let resolved ← getOk "allocated Child resolutions were rejected" <|
+    waiting.scheduler.ingestAt (timestamp 41) #[
+      {
+        sourceEventId := none
+        variant := .resolveChildStart {
+          seq := childSeq
+          resolution := .started "allocated-run"
+        }
+      },
+      {
+        sourceEventId := none
+        variant := .resolveChild {
+          seq := childSeq
+          resolution := .completed none
+        }
+      }
+    ]
+  let completed ← runOk "allocated Child result wait failed" resolved
+  expect (completed.actions == #["started-allocated-run"])
+    "allocated Child phases resumed out of order"
+  expectCompleted completed "allocated-child" "allocated Child phase run"
 
 private def testResolutionBeforeAwait : IO Unit := do
   let activitySeq := seq 31
@@ -326,8 +395,10 @@ private def testTypedRejections : IO Unit := do
 def run : IO Unit := do
   testFifoFibersAndJoin
   testSignalBuffering
+  testGlobalOperationAllocation
   testExactOperationRouting
   testChildPhasesShareSequence
+  testAllocatedChildCanAwaitBothPhases
   testResolutionBeforeAwait
   testQuiescenceAndCancellation
   testTypedRejections

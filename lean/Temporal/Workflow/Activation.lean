@@ -42,6 +42,11 @@ def ofNat (value : Nat) : OperationSeq :=
 
 end OperationSeq
 
+/-- One SDK-owned side-effect value recorded by the following History chunk. -/
+structure SideEffectMarker where
+  sequence : Nat
+  value : Payloads
+
 /-- A positive Event History identifier. -/
 structure EventId where
   private mk ::
@@ -267,6 +272,7 @@ structure WorkflowActivation where
   private mk ::
   metadata : Metadata
   jobs : Array Job
+  sideEffects : Array SideEffectMarker
 
 namespace WorkflowActivation
 
@@ -274,14 +280,20 @@ namespace WorkflowActivation
 Build an activation without sorting its jobs. `none` means the producer
 attempted to cross a durable History ordering boundary.
 -/
-def create? (metadata : Metadata) (jobs : Array Job) :
+def create?
+    (metadata : Metadata) (jobs : Array Job)
+    (sideEffects : Array SideEffectMarker := #[]) :
     Option WorkflowActivation :=
-  if jobsInEventOrder jobs then some (.mk metadata jobs) else none
+  if jobsInEventOrder jobs then
+    some (.mk metadata jobs sideEffects)
+  else
+    none
 
 def appendJobs?
     (activation : WorkflowActivation) (jobs : Array Job) :
     Option WorkflowActivation :=
   create? activation.metadata (activation.jobs ++ jobs)
+    activation.sideEffects
 
 end WorkflowActivation
 

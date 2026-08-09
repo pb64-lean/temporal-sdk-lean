@@ -5,10 +5,11 @@ import Temporal.Workflow.History
 
 The service records physical Workflow Task attempts, but replay operates on
 logical tasks. A failed or timed-out attempt did not commit any Commands and
-therefore cannot end a replay activation. Likewise, a run of completed tasks
-which recorded no command event can be folded together while replaying. The
-open task at the end of a poll is never dropped: it is the point at which new
-Commands may be emitted.
+therefore cannot end a replay activation. Every successfully completed task is
+an activation boundary, including a task which recorded no Command: its
+completion may have requested an immediate follow-up task for deterministic
+Workflow progress. The open task at the end of a poll is never dropped: it is
+the point at which new Commands may be emitted.
 
 Each chunk contains events strictly after the preceding logical boundary and
 through its own boundary. Consequently, command events at the beginning of a
@@ -37,23 +38,6 @@ inductive Error where
   | eventsAfterWorkflowExecutionEnd (eventId : Int64)
 deriving BEq, DecidableEq, Repr
 
-private def isCommandEvent (eventType : Int32) : Bool :=
-  eventType == Temporal.Proto.eventActivityTaskScheduled ||
-    eventType == Temporal.Proto.eventActivityTaskCancelRequested ||
-    eventType == Temporal.Proto.eventMarkerRecorded ||
-    eventType ==
-      Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated ||
-    eventType == Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated ||
-    eventType == Temporal.Proto.eventStartChildWorkflowExecutionInitiated ||
-    eventType == Temporal.Proto.eventTimerCanceled ||
-    eventType == Temporal.Proto.eventTimerStarted ||
-    eventType == Temporal.Proto.eventUpsertWorkflowSearchAttributes ||
-    eventType == Temporal.Proto.eventWorkflowPropertiesModified ||
-    eventType == Temporal.Proto.eventWorkflowExecutionCanceled ||
-    eventType == Temporal.Proto.eventWorkflowExecutionCompleted ||
-    eventType == Temporal.Proto.eventWorkflowExecutionContinuedAsNew ||
-    eventType == Temporal.Proto.eventWorkflowExecutionFailed
-
 private def isFinalWorkflowEvent (eventType : Int32) : Bool :=
   eventType == Temporal.Proto.eventWorkflowExecutionCompleted ||
     eventType == Temporal.Proto.eventWorkflowExecutionFailed ||
@@ -74,52 +58,27 @@ private inductive Boundary where
 /--
 Find the next logical boundary. Looking beyond a Started event is essential:
 its immediately following outcome determines whether that attempt committed,
-failed, timed out, or was only an empty replay heartbeat.
+failed, timed out, or ended abruptly.
 -/
 private def findBoundary (events : List Event) : Boundary :=
-  let rec loop
-      (index : Nat)
-      (sawCommand sawCommandOrStart : Bool) : List Event → Boundary
+  let rec loop (index : Nat) : List Event → Boundary
     | [] => .incomplete
     | event :: rest =>
-        let sawCommand := sawCommand || isCommandEvent event.event_type
-        let sawCommandOrStart := sawCommandOrStart || sawCommand ||
-          event.event_type == Temporal.Proto.eventWorkflowExecutionStarted
         if isFinalWorkflowEvent event.event_type then
           .complete index (.workflowExecution event.event_id)
         else if event.event_type == Temporal.Proto.eventWorkflowTaskStarted then
           match rest with
-          | outcome :: afterOutcome =>
+          | outcome :: _ =>
               if outcome.event_type == Temporal.Proto.eventWorkflowTaskFailed ||
                   outcome.event_type == Temporal.Proto.eventWorkflowTaskTimedOut ||
                   isAbruptWorkflowEnd outcome.event_type then
-                loop (index + 1) sawCommand sawCommandOrStart rest
-              else if outcome.event_type ==
-                  Temporal.Proto.eventWorkflowTaskCompleted then
-                match afterOutcome with
-                | next :: _ =>
-                    if !sawCommand && next.event_type ==
-                        Temporal.Proto.eventWorkflowTaskScheduled then
-                      loop (index + 1) sawCommand sawCommandOrStart rest
-                    else
-                      .complete index (.workflowTask event.event_id)
-                | [] =>
-                    if sawCommandOrStart then
-                      .complete index (.workflowTask event.event_id)
-                    else
-                      .incomplete
-              else if sawCommandOrStart then
-                .complete index (.workflowTask event.event_id)
+                loop (index + 1) rest
               else
-                loop (index + 1) sawCommand sawCommandOrStart rest
-          | [] =>
-              if sawCommandOrStart then
                 .complete index (.workflowTask event.event_id)
-              else
-                .incomplete
+          | [] => .complete index (.workflowTask event.event_id)
         else
-          loop (index + 1) sawCommand sawCommandOrStart rest
-  loop 0 false false events
+          loop (index + 1) rest
+  loop 0 events
 
 private def endingForOpenTail (events : List Event) : Except Error Ending := do
   let some first := events.head?

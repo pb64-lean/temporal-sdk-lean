@@ -209,7 +209,7 @@ private def testLosslessKeyedResults : IO Unit := do
   let some failed := encoded.queryResults.get? "a-request"
     | fail "failed keyed query was absent"
   expect (failed.result_type == 2 && failed.answer.isNone &&
-      failed.error_message.isEmpty)
+      failed.error_message == "query failed")
     "failed keyed query populated incompatible wire fields"
   let some returnedFailure := failed.failure
     | fail "failed keyed query discarded its structured Failure"
@@ -225,6 +225,55 @@ private def testLosslessKeyedResults : IO Unit := do
     "failed keyed query changed ApplicationFailureInfo"
   expect (firstPayloadData info.details == some (bytes #[0x41]))
     "failed keyed query discarded structured failure details"
+
+private def testFailureCompatibilityMessage : IO Unit := do
+  let delivery ← getOk "legacy query extraction for failure bound failed" <|
+    extract { query := some (wireQuery "state") }
+  let oversized := String.ofList (List.replicate
+    (Temporal.Payloads.maximumFailureBytes + 128) 'x')
+  let structured : Activation.Failure := {
+    «message» := oversized
+    application_failure_info := some {
+      «type» := "OversizedQueryFailure"
+      non_retryable := true
+    }
+  }
+  let encoded ← getOk "oversized query failure encoding failed" <|
+    encodeCompletion delivery ({
+      queryResults := #[{
+        id := .legacy
+        outcome := .failed structured
+      }]
+    } : Activation.SuccessfulCompletion Unit)
+  let some result := encoded.legacyResult
+    | fail "oversized legacy query failure result was omitted"
+  expect (!result.error_message.isEmpty &&
+      result.error_message.toUTF8.size <=
+        Temporal.Payloads.maximumFailureBytes)
+    "query failure compatibility message escaped its bound"
+  expect (result.error_message.endsWith "… [failure detail truncated]")
+    "query failure compatibility message lost its truncation marker"
+  let some retained := result.failure
+    | fail "bounded query failure dropped its structured Failure"
+  expect (retained.«message» == oversized)
+    "bounding the compatibility message rewrote the Failure message"
+  let some retainedInfo := retained.application_failure_info
+    | fail "bounded query failure dropped its ApplicationFailureInfo"
+  expect (retainedInfo.«type» == "OversizedQueryFailure" &&
+      retainedInfo.non_retryable)
+    "bounding the compatibility message rewrote the structured Failure"
+
+  let encoded ← getOk "empty query failure encoding failed" <|
+    encodeCompletion delivery ({
+      queryResults := #[{
+        id := .legacy
+        outcome := .failed {}
+      }]
+    } : Activation.SuccessfulCompletion Unit)
+  let some result := encoded.legacyResult
+    | fail "empty legacy query failure result was omitted"
+  expect (!result.error_message.isEmpty)
+    "empty structured query failure produced an empty compatibility message"
 
 private def completion
     (results : Array Activation.QueryResult) :
@@ -307,6 +356,7 @@ def main : IO Unit := do
   testKeyedExtractionOrder
   testMalformedPollFields
   testLosslessKeyedResults
+  testFailureCompatibilityMessage
   testExactCompletionCorrelation
   IO.println "Temporal Workflow query boundary tests passed"
 

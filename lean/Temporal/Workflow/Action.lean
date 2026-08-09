@@ -1,0 +1,103 @@
+import Temporal.Workflow.Machine.Store
+import Temporal.Workflow.Scheduler
+
+/-!
+# Deterministic Workflow machine actions
+
+This module is the narrow, pure bridge from scheduler-owned operation
+allocation to the retained command/event machine store.  The scheduler assigns
+one global `OperationSeq`; interpreting the corresponding action requires the
+store to allocate that exact sequence.  A disagreement is an SDK invariant
+failure rather than a value that can be sent to Temporal.
+-/
+
+namespace Temporal.Workflow.Action
+
+open Temporal.Workflow
+
+abbrev OperationSeq := Activation.OperationSeq
+abbrev OperationFamily := Scheduler.OperationFamily
+abbrev Store := Machine.Store.Store
+
+/-- One synchronous mutation requested by deterministic Workflow code. -/
+inductive Action where
+  | createActivity
+      (seq : OperationSeq)
+      (policy : Machine.Activity.CancellationPolicy)
+      (attributes : Command.ScheduleActivityAttributes)
+  | cancelActivity
+      (seq : OperationSeq) (details : Option Activation.Payloads := none)
+  | createTimer
+      (seq : OperationSeq) (attributes : Command.StartTimerAttributes)
+  | cancelTimer (seq : OperationSeq)
+  | createChild
+      (seq : OperationSeq)
+      (attributes : Command.StartChildWorkflowAttributes)
+  | cancelChild
+      (seq : OperationSeq) (reason : String := "")
+      (details : Option Activation.Payloads := none)
+  | createExternalSignal
+      (seq : OperationSeq)
+      (attributes : Command.SignalExternalWorkflowAttributes)
+  | cancelExternalSignal (seq : OperationSeq)
+  | createExternalCancellation
+      (seq : OperationSeq)
+      (attributes : Command.RequestCancelExternalWorkflowAttributes)
+  | emitImmediate (intent : Command.Intent)
+  | selectTerminal (intent : Command.Intent)
+
+inductive Error where
+  | store (error : Machine.Store.Error)
+  | operationSequenceMismatch
+      (family : OperationFamily) (expected actual : OperationSeq)
+deriving BEq, DecidableEq, Repr
+
+private def fromStore : Except Machine.Store.Error α → Except Error α
+  | .ok value => .ok value
+  | .error error => .error (.store error)
+
+private def acceptAllocation
+    (family : OperationFamily) (expected : OperationSeq)
+    (allocation : Except Machine.Store.Error Machine.Store.Allocation) :
+    Except Error Store := do
+  let allocation ← fromStore allocation
+  unless allocation.seq == expected do
+    throw (.operationSequenceMismatch family expected allocation.seq)
+  pure allocation.store
+
+/-- Interpret one action without performing I/O or finalizing commands. -/
+def apply (store : Store) : Action → Except Error Store
+  | .createActivity seq policy attributes =>
+      acceptAllocation .activity seq
+        (Machine.Store.createActivity store policy attributes)
+  | .cancelActivity seq details =>
+      fromStore (Machine.Store.cancelActivity store seq details)
+  | .createTimer seq attributes =>
+      acceptAllocation .timer seq (Machine.Store.createTimer store attributes)
+  | .cancelTimer seq => fromStore (Machine.Store.cancelTimer store seq)
+  | .createChild seq attributes =>
+      acceptAllocation .child seq (Machine.Store.createChild store attributes)
+  | .cancelChild seq reason details =>
+      fromStore (Machine.Store.cancelChild store seq reason details)
+  | .createExternalSignal seq attributes =>
+      acceptAllocation .externalSignal seq
+        (Machine.Store.createExternalSignal store attributes)
+  | .cancelExternalSignal seq =>
+      fromStore (Machine.Store.cancelExternalSignal store seq)
+  | .createExternalCancellation seq attributes =>
+      acceptAllocation .externalCancellation seq
+        (Machine.Store.createExternalCancel store attributes)
+  | .emitImmediate intent => fromStore (Machine.Store.emitImmediate store intent)
+  | .selectTerminal intent => fromStore (Machine.Store.selectTerminal store intent)
+
+private def applyList (store : Store) : List Action → Except Error Store
+  | [] => pure store
+  | action :: rest => do
+      let store ← apply store action
+      applyList store rest
+
+/-- Interpret one scheduler turn in its exact FIFO action order. -/
+def applyAll (store : Store) (actions : Array Action) : Except Error Store :=
+  applyList store actions.toList
+
+end Temporal.Workflow.Action

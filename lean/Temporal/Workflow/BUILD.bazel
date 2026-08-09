@@ -65,6 +65,7 @@ lean_library(
     srcs = ["QueryBoundary.lean"],
     deps = [
         ":activation",
+        "//lean/Temporal:payloads",
         "//lean/Temporal:identifiers",
         "//lean/Temporal/Proto:worker_wire",
     ],
@@ -103,7 +104,9 @@ lean_library(
     name = "task_failure",
     srcs = ["TaskFailure.lean"],
     deps = [
+        ":deterministic",
         ":replayer",
+        ":workflow_engine",
         "//lean/Temporal:failure",
         "//lean/Temporal/Proto:worker_wire",
     ],
@@ -170,6 +173,67 @@ lean_library(
         ":external_machine",
         ":terminal_machine",
         ":timer_machine",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "workflow_engine",
+    srcs = ["Engine.lean"],
+    deps = [
+        ":activation_builder",
+        ":command",
+        ":machine_store",
+        ":query_boundary",
+        ":replay",
+        ":semantic_history",
+        ":side_effect",
+        ":task_chunk",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "side_effect",
+    srcs = ["SideEffect.lean"],
+    deps = [
+        ":activation",
+        ":command",
+        ":history",
+        "//lean/Temporal:payloads",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "workflow_action",
+    srcs = ["Action.lean"],
+    deps = [
+        ":machine_store",
+        ":scheduler",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "deterministic",
+    srcs = ["Deterministic.lean"],
+    deps = [
+        ":scheduler",
+        ":workflow_action",
+        ":workflow_engine",
+        "//lean/Temporal:payloads",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "workflow_api",
+    srcs = ["API.lean"],
+    deps = [
+        ":deterministic",
+        ":side_effect",
+        "//lean/Temporal:payloads",
     ],
     strip_module_prefix = "lean",
 )

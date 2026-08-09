@@ -71,10 +71,65 @@ private def testDetailBound : IO Unit := do
   unless task.detail.contains "truncated" do
     fail "Task failure truncation was not explicit"
 
+private def testEngineClassification : IO Unit := do
+  let _ ← expectTask (ofEngineError (FrontendError := String)
+      (.commandReplay (.operationIdentityMismatch 5 0
+        .startTimer "timer_id")))
+    .nondeterminism Temporal.Proto.workflowTaskFailedCauseNonDeterministic
+    Temporal.Failure.nondeterminismFailureType
+  let _ ← expectTask (ofEngineError (FrontendError := String)
+      (.machineHistory (.unsupportedSemanticEvent 7
+        Temporal.Proto.eventMarkerRecorded)))
+    .unsupportedFeature
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "UnsupportedWorkflowFeatureError"
+  let _ ← expectTask (ofEngineError (FrontendError := String)
+      (.history .emptyHistory))
+    .malformedHistory
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "MalformedWorkflowHistoryError"
+  let _ ← expectTask (ofEngineError
+      (.frontendFailure 3 "frontend invariant"))
+    .handler Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    Temporal.Failure.handlerFailureType
+
+  let nondeterministicAbort : Temporal.Workflow.Engine.Error
+      (Temporal.Workflow.Deterministic.Error String) :=
+    .frontendFailure 3 (.scheduler (.driverAbort
+      (.nondeterminism "missing SideEffect marker")))
+  let _ ← expectTask (ofEngineError nondeterministicAbort)
+    .nondeterminism Temporal.Proto.workflowTaskFailedCauseNonDeterministic
+    Temporal.Failure.nondeterminismFailureType
+
+  let malformedAbort : Temporal.Workflow.Engine.Error
+      (Temporal.Workflow.Deterministic.Error String) :=
+    .frontendFailure 3 (.scheduler (.driverAbort
+      (.malformedData "invalid SideEffect data")))
+  let _ ← expectTask (ofEngineError malformedAbort)
+    .malformedHistory
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "MalformedWorkflowHistoryError"
+
+  let providerAbort : Temporal.Workflow.Engine.Error
+      (Temporal.Workflow.Deterministic.Error String) :=
+    .frontendFailure 3 (.scheduler (.driverAbort
+      (.handlerFailure "capture provider failed")))
+  let _ ← expectTask (ofEngineError providerAbort)
+    .handler Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    Temporal.Failure.handlerFailureType
+
+  let malformedLedger : Temporal.Workflow.Engine.Error String :=
+    .sideEffectLedger (.malformedDetails 5)
+  let _ ← expectTask (ofEngineError malformedLedger)
+    .malformedHistory
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "MalformedWorkflowHistoryError"
+
 def run : IO Unit := do
   testKindsAndCauses
   testReplayClassification
   testDetailBound
+  testEngineClassification
   IO.println "Temporal Workflow Task failure tests passed"
 
 end Temporal.Test.TaskFailure

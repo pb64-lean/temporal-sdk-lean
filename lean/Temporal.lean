@@ -15,14 +15,22 @@ import Temporal.Proto.Wire
 import Temporal.Proto.WorkerWire
 import Temporal.Payloads
 import Temporal.Client.WorkflowClient
+import Temporal.Client.WorkflowHandle
 import Temporal.Client.ExactStart
+import Temporal.Client.Client
 import Temporal.Worker.Client
+import Temporal.Worker.Capabilities
 import Temporal.Worker.Liveness
 import Temporal.Worker.Connection
 import Temporal.Worker.Runtime
+import Temporal.Worker.WorkflowEngine
 import Temporal.Workflow.Activation
 import Temporal.Workflow.ActivationBuilder
+import Temporal.Workflow.API
+import Temporal.Workflow.Action
 import Temporal.Workflow.Command
+import Temporal.Workflow.Deterministic
+import Temporal.Workflow.Engine
 import Temporal.Workflow.EventJobs
 import Temporal.Workflow.History
 import Temporal.Workflow.Machine.Activity
@@ -36,6 +44,7 @@ import Temporal.Workflow.Replay
 import Temporal.Workflow.Replayer
 import Temporal.Workflow.Scheduler
 import Temporal.Workflow.SemanticHistory
+import Temporal.Workflow.SideEffect
 import Temporal.Workflow.TaskChunk
 import Temporal.Workflow.TaskFailure
 

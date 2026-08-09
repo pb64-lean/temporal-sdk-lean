@@ -145,6 +145,24 @@ private def cases : Array Case := #[
       0x08, 0x08,
       0x4a, 0x06, 0x12, 0x01, 0x77, 0x32, 0x01, 0x72
     ]
+  },
+  {
+    label := "record marker"
+    intent := .recordMarker { marker_name := "m" }
+    commandType := Temporal.Proto.commandRecordMarker
+    expected := bytes #[0x08, 0x09, 0x52, 0x03, 0x0a, 0x01, 0x6d]
+  },
+  {
+    label := "upsert search attributes"
+    intent := .upsertSearchAttributes {}
+    commandType := Temporal.Proto.commandUpsertWorkflowSearchAttributes
+    expected := bytes #[0x08, 0x0d, 0x72, 0x00]
+  },
+  {
+    label := "modify workflow properties"
+    intent := .modifyWorkflowProperties {}
+    commandType := Temporal.Proto.commandModifyWorkflowProperties
+    expected := bytes #[0x08, 0x10, 0x8a, 0x01, 0x00]
   }
 ]
 
@@ -271,6 +289,10 @@ private def testStableIdentityValidation : IO Unit := do
     }))
     (.invalidIdentity .runId "\u007f")
     "external cancellation run ID"
+  expectError
+    (toProto (.recordMarker {}))
+    (.missingIdentity .markerName)
+    "marker name"
 
 def main : IO Unit := do
   testExactCommands

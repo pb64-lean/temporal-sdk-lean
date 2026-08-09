@@ -106,6 +106,7 @@ inductive Error where
   | planStateMismatch (kind : OperationKind) (seq : Activation.OperationSeq)
   | unexpectedComponentCommand (kind : OperationKind)
   | notTerminalIntent
+  | notImmediateIntent
   | terminalAlreadyFinalized
   | invalidHistoryEventId (value : Int64)
   | historyEventOutOfOrder (previous actual : Int64)
@@ -301,11 +302,11 @@ def createExternalSignal
     seq := seq
   }
 
-private def addExternalCancel
+private def addExternalCancelAt
     (store : Store)
+    (seq : Activation.OperationSeq)
     (attributes : Command.RequestCancelExternalWorkflowAttributes)
-    (deliverResolution : Bool) : Except Error Allocation := do
-  let (store, seq) := allocate store
+    (deliverResolution : Bool) : Except Error Store := do
   let attributes := normalizeCancelAttributes seq attributes
   if store.externalCancels.any (fun entry =>
       entry.commandId == attributes.control) then
@@ -314,17 +315,22 @@ private def addExternalCancel
     | .ok machine => pure machine
     | .error error => throw (.external error)
   pure {
-    store := {
-      store with
-      externalCancels := store.externalCancels.push {
-        machine := machine
-        commandId := attributes.control
-        deliverResolution := deliverResolution
-      }
-      commandPlan := store.commandPlan.push (.externalCancel seq)
+    store with
+    externalCancels := store.externalCancels.push {
+      machine := machine
+      commandId := attributes.control
+      deliverResolution := deliverResolution
     }
-    seq := seq
+    commandPlan := store.commandPlan.push (.externalCancel seq)
   }
+
+private def addExternalCancel
+    (store : Store)
+    (attributes : Command.RequestCancelExternalWorkflowAttributes)
+    (deliverResolution : Bool) : Except Error Allocation := do
+  let (store, seq) := allocate store
+  let store ← addExternalCancelAt store seq attributes deliverResolution
+  pure { store, seq }
 
 /-- Allocate a user-visible external cancellation request. -/
 def createExternalCancel
@@ -410,12 +416,12 @@ def cancelTimer
   pure (absorbTimerStep store index entry step)
 
 private def addChildCancellationCommands
-    (store : Store) (commands : Array Command.Intent) : Except Error Store :=
+    (store : Store) (childSeq : Activation.OperationSeq)
+    (commands : Array Command.Intent) : Except Error Store :=
   commands.foldlM (fun store command =>
     match command with
-    | .requestCancelExternalWorkflow attributes => do
-        let allocation ← addExternalCancel store attributes false
-        pure allocation.store
+    | .requestCancelExternalWorkflow attributes =>
+        addExternalCancelAt store childSeq attributes false
     | _ => throw (.unexpectedComponentCommand .child)) store
 
 /--
@@ -438,7 +444,7 @@ def cancelChild
     children := store.children.set! index { entry with machine := step.machine }
   }
   let store := enqueueJobs store step.jobs
-  addChildCancellationCommands store step.commands
+  addChildCancellationCommands store seq step.commands
 
 /-- Cancel an external Signal while its command is still locally buffered. -/
 def cancelExternalSignal
@@ -458,6 +464,23 @@ def selectTerminal
   unless terminalIsOpen store do throw .terminalAlreadyFinalized
   let some _ := Terminal.TerminalIntent.ofCommand? intent
     | throw .notTerminalIntent
+  match Command.validate intent with
+  | .ok () => pure ()
+  | .error error => throw (.command error)
+  pure { store with commandPlan := store.commandPlan.push (.ready intent) }
+
+/--
+Append a synchronous command that has no retained operation future.  Markers,
+Search Attribute updates, and Memo updates still occupy their exact position
+in the command plan, so replay observes their ordering relative to Activities,
+Timers, children, external operations, and terminal commands.
+-/
+def emitImmediate
+    (store : Store) (intent : Command.Intent) : Except Error Store := do
+  match intent with
+  | .recordMarker _ | .upsertSearchAttributes _
+  | .modifyWorkflowProperties _ => pure ()
+  | _ => throw .notImmediateIntent
   match Command.validate intent with
   | .ok () => pure ()
   | .error error => throw (.command error)
@@ -953,10 +976,26 @@ private def isStructuralEvent (eventType : Int32) : Bool :=
     eventType == Temporal.Proto.eventWorkflowTaskFailed ||
     eventType == Temporal.Proto.eventWorkflowTaskTimedOut
 
-private def isKnownUnsupportedSemanticEvent (eventType : Int32) : Bool :=
+private def isImmediateCommandEvent (eventType : Int32) : Bool :=
   eventType == Temporal.Proto.eventMarkerRecorded ||
     eventType == Temporal.Proto.eventUpsertWorkflowSearchAttributes ||
     eventType == Temporal.Proto.eventWorkflowPropertiesModified
+
+private def routeImmediateCommand
+    (store : Store) (event : Event) : Except Error Store :=
+  if event.event_type == Temporal.Proto.eventMarkerRecorded then
+    if event.marker_recorded_event_attributes.isSome then pure store
+    else unroutable event
+  else if event.event_type ==
+      Temporal.Proto.eventUpsertWorkflowSearchAttributes then
+    if event.upsert_workflow_search_attributes_event_attributes.isSome then
+      pure store
+    else
+      unroutable event
+  else if event.workflow_properties_modified_event_attributes.isSome then
+    pure store
+  else
+    unroutable event
 
 private def applyOneEvent (store : Store) (event : Event) : Except Error Store := do
   let store ← beginEvent store event
@@ -983,8 +1022,8 @@ private def applyOneEvent (store : Store) (event : Event) : Except Error Store :
     routeTerminal store event
   else if isStructuralEvent event.event_type then
     pure store
-  else if isKnownUnsupportedSemanticEvent event.event_type then
-    throw (.unsupportedSemanticEvent event.event_id event.event_type)
+  else if isImmediateCommandEvent event.event_type then
+    routeImmediateCommand store event
   else if event.worker_may_ignore then
     pure store
   else

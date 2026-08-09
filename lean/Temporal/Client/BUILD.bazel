@@ -5,6 +5,25 @@ load("@rules_lean//lean:defs.bzl", "lean_library")
 package(default_visibility = ["//visibility:public"])
 
 lean_library(
+    name = "client",
+    srcs = ["Client.lean"],
+    deps = [
+        ":exact_start",
+        ":workflow_client",
+        ":workflow_handle",
+        "//lean/Temporal:identifiers",
+        "//lean/Temporal:payloads",
+        "//lean/Temporal/Proto:wire",
+    ],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_library(
     name = "exact_start",
     srcs = ["ExactStart.lean"],
     deps = [
@@ -25,6 +44,24 @@ lean_library(
     deps = [
         "//lean/Temporal/Proto:wire",
         "//lean/Temporal/Transport:channel",
+    ],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_library(
+    name = "workflow_handle",
+    srcs = ["WorkflowHandle.lean"],
+    deps = [
+        ":workflow_client",
+        "//lean/Temporal:failure",
+        "//lean/Temporal:identifiers",
+        "//lean/Temporal:payloads",
+        "//lean/Temporal/Proto:wire",
     ],
     strip_module_prefix = "lean",
     target_compatible_with = select({

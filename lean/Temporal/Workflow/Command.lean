@@ -39,6 +39,12 @@ abbrev SignalExternalWorkflowAttributes :=
   _root_.temporal.api.command.v1.SignalExternalWorkflowExecutionCommandAttributes
 abbrev RequestCancelExternalWorkflowAttributes :=
   _root_.temporal.api.command.v1.RequestCancelExternalWorkflowExecutionCommandAttributes
+abbrev RecordMarkerAttributes :=
+  _root_.temporal.api.command.v1.RecordMarkerCommandAttributes
+abbrev UpsertSearchAttributes :=
+  _root_.temporal.api.command.v1.UpsertWorkflowSearchAttributesCommandAttributes
+abbrev ModifyWorkflowPropertiesAttributes :=
+  _root_.temporal.api.command.v1.ModifyWorkflowPropertiesCommandAttributes
 
 /-- An identity whose exact value participates in command/event correlation. -/
 inductive Identity where
@@ -51,6 +57,7 @@ inductive Identity where
   | signalName
   | temporalNamespace
   | runId
+  | markerName
 deriving BEq, DecidableEq, Repr
 
 inductive Error where
@@ -79,6 +86,9 @@ inductive Intent where
   | signalExternalWorkflow (attributes : SignalExternalWorkflowAttributes)
   | requestCancelExternalWorkflow
       (attributes : RequestCancelExternalWorkflowAttributes)
+  | recordMarker (attributes : RecordMarkerAttributes)
+  | upsertSearchAttributes (attributes : UpsertSearchAttributes)
+  | modifyWorkflowProperties (attributes : ModifyWorkflowPropertiesAttributes)
 
 private def requireIdentity
     (identity : Identity) (value : String) : Except Error Unit := do
@@ -175,6 +185,9 @@ def validate : Intent → Except Error Unit
       validateSignalExternalWorkflow attributes
   | .requestCancelExternalWorkflow attributes =>
       validateRequestCancelExternalWorkflow attributes
+  | .recordMarker attributes => requireIdentity .markerName attributes.marker_name
+  | .upsertSearchAttributes _ => pure ()
+  | .modifyWorkflowProperties _ => pure ()
 
 /--
 Validate and convert one intent to its exact protobuf command envelope.  Every
@@ -228,6 +241,18 @@ def toProto (intent : Intent) : Except Error WireCommand := do
           Temporal.Proto.commandRequestCancelExternalWorkflowExecution
         request_cancel_external_workflow_execution_command_attributes :=
           some attributes
+      }
+    | .recordMarker attributes => {
+        command_type := Temporal.Proto.commandRecordMarker
+        record_marker_command_attributes := some attributes
+      }
+    | .upsertSearchAttributes attributes => {
+        command_type := Temporal.Proto.commandUpsertWorkflowSearchAttributes
+        upsert_workflow_search_attributes_command_attributes := some attributes
+      }
+    | .modifyWorkflowProperties attributes => {
+        command_type := Temporal.Proto.commandModifyWorkflowProperties
+        modify_workflow_properties_command_attributes := some attributes
       }
 
 /-- Validate and serialize one intent using the pinned protobuf encoder. -/

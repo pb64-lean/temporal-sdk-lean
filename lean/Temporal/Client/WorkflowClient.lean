@@ -36,18 +36,25 @@ abbrev SignalRequest :=
   _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest
 abbrev SignalResponse :=
   _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse
+abbrev QueryRequest :=
+  _root_.temporal.api.workflowservice.v1.QueryWorkflowRequest
+abbrev QueryResponse :=
+  _root_.temporal.api.workflowservice.v1.QueryWorkflowResponse
 abbrev HistoryRequest :=
   _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest
 abbrev HistoryResponse :=
   _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse
 abbrev HistoryEvent := _root_.temporal.api.history.v1.HistoryEvent
 abbrev Payloads := _root_.temporal.api.common.v1.Payloads
+abbrev WireFailure := _root_.temporal.api.failure.v1.Failure
 
 inductive Error where
   | transport (error : Temporal.Transport.CallError)
   | invalidStartResponse
   | invalidNamespaceResponse
   | invalidDescribeResponse
+  | invalidQueryRequest
+  | invalidQueryResponse
   | invalidHistoryResponse
 deriving Repr
 
@@ -114,6 +121,11 @@ structure Description where
   requestIds : List (String × RequestIdEvidence) := []
 deriving BEq, Repr
 
+/-- Validated wire-level outcome of one exact Workflow Query RPC. -/
+inductive QueryOutcome where
+  | answered (result : Payloads)
+  | rejected (status : Int32)
+
 def Description.hasStartedRequest
     (description : Description) (requestId : String) : Bool :=
   description.requestIds.any fun (recordedId, evidence) =>
@@ -136,9 +148,11 @@ structure StartEvidence where
   attempt : Int32
 
 inductive CloseEvent where
-  | completed (result : Payloads)
-  | failed (detail : String)
-  | timedOut
+  | completed (result : Payloads) (newExecutionRunId : String)
+  /-- The complete recursive wire failure; language-facing validation lives
+  in `Temporal.Failure`. -/
+  | failed (failure : WireFailure) (newExecutionRunId : String)
+  | timedOut (newExecutionRunId : String)
   | canceled
   | terminated (reason : String)
   | continuedAsNew (runId : String)
@@ -432,6 +446,36 @@ def signal
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
 
+/--
+Query one exact Workflow run.  The run ID is mandatory: this operation never
+falls back to whichever run happens to be current.  The caller's cancellation
+capability owns the unary RPC for its complete lifetime.
+-/
+def query
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : QueryRequest) :
+    IO (Except Error QueryOutcome) := do
+  let some execution := request.execution
+    | return .error .invalidQueryRequest
+  let some workflowQuery := request.query
+    | return .error .invalidQueryRequest
+  if request.«namespace».isEmpty ||
+      execution.workflow_id.isEmpty || execution.run_id.isEmpty ||
+      workflowQuery.query_type.isEmpty then
+    return .error .invalidQueryRequest
+  let response ← match ← invoke client
+      Temporal.Proto.queryWorkflowMethod
+      _root_.temporal.api.workflowservice.v1.QueryWorkflowRequest.encode
+      _root_.temporal.api.workflowservice.v1.QueryWorkflowResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  match response.query_result, response.query_rejected with
+  | some result, none => pure (.ok (.answered result))
+  | none, some rejection => pure (.ok (.rejected rejection.status))
+  | _, _ => pure (.error .invalidQueryResponse)
+
 def closeEventDeadline : Temporal.Transport.RpcDeadline :=
   (Temporal.Transport.RpcDeadline.ofSeconds? 70).getD
     Temporal.Transport.RpcDeadline.default
@@ -472,27 +516,39 @@ def getStartEvidence
     attempt := attributes.attempt
   })
 
+private def present : Option α → Nat
+  | some _ => 1
+  | none => 0
+
+private def closeAttributeCount (event : HistoryEvent) : Nat :=
+  present event.workflow_execution_completed_event_attributes +
+    present event.workflow_execution_failed_event_attributes +
+    present event.workflow_execution_timed_out_event_attributes +
+    present event.workflow_execution_canceled_event_attributes +
+    present event.workflow_execution_terminated_event_attributes +
+    present event.workflow_execution_continued_as_new_event_attributes
+
 private def closeEventOf (event : HistoryEvent) : Except Error CloseEvent := do
+  if event.event_id <= 0 || closeAttributeCount event != 1 then
+    throw .invalidHistoryResponse
   if event.event_type == Temporal.Proto.eventWorkflowExecutionCompleted then
-    let result ← match event.workflow_execution_completed_event_attributes with
-      | some attributes =>
-          match attributes.result with
-          | some result => pure result
-          | none => throw .invalidHistoryResponse
+    let attributes ← match
+        event.workflow_execution_completed_event_attributes with
+      | some attributes => pure attributes
       | none => throw .invalidHistoryResponse
-    pure (.completed result)
+    pure (.completed (attributes.result.getD {})
+      attributes.new_execution_run_id)
   else if event.event_type == Temporal.Proto.eventWorkflowExecutionFailed then
-    let detail ← match event.workflow_execution_failed_event_attributes with
-      | some attributes =>
-          pure ((attributes.failure.map (·.«message»)).getD
-            "Temporal workflow failed")
+    let attributes ← match event.workflow_execution_failed_event_attributes with
+      | some attributes => pure attributes
       | none => throw .invalidHistoryResponse
-    pure (.failed detail)
+    let some failure := attributes.failure
+      | throw .invalidHistoryResponse
+    pure (.failed failure attributes.new_execution_run_id)
   else if event.event_type == Temporal.Proto.eventWorkflowExecutionTimedOut then
-    if event.workflow_execution_timed_out_event_attributes.isSome then
-      pure .timedOut
-    else
-      throw .invalidHistoryResponse
+    let some attributes := event.workflow_execution_timed_out_event_attributes
+      | throw .invalidHistoryResponse
+    pure (.timedOut attributes.new_execution_run_id)
   else if event.event_type == Temporal.Proto.eventWorkflowExecutionCanceled then
     if event.workflow_execution_canceled_event_attributes.isSome then
       pure .canceled
@@ -539,12 +595,15 @@ def getClosePage
   else
     match events[0]? with
     | some event =>
-        match closeEventOf event with
-        | .ok event => pure (.ok {
-            event := some event
-            nextPageToken := response.next_page_token
-          })
-        | .error error => pure (.error error)
+        if !response.next_page_token.isEmpty then
+          pure (.error .invalidHistoryResponse)
+        else
+          match closeEventOf event with
+          | .ok event => pure (.ok {
+              event := some event
+              nextPageToken := response.next_page_token
+            })
+          | .error error => pure (.error error)
     | none => pure (.ok {
         event := none
         nextPageToken := response.next_page_token
@@ -576,6 +635,10 @@ structure Service where
     fun _ => pure (.error (.transport .channelClosed))
   signal : SignalRequest → IO (Except Error Unit) :=
     fun _ => pure (.error (.transport .channelClosed))
+  query :
+    Temporal.Cancellation →
+      QueryRequest → IO (Except Error QueryOutcome) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   getClosePage :
     Temporal.Cancellation →
       HistoryRequest → IO (Except Error ClosePage)
@@ -590,6 +653,7 @@ def Client.service (client : Client) : Service := {
   getStartEvidence := WorkflowClient.getStartEvidence client
   terminate := WorkflowClient.terminate client
   signal := WorkflowClient.signal client
+  query := WorkflowClient.query client
   getClosePage := WorkflowClient.getClosePage client
 }
 

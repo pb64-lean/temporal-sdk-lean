@@ -36,6 +36,8 @@ private structure Captured where
   cancellations : Array CancelRequest := #[]
   terminations : Array TerminateRequest := #[]
   signals : Array SignalRequest := #[]
+  queries : Array QueryRequest := #[]
+  queryCancellations : Array Temporal.Cancellation := #[]
   histories : Array HistoryRequest := #[]
 
 private structure Harness where
@@ -43,6 +45,7 @@ private structure Harness where
   startResponse : IO.Ref StartResponse
   namespaceResponse : IO.Ref DescribeNamespaceResponse
   describeResponse : IO.Ref DescribeResponse
+  queryResponse : IO.Ref QueryResponse
   historyResponse : IO.Ref HistoryResponse
 
 private def Harness.client (h : Harness) : Client :=
@@ -143,6 +146,26 @@ private def Harness.client (h : Harness) : Client :=
                 (_root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse.encode
                   {})
                 |>.mapError fun _ => .responseDecoding
+        else if method == Temporal.Proto.queryWorkflowMethod then
+          match
+              _root_.temporal.api.workflowservice.v1.QueryWorkflowRequest.decode
+                encodedRequest with
+          | .error _ => pure (Except.error .requestEncoding)
+          | .ok decoded => do
+              h.captured.modify fun state =>
+                { state with
+                  queries := state.queries.push decoded
+                  queryCancellations := match cancellation with
+                    | some signal => state.queryCancellations.push signal
+                    | none => state.queryCancellations
+                }
+              match cancellation with
+              | some signal => Temporal.Cancellation.cancel signal
+              | none => pure ()
+              pure <|
+                (_root_.temporal.api.workflowservice.v1.QueryWorkflowResponse.encode
+                  (← h.queryResponse.get))
+                |>.mapError fun _ => .responseDecoding
         else if method ==
             Temporal.Proto.getWorkflowExecutionHistoryMethod then
           match
@@ -192,11 +215,15 @@ private def harness : IO Harness := do
     }
   } : DescribeResponse)
   let historyResponse ← IO.mkRef ({} : HistoryResponse)
+  let queryResponse ← IO.mkRef ({
+    query_result := some {}
+  } : QueryResponse)
   pure {
     captured
     startResponse
     namespaceResponse
     describeResponse
+    queryResponse
     historyResponse
   }
 
@@ -268,6 +295,13 @@ private def encodeSignal (value : SignalRequest) : IO ByteArray :=
         value with
   | .ok bytes => pure bytes
   | .error _ => fail "could not encode SignalWorkflowExecutionRequest"
+
+private def encodeQuery (value : QueryRequest) : IO ByteArray :=
+  match
+      _root_.temporal.api.workflowservice.v1.QueryWorkflowRequest.encode
+        value with
+  | .ok bytes => pure bytes
+  | .error _ => fail "could not encode QueryWorkflowRequest"
 
 private def encodeDescribe (value : DescribeRequest) : IO ByteArray :=
   match
@@ -349,6 +383,65 @@ private def signalRequest : SignalRequest := {
   request_id := "signal-7"
   header := some {}
 }
+
+private def queryRequest : QueryRequest := {
+  «namespace» := "default"
+  execution := some {
+    workflow_id := "workflow-7"
+    run_id := "run-7"
+  }
+  query := some {
+    query_type := "state"
+    query_args := some {
+      payloads := #[{
+        metadata := ({} : Std.HashMap String ByteArray).insert
+          "encoding" "json/plain".toUTF8
+        data := "\"query-input-7\"".toUTF8
+      }]
+    }
+  }
+  query_reject_condition := Temporal.Proto.queryRejectConditionNone
+}
+
+private def testQueryWireNumbers : IO Unit := do
+  let request ← encodeQuery {
+    «namespace» := "default"
+    execution := some {
+      workflow_id := "workflow-7"
+      run_id := "run-7"
+    }
+    query := some { query_type := "state" }
+    query_reject_condition := Temporal.Proto.queryRejectConditionNone
+  }
+  expect (request == ByteArray.mk #[
+    0x0a, 0x07, 0x64, 0x65, 0x66, 0x61, 0x75, 0x6c, 0x74,
+    0x12, 0x13,
+      0x0a, 0x0a,
+        0x77, 0x6f, 0x72, 0x6b, 0x66, 0x6c, 0x6f, 0x77, 0x2d, 0x37,
+      0x12, 0x05, 0x72, 0x75, 0x6e, 0x2d, 0x37,
+    0x1a, 0x07, 0x0a, 0x05, 0x73, 0x74, 0x61, 0x74, 0x65,
+    0x20, 0x01
+  ]) "Query request field numbers or exact-run selector changed"
+
+  let answered ← match
+      _root_.temporal.api.workflowservice.v1.QueryWorkflowResponse.encode {
+        query_result := some {}
+      } with
+    | .ok bytes => pure bytes
+    | .error _ => fail "could not encode answered QueryWorkflowResponse"
+  expect (answered == ByteArray.mk #[0x0a, 0x00])
+    "Query result did not encode at response field 1"
+
+  let rejected ← match
+      _root_.temporal.api.workflowservice.v1.QueryWorkflowResponse.encode {
+        query_rejected := some {
+          status := Temporal.Proto.workflowExecutionStatusTerminated
+        }
+      } with
+    | .ok bytes => pure bytes
+    | .error _ => fail "could not encode rejected QueryWorkflowResponse"
+  expect (rejected == ByteArray.mk #[0x12, 0x02, 0x08, 0x05])
+    "Query rejection did not encode at response field 2"
 
 private def describeRequest : DescribeRequest := {
   «namespace» := "default"
@@ -668,9 +761,23 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   | .ok () => pure ()
   | .error error => fail s!"signal failed: {repr error}"
 
+  h.queryResponse.set { query_result := some resultPayloads }
+  let queryCancellation ← Temporal.Cancellation.create
+  expect (!(← queryCancellation.isCancelled))
+    "fresh Query cancellation was already resolved"
+  match ← WorkflowClient.query client queryCancellation queryRequest with
+  | .ok (.answered result) =>
+      expectEq result.payloads.size 1
+        "Query result payload count changed"
+      expect (result.payloads[0]!.data == "terminal-result".toUTF8)
+        "Query result payload changed"
+  | .ok (.rejected _) => fail "answered Query was mapped to a rejection"
+  | .error error => fail s!"Query failed: {repr error}"
+  expect (← queryCancellation.isCancelled)
+    "the exact Query cancellation capability was not passed to the invoker"
+
   h.historyResponse.set {
     history := some { events := #[completedEvent] }
-    next_page_token := ByteArray.mk #[1, 2, 3]
   }
   let cancellation ← Temporal.Cancellation.create
   expect (!(← cancellation.isCancelled))
@@ -681,10 +788,10 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     | .error error => fail s!"history failed: {repr error}"
   expect (← cancellation.isCancelled)
     "the exact history cancellation capability was not passed to the invoker"
-  expect (page.nextPageToken == ByteArray.mk #[1, 2, 3])
-    "history pagination token changed"
+  expect page.nextPageToken.isEmpty
+    "terminal history response fabricated a continuation token"
   match page.event with
-  | some (.completed result) =>
+  | some (.completed result "") =>
       expectEq result.payloads.size 1
         "completed result payload count changed"
       expect (result.payloads[0]!.data == "terminal-result".toUTF8)
@@ -737,6 +844,12 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     },
     {
       path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/QueryWorkflow"
+      deadlineSeconds := none
+      cancellation := true
+    },
+    {
+      path :=
         "/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory"
       deadlineSeconds := some 70
       cancellation := true
@@ -753,6 +866,15 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     "terminate request was not invoked exactly once"
   expectEq captured.signals.size 1
     "signal request was not invoked exactly once"
+  expectEq captured.queries.size 1
+    "Query request was not invoked exactly once"
+  expectEq captured.queryCancellations.size 1
+    "Query transport observed the wrong cancellation count"
+  let some observedQueryCancellation := captured.queryCancellations[0]?
+    | fail "Query transport lost the captured cancellation capability"
+  expect (← Temporal.Cancellation.same
+      observedQueryCancellation queryCancellation)
+    "Query transport received a different cancellation capability"
   expectEq captured.histories.size 1
     "history request was not invoked exactly once"
   expect ((← encodeStart captured.starts[0]!) == (← encodeStart startRequest))
@@ -775,9 +897,65 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   expect ((← encodeSignal captured.signals[0]!) ==
     (← encodeSignal signalRequest))
     "signal request changed across the typed invoker"
+  expect ((← encodeQuery captured.queries[0]!) ==
+    (← encodeQuery queryRequest))
+    "Query request changed across the typed invoker"
   expect ((← encodeHistory captured.histories[0]!) ==
     (← encodeHistory (historyRequest)))
     "history request changed across the typed invoker"
+
+private def testQueryValidationAndResponseShape : IO Unit := do
+  let h ← harness
+  h.queryResponse.set {
+    query_rejected := some {
+      status := Temporal.Proto.workflowExecutionStatusCompleted
+    }
+  }
+  match ← WorkflowClient.query (Harness.client h)
+      (← Temporal.Cancellation.create) queryRequest with
+  | .ok (.rejected status) =>
+      expectEq status Temporal.Proto.workflowExecutionStatusCompleted
+        "Query rejection lost its exact Workflow status"
+  | .ok (.answered _) => fail "rejected Query was mapped to an answer"
+  | .error error => fail s!"rejected Query failed: {repr error}"
+
+  h.queryResponse.set {}
+  match ← WorkflowClient.query (Harness.client h)
+      (← Temporal.Cancellation.create) queryRequest with
+  | .error .invalidQueryResponse => pure ()
+  | .error error => fail s!"empty Query response returned {repr error}"
+  | .ok _ => fail "empty Query response was accepted"
+
+  h.queryResponse.set {
+    query_result := some resultPayloads
+    query_rejected := some {
+      status := Temporal.Proto.workflowExecutionStatusFailed
+    }
+  }
+  match ← WorkflowClient.query (Harness.client h)
+      (← Temporal.Cancellation.create) queryRequest with
+  | .error .invalidQueryResponse => pure ()
+  | .error error => fail s!"ambiguous Query response returned {repr error}"
+  | .ok _ => fail "Query response containing both variants was accepted"
+
+  let invalidCancellation ← Temporal.Cancellation.create
+  let invalidRequest : QueryRequest := {
+    queryRequest with
+    execution := some {
+      workflow_id := "workflow-7"
+      run_id := ""
+    }
+  }
+  let callsBefore := (← h.captured.get).calls.size
+  match ← WorkflowClient.query (Harness.client h)
+      invalidCancellation invalidRequest with
+  | .error .invalidQueryRequest => pure ()
+  | .error error => fail s!"inexact Query request returned {repr error}"
+  | .ok _ => fail "Query request without an exact run ID was accepted"
+  expect ((← h.captured.get).calls.size == callsBefore)
+    "invalid exact-run Query request reached the transport"
+  expect (!(← invalidCancellation.isCancelled))
+    "rejected Query request consumed its caller cancellation"
 
 private def getPage
     (h : Harness) (response : HistoryResponse) :
@@ -810,28 +988,52 @@ private def testEmptyAndTerminalHistoryMapping : IO Unit := do
 
   let failed ← getPage h {
     history := some { events := #[{
+      event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionFailed
       workflow_execution_failed_event_attributes := some {
         failure := some { «message» := "worker failed" }
+        new_execution_run_id := "run-failed-next"
       }
     }] }
   }
   match failed with
-  | .ok { event := some (.failed "worker failed"), .. } => pure ()
+  | .ok { event := some (.failed failure "run-failed-next"), .. } =>
+      expectEq failure.«message» "worker failed"
+        "failed history lost its complete wire failure"
   | _ => fail "failed history event mapping changed"
 
   let timedOut ← getPage h {
     history := some { events := #[{
+      event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionTimedOut
-      workflow_execution_timed_out_event_attributes := some {}
+      workflow_execution_timed_out_event_attributes := some {
+        new_execution_run_id := "run-timeout-next"
+      }
     }] }
   }
   match timedOut with
-  | .ok { event := some .timedOut, .. } => pure ()
+  | .ok { event := some (.timedOut "run-timeout-next"), .. } => pure ()
   | _ => fail "timed-out history event mapping changed"
+
+  let completedWithNext ← getPage h {
+    history := some { events := #[{
+      event_id := 23
+      event_type := Temporal.Proto.eventWorkflowExecutionCompleted
+      workflow_execution_completed_event_attributes := some {
+        result := some resultPayloads
+        new_execution_run_id := "run-completed-next"
+      }
+    }] }
+  }
+  match completedWithNext with
+  | .ok { event := some (.completed result "run-completed-next"), .. } =>
+      expectEq result.payloads.size 1
+        "completed history lost its linked-run result"
+  | _ => fail "completed history lost its linked next run"
 
   let canceled ← getPage h {
     history := some { events := #[{
+      event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionCanceled
       workflow_execution_canceled_event_attributes := some {}
     }] }
@@ -842,6 +1044,7 @@ private def testEmptyAndTerminalHistoryMapping : IO Unit := do
 
   let terminated ← getPage h {
     history := some { events := #[{
+      event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionTerminated
       workflow_execution_terminated_event_attributes := some {
         reason := "operator request"
@@ -854,6 +1057,7 @@ private def testEmptyAndTerminalHistoryMapping : IO Unit := do
 
   let continued ← getPage h {
     history := some { events := #[{
+      event_id := 23
       event_type := Temporal.Proto.eventWorkflowExecutionContinuedAsNew
       workflow_execution_continued_as_new_event_attributes := some {
         new_execution_run_id := "run-8"
@@ -863,6 +1067,46 @@ private def testEmptyAndTerminalHistoryMapping : IO Unit := do
   match continued with
   | .ok { event := some (.continuedAsNew "run-8"), .. } => pure ()
   | _ => fail "continued-as-new history event mapping changed"
+
+private def expectInvalidClosePage
+    (h : Harness) (response : HistoryResponse) (detail : String) : IO Unit := do
+  match ← getPage h response with
+  | .error .invalidHistoryResponse => pure ()
+  | .error error => fail s!"{detail}: returned {repr error}"
+  | .ok _ => fail s!"{detail}: malformed close page was accepted"
+
+private def testCloseEnvelopeValidation : IO Unit := do
+  let h ← harness
+  expectInvalidClosePage h {
+    history := some { events := #[{ completedEvent with event_id := 0 }] }
+  } "zero close-event ID"
+  expectInvalidClosePage h {
+    history := some { events := #[{
+      event_id := 23
+      event_type := Temporal.Proto.eventWorkflowExecutionCompleted
+    }] }
+  } "close event without an attribute arm"
+  expectInvalidClosePage h {
+    history := some { events := #[{
+      completedEvent with
+      workflow_execution_failed_event_attributes := some {
+        failure := some { «message» := "conflicting arm" }
+      }
+    }] }
+  } "close event with multiple attribute arms"
+  expectInvalidClosePage h {
+    history := some { events := #[{
+      event_id := 23
+      event_type := Temporal.Proto.eventWorkflowExecutionCompleted
+      workflow_execution_failed_event_attributes := some {
+        failure := some { «message» := "wrong arm" }
+      }
+    }] }
+  } "close event whose type and attribute arm disagree"
+  expectInvalidClosePage h {
+    history := some { events := #[completedEvent] }
+    next_page_token := ByteArray.mk #[1]
+  } "terminal close page with a continuation token"
 
 private def testInvalidResponsesAndPeerStatus : IO Unit := do
   let h ← harness
@@ -1021,13 +1265,15 @@ private def testInvalidResponsesAndPeerStatus : IO Unit := do
 
   match ← getPage h {
       history := some { events := #[{
+        event_id := 23
         event_type := Temporal.Proto.eventWorkflowExecutionCompleted
         workflow_execution_completed_event_attributes := some {}
       }] }
     } with
-  | .error .invalidHistoryResponse => pure ()
-  | _ =>
-      fail "completed event without a result was not rejected"
+  | .ok { event := some (.completed result ""), .. } =>
+      expect result.payloads.isEmpty
+        "completed event without a result was not mapped to empty Payloads"
+  | _ => fail "completed event without a result was not accepted"
 
   let expected := Grpc.Status.error .resourceExhausted "Temporal overloaded"
   let peer := Client.ofTrustedInvoker {
@@ -1050,11 +1296,14 @@ private def testInvalidResponsesAndPeerStatus : IO Unit := do
 
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
+  testQueryWireNumbers
   testStartOwnershipEvidence
   testCancellableStartCapability
   testCancellableStartFailureParity
   testMethodsDeadlinesCancellationAndRequests
+  testQueryValidationAndResponseShape
   testEmptyAndTerminalHistoryMapping
+  testCloseEnvelopeValidation
   testInvalidResponsesAndPeerStatus
   IO.println "Temporal WorkflowService client tests passed"
 

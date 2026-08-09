@@ -178,6 +178,60 @@ lean_test(
 )
 
 lean_test(
+    name = "workflow_engine_test",
+    srcs = ["Engine.lean"],
+    deps = ["//lean/Temporal/Workflow:workflow_engine"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "workflow_action_test",
+    srcs = ["WorkflowAction.lean"],
+    deps = ["//lean/Temporal/Workflow:workflow_action"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "deterministic_test",
+    srcs = ["Deterministic.lean"],
+    deps = ["//lean/Temporal/Workflow:deterministic"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "workflow_api_test",
+    srcs = ["WorkflowAPI.lean"],
+    deps = ["//lean/Temporal/Workflow:workflow_api"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "workflow_progress_test",
+    srcs = ["WorkflowProgress.lean"],
+    deps = ["//lean/Temporal/Workflow:workflow_api"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "workflow_side_effect_test",
+    srcs = ["WorkflowSideEffect.lean"],
+    deps = ["//lean/Temporal/Workflow:workflow_api"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "workflow_engine_adapter_test",
+    srcs = ["WorkflowEngineAdapter.lean"],
+    deps = ["//lean/Temporal/Worker:workflow_engine"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
     name = "proto_tier3_test",
     srcs = ["ProtoTier3.lean"],
     deps = ["//lean/Temporal/Proto:worker_wire"],
@@ -277,6 +331,33 @@ lean_test(
     name = "workflow_client_test",
     srcs = ["WorkflowClient.lean"],
     deps = ["//lean/Temporal/Client:workflow_client"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
+    name = "workflow_handle_test",
+    srcs = ["WorkflowHandle.lean"],
+    deps = ["//lean/Temporal/Client:workflow_handle"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
+    name = "client_test",
+    srcs = ["Client.lean"],
+    deps = [
+        "//lean/Temporal/Client:client",
+        "@rules_lean_grpc//:grpc_lean",
+    ],
     strip_module_prefix = "lean",
     target_compatible_with = select({
         "//:linux": [],

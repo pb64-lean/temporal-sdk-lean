@@ -287,7 +287,7 @@ private def testMultipleFailedAttemptsFoldTogether : IO Unit := do
   expect (result.matchedCommands.isEmpty && result.outgoingCommands.size == 1)
     "folded failed attempts changed command ownership"
 
-private def testReplayEmptyHeartbeatSequence : IO Unit := do
+private def testReplayEmptySuccessfulTaskSequence : IO Unit := do
   let history := #[
     workflowStart,
     wftScheduled 2,
@@ -312,17 +312,18 @@ private def testReplayEmptyHeartbeatSequence : IO Unit := do
       | 3 => pure (activations.push started,
           #[.startTimer { timer_id := "timer" }])
       | 8 => pure (activations.push started, #[])
+      | 11 => pure (activations.push started, #[])
       | 14 => pure (activations.push started,
           #[.completeWorkflow {}])
-      | _ => throw s!"replay-empty heartbeat activated at {started}"
+      | _ => throw s!"unexpected successful task activated at {started}"
   }
   let result ← match run frontend history (.currentTask 11) with
     | .ok result => pure result
-    | .error error => fail s!"replay-empty heartbeat failed: {repr error}"
-  expect (result.finalState == #[3, 8, 14])
-    "replay-empty heartbeat introduced an activation"
-  expect (result.activationCount == 3)
-    "replay-empty heartbeat activation count changed"
+    | .error error => fail s!"empty successful-task replay failed: {repr error}"
+  expect (result.finalState == #[3, 8, 11, 14])
+    "empty successful task did not retain its replay activation"
+  expect (result.activationCount == 4)
+    "empty successful-task activation count changed"
   expect (result.matchedCommands.map (·.eventId) == #[5])
     "heartbeat replay changed committed command matching"
   expect (result.outgoingCommands.size == 1)
@@ -363,7 +364,7 @@ private def testExactPreviousStartedFrontier : IO Unit := do
   expectInvalid firstFailedRetryHistory 4 6
     "a WorkflowTaskFailed event was accepted as the previous-start frontier"
 
-  let heartbeatHistory := #[
+  let successfulHistory := #[
     workflowStart,
     wftScheduled 2,
     wftStarted 3 2,
@@ -374,21 +375,22 @@ private def testExactPreviousStartedFrontier : IO Unit := do
     wftScheduled 8,
     wftStarted 9 8
   ]
-  let heartbeatFrontend : Frontend Unit := {
+  let successfulFrontend : Frontend Unit := {
     initial := ()
     activate := fun state chunk =>
-      if endingStartedId chunk == 9 then pure (state, #[])
-      else throw "folded heartbeat unexpectedly activated"
+      if #[3, 6, 9].contains (endingStartedId chunk) then pure (state, #[])
+      else throw "unexpected successful task boundary"
   }
-  match run heartbeatFrontend heartbeatHistory (.currentTask 3) with
-  | .error (.invalidOpenFrontier 3 9) => pure ()
-  | .error error => fail s!"stale heartbeat frontier error changed: {repr error}"
-  | .ok _ => fail "a stale heartbeat previous-start frontier was accepted"
-  match run heartbeatFrontend heartbeatHistory (.currentTask 6) with
+  match run successfulFrontend successfulHistory (.currentTask 3) with
+  | .error (.invalidOpenFrontier 3 6) => pure ()
+  | .error error => fail s!"stale successful-task frontier error changed: {repr error}"
+  | .ok _ => fail "a stale successful-task frontier was accepted"
+  match run successfulFrontend successfulHistory (.currentTask 6) with
   | .ok result =>
-      expect (result.activationCount == 1)
-        "the exact heartbeat frontier changed activation count"
-  | .error error => fail s!"the exact heartbeat frontier failed: {repr error}"
+      expect (result.activationCount == 3)
+        "the exact successful-task frontier changed activation count"
+  | .error error =>
+      fail s!"the exact successful-task frontier failed: {repr error}"
 
 private def testClosedAndContiguousRequirements : IO Unit := do
   match run happyFrontend #[workflowStart, wftScheduled 2, wftStarted 3 2] with
@@ -432,7 +434,7 @@ def runTests : IO Unit := do
   testFirstFailureThenCurrentRetry
   testCommittedCommandsThenFailedRetry
   testMultipleFailedAttemptsFoldTogether
-  testReplayEmptyHeartbeatSequence
+  testReplayEmptySuccessfulTaskSequence
   testAbruptTerminalAfterFailedAttempt
   testExactPreviousStartedFrontier
   testClosedAndContiguousRequirements

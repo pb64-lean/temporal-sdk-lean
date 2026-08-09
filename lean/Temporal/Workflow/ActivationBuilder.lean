@@ -99,7 +99,9 @@ def build
     (temporalNamespace : String)
     (task : WorkflowTask)
     (chunk : Chunk)
-    (jobs : Array Job) : Except Error WorkflowActivation := do
+    (jobs : Array Job)
+    (sideEffects : Array SideEffectMarker := #[]) :
+    Except Error WorkflowActivation := do
   let temporalNamespace ← requireIdentity .temporalNamespace temporalNamespace
   let some execution := task.workflow_execution
     | throw (.missingIdentity .workflowId)
@@ -124,7 +126,7 @@ def build
     workflowTaskAttempt := boundary.attempt
     historyLength := history.events.size
   }
-  match WorkflowActivation.create? metadata jobs with
+  match WorkflowActivation.create? metadata jobs sideEffects with
   | some activation => pure activation
   | none => throw .unorderedJobs
 

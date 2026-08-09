@@ -1,5 +1,7 @@
 import Temporal.Failure
 import Temporal.Proto.WorkerWire
+import Temporal.Workflow.Deterministic
+import Temporal.Workflow.Engine
 import Temporal.Workflow.Replayer
 
 /-!
@@ -21,6 +23,23 @@ inductive Kind where
   | malformedHistory
   | unsupportedFeature
 deriving BEq, DecidableEq, Repr
+
+/-- Optional classification supplied by a deterministic language frontend. -/
+class FrontendErrorClassification (FrontendError : Type) where
+  kind? : FrontendError → Option Kind
+
+instance (priority := low) : FrontendErrorClassification FrontendError where
+  kind? := fun _ => none
+
+instance : FrontendErrorClassification
+    (Temporal.Workflow.Deterministic.Error DefinitionError) where
+  kind?
+    | .scheduler (.driverAbort (.nondeterminism _)) => some .nondeterminism
+    | .scheduler (.driverAbort (.malformedData _)) => some .malformedHistory
+    | .scheduler (.driverAbort (.handlerFailure _)) => some .handler
+    | .sideEffectLedgerSequenceMismatch _ _ => some .nondeterminism
+    | .sideEffectLedgerConsumptionMismatch _ _ => some .nondeterminism
+    | _ => none
 
 structure TaskFailure where
   kind : Kind
@@ -83,6 +102,15 @@ def unsupportedFeature
     Except Temporal.Failure.Error TaskFailure :=
   application .unsupportedFeature "UnsupportedWorkflowFeatureError" detail cause
 
+private def classified
+    (kind : Kind) (detail : String) :
+    Except Temporal.Failure.Error TaskFailure :=
+  match kind with
+  | .nondeterminism => nondeterminism detail
+  | .handler => handler detail
+  | .malformedHistory => malformedHistory detail
+  | .unsupportedFeature => unsupportedFeature detail
+
 private def fromCommandReplayError
     (error : Temporal.Workflow.Replay.Error) :
     Except Temporal.Failure.Error TaskFailure :=
@@ -120,5 +148,60 @@ def ofReplayerError
   | .invalidOpenFrontier previous current =>
       malformedHistory
         s!"Invalid Workflow Task frontier: previous {previous}, current {current}"
+
+private def fromMachineHistoryError
+    (error : Temporal.Workflow.Machine.Store.Error) :
+    Except Temporal.Failure.Error TaskFailure :=
+  let detail := s!"Workflow machine History routing failed: {repr error}"
+  match error with
+  | .unsupportedSemanticEvent _ _ => unsupportedFeature detail
+  | .invalidHistoryEventId _
+  | .historyEventOutOfOrder _ _
+  | .missingWorkflowTaskCompletion _
+  | .eventJobs _ => malformedHistory detail
+  | .activity (.invalidEventId _ _)
+  | .activity (.missingFailure _ _)
+  | .timer (.malformedEvent _ _)
+  | .timer (.malformedReference _)
+  | .child (.malformedEvent _ _ _)
+  | .child (.malformedReference _)
+  | .external (.malformedEvent _ _ _)
+  | .external (.malformedReference _) => malformedHistory detail
+  | _ => nondeterminism detail
+
+/-- Classify the pure live Engine's typed failure for Worker settlement. -/
+def ofEngineError [Repr FrontendError]
+    [FrontendErrorClassification FrontendError]
+    (error : Temporal.Workflow.Engine.Error FrontendError) :
+    Except Temporal.Failure.Error TaskFailure :=
+  let detail := s!"Workflow Engine failed: {repr error}"
+  match error with
+  | .commandReplay replayError => fromCommandReplayError replayError
+  | .machineHistory machineError => fromMachineHistoryError machineError
+  | .sideEffectLedger _
+  | .missingReplayLookahead _ => malformedHistory detail
+  | .queryDelivery (.unsupportedProtocolMessages _) =>
+      unsupportedFeature detail
+  | .incompleteHistory _
+  | .semanticHistory _
+  | .history _
+  | .taskChunk _
+  | .missingCurrentChunk
+  | .terminalChunk _ _
+  | .replayClassificationMismatch _ _ _
+  | .invalidLogicalFrontier _ _ _ _
+  | .missingWorkflowTaskCompletion _ _
+  | .activationBuilder _
+  | .queryDelivery _ => malformedHistory detail
+  | .frontendFailure _ frontendError =>
+      match FrontendErrorClassification.kind? frontendError with
+      | some kind => classified kind detail
+      | none => handler detail
+  | .replayQueryResults _ _
+  | .undrainedFrontendJobs _ _
+  | .machineFinalization _
+  | .jobsAfterFinalization _ _
+  | .queryCompletion _
+  | .commandEncoding _ => handler detail
 
 end Temporal.Workflow.TaskFailure

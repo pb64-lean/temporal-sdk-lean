@@ -1,0 +1,317 @@
+import Temporal.Workflow.ActivationBuilder
+import Temporal.Workflow.Command
+import Temporal.Workflow.Machine.Store
+import Temporal.Workflow.QueryBoundary
+import Temporal.Workflow.Replay
+import Temporal.Workflow.SemanticHistory
+import Temporal.Workflow.SideEffect
+import Temporal.Workflow.TaskChunk
+
+/-!
+# Pure non-sticky Workflow engine
+
+This module turns one fully paginated Workflow Task poll into a validated
+completion.  It reconstructs both frontend and operation-machine state from
+the beginning of History on every call.  Task tokens, Worker identity, RPCs,
+caching, and sticky execution remain outside this boundary.
+
+The frontend receives each logical activation and the current machine store.
+All Temporal operations must pass through that store; the frontend returns no
+raw Commands.  It must also synchronously consume locally generated machine
+jobs before returning.  The engine verifies that quiescence, finalizes the
+store's command plan exactly once, matches replay Commands on the following
+logical chunk, and returns only Commands from the open current task.
+-/
+
+namespace Temporal.Workflow.Engine
+
+open Temporal.Workflow
+
+abbrev WorkflowTask := History.WorkflowTask
+abbrev MachineStore := Machine.Store.Store
+abbrev WireCommand := Command.WireCommand
+abbrev WireQueryResult := QueryBoundary.WireQueryResult
+abbrev WireQueryResultMap := QueryBoundary.WireQueryResultMap
+
+/-- The deterministic result of one frontend activation. -/
+structure FrontendTurn (State : Type) where
+  state : State
+  store : MachineStore
+  queryResults : Array Activation.QueryResult := #[]
+  /-- Request an immediate follow-up task for current execution only. -/
+  forceCreateNewWorkflowTask : Bool := false
+
+/--
+A state-threaded deterministic language boundary.  `FrontendError` remains a
+type parameter so a language implementation can preserve its own structured
+failure taxonomy.
+-/
+structure Frontend (State FrontendError : Type) where
+  initial : State
+  activate :
+    State → MachineStore → Activation.WorkflowActivation →
+      Except FrontendError (FrontendTurn State)
+
+/-- Wire-ready data for `RespondWorkflowTaskCompleted`. -/
+structure ValidatedCompletion where
+  /-- Effective typed intents, retained for diagnostics and conformance tests. -/
+  intents : Array Command.Intent
+  commands : Array WireCommand
+  queryResults : WireQueryResultMap
+  /-- Legacy queries require their separate response RPC. -/
+  legacyQueryResult : Option WireQueryResult
+  forceCreateNewWorkflowTask : Bool
+
+/-- Pure replay result.  A non-sticky Worker normally discards the final state. -/
+structure Result (State : Type) where
+  finalState : State
+  finalStore : MachineStore
+  completion : ValidatedCompletion
+  activationCount : Nat
+  matchedCommands : Array Replay.Match
+
+inductive Error (FrontendError : Type) where
+  | incompleteHistory (continuationBytes : Nat)
+  | semanticHistory (error : SemanticHistory.Error)
+  | history (error : History.Error)
+  | taskChunk (error : TaskChunk.Error)
+  | missingCurrentChunk
+  | terminalChunk (chunkIndex : Nat) (eventId : Int64)
+  | replayClassificationMismatch
+      (chunkIndex : Nat) (expected actual : Bool)
+  | invalidLogicalFrontier
+      (chunkIndex : Nat) (startedEventId previousStartedEventId
+        currentStartedEventId : Int64)
+  | missingWorkflowTaskCompletion
+      (chunkFirstEventId previousStartedEventId : Int64)
+  | commandReplay (error : Replay.Error)
+  | sideEffectLedger (error : SideEffect.Error)
+  | missingReplayLookahead (startedEventId : Int64)
+  | machineHistory (error : Machine.Store.Error)
+  | activationBuilder (error : ActivationBuilder.Error)
+  | frontendFailure (startedEventId : Int64) (error : FrontendError)
+  | replayQueryResults (startedEventId : Int64) (count : Nat)
+  | undrainedFrontendJobs (startedEventId : Int64) (count : Nat)
+  | machineFinalization (error : Machine.Store.Error)
+  | jobsAfterFinalization (startedEventId : Int64) (count : Nat)
+  | queryDelivery (error : QueryBoundary.Error)
+  | queryCompletion (error : QueryBoundary.Error)
+  | commandEncoding (error : Command.Error)
+deriving Repr
+
+private structure Cursor (State : Type) where
+  state : State
+  store : MachineStore
+  pendingCommands : Option (Array Command.Intent) := none
+  matchedCommands : Array Replay.Match := #[]
+  activationCount : Nat := 0
+  currentQueryResults : Option (Array Activation.QueryResult) := none
+  forceCreateNewWorkflowTask : Bool := false
+  nextRecordedSideEffectSequence : Nat := 1
+
+private def firstEventId (chunk : TaskChunk.Chunk) : Int64 :=
+  chunk.events[0]?.map (·.event_id) |>.getD 0
+
+private def startedEventId (chunk : TaskChunk.Chunk) : Int64 :=
+  match chunk.ending with
+  | .workflowTask eventId => eventId
+  | .workflowExecution _ => 0
+
+private def firstWorkflowTaskCompletedId?
+    (chunk : TaskChunk.Chunk) : Option Int64 :=
+  chunk.events.findSome? fun event =>
+    if event.event_type == Temporal.Proto.eventWorkflowTaskCompleted then
+      some event.event_id
+    else
+      none
+
+/-- Validate logical replay/current ownership before invoking Workflow code. -/
+private def validateChunks
+    (timeline : History.Timeline) (chunks : Array TaskChunk.Chunk) :
+    Except (Error FrontendError) Unit := do
+  if chunks.isEmpty then
+    throw .missingCurrentChunk
+  for index in [0:chunks.size] do
+    let chunk := chunks[index]!
+    let expectedReplay := index + 1 < chunks.size
+    unless chunk.replayActivation == expectedReplay do
+      throw (.replayClassificationMismatch index expectedReplay
+        chunk.replayActivation)
+    match chunk.ending with
+    | .workflowExecution eventId => throw (.terminalChunk index eventId)
+    | .workflowTask startedEventId =>
+        if expectedReplay then
+          unless startedEventId <= timeline.previousStartedEventId do
+            throw (.invalidLogicalFrontier index startedEventId
+              timeline.previousStartedEventId timeline.currentStartedEventId)
+        else
+          unless startedEventId == timeline.currentStartedEventId do
+            throw (.invalidLogicalFrontier index startedEventId
+              timeline.previousStartedEventId timeline.currentStartedEventId)
+
+private def matchPending
+    (cursor : Cursor State) (chunk : TaskChunk.Chunk) :
+    Except (Error FrontendError) (Cursor State) := do
+  let some commands := cursor.pendingCommands
+    | pure cursor
+  let some completedEventId := firstWorkflowTaskCompletedId? chunk
+    | throw (.missingWorkflowTaskCompletion
+        (firstEventId chunk) (startedEventId chunk))
+  let matched ← match Replay.matchRecordedCommands commands completedEventId
+      chunk.events with
+    | .ok matched => pure matched
+    | .error error => throw (.commandReplay error)
+  pure {
+    cursor with
+    pendingCommands := none
+    matchedCommands := cursor.matchedCommands ++ matched
+  }
+
+private def applyChunk
+    (temporalNamespace : String)
+    (task : WorkflowTask)
+    (delivery : QueryBoundary.Delivery)
+    (frontend : Frontend State FrontendError)
+    (cursor : Cursor State)
+    (chunk : TaskChunk.Chunk)
+    (sideEffects : Array Activation.SideEffectMarker) :
+    Except (Error FrontendError) (Cursor State) := do
+  let cursor ← matchPending cursor chunk
+  let store ← match Machine.Store.applyEvents cursor.store chunk.events with
+    | .ok store => pure store
+    | .error error => throw (.machineHistory error)
+  let drained := Machine.Store.drainJobs store
+  let current := !chunk.replayActivation
+  let jobs :=
+    if current then drained.jobs ++ delivery.jobs else drained.jobs
+  let activation ← match ActivationBuilder.build temporalNamespace task chunk
+      jobs sideEffects with
+    | .ok activation => pure activation
+    | .error error => throw (.activationBuilder error)
+  let turn ← match frontend.activate cursor.state drained.store activation with
+    | .ok turn => pure turn
+    | .error error => throw (.frontendFailure (startedEventId chunk) error)
+  if !current && !turn.queryResults.isEmpty then
+    throw (.replayQueryResults (startedEventId chunk)
+      turn.queryResults.size)
+  let frontendDrain := Machine.Store.drainJobs turn.store
+  unless frontendDrain.jobs.isEmpty do
+    throw (.undrainedFrontendJobs (startedEventId chunk)
+      frontendDrain.jobs.size)
+  let finalized ← match Machine.Store.finalizeCommands frontendDrain.store with
+    | .ok finalized => pure finalized
+    | .error error => throw (.machineFinalization error)
+  let finalDrain := Machine.Store.drainJobs finalized.store
+  unless finalDrain.jobs.isEmpty do
+    throw (.jobsAfterFinalization (startedEventId chunk)
+      finalDrain.jobs.size)
+  pure {
+    state := turn.state
+    store := finalDrain.store
+    pendingCommands := some finalized.commands
+    matchedCommands := cursor.matchedCommands
+    activationCount := cursor.activationCount + 1
+    currentQueryResults :=
+      if current then some turn.queryResults else cursor.currentQueryResults
+    forceCreateNewWorkflowTask :=
+      if current then turn.forceCreateNewWorkflowTask
+      else cursor.forceCreateNewWorkflowTask
+  }
+
+private def replaySideEffects
+    (firstSequence : Nat)
+    (chunk : TaskChunk.Chunk)
+    (following : List TaskChunk.Chunk) :
+    Except (Error FrontendError) SideEffect.Indexed := do
+  if !chunk.replayActivation then
+    pure { markers := #[], nextSequence := firstSequence }
+  else
+    let some nextChunk := following.head?
+      | throw (.missingReplayLookahead (startedEventId chunk))
+    let some completedEventId := firstWorkflowTaskCompletedId? nextChunk
+      | throw (.missingWorkflowTaskCompletion
+          (firstEventId nextChunk) (startedEventId nextChunk))
+    match SideEffect.index firstSequence completedEventId nextChunk.events with
+    | .ok indexed => pure indexed
+    | .error error => throw (.sideEffectLedger error)
+
+private def applyChunks
+    (temporalNamespace : String)
+    (task : WorkflowTask)
+    (delivery : QueryBoundary.Delivery)
+    (frontend : Frontend State FrontendError) :
+    List TaskChunk.Chunk → Cursor State →
+      Except (Error FrontendError) (Cursor State)
+  | [], cursor => pure cursor
+  | chunk :: following, cursor => do
+      let indexed ← replaySideEffects
+        cursor.nextRecordedSideEffectSequence chunk following
+      let cursor := {
+        cursor with
+        nextRecordedSideEffectSequence := indexed.nextSequence
+      }
+      let cursor ← applyChunk temporalNamespace task delivery frontend cursor
+        chunk indexed.markers
+      applyChunks temporalNamespace task delivery frontend following cursor
+
+/--
+Replay one fully paginated, open non-sticky Workflow Task and produce only the
+wire Commands and query results belonging to its current activation.
+-/
+def run
+    (temporalNamespace : String)
+    (frontend : Frontend State FrontendError)
+    (task : WorkflowTask) :
+    Except (Error FrontendError) (Result State) := do
+  unless task.next_page_token.isEmpty do
+    throw (.incompleteHistory task.next_page_token.size)
+  let some history := task.history
+    | throw (.history .missingHistory)
+  match SemanticHistory.validateEvents history.events with
+  | .ok () => pure ()
+  | .error error => throw (.semanticHistory error)
+  let timeline ← match History.normalize task with
+    | .ok timeline => pure timeline
+    | .error error => throw (.history error)
+  let chunks ← match TaskChunk.fromTimeline timeline with
+    | .ok chunks => pure chunks
+    | .error error => throw (.taskChunk error)
+  validateChunks timeline chunks
+  let delivery ← match QueryBoundary.extract task with
+    | .ok delivery => pure delivery
+    | .error error => throw (.queryDelivery error)
+  let cursor ← applyChunks temporalNamespace task delivery frontend
+    chunks.toList {
+      state := frontend.initial
+      store := Machine.Store.empty
+    }
+  let some intents := cursor.pendingCommands
+    | throw .missingCurrentChunk
+  let some queryResults := cursor.currentQueryResults
+    | throw .missingCurrentChunk
+  let successful : Activation.SuccessfulCompletion Command.Intent := {
+    commands := intents
+    queryResults
+  }
+  let encodedQueries ← match QueryBoundary.encodeCompletion delivery
+      successful with
+    | .ok encoded => pure encoded
+    | .error error => throw (.queryCompletion error)
+  let commands ← match Command.toProtoArray intents with
+    | .ok commands => pure commands
+    | .error error => throw (.commandEncoding error)
+  pure {
+    finalState := cursor.state
+    finalStore := cursor.store
+    completion := {
+      intents
+      commands
+      queryResults := encodedQueries.queryResults
+      legacyQueryResult := encodedQueries.legacyResult
+      forceCreateNewWorkflowTask := cursor.forceCreateNewWorkflowTask
+    }
+    activationCount := cursor.activationCount
+    matchedCommands := cursor.matchedCommands
+  }
+
+end Temporal.Workflow.Engine

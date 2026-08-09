@@ -1,4 +1,5 @@
 import Temporal.Payloads
+import Temporal.Worker.Capabilities
 import Temporal.Worker.Connection
 import Temporal.Worker.Liveness
 import Temporal.Workflow.QueryBoundary
@@ -125,12 +126,33 @@ structure ActivityContext where
       IO (Except Error
         _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse)
 
+/-- The poller capabilities enabled for one worker runtime. -/
+inductive PollerMode where
+  | workflowAndActivity
+  | workflowOnly
+  | activityOnly
+deriving BEq, DecidableEq, Repr
+
+namespace PollerMode
+
+def pollsWorkflow : PollerMode → Bool
+  | .workflowAndActivity | .workflowOnly => true
+  | .activityOnly => false
+
+def pollsActivity : PollerMode → Bool
+  | .workflowAndActivity | .activityOnly => true
+  | .workflowOnly => false
+
+end PollerMode
+
 /--
 The runtime's routing seam.  `Handlers.ofRegistry` builds this from the public
 workflow-handler and activity-registry surfaces; deterministic tests may
 instantiate the raw callbacks directly.
 -/
 structure Handlers where
+  /-- Which Temporal task kinds this worker polls. -/
+  pollerMode : PollerMode := .workflowAndActivity
   /--
   Optional workflow-type admission list.  `none` (the default) admits every
   scheduling workflow type — Temporal's standard model, in which tasks are
@@ -356,14 +378,43 @@ def dispatch
 
 end Registry
 
-/-- Assemble the runtime routing seam from the public handler surfaces. -/
+/-- Assemble a worker with both Workflow and Activity polling enabled. -/
 def Handlers.ofRegistry
     (supportedWorkflowTypes : Option (Array String))
     (workflowHandler : WorkflowTaskHandler)
     (registry : Registry) : Handlers := {
+  pollerMode := .workflowAndActivity
   supportedWorkflowTypes
   workflow := workflowHandler.handle
   activity := registry.dispatch
+}
+
+/--
+Assemble an Activity-only worker. No Workflow handler is required, and the
+runtime never creates a Workflow poller for these handlers.
+-/
+def Handlers.ofActivityRegistry
+    (registry : Registry)
+    (supportedWorkflowTypes : Option (Array String) := none) : Handlers := {
+  pollerMode := .activityOnly
+  supportedWorkflowTypes
+  workflow := fun _ => pure (.error (.message
+    "an Activity-only worker cannot handle Workflow Tasks"))
+  activity := registry.dispatch
+}
+
+/--
+Assemble a Workflow-only worker. No Activity registry is required, and the
+runtime never creates an Activity poller for these handlers.
+-/
+def Handlers.ofWorkflowHandler
+    (workflowHandler : WorkflowTaskHandler)
+    (supportedWorkflowTypes : Option (Array String) := none) : Handlers := {
+  pollerMode := .workflowOnly
+  supportedWorkflowTypes
+  workflow := workflowHandler.handle
+  activity := fun _ => pure (.error
+    "a Workflow-only worker cannot handle Activity Tasks")
 }
 
 /-!
@@ -380,6 +431,8 @@ structure ActivitySupervisorSnapshot where
   nextSequence : Nat
   owned : Nat
   activeSequences : List Nat
+  /-- Capacity held by a poll before it acquires a task token. -/
+  reservedSequences : List Nat := []
   pendingSequences : List Nat
   claimedSequences : List Nat
 deriving BEq, Repr
@@ -390,21 +443,31 @@ def valid (snapshot : ActivitySupervisorSnapshot) : Bool :=
   snapshot.configuredCapacity != 0 &&
   snapshot.nextSequence != 0 &&
   decide snapshot.activeSequences.Nodup &&
+  decide snapshot.reservedSequences.Nodup &&
   decide snapshot.pendingSequences.Nodup &&
   decide snapshot.claimedSequences.Nodup &&
+  snapshot.reservedSequences.all
+    (fun sequence => !snapshot.pendingSequences.contains sequence) &&
+  snapshot.reservedSequences.all
+    (fun sequence => !snapshot.claimedSequences.contains sequence) &&
   snapshot.pendingSequences.all
     (fun sequence => !snapshot.claimedSequences.contains sequence) &&
+  snapshot.reservedSequences.all
+    (fun sequence => snapshot.activeSequences.contains sequence) &&
   snapshot.pendingSequences.all
     (fun sequence => snapshot.activeSequences.contains sequence) &&
   snapshot.claimedSequences.all
     (fun sequence => snapshot.activeSequences.contains sequence) &&
   snapshot.activeSequences.all
     (fun sequence =>
-      snapshot.pendingSequences.contains sequence ||
+      snapshot.reservedSequences.contains sequence ||
+        snapshot.pendingSequences.contains sequence ||
         snapshot.claimedSequences.contains sequence) &&
   snapshot.activeSequences.length == snapshot.owned &&
   decide (snapshot.owned ≤ snapshot.configuredCapacity) &&
   snapshot.activeSequences.all
+    (fun sequence => sequence < snapshot.nextSequence) &&
+  snapshot.reservedSequences.all
     (fun sequence => sequence < snapshot.nextSequence) &&
   snapshot.pendingSequences.all
     (fun sequence => sequence < snapshot.nextSequence) &&
@@ -412,9 +475,11 @@ def valid (snapshot : ActivitySupervisorSnapshot) : Bool :=
     (fun sequence => sequence < snapshot.nextSequence)
 
 /--
-Every active owner maps to exactly one concrete pending or reaper-claimed
-publication slot. Those custody sets are unique and disjoint; active ownership
-is capacity bounded and drawn strictly below the next fresh sequence.
+Every active owner maps to exactly one reserved, pending, or reaper-claimed
+slot. Reserved slots prove capacity before task-token transfer but are invisible
+to the reaper; promotion to pending makes the concrete publication joinable.
+Those custody sets are unique and pairwise disjoint; active ownership is
+capacity bounded and drawn strictly below the next fresh sequence.
 `nextSequence` starts positive and can only advance across checked state
 publications.
 -/
@@ -423,10 +488,11 @@ def Invariant (snapshot : ActivitySupervisorSnapshot) : Prop :=
 
 /--
 A checked successor preserves configured capacity and the fresh-sequence
-frontier. New reservations enter pending at or above the previous frontier;
-pending owners may only remain pending or move to claimed; claimed owners
-cannot return to pending; and an active owner may retire only if the previous
-state already carried its claimed concrete slot.
+frontier. New capacity enters reserved at or above the previous frontier;
+reserved owners may remain reserved, promote to pending, or release before a
+task token is acquired. Pending owners may only remain pending or move to
+claimed, claimed owners cannot move backward, and a published active owner may
+retire only if the previous state already carried its claimed concrete slot.
 -/
 def validSuccessor
     (previous candidate : ActivitySupervisorSnapshot) : Bool :=
@@ -438,10 +504,14 @@ def validSuccessor
     (fun sequence =>
       previous.activeSequences.contains sequence ||
         decide (previous.nextSequence ≤ sequence)) &&
+  candidate.reservedSequences.all
+    (fun sequence =>
+      previous.reservedSequences.contains sequence ||
+        decide (previous.nextSequence ≤ sequence)) &&
   candidate.pendingSequences.all
     (fun sequence =>
       previous.pendingSequences.contains sequence ||
-        decide (previous.nextSequence ≤ sequence)) &&
+        previous.reservedSequences.contains sequence) &&
   candidate.claimedSequences.all
     (fun sequence =>
       previous.claimedSequences.contains sequence ||
@@ -449,6 +519,7 @@ def validSuccessor
   previous.activeSequences.all
     (fun sequence =>
       candidate.activeSequences.contains sequence ||
+        previous.reservedSequences.contains sequence ||
         previous.claimedSequences.contains sequence)
 
 end ActivitySupervisorSnapshot
@@ -460,6 +531,12 @@ structure Effects where
       IO (Except Error Unit) →
         IO (Task (Except IO.Error (Except Error Unit))) :=
     fun action => IO.asTask action Task.Priority.dedicated
+  /--
+  Observation immediately before an Activity owner waits on full capacity.
+  The production default is inert; deterministic supervisor tests use this
+  scheduling boundary without changing reservation state.
+  -/
+  beforeActivityCapacityWait : IO Unit := pure ()
   /--
   A fail-closed audit hook over immutable supervisor evidence. Production
   accepts every successor that satisfies `validSuccessor`; tests and embedders
@@ -571,9 +648,9 @@ structure Owner where
   private mk ::
   await : IO (Except Error Unit)
   /--
-  Wait until both owned poller tasks have reached the instruction immediately
-  before their first Poll RPC. This is a local scheduling/dispatch handshake,
-  not evidence that either network request succeeded.
+  Wait until every enabled poller task has reached the instruction immediately
+  before its first Poll RPC. This is a local scheduling/dispatch handshake,
+  not evidence that any network request succeeded.
   -/
   awaitPollingStarted : IO (Except Error Unit)
   /--
@@ -610,6 +687,13 @@ private def awaitPollReadiness
         s!"{context} readiness notification was dropped"))
   pure result
 
+private def awaitOptionalPollReadiness
+    (readiness : Option PollReadiness)
+    (context : String) : IO (Except Error Unit) := do
+  match readiness with
+  | some readiness => awaitPollReadiness readiness context
+  | none => pure (.ok ())
+
 private inductive PublishedActivity where
   | spawned (task : ActivityOwnedTask)
   | inline (result : Except Error Unit)
@@ -625,6 +709,7 @@ private structure ActivitySupervisorDraft where
   nextSequence : Nat := 1
   owned : Nat := 0
   active : List Nat := []
+  reserved : List ActivitySlot := []
   pending : List ActivitySlot := []
   claimed : List ActivitySlot := []
   wake : IO.Promise Unit
@@ -636,16 +721,18 @@ private def ActivitySupervisorDraft.snapshot
   nextSequence := state.nextSequence
   owned := state.owned
   activeSequences := state.active
+  reservedSequences := state.reserved.map ActivitySlot.sequence
   pendingSequences := state.pending.map ActivitySlot.sequence
   claimedSequences := state.claimed.map ActivitySlot.sequence
 }
 
 /--
-The mutex stores proof with the actual pending and reaper-claimed promise
-slots, counters, and owner sequence lists. A reaper claim never moves the sole
-concrete slot onto an unchecked stack: the same slot remains in `claimed`
-until its published task has actually joined. There is no unchecked public
-constructor for this state.
+The mutex stores proof with the actual reserved, pending, and reaper-claimed
+promise slots, counters, and owner sequence lists. A pre-poll reservation is
+not reaper-visible until task-token transfer promotes it to `pending`. A reaper
+claim never moves the sole concrete slot onto an unchecked stack: the same slot
+remains in `claimed` until its published task has actually joined. There is no
+unchecked public constructor for this state.
 -/
 private structure ActivitySupervisorState where
   closing : Bool
@@ -653,6 +740,7 @@ private structure ActivitySupervisorState where
   nextSequence : Nat
   owned : Nat
   active : List Nat
+  reserved : List ActivitySlot
   pending : List ActivitySlot
   claimed : List ActivitySlot
   wake : IO.Promise Unit
@@ -662,6 +750,7 @@ private structure ActivitySupervisorState where
     nextSequence
     owned
     activeSequences := active
+    reservedSequences := reserved.map ActivitySlot.sequence
     pendingSequences := pending.map ActivitySlot.sequence
     claimedSequences := claimed.map ActivitySlot.sequence
   } : ActivitySupervisorSnapshot).Invariant
@@ -673,6 +762,7 @@ private def ActivitySupervisorState.toDraft
   nextSequence := state.nextSequence
   owned := state.owned
   active := state.active
+  reserved := state.reserved
   pending := state.pending
   claimed := state.claimed
   wake := state.wake
@@ -685,6 +775,7 @@ private def ActivitySupervisorState.snapshot
   nextSequence := state.nextSequence
   owned := state.owned
   activeSequences := state.active
+  reservedSequences := state.reserved.map ActivitySlot.sequence
   pendingSequences := state.pending.map ActivitySlot.sequence
   claimedSequences := state.claimed.map ActivitySlot.sequence
 }
@@ -700,6 +791,7 @@ private def ActivitySupervisorDraft.checked
       nextSequence := state.nextSequence
       owned := state.owned
       active := state.active
+      reserved := state.reserved
       pending := state.pending
       claimed := state.claimed
       wake := state.wake
@@ -742,6 +834,7 @@ private def ActivitySupervisorState.contain
   nextSequence := state.nextSequence
   owned := state.owned
   active := state.active
+  reserved := state.reserved
   pending := state.pending
   claimed := state.claimed
   wake
@@ -759,6 +852,7 @@ private def ActivitySupervisorState.updateControl
   nextSequence := state.nextSequence
   owned := state.owned
   active := state.active
+  reserved := state.reserved
   pending := state.pending
   claimed := state.claimed
   wake
@@ -774,7 +868,17 @@ private structure ActivitySupervisor where
 private inductive ActivityAdmission where
   | admitted (slot : ActivitySlot)
   | closing
-  | capacity
+  | failed (error : Error)
+
+private inductive ActivityAdmissionAttempt where
+  | admitted (slot : ActivitySlot)
+  | closing
+  | wait (wake : IO.Promise Unit)
+  | failed (error : Error)
+
+private inductive ActivityPromotion where
+  | promoted
+  | closing
   | failed (error : Error)
 
 private inductive NextActivity where
@@ -804,16 +908,16 @@ private def ActivitySupervisor.create
         state := ← Std.Mutex.new initial
       })
 
-private def ActivitySupervisor.reserve
-    (supervisor : ActivitySupervisor) : IO ActivityAdmission := do
-  let publication ← IO.Promise.new
-  let admission : ActivityAdmission ← supervisor.state.atomically do
+private def ActivitySupervisor.tryReserve
+    (supervisor : ActivitySupervisor) : IO ActivityAdmissionAttempt := do
+  let admission : ActivityAdmissionAttempt ← supervisor.state.atomically do
     let state ← get
     if state.closing then
-      pure ActivityAdmission.closing
+      pure ActivityAdmissionAttempt.closing
     else if state.owned >= state.configuredCapacity then
-      pure ActivityAdmission.capacity
+      pure (ActivityAdmissionAttempt.wait state.wake)
     else
+      let publication ← IO.Promise.new
       let slot : ActivitySlot := {
         sequence := state.nextSequence
         publication
@@ -824,7 +928,7 @@ private def ActivitySupervisor.reserve
         nextSequence := state.nextSequence + 1
         owned := state.owned + 1
         active := state.active ++ [slot.sequence]
-        pending := state.pending ++ [slot]
+        reserved := state.reserved ++ [slot]
         wake := nextWake
       }
       match candidate.checkedAfter state
@@ -833,11 +937,11 @@ private def ActivitySupervisor.reserve
       | .ok next =>
           set next
           state.wake.resolve ()
-          pure (ActivityAdmission.admitted slot)
+          pure (ActivityAdmissionAttempt.admitted slot)
       | .error error =>
           set (state.contain nextWake error)
           state.wake.resolve ()
-          pure (ActivityAdmission.failed error)
+          pure (ActivityAdmissionAttempt.failed error)
   match admission with
   | .failed _ => supervisor.signals.stop
   | _ => pure ()
@@ -895,6 +999,155 @@ private def ActivitySupervisor.recordFailure
     pure state.wake
   wake.resolve ()
   supervisor.signals.stop
+
+private def ActivitySupervisor.awaitReservationWake
+    (supervisor : ActivitySupervisor)
+    (wake : IO.Promise Unit) : IO (Except Error Unit) := do
+  let observed : Except Error Unit ← try
+    supervisor.runtime.effects.beforeActivityCapacityWait
+    pure (Except.ok ())
+  catch _ =>
+    pure (Except.error (.localFailure .supervisor
+      "Temporal activity capacity-wait observation failed"))
+  match observed with
+  | Except.ok () => pure ()
+  | Except.error error =>
+      supervisor.recordFailure error
+      return Except.error error
+  let some () ← IO.wait wake.result?
+    | let error := Error.localFailure .supervisor
+        "Temporal activity capacity notification was dropped"
+      supervisor.recordFailure error
+      return Except.error error
+  pure (Except.ok ())
+
+/-- Wait until capacity is available or supervisor shutdown closes admission. -/
+private partial def ActivitySupervisor.reserve
+    (supervisor : ActivitySupervisor) : IO ActivityAdmission := do
+  match ← supervisor.tryReserve with
+  | .admitted slot => pure (.admitted slot)
+  | .closing => pure .closing
+  | .failed error => pure (.failed error)
+  | .wait wake =>
+      match ← supervisor.awaitReservationWake wake with
+      | .ok () => supervisor.reserve
+      | .error error => pure (.failed error)
+
+private def reservedOwnershipFailure?
+    (state : ActivitySupervisorState)
+    (slot : ActivitySlot) : Option Error :=
+  if state.owned == 0 then
+    some (.localFailure .supervisor
+      "Temporal activity reservation was handled without owned capacity")
+  else if !state.active.contains slot.sequence then
+    some (.localFailure .supervisor
+      s!"Temporal activity reservation {slot.sequence} lost active ownership")
+  else if !state.reserved.any (fun reserved =>
+      reserved.sequence == slot.sequence) then
+    some (.localFailure .supervisor
+      s!"Temporal activity reservation {slot.sequence} was not reserved")
+  else if state.pending.any (fun pending =>
+      pending.sequence == slot.sequence) ||
+      state.claimed.any (fun claimed => claimed.sequence == slot.sequence) then
+    some (.localFailure .supervisor
+      s!"Temporal activity reservation {slot.sequence} had conflicting custody")
+  else
+    none
+
+/--
+Release capacity which never acquired a task token. Reserved slots are outside
+the reaper queues, so this checked transition removes the exact owner directly.
+-/
+private def ActivitySupervisor.releaseReserved
+    (supervisor : ActivitySupervisor)
+    (slot : ActivitySlot) : IO (Except Error Unit) := do
+  let (wake, failure) ← supervisor.state.atomically do
+    let state ← get
+    let nextWake ← IO.Promise.new
+    match reservedOwnershipFailure? state slot with
+    | some error =>
+        set (state.contain nextWake error)
+        pure (state.wake, some error)
+    | none =>
+        let candidate : ActivitySupervisorDraft := {
+          state.toDraft with
+          owned := state.owned - 1
+          active := state.active.filter (· != slot.sequence)
+          reserved := state.reserved.filter
+            (fun reserved => reserved.sequence != slot.sequence)
+          wake := nextWake
+        }
+        match candidate.checkedAfter state
+            supervisor.runtime.effects.auditActivitySupervisorSuccessor
+            "activity reservation release" with
+        | .ok next =>
+            set next
+            pure (state.wake, none)
+        | .error error =>
+            set (state.contain nextWake error)
+            pure (state.wake, some error)
+  wake.resolve ()
+  match failure with
+  | none => pure (.ok ())
+  | some error =>
+      supervisor.signals.stop
+      pure (.error error)
+
+/--
+After a task token arrives, atomically make its reserved slot reaper-visible.
+If close won the race, release the still-private reservation instead so the
+caller can settle the transferred token without starting a body.
+-/
+private def ActivitySupervisor.promoteReserved
+    (supervisor : ActivitySupervisor)
+    (slot : ActivitySlot) : IO ActivityPromotion := do
+  let (wake, promotion) ← supervisor.state.atomically do
+    let state ← get
+    let nextWake ← IO.Promise.new
+    match reservedOwnershipFailure? state slot with
+    | some error =>
+        set (state.contain nextWake error)
+        pure (state.wake, ActivityPromotion.failed error)
+    | none =>
+        let remaining := state.reserved.filter
+          (fun reserved => reserved.sequence != slot.sequence)
+        let candidate : ActivitySupervisorDraft :=
+          if state.closing then
+            {
+              state.toDraft with
+              owned := state.owned - 1
+              active := state.active.filter (· != slot.sequence)
+              reserved := remaining
+              wake := nextWake
+            }
+          else
+            {
+              state.toDraft with
+              reserved := remaining
+              pending := state.pending ++ [slot]
+              wake := nextWake
+            }
+        let context :=
+          if state.closing then
+            "activity reservation release after close"
+          else
+            "activity reservation promotion"
+        match candidate.checkedAfter state
+            supervisor.runtime.effects.auditActivitySupervisorSuccessor
+            context with
+        | .ok next =>
+            set next
+            pure (state.wake,
+              if state.closing then ActivityPromotion.closing
+              else ActivityPromotion.promoted)
+        | .error error =>
+            set (state.contain nextWake error)
+            pure (state.wake, ActivityPromotion.failed error)
+  wake.resolve ()
+  match promotion with
+  | .failed _ => supervisor.signals.stop
+  | .promoted | .closing => pure ()
+  pure promotion
 
 private def ActivitySupervisor.finishRunning
     (supervisor : ActivitySupervisor)
@@ -1087,13 +1340,18 @@ private def commandAttributeCount (command : Command) : Nat :=
     present command.start_child_workflow_execution_command_attributes +
     present command.signal_external_workflow_execution_command_attributes +
     present
-      command.request_cancel_external_workflow_execution_command_attributes
+      command.request_cancel_external_workflow_execution_command_attributes +
+    present command.record_marker_command_attributes +
+    present command.upsert_workflow_search_attributes_command_attributes +
+    present command.modify_workflow_properties_command_attributes
 
 private def validCommand (command : Command) : Bool :=
   commandAttributeCount command == 1 &&
     if command.command_type ==
         Temporal.Proto.commandScheduleActivityTask then
-      command.schedule_activity_task_command_attributes.isSome
+      match command.schedule_activity_task_command_attributes with
+      | some attributes => !attributes.request_eager_execution
+      | none => false
     else if command.command_type ==
         Temporal.Proto.commandRequestCancelActivityTask then
       command.request_cancel_activity_task_command_attributes.isSome
@@ -1122,17 +1380,46 @@ private def validCommand (command : Command) : Bool :=
     else if command.command_type ==
         Temporal.Proto.commandRequestCancelExternalWorkflowExecution then
       command.request_cancel_external_workflow_execution_command_attributes.isSome
+    else if command.command_type == Temporal.Proto.commandRecordMarker then
+      command.record_marker_command_attributes.isSome
+    else if command.command_type ==
+        Temporal.Proto.commandUpsertWorkflowSearchAttributes then
+      command.upsert_workflow_search_attributes_command_attributes.isSome
+    else if command.command_type ==
+        Temporal.Proto.commandModifyWorkflowProperties then
+      command.modify_workflow_properties_command_attributes.isSome
     else
       false
 
 private def unsupportedWorkflowTask (task : WorkflowTask) : Bool :=
   task.query.isSome || !task.messages.isEmpty
 
+private def queryResultTypeAnswered : Int32 := 1
+
+private def queryResultTypeFailed : Int32 := 2
+
+/--
+Validate the one-of-like result envelope which Temporal represents with a
+result enum plus optional protobuf fields. Legacy queries do not cross this
+completion seam: they are rejected above until their separate response RPC is
+implemented.
+-/
+private def validWorkflowQueryResult
+    (result : _root_.temporal.api.query.v1.WorkflowQueryResult) : Bool :=
+  if result.result_type == queryResultTypeAnswered then
+    result.answer.isSome && result.failure.isNone && result.error_message.isEmpty
+  else if result.result_type == queryResultTypeFailed then
+    result.answer.isNone && result.failure.isSome && !result.error_message.isEmpty
+  else
+    false
+
 private def validQueryResults
     (task : WorkflowTask) (reply : WorkflowReply) : Bool :=
   task.queries.size == reply.queryResults.size &&
-    task.queries.toArray.all fun (requestId, _) =>
-      reply.queryResults.contains requestId
+    (task.queries.toArray.all fun (requestId, _) =>
+      reply.queryResults.contains requestId) &&
+    (reply.queryResults.toArray.all fun (_, result) =>
+      validWorkflowQueryResult result)
 
 private def workflowResourceId?
     (execution : Option WorkflowExecution) : Option String :=
@@ -1232,6 +1519,8 @@ private def completeWorkflowLease
         query_results := reply.queryResults
         «namespace» := runtime.temporalNamespace
         resource_id := resourceId
+        sdk_metadata := some
+          Temporal.Worker.Capabilities.workflowTaskCompletedMetadata
       } with
     | .ok response => pure response
     | .error error => return .error error
@@ -1239,10 +1528,9 @@ private def completeWorkflowLease
     pure (.error (.localFailure .workflowResponse
       "Temporal returned an unowned follow-up workflow task"))
   else
-    -- When an activity targets the workflow's own queue, Temporal's Java SDK
-    -- requests eager execution.  Every returned task token transfers to this
-    -- worker in the workflow-completion response and must therefore be
-    -- published to the owned activity supervisor before polling continues.
+    -- The command boundary currently disables eager execution, but every
+    -- unexpected returned task token still transfers to this worker and must
+    -- receive a terminal settlement before polling continues.
     pure (.ok response.activity_tasks)
 
 private def heartbeat
@@ -1393,23 +1681,26 @@ private def ActivitySupervisor.submitReserved
           supervisor.recordFailure cleanup
           pure (.error cleanup)
   | .closing =>
-      -- A poll can complete concurrently with close.  The token was already
-      -- transferred, so close still owns a terminal response for it.
+      -- A task token was already transferred, so close still owns one terminal
+      -- response even though admission has ended.
       settleUnstartedActivity supervisor.runtime task
         "Temporal activity worker stopped before execution"
-  | .capacity =>
-      let primary := Error.localFailure .supervisor
-        s!"Temporal activity capacity exhausted at \
-          {supervisor.runtime.maxConcurrentActivities} owned tasks"
-      let result : Except Error Unit ←
-        match ← settleUnstartedActivity supervisor.runtime task primary.detail with
-        | .ok () => pure (Except.error primary)
-        | .error cleanup => pure (Except.error cleanup)
-      match result with
-      | Except.ok () => pure ()
-      | Except.error error => supervisor.recordFailure error
-      pure result
   | .admitted slot =>
+      match ← supervisor.promoteReserved slot with
+      | .closing =>
+          return ← settleUnstartedActivity supervisor.runtime task
+            "Temporal activity worker stopped before execution"
+      | .failed error =>
+          let settled ← settleUnstartedActivity supervisor.runtime task
+            error.detail
+          let released ← supervisor.releaseReserved slot
+          match settled, released with
+          | .error cleanup, _ =>
+              supervisor.recordFailure cleanup
+              return .error cleanup
+          | .ok (), .error _ => return .error error
+          | .ok (), .ok () => return .error error
+      | .promoted => pure ()
       let action : IO (Except Error Unit) := do
         let result ← try
           handleActivityTask supervisor.runtime supervisor.signals task
@@ -1439,12 +1730,6 @@ private def ActivitySupervisor.submitReserved
             | .error error => pure (Except.error error)
           slot.publication.resolve (.inline result)
           pure result
-
-private def ActivitySupervisor.submit
-    (supervisor : ActivitySupervisor)
-    (task : ActivityTask) : IO (Except Error Unit) := do
-  let admission ← supervisor.reserve
-  supervisor.submitReserved task admission
 
 private partial def ActivitySupervisor.reap
     (supervisor : ActivitySupervisor) : IO (Except Error Unit) := do
@@ -1494,31 +1779,28 @@ private partial def ActivitySupervisor.reap
           | .error _ => pure (.error error)
 
 /--
-Publish every task whose token was transferred in a workflow completion
-response. Reserve the whole transferred batch before an admitted body may run:
-otherwise a fast malformed first task can close admission before its valid
-sibling has acquired custody. A failure is remembered but never short-circuits
-the array, so every reservation is still published or settled exactly once.
+Retain custody of every unexpected Activity token returned with a Workflow Task
+completion. Eager Activity execution is intentionally disabled until it can
+preempt or transfer an outstanding pre-poll reservation without oversubscription.
+The command validator therefore rejects SDK requests for eager execution, while
+this defensive response path fails every transferred token exactly once without
+waiting for capacity or turning the malformed response into a worker failure.
 -/
 private def handleEagerActivityTasks
     (supervisor : ActivitySupervisor)
     (tasks : Array ActivityTask) :
     IO (Except Error Unit) := do
-  let mut reserved : Array (ActivityTask × ActivityAdmission) := #[]
+  let detail :=
+    "Temporal returned an unexpected eager Activity task while eager execution was disabled"
   for task in tasks do
-    let admission ← supervisor.reserve
-    reserved := reserved.push (task, admission)
-  let mut firstFailure : Option Error := none
-  for entry in reserved do
-    let (task, admission) := entry
-    match ← supervisor.submitReserved task admission with
+    match ← settleUnstartedActivity supervisor.runtime task detail with
     | .ok () => pure ()
     | .error error =>
-        if firstFailure.isNone then
-          firstFailure := some error
-  match firstFailure with
-  | none => pure (.ok ())
-  | some error => pure (.error error)
+        try
+          supervisor.runtime.effects.reportAbandonedActivitySettlement
+            error.detail
+        catch _ => pure ()
+  pure (.ok ())
 
 private partial def workflowLoop
     (runtime : Runtime) (signals : StopSignals)
@@ -1637,7 +1919,7 @@ private partial def workflowLoop
         | .error cleanup => return .error cleanup
       if !validQueryResults task reply then
         let detail :=
-          "workflow handler did not answer exactly the delivered keyed queries"
+          "workflow handler did not return exactly one valid result for each delivered keyed query"
         match ← failGenericWorkflowLease runtime task resourceId detail with
         | .ok () =>
             return ← workflowLoop runtime signals activities readiness .clear
@@ -1660,15 +1942,36 @@ private partial def activityLoop
     readiness.resolve (.error (.localFailure .activityPoll
       "Temporal activity poller stopped before its first poll"))
     return .ok ()
+  let admission ← activities.reserve
+  let slot ← match admission with
+    | .admitted slot => pure slot
+    | .closing =>
+        readiness.resolve (.error (.localFailure .activityPoll
+          "Temporal activity poller stopped before its first poll"))
+        return .ok ()
+    | .failed error =>
+        readiness.resolve (.error error)
+        return .error error
+  if ← signals.shutdown.isCancelled then
+    let released ← activities.releaseReserved slot
+    readiness.resolve (.error (.localFailure .activityPoll
+      "Temporal activity poller stopped before its first poll"))
+    return released
   readiness.resolve (.ok ())
   let polled ← try
     runtime.service.pollActivityTask signals.activityPoll
       (activityPollRequest runtime)
   catch _ =>
-    return .error (.localFailure .activityPoll
-      "Temporal activity polling threw unexpectedly")
+    match ← activities.releaseReserved slot with
+    | .error error => return .error error
+    | .ok () =>
+        return .error (.localFailure .activityPoll
+          "Temporal activity polling threw unexpectedly")
   match polled with
   | .error error =>
+      match ← activities.releaseReserved slot with
+      | .error releaseError => return .error releaseError
+      | .ok () => pure ()
       if ← signals.shutdown.isCancelled then
         pure (.ok ())
       else match error with
@@ -1699,9 +2002,11 @@ private partial def activityLoop
               pure (.error (.remote .activityPoll
                 "Temporal activity polling failed" error))
   | .ok none =>
-      activityLoop runtime signals activities readiness .clear
+      match ← activities.releaseReserved slot with
+      | .error error => pure (.error error)
+      | .ok () => activityLoop runtime signals activities readiness .clear
   | .ok (some task) =>
-      match ← activities.submit task with
+      match ← activities.submitReserved task (.admitted slot) with
       | .ok () =>
           activityLoop runtime signals activities readiness .clear
       | .error error => pure (.error error)
@@ -1730,14 +2035,24 @@ private def joinTask
   | .error _ => pure (.error (.localFailure .supervisor
       s!"{context} could not be joined"))
 
+private def joinOptionalTask
+    (task : Option PollTask) (context : String) :
+    IO (Except Error Unit) := do
+  match task with
+  | some task => joinTask task context
+  | none => pure (.ok ())
+
 private def joinOwned
     (activities : ActivitySupervisor)
-    (workflow activity reaper : PollTask) : IO (Except Error Unit) := do
-  let workflowResult ← joinTask workflow "Temporal workflow poller"
+    (workflow activity : Option PollTask)
+    (reaper : PollTask) : IO (Except Error Unit) := do
+  let workflowResult ←
+    joinOptionalTask workflow "Temporal workflow poller"
   match workflowResult with
   | .ok () => pure ()
   | .error error => activities.recordFailure error
-  let activityResult ← joinTask activity "Temporal activity poller"
+  let activityResult ←
+    joinOptionalTask activity "Temporal activity poller"
   match activityResult with
   | .ok () => pure ()
   | .error error => activities.recordFailure error
@@ -1792,9 +2107,20 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         return .error error
     | Except.error _ => return .error (.localFailure .supervisor
         "could not allocate the Temporal activity supervisor")
-  let readinessResult : Except IO.Error (PollReadiness × PollReadiness) ← try
-    let workflowReadiness : PollReadiness ← IO.Promise.new
-    let activityReadiness : PollReadiness ← IO.Promise.new
+  let readinessResult :
+      Except IO.Error (Option PollReadiness × Option PollReadiness) ← try
+    let workflowReadiness ←
+      if runtime.handlers.pollerMode.pollsWorkflow then
+        let readiness : PollReadiness ← IO.Promise.new
+        pure (some readiness)
+      else
+        pure none
+    let activityReadiness ←
+      if runtime.handlers.pollerMode.pollsActivity then
+        let readiness : PollReadiness ← IO.Promise.new
+        pure (some readiness)
+      else
+        pure none
     pure (Except.ok (workflowReadiness, activityReadiness))
   catch error =>
     pure (Except.error error)
@@ -1814,11 +2140,14 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         activities.requestClose
         return .error (.localFailure .supervisor
           "could not allocate the Temporal activity reaper")
-  let workflowResult : Except IO.Error PollTask ← try
-    pure (Except.ok (← IO.asTask
-      (supervised activities
-        (workflowLoop runtime signals activities workflowReadiness))
-      Task.Priority.dedicated))
+  let workflowResult : Except IO.Error (Option PollTask) ← try
+    match workflowReadiness with
+    | none => pure (Except.ok none)
+    | some readiness =>
+        pure (Except.ok (some (← IO.asTask
+          (supervised activities
+            (workflowLoop runtime signals activities readiness))
+          Task.Priority.dedicated)))
   catch error =>
     pure (Except.error error)
   let workflow ← match workflowResult with
@@ -1828,18 +2157,21 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         discard <| joinTask reaper "Temporal activity supervisor"
         return .error (.localFailure .supervisor
           "could not allocate the Temporal workflow poller")
-  let activityResult : Except IO.Error PollTask ← try
-    pure (Except.ok (← IO.asTask
-      (supervised activities
-        (activityLoop runtime signals activities activityReadiness))
-      Task.Priority.dedicated))
+  let activityResult : Except IO.Error (Option PollTask) ← try
+    match activityReadiness with
+    | none => pure (Except.ok none)
+    | some readiness =>
+        pure (Except.ok (some (← IO.asTask
+          (supervised activities
+            (activityLoop runtime signals activities readiness))
+          Task.Priority.dedicated)))
   catch error =>
     pure (Except.error error)
   let activity ← match activityResult with
     | Except.ok task => pure task
     | Except.error _ =>
         activities.requestClose
-        discard <| joinTask workflow "Temporal workflow poller"
+        discard <| joinOptionalTask workflow "Temporal workflow poller"
         discard <| joinTask reaper "Temporal activity supervisor"
         return .error (.localFailure .supervisor
           "could not allocate the Temporal activity poller")
@@ -1853,19 +2185,19 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     | Except.ok task => pure task
     | Except.error _ =>
         activities.requestClose
-        discard <| joinTask workflow "Temporal workflow poller"
-        discard <| joinTask activity "Temporal activity poller"
+        discard <| joinOptionalTask workflow "Temporal workflow poller"
+        discard <| joinOptionalTask activity "Temporal activity poller"
         discard <| joinTask reaper "Temporal activity supervisor"
         return .error (.localFailure .supervisor
           "could not allocate the Temporal worker coordinator")
   pure (.ok {
     await := joinTask coordinator "Temporal worker coordinator"
     awaitPollingStarted := do
-      match ← awaitPollReadiness workflowReadiness
+      match ← awaitOptionalPollReadiness workflowReadiness
           "Temporal workflow poller" with
       | .error error => pure (.error error)
       | .ok () =>
-          awaitPollReadiness activityReadiness
+          awaitOptionalPollReadiness activityReadiness
             "Temporal activity poller"
     requestClose := activities.requestClose
     close := do
@@ -2055,10 +2387,10 @@ private structure GenerationSupervision where
 /--
 Start the worker beneath an independently owned, process-lifetime connection
 generation, rebuilding that generation after transport-liveness failures.  A
-generation callback does not return until both pollers, the activity reaper,
-and every accepted task owner have joined.  Thus a scoped service may be
-captured by those owned tasks without escaping its retained generation, and at
-most one generation is ever live.
+generation callback does not return until every enabled poller, the activity
+reaper, and every accepted task owner have joined.  Thus a scoped service may
+be captured by those owned tasks without escaping its retained generation,
+and at most one generation is ever live.
 -/
 private def Runtime.startOnGeneration
     (runtime : Runtime)
@@ -2223,7 +2555,7 @@ private def Runtime.startOnConnection
 
 /--
 Start a worker. Production always selects and proves one exact retained worker
-generation before either poller begins. Deterministic services remain
+generation before any enabled poller begins. Deterministic services remain
 available for protocol/supervisor tests; an optional test selector exercises
 the same fail-closed retry and namespace checks without owning a real socket.
 -/
