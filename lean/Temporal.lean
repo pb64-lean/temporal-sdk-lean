@@ -23,6 +23,7 @@ import Temporal.Worker.Capabilities
 import Temporal.Worker.Liveness
 import Temporal.Worker.Connection
 import Temporal.Worker.Runtime
+import Temporal.Worker.WorkflowCache
 import Temporal.Worker.WorkflowEngine
 import Temporal.Workflow.Activation
 import Temporal.Workflow.ActivationBuilder
@@ -59,7 +60,9 @@ service-client transport foundation — strict JSON parsing, bounded
 cancellation utilities, endpoint refinement, DNS resolution and trust-anchor
 loading, and the certified shared gRPC channel with typed unary calls —
 together with generated canonical Temporal WorkflowService bindings, Worker
-runtime, and the language-neutral non-sticky Workflow replay foundation.
+runtime, and the language-neutral full-history and retained-session Workflow
+replay foundation. The Worker supports bounded sticky execution with
+incremental replay and full-history cache-miss recovery.
 The Workflow boundary includes canonical protocol-message Update delivery and
 synchronous acceptance, rejection, and completion handling, plus durable
 patch/deprecation decisions for replay-compatible Workflow code evolution.

@@ -364,6 +364,49 @@ def normalizeQuerySnapshot (task : WorkflowTask) : Except Error QuerySnapshot :=
   }
 
 /--
+Validate the optional History suffix carried by a direct legacy Query routed
+to a cached execution. Temporal may omit History entirely when the cache is at
+the exact requested frontier. When a suffix is present, it begins immediately
+after the retained open Workflow Task, settles that task successfully, and
+ends at a stable query snapshot rather than a newly opened Workflow Task.
+-/
+def normalizeIncrementalQuerySnapshot
+    (task : WorkflowTask) (continuation : Continuation) :
+    Except Error QuerySnapshot := do
+  unless task.started_event_id == 0 &&
+      task.previous_started_event_id >= continuation.startedEventId do
+    throw (.invalidReplayFrontier task.previous_started_event_id
+      task.started_event_id)
+  let events := task.history.map (·.events) |>.getD #[]
+  if events.isEmpty then
+    unless task.previous_started_event_id == continuation.startedEventId do
+      throw (.previousStartedEventMismatch task.previous_started_event_id
+        continuation.startedEventId)
+    return {
+      events
+      previousStartedEventId := task.previous_started_event_id
+    }
+  let some first := events[0]?
+    | throw .emptyHistory
+  unless first.event_type == Temporal.Proto.eventWorkflowTaskCompleted do
+    throw (.incrementalHistoryDoesNotBeginWithWorkflowTaskCompletion
+      first.event_id first.event_type.toInt32)
+  let cursor ← consumeQueryEvents (continuation.lastEventId + 1) {
+    boundary := .started continuation.startedEventId
+  } events.toList
+  if cursor.terminalEventId.isNone then
+    match cursor.boundary with
+    | .idle => pure ()
+    | .scheduled _ | .started _ => throw .querySnapshotNotStable
+  let actual := cursor.lastCompletedStartedEventId.getD 0
+  unless actual == task.previous_started_event_id do
+    throw (.previousStartedEventMismatch task.previous_started_event_id actual)
+  pure {
+    events
+    previousStartedEventId := task.previous_started_event_id
+  }
+
+/--
 Validate the structural boundaries of one complete closed History and derive
 the final successfully completed Workflow Task frontier. Exact current
 execution identity lives outside the History message; an offline replayer also

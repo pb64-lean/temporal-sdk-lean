@@ -44,8 +44,12 @@ validates and chunks complete histories, constructs typed activations, runs a
 deterministic Lean Workflow scheduler, and checks ordered command replay.  Its
 opaque retained sessions can advance the same typed state through validated
 incremental History, including failed physical attempts and replay catch-up,
-without rerunning a cached activation. Sticky queue polling, cache ownership,
-eviction, and server reset/fallback remain Worker-level follow-up work. Its
+without rerunning a cached activation. The Worker can opt into canonical
+sticky queue polling with a bounded, per-run LRU session cache. Candidate
+sessions publish only after Temporal accepts the corresponding completion;
+cache misses fetch History from event 1 and settle the original task token,
+evictions reset server routing, direct legacy Queries use immutable cached
+snapshots, and shutdown drains and resets retained runs. Its
 explicit state machines cover Activities, Timers, Child Workflows, external
 operations, markers, and terminal lifecycles; its canonical protocol boundary
 covers retained Workflow Update admission, rejection, acceptance, and
@@ -80,6 +84,15 @@ Workflow workers require a Temporal server that advertises Workflow Task SDK
 metadata support through `GetSystemInfo`. Worker startup checks that capability
 before polling because replay-safe patching and Search Attribute upserts use
 Core feature flag 2. Activity-only workers do not require this capability.
+
+Sticky execution is enabled with `Runtime.StickyConfig` through the `sticky`
+argument of `Runtime.ofConnection` or `Runtime.createForTest`. Give each Worker
+process a distinct safe sticky task-queue name, set a positive cache capacity
+and schedule-to-start timeout, and reserve at least one poller for both the
+normal and sticky queues (`0 < pollerCount < maxConcurrentWorkflowTasks`).
+Sticky mode requires registry-backed typed Workflow Engine handlers; opaque
+handlers retain the non-sticky full-replay path and are rejected by sticky
+startup validation.
 
 Workflow patches require a staged rollout: first deploy the guarded branch
 with `patched`; after every relevant execution has advanced through that call,

@@ -52,6 +52,16 @@ abbrev HistoryRequest :=
   _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest
 abbrev HistoryResponse :=
   _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse
+abbrev StickyExecutionAttributes :=
+  _root_.temporal.api.taskqueue.v1.StickyExecutionAttributes
+abbrev ResetStickyTaskQueueRequest :=
+  _root_.temporal.api.workflowservice.v1.ResetStickyTaskQueueRequest
+abbrev ResetStickyTaskQueueResponse :=
+  _root_.temporal.api.workflowservice.v1.ResetStickyTaskQueueResponse
+abbrev ShutdownWorkerRequest :=
+  _root_.temporal.api.workflowservice.v1.ShutdownWorkerRequest
+abbrev ShutdownWorkerResponse :=
+  _root_.temporal.api.workflowservice.v1.ShutdownWorkerResponse
 
 inductive Error where
   | transport (error : Temporal.Transport.CallError)
@@ -240,6 +250,28 @@ def completeWorkflowTask
     _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.decode
     none none request
 
+/-- Clear sticky routing for one exact Workflow execution after cache eviction. -/
+def resetStickyTaskQueue
+    (client : Client) (request : ResetStickyTaskQueueRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.resetStickyTaskQueueMethod
+      _root_.temporal.api.workflowservice.v1.ResetStickyTaskQueueRequest.encode
+      _root_.temporal.api.workflowservice.v1.ResetStickyTaskQueueResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+/-- Notify Temporal after this worker's pollers have stopped. -/
+def shutdownWorker
+    (client : Client) (request : ShutdownWorkerRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.shutdownWorkerMethod
+      _root_.temporal.api.workflowservice.v1.ShutdownWorkerRequest.encode
+      _root_.temporal.api.workflowservice.v1.ShutdownWorkerResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
 def failWorkflowTask
     (client : Client) (request : FailWorkflowRequest) :
     IO (Except Error Unit) := do
@@ -332,6 +364,12 @@ structure Service where
       IO (Except Error (Option PollActivityResponse))
   completeWorkflowTask :
     CompleteWorkflowRequest → IO (Except Error CompleteWorkflowResponse)
+  resetStickyTaskQueue :
+    ResetStickyTaskQueueRequest → IO (Except Error Unit) :=
+      fun _ => pure (.error (.transport .channelClosed))
+  shutdownWorker :
+    ShutdownWorkerRequest → IO (Except Error Unit) :=
+      fun _ => pure (.error (.transport .channelClosed))
   failWorkflowTask : FailWorkflowRequest → IO (Except Error Unit)
   respondQueryTaskCompleted :
     CompleteQueryRequest → IO (Except Error Unit) :=
@@ -351,6 +389,8 @@ def Client.service (client : Client) : Service := {
   pollWorkflowTask := WorkerClient.pollWorkflowTask client
   pollActivityTask := WorkerClient.pollActivityTask client
   completeWorkflowTask := WorkerClient.completeWorkflowTask client
+  resetStickyTaskQueue := WorkerClient.resetStickyTaskQueue client
+  shutdownWorker := WorkerClient.shutdownWorker client
   failWorkflowTask := WorkerClient.failWorkflowTask client
   respondQueryTaskCompleted := WorkerClient.respondQueryTaskCompleted client
   completeActivityTask := WorkerClient.completeActivityTask client

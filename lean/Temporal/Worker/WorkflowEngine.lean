@@ -4,7 +4,7 @@ import Temporal.Workflow.API
 import Temporal.Workflow.TaskFailure
 
 /-!
-# Live non-sticky Workflow Engine adapter
+# Live Workflow Engine adapter
 
 This module connects the pure replay Engine to the Worker runtime's typed
 handler seam.  The Worker continues to own task tokens, pagination, retries,
@@ -36,23 +36,60 @@ private def classify [Repr FrontendError]
       fallbackFailure
         s!"Workflow Engine failure conversion failed: {repr conversionError}"
 
-/-- Build the exact callback installed in `Runtime.Handlers`. -/
-def handler [Repr FrontendError]
-    (config : Config State FrontendError) : WorkflowTaskHandler :=
-  Temporal.Worker.Runtime.WorkflowTaskHandler.ofTaskFailureCallback fun task =>
-    match Temporal.Workflow.Engine.run config.temporalNamespace
-        config.frontend task with
-    | .error error => pure (.error (classify error))
+private def workflowReply
+    (result : Temporal.Workflow.Engine.Result State) : WorkflowReply := {
+  commands := result.completion.commands
+  messages := result.completion.messages
+  coreUsedFlags := result.completion.coreUsedFlags
+  queryResults := result.completion.queryResults
+  legacyQueryResult := result.completion.legacyQueryResult
+  forceCreateNewWorkflowTask :=
+    result.completion.forceCreateNewWorkflowTask
+}
+
+private def retainedWorkflow [Repr FrontendError]
+    (config : Config State FrontendError)
+    (session : IO.Ref
+      (Temporal.Workflow.Engine.Session State FrontendError)) :
+    Temporal.Worker.Runtime.RetainedWorkflow := {
+  advance := fun task => do
+    let current ← session.get
+    match Temporal.Workflow.Engine.advanceSession config.temporalNamespace
+        current task with
+    | .error error =>
+        pure (.error (.taskFailure (classify error)))
     | .ok result =>
         pure (.ok {
-          commands := result.completion.commands
-          messages := result.completion.messages
-          coreUsedFlags := result.completion.coreUsedFlags
-          queryResults := result.completion.queryResults
-          legacyQueryResult := result.completion.legacyQueryResult
-          forceCreateNewWorkflowTask :=
-            result.completion.forceCreateNewWorkflowTask
+          reply := workflowReply result.toResult
+          publish := session.set result.session
         })
+  query := fun task => do
+    let current ← session.get
+    match Temporal.Workflow.Engine.querySession config.temporalNamespace
+        current task with
+    | .error error => pure (.error (.taskFailure (classify error)))
+    | .ok result => pure (.ok (workflowReply result))
+}
+
+/-- Build the exact callback installed in `Runtime.Handlers`. -/
+def handler [Repr FrontendError]
+    (config : Config State FrontendError) : WorkflowTaskHandler := {
+  handle := fun task =>
+    match Temporal.Workflow.Engine.run config.temporalNamespace
+        config.frontend task with
+    | .error error => pure (.error (.taskFailure (classify error)))
+    | .ok result => pure (.ok (workflowReply result))
+  startRetained? := some fun task =>
+    match Temporal.Workflow.Engine.startSession config.temporalNamespace
+        config.frontend task with
+    | .error error => pure (.error (.taskFailure (classify error)))
+    | .ok result => do
+        let session ← IO.mkRef result.session
+        pure (.ok {
+          reply := workflowReply result.toResult
+          retained := retainedWorkflow config session
+        })
+}
 
 /-!
 ## Workflow registry
@@ -159,21 +196,40 @@ private def unsupportedWorkflowType (workflowType : String) :
   Temporal.Worker.Runtime.WorkflowHandlerError.message
     s!"unsupported Temporal workflow type '{workflowType}'"
 
+private def entryForTask
+    (registry : Registry)
+    (task : Temporal.Workflow.Engine.WorkflowTask) :
+    Except Temporal.Worker.Runtime.WorkflowHandlerError Entry := do
+  let some workflowType := task.workflow_type
+    | throw invalidWorkflowType
+  unless Temporal.Identifiers.isSafeNonBlank workflowType.name do
+    throw invalidWorkflowType
+  let some entry := registry.entries.find?
+      (·.workflowType == workflowType.name)
+    | throw (unsupportedWorkflowType workflowType.name)
+  pure entry
+
 /--
 Build the exact worker callback for this registry.  Missing, unsafe, and
 unknown names fail before any registered handler is invoked.
 -/
 private def workflowTaskHandler (registry : Registry) : WorkflowTaskHandler := {
   handle := fun task =>
-    match task.workflow_type with
-    | none => pure (.error invalidWorkflowType)
-    | some workflowType =>
-        if !Temporal.Identifiers.isSafeNonBlank workflowType.name then
-          pure (.error invalidWorkflowType)
-        else
-          match registry.entries.find? (·.workflowType == workflowType.name) with
-          | some entry => entry.handler.handle task
-          | none => pure (.error (unsupportedWorkflowType workflowType.name))
+    match entryForTask registry task with
+    | .error error => pure (.error error)
+    | .ok entry => entry.handler.handle task
+  startRetained? :=
+    if registry.entries.all (·.handler.startRetained?.isSome) then
+      some fun task =>
+        match entryForTask registry task with
+        | .error error => pure (.error error)
+        | .ok entry =>
+            match entry.handler.startRetained? with
+            | some start => start task
+            | none => pure (.error (.message
+                "Temporal Workflow definition cannot retain execution state"))
+    else
+      none
 }
 
 /--

@@ -373,6 +373,23 @@ def validateIncremental
   | .idle | .scheduled _ =>
       throw .incrementalHistoryDoesNotEndAtWorkflowTaskStart
 
+/--
+Validate a nonempty History suffix attached to a cached direct Query. The
+suffix must first settle the exact retained Workflow Task; unlike a normal
+sticky poll it ends at a stable snapshot and therefore opens no current task.
+-/
+def validateIncrementalQuery
+    (continuation : Temporal.Workflow.History.Continuation)
+    (events : Array Event) : Except Error Unit := do
+  let some first := events[0]?
+    | throw .emptyIncrementalHistory
+  unless first.event_type == Temporal.Proto.eventWorkflowTaskCompleted do
+    throw (.incrementalHistoryDoesNotBeginWithWorkflowTaskCompletion
+      first.event_id first.event_type.toInt32)
+  let _ ← validateTail
+    (.started continuation.scheduledEventId continuation.startedEventId)
+    events.toList
+
 /-- Validate the semantic envelope of a decoded Temporal History. -/
 def validate (history : History) : Except Error Unit :=
   validateEvents history.events

@@ -719,6 +719,16 @@ def startSession
       SessionResult :=
   Engine.startSession temporalNamespace registered.frontend task
 
+/-- Answer a direct legacy Query from an immutable retained Workflow session. -/
+def querySession
+    (temporalNamespace : String)
+    (session : Session)
+    (task : Engine.WorkflowTask) :
+    Except
+      (Engine.Error (Deterministic.Error RegistrationError))
+      (Engine.Result EngineState) :=
+  Engine.querySession temporalNamespace session task
+
 /--
 Advance a retained registered Workflow with the exact frontend captured when
 the session started.
@@ -857,6 +867,16 @@ def startSession
       (Engine.Error (Deterministic.Error RegistrationError))
       (SessionResult Shared) :=
   Engine.startSession temporalNamespace registered.frontend task
+
+/-- Answer a direct legacy Query from an immutable typed-state session. -/
+def querySession
+    (temporalNamespace : String)
+    (session : Session Shared)
+    (task : Engine.WorkflowTask) :
+    Except
+      (Engine.Error (Deterministic.Error RegistrationError))
+      (Engine.Result (EngineState Shared)) :=
+  Engine.querySession temporalNamespace session task
 
 /--
 Advance a retained typed-state Workflow with the exact frontend captured when

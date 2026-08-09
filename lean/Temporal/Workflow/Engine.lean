@@ -111,6 +111,7 @@ inductive Error (FrontendError : Type) where
   | sessionRunIdMismatch (expected actual : String)
   | sessionWorkflowTypeMismatch (expected actual : String)
   | missingSessionContinuation
+  | missingRetainedLegacyQuery
   | taskChunk (error : TaskChunk.Error)
   | missingCurrentChunk
   | terminalChunk (chunkIndex : Nat) (eventId : Int64)
@@ -170,6 +171,8 @@ structure Session (State FrontendError : Type) where
   private workflowType : WireWorkflowType
   private continuation : History.Continuation
   private cursor : Cursor State
+  /-- Last validated Workflow Task boundary, retained for deterministic Query time. -/
+  private queryBoundary : TaskChunk.Chunk
   /-- The exact deterministic language boundary that created `cursor`. -/
   private frontend : Frontend State FrontendError
 
@@ -610,6 +613,7 @@ private structure OpenExecution (State : Type) where
   result : Result State
   cursor : Cursor State
   timeline : History.Timeline
+  queryBoundary : TaskChunk.Chunk
 
 private def finishCurrent
     (delivery : QueryBoundary.Delivery) (cursor : Cursor State) :
@@ -664,7 +668,9 @@ private def executeTimeline
   let cursor ← applyChunks temporalNamespace task delivery frontend
     chunks.toList initialCursor
   let result ← finishCurrent delivery cursor
-  pure { result, cursor, timeline }
+  let some queryBoundary := chunks.back?
+    | throw .missingCurrentChunk
+  pure { result, cursor, timeline, queryBoundary }
 
 private def executeOpen
     (temporalNamespace : String)
@@ -727,6 +733,29 @@ private def validateQuerySnapshotChunks
     throw (.invalidLogicalFrontier (chunks.size - 1) lastStartedEventId
       snapshot.previousStartedEventId 0)
 
+private def validateIncrementalQuerySnapshotChunks
+    (continuation : History.Continuation)
+    (snapshot : History.QuerySnapshot)
+    (chunks : Array TaskChunk.Chunk) :
+    Except (Error FrontendError) Unit := do
+  for index in [0:chunks.size] do
+    let chunk := chunks[index]!
+    unless chunk.replayActivation do
+      throw (.replayClassificationMismatch index true false)
+    match chunk.ending with
+    | .workflowExecution eventId => throw (.terminalChunk index eventId)
+    | .workflowTask eventId =>
+        unless continuation.startedEventId < eventId &&
+            eventId <= snapshot.previousStartedEventId do
+          throw (.invalidLogicalFrontier index eventId
+            snapshot.previousStartedEventId 0)
+  let lastStartedEventId :=
+    chunks.back?.map startedEventId |>.getD continuation.startedEventId
+  unless lastStartedEventId == snapshot.previousStartedEventId do
+    throw (.invalidLogicalFrontier
+      (if chunks.isEmpty then 0 else chunks.size - 1)
+      lastStartedEventId snapshot.previousStartedEventId 0)
+
 private def applyQueryTail
     (cursor : Cursor State) (events : Array History.Event) :
     Except (Error FrontendError) (Cursor State) := do
@@ -778,38 +807,17 @@ private def validateClosedWorkflowType
   unless actual == closed.workflowType.name do
     throw (.replayWorkflowTypeMismatch closed.workflowType.name actual)
 
-private def closedTask
-    (closed : ClosedHistory) (previousStartedEventId : Int64) : WorkflowTask := {
-  workflow_execution := some closed.execution
-  workflow_type := some closed.workflowType
-  history := some closed.history
-  previous_started_event_id := previousStartedEventId
-  started_event_id := 0
-}
-
-private def runQuerySnapshot
+private def answerQuerySnapshot
     (temporalNamespace : String)
     (frontend : Frontend State FrontendError)
     (task : WorkflowTask)
-    (delivery : QueryBoundary.Delivery) :
+    (delivery : QueryBoundary.Delivery)
+    (cursor : Cursor State)
+    (queryBoundary : TaskChunk.Chunk)
+    (absoluteHistoryLength : Option Nat := none) :
     Except (Error FrontendError) (Result State) := do
-  let snapshot ← match History.normalizeQuerySnapshot task with
-  | .ok snapshot => pure snapshot
-  | .error error => throw (.history error)
-  let logical ← match TaskChunk.fromQuerySnapshot snapshot with
-  | .ok logical => pure logical
-  | .error error => throw (.taskChunk error)
-  validateQuerySnapshotChunks snapshot logical.activations
-  let cursor ← applyQueryReplayChunks temporalNamespace task delivery frontend
-    logical.tail logical.activations.toList {
-      state := frontend.initial
-      store := Machine.Store.empty
-    }
-  let cursor ← applyQueryTail cursor logical.tail
-  let some lastReplayChunk := logical.activations.back?
-    | throw .missingCurrentChunk
   let activation ← match ActivationBuilder.buildQuerySnapshot
-      temporalNamespace task lastReplayChunk delivery.jobs with
+      temporalNamespace task queryBoundary delivery.jobs absoluteHistoryLength with
   | .ok activation => pure activation
   | .error error => throw (.activationBuilder error)
   let turn ← match frontend.activate cursor.state cursor.store activation with
@@ -849,6 +857,39 @@ private def runQuerySnapshot
     activationCount := cursor.activationCount + 1
     matchedCommands := cursor.matchedCommands
   }
+
+private def closedTask
+    (closed : ClosedHistory) (previousStartedEventId : Int64) : WorkflowTask := {
+  workflow_execution := some closed.execution
+  workflow_type := some closed.workflowType
+  history := some closed.history
+  previous_started_event_id := previousStartedEventId
+  started_event_id := 0
+}
+
+private def runQuerySnapshot
+    (temporalNamespace : String)
+    (frontend : Frontend State FrontendError)
+    (task : WorkflowTask)
+    (delivery : QueryBoundary.Delivery) :
+    Except (Error FrontendError) (Result State) := do
+  let snapshot ← match History.normalizeQuerySnapshot task with
+  | .ok snapshot => pure snapshot
+  | .error error => throw (.history error)
+  let logical ← match TaskChunk.fromQuerySnapshot snapshot with
+  | .ok logical => pure logical
+  | .error error => throw (.taskChunk error)
+  validateQuerySnapshotChunks snapshot logical.activations
+  let cursor ← applyQueryReplayChunks temporalNamespace task delivery frontend
+    logical.tail logical.activations.toList {
+      state := frontend.initial
+      store := Machine.Store.empty
+    }
+  let cursor ← applyQueryTail cursor logical.tail
+  let some lastReplayChunk := logical.activations.back?
+    | throw .missingCurrentChunk
+  answerQuerySnapshot temporalNamespace frontend task delivery cursor
+    lastReplayChunk
 
 /--
 Replay one complete closed History through the same activation builder,
@@ -948,9 +989,59 @@ def startSession
       workflowType := identity.workflowType
       continuation
       cursor := executed.cursor
+      queryBoundary := executed.queryBoundary
       frontend
     }
   }
+
+/--
+Answer one direct legacy Query from an exact retained session. The optional
+sticky History suffix is validated and applied only to an immutable cursor
+copy. No replacement session is returned, so neither query-local state changes
+nor settled delta state can be published into the execution cache.
+-/
+def querySession
+    (temporalNamespace : String)
+    (session : Session State FrontendError)
+    (task : WorkflowTask) :
+    Except (Error FrontendError) (Result State) := do
+  unless task.next_page_token.isEmpty do
+    throw (.incompleteHistory task.next_page_token.size)
+  validateSessionIdentity temporalNamespace task session
+  let delivery ← match QueryBoundary.extract task with
+    | .ok delivery => pure delivery
+    | .error error => throw (.queryDelivery error)
+  unless delivery.legacy do
+    throw .missingRetainedLegacyQuery
+  let incrementalEvents := task.history.map (·.events) |>.getD #[]
+  unless incrementalEvents.isEmpty do
+    match SemanticHistory.validateIncrementalQuery session.continuation
+        incrementalEvents with
+    | .ok () => pure ()
+    | .error error => throw (.semanticHistory error)
+  let snapshot ← match
+      History.normalizeIncrementalQuerySnapshot task session.continuation with
+    | .ok snapshot => pure snapshot
+    | .error error => throw (.history error)
+  let logical ← match TaskChunk.fromQuerySnapshot snapshot with
+    | .ok logical => pure logical
+    | .error error => throw (.taskChunk error)
+  validateIncrementalQuerySnapshotChunks session.continuation snapshot
+    logical.activations
+  let initial := session.cursor.beginIncremental
+  let cursor ←
+    if snapshot.events.isEmpty then
+      pure initial
+    else do
+      let replayed ← applyQueryReplayChunks temporalNamespace task delivery
+        session.frontend logical.tail logical.activations.toList initial
+      applyQueryTail replayed logical.tail
+  let queryBoundary := logical.activations.back?.getD session.queryBoundary
+  let historyLength := snapshot.events.back?.map
+    (fun event => event.event_id.toNatClampNeg) |>.getD
+      session.continuation.lastEventId.toNatClampNeg
+  answerQuerySnapshot temporalNamespace session.frontend task delivery cursor
+    queryBoundary (some historyLength)
 
 /--
 Advance an immutable retained session across one validated partial History.
@@ -991,6 +1082,7 @@ def advanceSession
       session with
       continuation
       cursor := executed.cursor
+      queryBoundary := executed.queryBoundary
     }
   }
 

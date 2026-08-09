@@ -224,6 +224,7 @@ def ofEngineError [Repr FrontendError]
   | .sessionRunIdMismatch _ _
   | .sessionWorkflowTypeMismatch _ _
   | .missingSessionContinuation
+  | .missingRetainedLegacyQuery
   | .undrainedFrontendJobs _ _
   | .machineFinalization _
   | .jobsAfterFinalization _ _

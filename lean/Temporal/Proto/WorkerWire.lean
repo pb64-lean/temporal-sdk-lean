@@ -26,6 +26,12 @@ abbrev respondWorkflowTaskFailedMethod : Grpc.MethodName :=
 abbrev respondQueryTaskCompletedMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.RespondQueryTaskCompletedMethod
 
+abbrev resetStickyTaskQueueMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ResetStickyTaskQueueMethod
+
+abbrev shutdownWorkerMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ShutdownWorkerMethod
+
 abbrev getSystemInfoMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.GetSystemInfoMethod
 
@@ -43,6 +49,15 @@ abbrev respondActivityTaskCanceledMethod : Grpc.MethodName :=
 
 abbrev recordActivityTaskHeartbeatMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.RecordActivityTaskHeartbeatMethod
+
+abbrev taskQueueKindSticky :=
+  _root_.temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_STICKY
+
+abbrev taskQueueTypeWorkflow :=
+  _root_.temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_WORKFLOW
+
+abbrev taskQueueTypeActivity :=
+  _root_.temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_ACTIVITY
 
 abbrev commandScheduleActivityTask :=
   _root_.temporal.api.enums.v1.CommandType.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK
@@ -109,5 +124,8 @@ abbrev workflowTaskFailedCauseWorkerUnhandledFailure :=
 
 abbrev workflowTaskFailedCauseNonDeterministic :=
   _root_.temporal.api.enums.v1.WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
+
+abbrev workflowTaskFailedCauseResetStickyTaskQueue :=
+  _root_.temporal.api.enums.v1.WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_RESET_STICKY_TASK_QUEUE
 
 end Temporal.Proto

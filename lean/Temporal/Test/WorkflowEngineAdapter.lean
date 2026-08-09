@@ -174,24 +174,36 @@ private def updateFrontend : Engine.Frontend Unit String := {
 private def legacyFrontend
     (outcome : Activation.QueryOutcome) : Engine.Frontend Unit String := {
   initial := ()
-  activate := fun _ store activation =>
-    if activation.metadata.replaying then
-      pure { state := (), store }
-    else
+  activate := fun _ store activation => do
+    let queryOnly := activation.jobs.any fun job =>
+      match job.variant with
+      | .queryWorkflow _ => true
+      | _ => false
+    if queryOnly then
+      unless activation.metadata.replaying do
+        throw "legacy Query activation was not marked replaying"
       pure {
         state := ()
         store
         queryResults := #[{ id := .legacy, outcome }]
       }
+    else
+      pure { state := (), store }
 }
 
 private def legacyErrorFrontend : Engine.Frontend Unit String := {
   initial := ()
-  activate := fun _ store activation =>
-    if activation.metadata.replaying then
-      pure { state := (), store }
-    else
+  activate := fun _ store activation => do
+    let queryOnly := activation.jobs.any fun job =>
+      match job.variant with
+      | .queryWorkflow _ => true
+      | _ => false
+    if queryOnly then
+      unless activation.metadata.replaying do
+        throw "legacy Query activation was not marked replaying"
       throw "legacy query handler failed"
+    else
+      pure { state := (), store }
 }
 
 private def frontend : Engine.Frontend Unit String := {
@@ -227,6 +239,63 @@ private def testSuccessfulAdaptation : IO Unit := do
           reply.queryResults.isEmpty do
         fail "empty Engine completion changed at the Worker seam"
   | .error _ => fail "valid Engine task failed"
+
+private def incrementalTask
+    (completedId previousScheduledId previousStartedId
+      scheduledId startedId : Int64) : History.WorkflowTask := {
+  currentTask with
+  previous_started_event_id := previousStartedId
+  started_event_id := startedId
+  history := some { events := #[
+    {
+      event completedId Temporal.Proto.eventWorkflowTaskCompleted with
+      attributes := some (.workflow_task_completed_event_attributes {
+        scheduled_event_id := previousScheduledId
+        started_event_id := previousStartedId
+      })
+    },
+    {
+      event scheduledId Temporal.Proto.eventWorkflowTaskScheduled with
+      attributes := some (.workflow_task_scheduled_event_attributes {
+        attempt := 1
+      })
+    },
+    {
+      event startedId Temporal.Proto.eventWorkflowTaskStarted with
+      event_time := some {
+        seconds := 1_700_000_000 + startedId
+        nanos := 123
+      }
+      attributes := some (.workflow_task_started_event_attributes {
+        scheduled_event_id := scheduledId
+      })
+    }
+  ] }
+}
+
+private def testRetainedAdaptationPublication : IO Unit := do
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend
+  }
+  let some start := installed.startRetained?
+    | fail "typed Workflow Engine handler omitted its retained-session seam"
+  let started ← match ← start currentTask with
+    | .ok started => pure started
+    | .error _ => fail "valid retained Workflow start failed"
+  let firstDelta := incrementalTask 4 2 3 5 6
+  let first ← match ← started.retained.advance firstDelta with
+    | .ok first => pure first
+    | .error _ => fail "valid retained Workflow advance failed"
+  let secondDelta := incrementalTask 7 5 6 8 9
+  match ← started.retained.advance secondDelta with
+  | .error (.taskFailure _) => pure ()
+  | .error _ => fail "unpublished retained candidate changed failure channel"
+  | .ok _ => fail "unpublished retained candidate became cache-visible"
+  first.publish
+  match ← started.retained.advance secondDelta with
+  | .ok _ => pure ()
+  | .error _ => fail "published retained candidate was not cache-visible"
 
 private def testProtocolMessageAdaptation : IO Unit := do
   let request := updateRequest "update-1"
@@ -386,6 +455,8 @@ private def testTypedWorkflowRegistry : IO Unit := do
       assembled.supportedWorkflowTypes ==
         some #["AlphaWorkflow", "BetaWorkflow"] do
     fail "Workflow runtime admission was not derived from registry names"
+  unless assembled.startRetained?.isSome do
+    fail "typed Workflow registry omitted retained execution support"
   let some combined := registry.handlersForNamespace? "default"
       Temporal.Worker.Runtime.Registry.empty
     | fail "combined Workflow registry assembly was rejected"
@@ -471,6 +542,8 @@ private def testWorkflowRegistryExactInvocation : IO Unit := do
   let some assembled :=
       registry.workflowOnlyHandlersForNamespace? "default"
     | fail "the probe registry rejected its authoritative namespace"
+  unless assembled.startRetained?.isNone do
+    fail "opaque Workflow handlers were advertised as retained sessions"
 
   for malformed in #[
       { currentTask with workflow_type := none },
@@ -510,6 +583,7 @@ private def testWorkflowRegistryExactInvocation : IO Unit := do
 
 def run : IO Unit := do
   testSuccessfulAdaptation
+  testRetainedAdaptationPublication
   testProtocolMessageAdaptation
   testPatchCapabilityAdaptation
   testTypedFailureAdaptation

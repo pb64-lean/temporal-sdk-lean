@@ -3,6 +3,7 @@ import Temporal.Payloads
 import Temporal.Worker.Capabilities
 import Temporal.Worker.Connection
 import Temporal.Worker.Liveness
+import Temporal.Worker.WorkflowCache
 import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.TaskFailure
 import Std.Sync.Mutex
@@ -10,8 +11,8 @@ import Std.Sync.Mutex
 /-!
 # Owned Temporal worker poll supervisor
 
-This runtime owns a bounded set of non-sticky Workflow poll/execute loops, one
-Activity poll loop, and every task token they receive.
+This runtime owns a bounded mix of normal and sticky Workflow poll/execute
+loops, one Activity poll loop, and every task token they receive.
 The workflow-task handler and activity implementations remain injected: a
 workflow task reaches one `WorkflowTaskHandler`, and activity tasks are routed
 by activity type through a caller-built `Registry`.  A body is executed once;
@@ -122,6 +123,32 @@ instance : Coe String WorkflowHandlerError := ⟨WorkflowHandlerError.message⟩
 instance : Coe Temporal.Workflow.TaskFailure.TaskFailure WorkflowHandlerError :=
   ⟨WorkflowHandlerError.taskFailure⟩
 
+/--
+One candidate retained execution produced by an immutable Workflow Engine
+session. `publish` is deliberately separate from interpretation: the runtime
+calls it only after Temporal accepts the corresponding Workflow Task
+completion without resetting History.
+-/
+structure RetainedWorkflowAttempt where
+  reply : WorkflowReply
+  publish : IO Unit := pure ()
+
+/--
+Type-erased owner for one exact typed Workflow Engine session. The closure
+captures its concrete state and frontend types; callers can advance it but can
+neither inspect nor reinterpret the retained value.
+-/
+structure RetainedWorkflow where
+  advance :
+    WorkflowTask →
+      IO (Except WorkflowHandlerError RetainedWorkflowAttempt)
+  /-- Evaluate a direct legacy Query against this immutable cached snapshot. -/
+  query : WorkflowTask → IO (Except WorkflowHandlerError WorkflowReply)
+
+/-- A first retained attempt paired with the session it may publish. -/
+structure RetainedWorkflowStart extends RetainedWorkflowAttempt where
+  retained : RetainedWorkflow
+
 inductive ActivityReply where
   | completed (result : Option Payloads := none)
   | failed (failure : Failure)
@@ -172,6 +199,13 @@ structure Handlers where
   -/
   supportedWorkflowTypes : Option (Array String) := none
   workflow : WorkflowTask → IO (Except WorkflowHandlerError WorkflowReply)
+  /--
+  Optional exact-session entry point. A runtime may advertise sticky routing
+  only when every admitted Workflow definition reaches this seam.
+  -/
+  startRetained? : Option
+    (WorkflowTask → IO (Except WorkflowHandlerError RetainedWorkflowStart)) :=
+      none
   activity : ActivityContext → IO (Except String ActivityReply)
 
 /-!
@@ -188,6 +222,9 @@ string-error callback surface.
 
 structure WorkflowTaskHandler where
   handle : WorkflowTask → IO (Except WorkflowHandlerError WorkflowReply)
+  startRetained? : Option
+    (WorkflowTask → IO (Except WorkflowHandlerError RetainedWorkflowStart)) :=
+      none
 
 namespace WorkflowTaskHandler
 
@@ -395,6 +432,7 @@ def Handlers.ofRegistry
   pollerMode := .workflowAndActivity
   supportedWorkflowTypes
   workflow := workflowHandler.handle
+  startRetained? := workflowHandler.startRetained?
   activity := registry.dispatch
 }
 
@@ -422,6 +460,7 @@ def Handlers.ofWorkflowHandler
   pollerMode := .workflowOnly
   supportedWorkflowTypes
   workflow := workflowHandler.handle
+  startRetained? := workflowHandler.startRetained?
   activity := fun _ => pure (.error
     "a Workflow-only worker cannot handle Activity Tasks")
 }
@@ -578,6 +617,14 @@ structure Effects where
   reportAbandonedActivitySettlement : String → IO Unit :=
     fun detail => do
       try IO.eprintln detail catch _ => pure ()
+  /-- Visible report when server-side sticky routing could not be cleared. -/
+  reportStickyResetFailure : String → IO Unit :=
+    fun detail => do
+      try IO.eprintln detail catch _ => pure ()
+  /-- Visible report when the optional worker-shutdown notification is rejected. -/
+  reportWorkerShutdownFailure : String → IO Unit :=
+    fun detail => do
+      try IO.eprintln detail catch _ => pure ()
   /--
   Visible report for one worker connection-generation rebuild.  The Java
   Temporal SDK's poller (`io.temporal.internal.worker.Poller`) logs a poll
@@ -597,6 +644,21 @@ remains live until every owned poll/task has joined.
 abbrev GenerationRunner :=
   (Service → IO (Except Error Unit)) →
     IO (Except Temporal.Transport.CallError (Except Error Unit))
+
+/--
+Sticky Workflow execution settings for one Worker owner. The queue name is a
+worker-instance queue, distinct from the registered normal task queue.
+-/
+structure StickyConfig where
+  taskQueue : String
+  maxCachedWorkflows : Nat := 1000
+  scheduleToStartTimeoutSeconds : Nat := 5
+  /-- Number of the existing Workflow poller budget assigned to sticky work. -/
+  pollerCount : Nat := 1
+
+private inductive WorkflowPollKind where
+  | normal
+  | sticky (config : StickyConfig)
 
 structure Runtime where
   service : Service
@@ -627,6 +689,11 @@ structure Runtime where
   maxConcurrentActivities : Nat := 512
   /-- Maximum concurrently polled or executing Workflow Tasks. -/
   maxConcurrentWorkflowTasks : Nat := 1
+  /-- Optional retained-session and sticky-routing configuration. -/
+  sticky : Option StickyConfig := none
+  private workflowPollKind : WorkflowPollKind := .normal
+  private workflowCache : Option
+    (Temporal.Worker.WorkflowCache.Cache RetainedWorkflow) := none
 
 /--
 Build a production runtime over one connection owner.  The immutable server
@@ -641,7 +708,8 @@ def Runtime.ofConnection
     (effects : Effects := {})
     (maxConcurrentActivities : Nat := 512)
     (expectedNamespaceIdentity : Option String := none)
-    (maxConcurrentWorkflowTasks : Nat := 1) : Runtime := {
+    (maxConcurrentWorkflowTasks : Nat := 1)
+    (sticky : Option StickyConfig := none) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -652,6 +720,7 @@ def Runtime.ofConnection
   effects
   maxConcurrentActivities
   maxConcurrentWorkflowTasks
+  sticky
 }
 
 def Runtime.createForTest
@@ -663,7 +732,8 @@ def Runtime.createForTest
     (namespaceIdentity : String := "")
     (sdkMetadataSupported : Bool := true)
     (runWorkerGenerationForTest : Option GenerationRunner := none)
-    (maxConcurrentWorkflowTasks : Nat := 1) : Runtime := {
+    (maxConcurrentWorkflowTasks : Nat := 1)
+    (sticky : Option StickyConfig := none) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -675,6 +745,7 @@ def Runtime.createForTest
   effects
   maxConcurrentActivities
   maxConcurrentWorkflowTasks
+  sticky
 }
 
 structure Owner where
@@ -1378,11 +1449,18 @@ private def workflowPollRequest
     (runtime : Runtime) :
     _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest := {
   «namespace» := runtime.temporalNamespace
-  task_queue := some {
-    name := runtime.taskQueue
-    kind := Temporal.Proto.taskQueueKindNormal
-  }
+  task_queue := some <| match runtime.workflowPollKind with
+    | .normal => {
+        name := runtime.taskQueue
+        kind := Temporal.Proto.taskQueueKindNormal
+      }
+    | .sticky sticky => {
+        name := sticky.taskQueue
+        kind := Temporal.Proto.taskQueueKindSticky
+        normal_name := runtime.taskQueue
+      }
   identity := runtime.identity
+  worker_instance_key := runtime.identity
 }
 
 private def activityPollRequest
@@ -1394,6 +1472,7 @@ private def activityPollRequest
     kind := Temporal.Proto.taskQueueKindNormal
   }
   identity := runtime.identity
+  worker_instance_key := runtime.identity
 }
 
 private def safeProtocolIdentity (value : String) : Bool :=
@@ -1822,11 +1901,113 @@ private def validLegacyQueryReply (reply : WorkflowReply) : Bool :=
     | some result => validWorkflowQueryResult result
     | none => false
 
+private def terminalWorkflowCommand (command : Command) : Bool :=
+  match command.attributes with
+  | some (.complete_workflow_execution_command_attributes _)
+  | some (.fail_workflow_execution_command_attributes _)
+  | some (.cancel_workflow_execution_command_attributes _)
+  | some (.continue_as_new_workflow_execution_command_attributes _) => true
+  | _ => false
+
+private def terminalWorkflowReply (reply : WorkflowReply) : Bool :=
+  reply.commands.any terminalWorkflowCommand
+
 private def workflowResourceId?
     (execution : Option WorkflowExecution) : Option String :=
   execution.bind fun execution =>
     if execution.workflow_id.isEmpty then none
     else some execution.workflow_id
+
+private def cacheExecution?
+    (execution : Option WorkflowExecution) :
+    Option Temporal.Worker.WorkflowCache.Execution := do
+  let execution ← execution
+  if execution.workflow_id.isEmpty || execution.run_id.isEmpty then
+    none
+  else
+    some {
+      workflowId := execution.workflow_id
+      runId := execution.run_id
+    }
+
+private def resetStickyExecution
+    (runtime : Runtime)
+    (execution : Temporal.Worker.WorkflowCache.Execution) : IO Unit := do
+  let result ← try
+    runtime.service.resetStickyTaskQueue {
+      «namespace» := runtime.temporalNamespace
+      execution := some {
+        workflow_id := execution.workflowId
+        run_id := execution.runId
+      }
+    }
+  catch _ =>
+    pure (.error (.transport .actionFailed))
+  match result with
+  | .ok () => pure ()
+  | .error error =>
+      try
+        runtime.effects.reportStickyResetFailure
+          s!"could not reset sticky routing for Workflow '{execution.workflowId}' run '{execution.runId}': {repr error}"
+      catch _ => pure ()
+
+private def resetStickyExecutions
+    (runtime : Runtime)
+    (executions : Array Temporal.Worker.WorkflowCache.Execution) : IO Unit := do
+  for execution in executions do
+    resetStickyExecution runtime execution
+
+private def closeWorkflowCache (runtime : Runtime) :
+    IO (Except Error Unit) := do
+  match runtime.workflowCache with
+  | none => pure (.ok ())
+  | some cache =>
+      match ← cache.close with
+      | .error error => pure (.error (.localFailure .supervisor
+          s!"could not close the Workflow session cache: {repr error}"))
+      | .ok evicted =>
+          resetStickyExecutions runtime evicted
+          pure (.ok ())
+
+private def notifyWorkerShutdown (runtime : Runtime) : IO Unit := do
+  let workflowTypes :=
+    if runtime.handlers.pollerMode.pollsWorkflow then
+      #[Temporal.Proto.taskQueueTypeWorkflow]
+    else
+      #[]
+  let activityTypes :=
+    if runtime.handlers.pollerMode.pollsActivity then
+      #[Temporal.Proto.taskQueueTypeActivity]
+    else
+      #[]
+  let result ← try
+    runtime.service.shutdownWorker {
+      «namespace» := runtime.temporalNamespace
+      sticky_task_queue := runtime.sticky.map (·.taskQueue) |>.getD ""
+      identity := runtime.identity
+      worker_instance_key := runtime.identity
+      reason := "worker shutdown"
+      task_queue := runtime.taskQueue
+      task_queue_types := workflowTypes ++ activityTypes
+    }
+  catch _ => pure (.error (.transport .actionFailed))
+  match result with
+  | .ok () => pure ()
+  | .error error =>
+      match error.peerStatus? with
+      | some status =>
+          if status.code == .unimplemented then
+            pure ()
+          else
+            try
+              runtime.effects.reportWorkerShutdownFailure
+                s!"Temporal rejected the worker shutdown notification: {repr error}"
+            catch _ => pure ()
+      | none =>
+          try
+            runtime.effects.reportWorkerShutdownFailure
+              s!"Temporal rejected the worker shutdown notification: {repr error}"
+          catch _ => pure ()
 
 private def failWorkflowLease
     (runtime : Runtime) (task : WorkflowTask)
@@ -1912,12 +2093,61 @@ private def failWorkflowHandlerLease
       else
         failWorkflowLease runtime task resourceId failure.cause failure.failure
 
+private def sameHistoryEvent
+    (left right : _root_.temporal.api.history.v1.HistoryEvent) : Bool :=
+  match _root_.temporal.api.history.v1.HistoryEvent.encode left,
+      _root_.temporal.api.history.v1.HistoryEvent.encode right with
+  | .ok left, .ok right => left == right
+  | _, _ => false
+
+private def historyPageEvents
+    (response :
+      _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse) :
+    Except Error (Array _root_.temporal.api.history.v1.HistoryEvent) := do
+  if response.history.isSome && !response.raw_history.isEmpty then
+    throw (.localFailure .workflowHistory
+      "Temporal returned both structured and raw History")
+  if response.raw_history.isEmpty then
+    return response.history.map (·.events) |>.getD #[]
+  let mut events : Array _root_.temporal.api.history.v1.HistoryEvent := #[]
+  for blob in response.raw_history do
+    unless blob.encoding_type == Temporal.Proto.encodingTypeProto3 do
+      throw (.localFailure .workflowHistory
+        "Temporal returned an unsupported raw History encoding")
+    if blob.data.isEmpty then
+      throw (.localFailure .workflowHistory
+        "Temporal returned an empty raw History batch")
+    let history ← match _root_.temporal.api.history.v1.History.decode blob.data with
+      | .ok history => pure history
+      | .error _ => throw (.localFailure .workflowHistory
+          "Temporal returned a malformed raw History batch")
+    if history.events.isEmpty then
+      throw (.localFailure .workflowHistory
+        "Temporal returned a raw History batch without events")
+    events := events ++ history.events
+  pure events
+
 private def appendHistory
     (prior : Array _root_.temporal.api.history.v1.HistoryEvent)
     (response :
       _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse) :
-    Array _root_.temporal.api.history.v1.HistoryEvent :=
-  prior ++ (response.history.map (·.events) |>.getD #[])
+    Except Error (Array _root_.temporal.api.history.v1.HistoryEvent) := do
+  let mut merged := prior
+  for event in ← historyPageEvents response do
+    let lastId := merged.back?.map (·.event_id) |>.getD 0
+    if event.event_id <= lastId then
+      let some existing := merged.find? (·.event_id == event.event_id)
+        | throw (.localFailure .workflowHistory
+            "Temporal History pagination overlap omitted an event")
+      unless sameHistoryEvent existing event do
+        throw (.localFailure .workflowHistory
+          "Temporal History pagination returned conflicting overlap")
+    else if merged.isEmpty || event.event_id == lastId + 1 then
+      merged := merged.push event
+    else
+      throw (.localFailure .workflowHistory
+        "Temporal History pagination returned an event gap")
+  pure merged
 
 private partial def fetchHistoryPages
     (runtime : Runtime)
@@ -1925,7 +2155,8 @@ private partial def fetchHistoryPages
     (task : WorkflowTask)
     (events : Array _root_.temporal.api.history.v1.HistoryEvent)
     (token : ByteArray)
-    (pages : Nat) :
+    (pages : Nat)
+    (skipArchival : Bool := true) :
     IO (Except Error WorkflowTask) := do
   if pages >= 1024 || events.size > 1_000_000 then
     return .error (.localFailure .workflowHistory
@@ -1945,7 +2176,7 @@ private partial def fetchHistoryPages
       next_page_token := token
       wait_new_event := false
       history_event_filter_type := .HISTORY_EVENT_FILTER_TYPE_UNSPECIFIED
-      skip_archival := true
+      skip_archival := skipArchival
     }
   catch _ =>
     return .error (.localFailure .workflowHistory
@@ -1955,12 +2186,96 @@ private partial def fetchHistoryPages
       pure (.error (.remote .workflowHistory
         "could not fetch complete Temporal workflow history" error))
   | .ok response =>
-      fetchHistoryPages runtime signals task (appendHistory events response)
-        response.next_page_token (pages + 1)
+      match appendHistory events response with
+      | .error error => pure (.error error)
+      | .ok events =>
+          fetchHistoryPages runtime signals task events
+            response.next_page_token (pages + 1) skipArchival
+
+private def mergeHistoryFromStart
+    (fetched tail : Array _root_.temporal.api.history.v1.HistoryEvent) :
+    Except Error (Array _root_.temporal.api.history.v1.HistoryEvent) := do
+  if fetched.isEmpty then
+    throw (.localFailure .workflowHistory
+      "Temporal returned an empty full-history fallback")
+  let mut expectedId : Int64 := 1
+  for event in fetched do
+    unless event.event_id == expectedId do
+      throw (.localFailure .workflowHistory
+        "Temporal returned a non-contiguous full-history fallback")
+    expectedId := expectedId + 1
+  let mut merged := fetched
+  for event in tail do
+    let lastId := merged.back?.map (·.event_id) |>.getD 0
+    if event.event_id <= lastId then
+      let some prior := merged.find? (·.event_id == event.event_id)
+        | throw (.localFailure .workflowHistory
+            "Temporal full-history fallback overlap omitted an event")
+      unless sameHistoryEvent prior event do
+        throw (.localFailure .workflowHistory
+          "Temporal full-history fallback disagreed with the polled tail")
+    else if event.event_id == lastId + 1 then
+      merged := merged.push event
+    else
+      throw (.localFailure .workflowHistory
+        "Temporal full-history fallback left a gap before the polled tail")
+  pure merged
+
+/--
+Recover a complete History for a sticky cache miss, preserving the exact task
+token and ancillary query/update work from the poll response. The canonical
+history RPC starts with an empty page token; its result must overlap the
+already-polled tail exactly.
+-/
+private def fetchHistoryFromStart
+    (runtime : Runtime) (signals : StopSignals)
+    (task : WorkflowTask) : IO (Except Error WorkflowTask) := do
+  let some execution := task.workflow_execution
+    | return .error (.localFailure .workflowHistory
+        "Temporal workflow history omitted its execution")
+  let firstResult ← try
+    runtime.service.getHistoryPage signals.workflowPoll {
+      «namespace» := runtime.temporalNamespace
+      execution := some execution
+      next_page_token := ByteArray.empty
+      wait_new_event := false
+      history_event_filter_type := .HISTORY_EVENT_FILTER_TYPE_UNSPECIFIED
+      skip_archival := false
+    }
+  catch _ =>
+    return .error (.localFailure .workflowHistory
+      "Temporal full-history fallback threw unexpectedly")
+  let first ← match firstResult with
+    | .ok response => pure response
+    | .error error => return .error (.remote .workflowHistory
+        "could not fetch Temporal History from its first event" error)
+  let firstEvents ← match historyPageEvents first with
+    | .ok events => pure events
+    | .error error => return .error error
+  let fetchedTask ← match ← fetchHistoryPages runtime signals task
+      firstEvents first.next_page_token 1 false with
+    | .ok fetched => pure fetched
+    | .error error => return .error error
+  let fetched := fetchedTask.history.map (·.events) |>.getD #[]
+  let tail := task.history.map (·.events) |>.getD #[]
+  let merged ← match mergeHistoryFromStart fetched tail with
+    | .ok merged => pure merged
+    | .error error => return .error error
+  let frontier := if task.started_event_id > 0 then
+      task.started_event_id else task.previous_started_event_id
+  if frontier > 0 &&
+      (merged.back?.map (·.event_id) |>.getD 0) < frontier then
+    return .error (.localFailure .workflowHistory
+      "Temporal full-history fallback did not reach the polled frontier")
+  pure (.ok { task with
+    history := some { events := merged }
+    next_page_token := ByteArray.empty
+  })
 
 private def completeWorkflowLease
     (runtime : Runtime) (task : WorkflowTask)
-    (resourceId : String) (reply : WorkflowReply) :
+    (resourceId : String) (reply : WorkflowReply)
+    (advertiseSticky : Bool := false) :
     IO (Except Error
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse) := do
   let response ← match ← replyWithRetry runtime .workflowResponse
@@ -1970,6 +2285,21 @@ private def completeWorkflowLease
         commands := reply.commands
         messages := reply.messages
         identity := runtime.identity
+        worker_instance_key := runtime.identity
+        sticky_attributes :=
+          if advertiseSticky then
+            runtime.sticky.map fun sticky => {
+              worker_task_queue := some {
+                name := sticky.taskQueue
+                kind := Temporal.Proto.taskQueueKindSticky
+                normal_name := runtime.taskQueue
+              }
+              schedule_to_start_timeout := some {
+                seconds := Int64.ofNat sticky.scheduleToStartTimeoutSeconds
+              }
+            }
+          else
+            none
         return_new_workflow_task := false
         force_create_new_workflow_task := reply.forceCreateNewWorkflowTask
         query_results := reply.queryResults
@@ -2256,6 +2586,229 @@ private def handleEagerActivityTasks
         catch _ => pure ()
   pure (.ok ())
 
+private abbrev WorkflowCacheLease :=
+  Temporal.Worker.WorkflowCache.Lease RetainedWorkflow
+
+private structure PreparedWorkflow where
+  task : WorkflowTask
+  reply : WorkflowReply
+  execution : Option Temporal.Worker.WorkflowCache.Execution := none
+  lease : Option WorkflowCacheLease := none
+  candidate : Option RetainedWorkflow := none
+  publish : IO Unit := pure ()
+
+private def completeHistoryPresent (task : WorkflowTask) : Bool :=
+  match task.history.bind (·.events[0]?) with
+  | some event =>
+      event.event_id == 1 &&
+        event.event_type == Temporal.Proto.eventWorkflowExecutionStarted
+  | none => false
+
+private def cacheFailure (context : String)
+    (error : Temporal.Worker.WorkflowCache.Error) : Error :=
+  .localFailure .supervisor s!"{context}: {repr error}"
+
+private def rollbackWorkflowCacheLease
+    (runtime : Runtime) (lease : WorkflowCacheLease) :
+    IO (Except Error Unit) := do
+  match ← lease.rollback with
+  | .error error => pure (.error (cacheFailure
+      "could not roll back a Workflow cache lease" error))
+  | .ok evicted =>
+      resetStickyExecutions runtime evicted
+      pure (.ok ())
+
+private def rollbackPrepared
+    (runtime : Runtime) (prepared : PreparedWorkflow) :
+    IO (Except Error Unit) := do
+  match prepared.lease with
+  | none => pure (.ok ())
+  | some lease => rollbackWorkflowCacheLease runtime lease
+
+private def dropPrepared
+    (runtime : Runtime) (prepared : PreparedWorkflow)
+    (resetCurrent : Bool := false) : IO (Except Error Unit) := do
+  let evicted : Except Error
+      (Array Temporal.Worker.WorkflowCache.Execution) ←
+      match prepared.lease with
+    | none => pure (Except.ok #[])
+    | some lease =>
+        match ← lease.drop with
+        | .error error => pure (Except.error (cacheFailure
+            "could not drop a Workflow cache lease" error))
+        | .ok evicted => pure (Except.ok evicted)
+  match evicted with
+  | .error error => pure (.error error)
+  | .ok evicted =>
+      let resets :=
+        if resetCurrent then
+          match prepared.execution with
+          | some execution =>
+              if evicted.contains execution then evicted
+              else evicted.push execution
+          | none => evicted
+        else
+          evicted
+      resetStickyExecutions runtime resets
+      pure (.ok ())
+
+private def commitPrepared
+    (runtime : Runtime) (prepared : PreparedWorkflow) :
+    IO (Except Error Unit) := do
+  match prepared.lease, prepared.candidate with
+  | none, none => pure (.ok ())
+  | some lease, some candidate =>
+      let published : Except IO.Error Unit ← try
+        prepared.publish
+        pure (Except.ok ())
+      catch error => pure (Except.error error)
+      match published with
+      | .error _ =>
+          match ← dropPrepared runtime prepared true with
+          | .ok () => pure (.error (.localFailure .supervisor
+              "could not publish a retained Workflow session"))
+          | .error error => pure (.error error)
+      | .ok () =>
+          match ← lease.commit candidate with
+          | .error error => pure (.error (cacheFailure
+              "could not commit a Workflow cache lease" error))
+          | .ok evicted =>
+              resetStickyExecutions runtime evicted
+              pure (.ok ())
+  | _, _ =>
+      pure (.error (.localFailure .supervisor
+        "Workflow cache preparation lost its candidate ownership"))
+
+private def rawWorkflowAttempt
+    (runtime : Runtime) (task : WorkflowTask) :
+    IO (Except WorkflowHandlerError WorkflowReply) := do
+  try runtime.handlers.workflow task
+  catch _ => pure (.error "workflow handler threw unexpectedly")
+
+private def retainedStart
+    (runtime : Runtime) (task : WorkflowTask) :
+    IO (Except WorkflowHandlerError
+      (RetainedWorkflowAttempt × RetainedWorkflow)) := do
+  let some start := runtime.handlers.startRetained?
+    | return .error "Workflow handler omitted retained execution support"
+  let result ← try start task
+    catch _ => pure (.error "retained Workflow handler threw unexpectedly")
+  pure (result.map fun started =>
+    ({ reply := started.reply, publish := started.publish }, started.retained))
+
+private def retainedAdvance
+    (retained : RetainedWorkflow) (task : WorkflowTask) :
+    IO (Except WorkflowHandlerError
+      (RetainedWorkflowAttempt × RetainedWorkflow)) := do
+  let result ← try retained.advance task
+    catch _ => pure (.error "retained Workflow handler threw unexpectedly")
+  pure (result.map fun attempt => (attempt, retained))
+
+private def prepareWorkflow
+    (runtime : Runtime) (signals : StopSignals) (task : WorkflowTask) :
+    IO (Except Error (Except WorkflowHandlerError PreparedWorkflow)) := do
+  let execution? := cacheExecution? task.workflow_execution
+  match runtime.workflowCache, execution? with
+  | none, _ | _, none =>
+      pure (.ok ((← rawWorkflowAttempt runtime task).map fun reply => {
+        task, reply
+      }))
+  | some cache, some execution =>
+      let begun ← cache.begin execution
+      let acquisition ← match begun with
+        | .error error => return .error (cacheFailure
+            "could not acquire a Workflow cache lease" error)
+        | .ok (.acquired acquisition) => pure (some acquisition)
+        | .ok .saturated | .ok .closed => pure none
+      let some acquisition := acquisition
+        | do
+          resetStickyExecution runtime execution
+          let task ← if completeHistoryPresent task then pure task else
+            match ← fetchHistoryFromStart runtime signals task with
+            | .ok task => pure task
+            | .error error => return .error error
+          pure (.ok ((← rawWorkflowAttempt runtime task).map fun reply => {
+            task, reply, execution := some execution
+          }))
+      resetStickyExecutions runtime acquisition.evicted
+      let taskResult ← if acquisition.session.isSome ||
+          completeHistoryPresent task then
+        pure (.ok task)
+      else
+        fetchHistoryFromStart runtime signals task
+      let task ← match taskResult with
+        | .ok task => pure task
+        | .error error =>
+            match ← rollbackWorkflowCacheLease runtime acquisition.lease with
+            | .ok () => return .error error
+            | .error cleanup => return .error cleanup
+      let attemptResult ← match acquisition.session with
+        | some retained =>
+            if completeHistoryPresent task then
+              retainedStart runtime task
+            else
+              retainedAdvance retained task
+        | none => retainedStart runtime task
+      match attemptResult with
+      | .error handlerError =>
+          match ← rollbackWorkflowCacheLease runtime acquisition.lease with
+          | .ok () => pure (.ok (.error handlerError))
+          | .error cleanup => pure (.error cleanup)
+      | .ok (attempt, candidate) =>
+          pure (.ok (.ok {
+            task
+            reply := attempt.reply
+            execution := some execution
+            lease := some acquisition.lease
+            candidate := some candidate
+            publish := attempt.publish
+          }))
+
+private def prepareLegacyQuery
+    (runtime : Runtime) (signals : StopSignals) (task : WorkflowTask) :
+    IO (Except Error (Except WorkflowHandlerError PreparedWorkflow)) := do
+  let execution? := cacheExecution? task.workflow_execution
+  match runtime.workflowCache, execution? with
+  | none, _ | _, none =>
+      pure (.ok ((← rawWorkflowAttempt runtime task).map fun reply => {
+        task, reply
+      }))
+  | some cache, some execution =>
+      let begun ← cache.beginExisting execution
+      let acquisition ← match begun with
+        | .error error => return .error (cacheFailure
+            "could not acquire a Workflow Query cache lease" error)
+        | .ok (.acquired acquisition) => pure (some acquisition)
+        | .ok .miss | .ok .closed => pure none
+      let some acquisition := acquisition
+        | do
+          let task ← if completeHistoryPresent task then pure task else
+            match ← fetchHistoryFromStart runtime signals task with
+            | .ok task => pure task
+            | .error error => return .error error
+          pure (.ok ((← rawWorkflowAttempt runtime task).map fun reply => {
+            task, reply, execution := some execution
+          }))
+      let queryResult ←
+        if completeHistoryPresent task then
+          rawWorkflowAttempt runtime task
+        else
+          try acquisition.session.query task
+          catch _ => pure (.error
+            "retained Workflow Query handler threw unexpectedly")
+      match queryResult with
+      | .error handlerError =>
+          match ← rollbackWorkflowCacheLease runtime acquisition.lease with
+          | .ok () => pure (.ok (.error handlerError))
+          | .error cleanup => pure (.error cleanup)
+      | .ok reply =>
+          pure (.ok (.ok {
+            task
+            reply
+            execution := some execution
+            lease := some acquisition.lease
+          }))
+
 private partial def workflowLoop
     (runtime : Runtime) (signals : StopSignals)
     (activities : ActivitySupervisor)
@@ -2322,7 +2875,10 @@ private partial def workflowLoop
             return ← workflowLoop runtime signals activities readiness .clear
         | .error cleanup => return .error cleanup
       let resourceId := resourceId?.getD ""
-      if task.workflow_type.isNone || task.history.isNone then
+      let retainedHistoryFreeQuery :=
+        legacyQuery && runtime.workflowCache.isSome
+      if task.workflow_type.isNone ||
+          (!retainedHistoryFreeQuery && task.history.isNone) then
         let primary := Error.localFailure .workflowPoll
           "Temporal returned a malformed workflow task"
         match ← failTaskLease runtime task resourceId primary.detail with
@@ -2354,25 +2910,41 @@ private partial def workflowLoop
               return ← workflowLoop runtime signals activities readiness .clear
           | .error cleanup => return .error cleanup
       | .ok _ => pure ()
-      let replyResult ← try
-        runtime.handlers.workflow task
-      catch _ =>
-        pure (.error "workflow handler threw unexpectedly")
-      let reply ← match replyResult with
-        | .ok reply => pure reply
-        | .error handlerError =>
+      let preparedResult ← if legacyQuery then
+          prepareLegacyQuery runtime signals task
+        else
+          prepareWorkflow runtime signals task
+      let prepared ← match preparedResult with
+        | .error error =>
+            match ← failTaskLease runtime task resourceId error.detail with
+            | .error cleanup => return .error cleanup
+            | .ok () =>
+                if error.phase == .workflowHistory then
+                  return ← workflowLoop runtime signals activities readiness .clear
+                else
+                  return .error error
+        | .ok (.ok prepared) => pure prepared
+        | .ok (.error handlerError) =>
             match ← failWorkflowHandlerLease runtime task resourceId handlerError with
             | .ok () =>
                 return ← workflowLoop runtime signals activities readiness .clear
             | .error cleanup => return .error cleanup
+      let task := prepared.task
+      let reply := prepared.reply
       if !reply.commands.all validCommand then
         let detail := "workflow handler emitted an unsupported command"
+        match ← rollbackPrepared runtime prepared with
+        | .error cleanup => return .error cleanup
+        | .ok () => pure ()
         match ← failTaskLease runtime task resourceId detail with
         | .ok () =>
             return ← workflowLoop runtime signals activities readiness .clear
         | .error cleanup => return .error cleanup
       if !validCoreUsedFlags reply.coreUsedFlags then
         let detail := "workflow handler emitted invalid Core feature flags"
+        match ← rollbackPrepared runtime prepared with
+        | .error cleanup => return .error cleanup
+        | .ok () => pure ()
         match ← failTaskLease runtime task resourceId detail with
         | .ok () =>
             return ← workflowLoop runtime signals activities readiness .clear
@@ -2380,6 +2952,9 @@ private partial def workflowLoop
       if !validProtocolMessageCorrelation task reply then
         let detail :=
           "workflow handler emitted invalid protocol message correlation"
+        match ← rollbackPrepared runtime prepared with
+        | .error cleanup => return .error cleanup
+        | .ok () => pure ()
         match ← failTaskLease runtime task resourceId detail with
         | .ok () =>
             return ← workflowLoop runtime signals activities readiness .clear
@@ -2388,6 +2963,9 @@ private partial def workflowLoop
         if !validLegacyQueryReply reply then
           let detail :=
             "workflow handler did not return exactly one valid legacy query result without Workflow Task output"
+          match ← rollbackPrepared runtime prepared with
+          | .error cleanup => return .error cleanup
+          | .ok () => pure ()
           match ← failTaskLease runtime task resourceId detail with
           | .ok () =>
               return ← workflowLoop runtime signals activities readiness .clear
@@ -2396,8 +2974,14 @@ private partial def workflowLoop
         | some result =>
             match ← respondLegacyQueryLease runtime task result with
             | .ok () =>
-                workflowLoop runtime signals activities readiness .clear
-            | .error error => pure (.error error)
+                match ← rollbackPrepared runtime prepared with
+                | .ok () =>
+                    workflowLoop runtime signals activities readiness .clear
+                | .error cleanup => pure (.error cleanup)
+            | .error error =>
+                match ← rollbackPrepared runtime prepared with
+                | .ok () => pure (.error error)
+                | .error cleanup => pure (.error cleanup)
         | none =>
             pure (.error (.localFailure .workflowHandler
               "validated legacy query reply omitted its result"))
@@ -2405,12 +2989,28 @@ private partial def workflowLoop
         if !validQueryResults task reply then
           let detail :=
             "workflow handler did not return exactly one valid result for each delivered keyed query"
+          match ← rollbackPrepared runtime prepared with
+          | .error cleanup => return .error cleanup
+          | .ok () => pure ()
           match ← failTaskLease runtime task resourceId detail with
           | .ok () =>
               return ← workflowLoop runtime signals activities readiness .clear
           | .error cleanup => return .error cleanup
-        match ← completeWorkflowLease runtime task resourceId reply with
+        let terminal := terminalWorkflowReply reply
+        let advertiseSticky := prepared.lease.isSome && !terminal
+        match ← completeWorkflowLease runtime task resourceId reply
+            advertiseSticky with
         | .ok response =>
+            let cacheSettlement ←
+              if response.reset_history_event_id != 0 then
+                dropPrepared runtime prepared true
+              else if terminal then
+                dropPrepared runtime prepared
+              else
+                commitPrepared runtime prepared
+            match cacheSettlement with
+            | .error error => return .error error
+            | .ok () => pure ()
             match ← handleEagerActivityTasks activities
                 response.activity_tasks with
             | .error error => pure (.error error)
@@ -2431,7 +3031,10 @@ private partial def workflowLoop
                       | .ok () =>
                           pure (.error (.localFailure .workflowResponse detail))
                       | .error cleanup => pure (.error cleanup)
-        | .error error => pure (.error error)
+        | .error error =>
+            match ← dropPrepared runtime prepared true with
+            | .ok () => pure (.error error)
+            | .error cleanup => pure (.error cleanup)
 
 private partial def activityLoop
     (runtime : Runtime) (signals : StopSignals)
@@ -2573,6 +3176,16 @@ private def spawnWorkflowPollers
   for readiness in readinesses do
     let index := pollerIndex
     pollerIndex := pollerIndex + 1
+    let pollRuntime :=
+      match runtime.sticky with
+      | none => { runtime with workflowPollKind := .normal }
+      | some sticky =>
+          let normalPollers :=
+            runtime.maxConcurrentWorkflowTasks - sticky.pollerCount
+          if index < normalPollers then
+            { runtime with workflowPollKind := .normal }
+          else
+            { runtime with workflowPollKind := .sticky sticky }
     let spawned : Except IO.Error PollTask ← try
       pure (Except.ok (← runtime.effects.spawnWorkflowPoller index
         (supervised activities
@@ -2590,7 +3203,7 @@ private def spawnWorkflowPollers
                     s!"Temporal workflow poller {index + 1} start observation failed"))
                 match observed with
                 | Except.ok () =>
-                    workflowLoop runtime signals activities readiness
+                    workflowLoop pollRuntime signals activities readiness
                 | Except.error error =>
                     readiness.resolve (.error error)
                     pure (.error error)))))
@@ -2632,6 +3245,10 @@ private def joinOwned
   match workflowResult with
   | .ok () => pure ()
   | .error error => activities.recordFailure error
+  let cacheResult ← closeWorkflowCache activities.runtime
+  match cacheResult with
+  | .ok () => pure ()
+  | .error error => activities.recordFailure error
   let activityResult ←
     joinOptionalTask activity "Temporal activity poller"
   match activityResult with
@@ -2642,6 +3259,7 @@ private def joinOwned
   match reaperResult with
   | .ok () => pure ()
   | .error error => activities.recordFailure error
+  notifyWorkerShutdown activities.runtime
   match ← activities.failure? with
   | some error => pure (.error error)
   | none => pure (.ok ())
@@ -2654,8 +3272,24 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         admitted.isEmpty ||
           (admitted.any fun workflowType =>
             !Temporal.Identifiers.isSafeNonBlank workflowType) ||
-          admitted.eraseDups.size != admitted.size
+        admitted.eraseDups.size != admitted.size
+  let invalidSticky :=
+    match runtime.sticky with
+    | none => false
+    | some sticky =>
+        !runtime.handlers.pollerMode.pollsWorkflow ||
+          runtime.handlers.startRetained?.isNone ||
+          !Temporal.Identifiers.isSafeNonBlank sticky.taskQueue ||
+          sticky.taskQueue.toUTF8.size >
+            Temporal.Worker.Connection.maximumTaskQueueBytes ||
+          sticky.taskQueue == runtime.taskQueue ||
+          sticky.maxCachedWorkflows == 0 ||
+          sticky.scheduleToStartTimeoutSeconds == 0 ||
+          sticky.scheduleToStartTimeoutSeconds > 315576000000 ||
+          sticky.pollerCount == 0 ||
+          sticky.pollerCount >= runtime.maxConcurrentWorkflowTasks
   if invalidAdmission ||
+      invalidSticky ||
       !Temporal.Identifiers.isSafeNonBlank runtime.temporalNamespace ||
       !Temporal.Identifiers.isSafeNonBlank runtime.taskQueue ||
       !Temporal.Identifiers.isSafeNonBlank runtime.identity ||
@@ -2668,6 +3302,15 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       runtime.maxConcurrentActivities == 0 then
     return .error (.localFailure .configuration
       "Temporal worker settings are incomplete")
+  let runtime ← match runtime.sticky with
+    | none => pure runtime
+    | some sticky =>
+        match ← Temporal.Worker.WorkflowCache.Cache.create
+            (Session := RetainedWorkflow) sticky.maxCachedWorkflows with
+        | .ok cache => pure { runtime with workflowCache := some cache }
+        | .error error =>
+            return .error (.localFailure .supervisor
+              s!"could not allocate the Workflow session cache: {repr error}")
   let signalsResult : Except IO.Error StopSignals ← try
     let shutdown ← Temporal.Cancellation.create
     let workflowPoll ← Temporal.Cancellation.create

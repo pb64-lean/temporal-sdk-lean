@@ -145,7 +145,9 @@ def buildQuerySnapshot
     (temporalNamespace : String)
     (task : WorkflowTask)
     (lastReplayChunk : Chunk)
-    (jobs : Array Job) : Except Error WorkflowActivation := do
+    (jobs : Array Job)
+    (absoluteHistoryLength : Option Nat := none) :
+    Except Error WorkflowActivation := do
   let temporalNamespace ← requireIdentity .temporalNamespace temporalNamespace
   let some execution := task.workflow_execution
     | throw (.missingIdentity .workflowId)
@@ -154,8 +156,10 @@ def buildQuerySnapshot
   let some workflowTypeProto := task.workflow_type
     | throw (.missingIdentity .workflowType)
   let workflowType ← requireIdentity .workflowType workflowTypeProto.name
-  let some history := task.history
-    | throw .missingHistory
+  let historyLength ← match absoluteHistoryLength, task.history with
+    | some length, _ => pure length
+    | none, some history => pure history.events.size
+    | none, none => throw .missingHistory
   let replayBoundary ← boundary lastReplayChunk
   if let some eventId := jobs.findSome? (fun job =>
       job.sourceEventId.map (·.toInt64)) then
@@ -167,9 +171,11 @@ def buildQuerySnapshot
     workflowType
     workflowTaskStartedEventId := none
     timestamp := replayBoundary.timestamp
-    replaying := false
+    -- An all-Query activation evaluates its Query job against the immutable
+    -- replay snapshot, so its metadata remains in replay mode.
+    replaying := true
     workflowTaskAttempt := 1
-    historyLength := history.events.size
+    historyLength
   }
   match WorkflowActivation.create? metadata jobs with
   | some activation => pure activation

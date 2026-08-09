@@ -69,6 +69,14 @@ private def encodeResponse
     pure <|
       (_root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.encode
         {}).mapError fun _ => .responseDecoding
+  else if method == Temporal.Proto.resetStickyTaskQueueMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.ResetStickyTaskQueueResponse.encode
+        {}).mapError fun _ => .responseDecoding
+  else if method == Temporal.Proto.shutdownWorkerMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.ShutdownWorkerResponse.encode
+        {}).mapError fun _ => .responseDecoding
   else if method == Temporal.Proto.pollActivityTaskQueueMethod then
     pure <|
       (_root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode
@@ -221,6 +229,14 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
       task_token := ByteArray.mk #[1, 2]
       commands := #[]
       identity := "worker-1"
+      sticky_attributes := some {
+        worker_task_queue := some {
+          name := "sticky-worker-1"
+          kind := Temporal.Proto.taskQueueKindSticky
+          normal_name := "queue-1"
+        }
+        schedule_to_start_timeout := some { seconds := 10 }
+      }
       «namespace» := "default"
       resource_id := "workflow-1"
     } with
@@ -335,6 +351,15 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
         requests[8]! with
     | .ok request => pure request
     | .error _ => fail "activity heartbeat request did not decode"
+  let some sticky := workflowCompleted.sticky_attributes
+    | fail "workflow completion lost its sticky execution attributes"
+  let some stickyQueue := sticky.worker_task_queue
+    | fail "workflow completion lost its sticky task queue"
+  expect (stickyQueue.name == "sticky-worker-1" &&
+      stickyQueue.kind == Temporal.Proto.taskQueueKindSticky &&
+      stickyQueue.normal_name == "queue-1" &&
+      sticky.schedule_to_start_timeout.map (·.seconds) == some 10)
+    "workflow completion changed its canonical sticky execution attributes"
   for resourceId in #[
       workflowCompleted.resource_id,
       workflowFailed.resource_id,
@@ -417,6 +442,76 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
       cancellation := true
     }
   ] "worker RPC method/deadline/cancellation policy changed"
+
+private def testStickyControlMethods : IO Unit := do
+  let h ← harness
+  let client := Harness.client h
+  match ← client.service.resetStickyTaskQueue {
+      «namespace» := "default"
+      execution := some {
+        workflow_id := "workflow-1"
+        run_id := "run-1"
+      }
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"sticky reset failed: {repr error}"
+  match ← client.service.shutdownWorker {
+      «namespace» := "default"
+      sticky_task_queue := "sticky-worker-1"
+      identity := "worker-1"
+      reason := "worker closing"
+      worker_instance_key := "instance-1"
+      task_queue := "queue-1"
+      task_queue_types := #[
+        Temporal.Proto.taskQueueTypeWorkflow,
+        Temporal.Proto.taskQueueTypeActivity
+      ]
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"worker shutdown notification failed: {repr error}"
+
+  let requests ← h.requests.get
+  expectEq requests.size 2 "sticky control request-shape capture count changed"
+  let reset ← match
+      _root_.temporal.api.workflowservice.v1.ResetStickyTaskQueueRequest.decode
+        requests[0]! with
+    | .ok request => pure request
+    | .error _ => fail "sticky reset request did not decode"
+  let shutdown ← match
+      _root_.temporal.api.workflowservice.v1.ShutdownWorkerRequest.decode
+        requests[1]! with
+    | .ok request => pure request
+    | .error _ => fail "worker shutdown request did not decode"
+  let some execution := reset.execution
+    | fail "sticky reset lost its Workflow execution"
+  expect (reset.«namespace» == "default" &&
+      execution.workflow_id == "workflow-1" && execution.run_id == "run-1")
+    "sticky reset changed its canonical request envelope"
+  expect (shutdown.«namespace» == "default" &&
+      shutdown.sticky_task_queue == "sticky-worker-1" &&
+      shutdown.identity == "worker-1" &&
+      shutdown.reason == "worker closing" &&
+      shutdown.worker_heartbeat.isNone &&
+      shutdown.worker_instance_key == "instance-1" &&
+      shutdown.task_queue == "queue-1" &&
+      shutdown.task_queue_types == #[
+        Temporal.Proto.taskQueueTypeWorkflow,
+        Temporal.Proto.taskQueueTypeActivity
+      ])
+    "worker shutdown changed its canonical request envelope"
+  expectEq (← h.calls.get) #[
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/ResetStickyTaskQueue"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path := "/temporal.api.workflowservice.v1.WorkflowService/ShutdownWorker"
+      deadlineSeconds := none
+      cancellation := false
+    }
+  ] "sticky control RPC method policy changed"
 
 private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
   let h ← harness
@@ -526,6 +621,7 @@ def main : IO Unit := do
   testNamespaceIdentityUsesWorkerInvoker
   testSdkMetadataCapabilityUsesWorkerInvoker
   testWorkerMethodsAndOwnership
+  testStickyControlMethods
   testEmptyPollsAndTokenBearingResponses
   testProtocolFieldNumbersAndPeerStatus
   IO.println "Temporal worker transport tests passed"

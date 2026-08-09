@@ -76,6 +76,15 @@ private def workflowTaskFailed
   })
 }
 
+private def workflowTaskTimedOut
+    (eventId scheduledEventId startedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskTimedOut with
+  attributes := some (.workflow_task_timed_out_event_attributes {
+    scheduled_event_id := scheduledEventId
+    started_event_id := startedEventId
+  })
+}
+
 private def timerStarted
     (eventId workflowTaskCompletedEventId : Int64)
     (timerId : String := "wake") : Event := {
@@ -960,70 +969,100 @@ private structure SessionState where
   startedEventIds : Array Int64 := #[]
   historyLengths : Array Nat := #[]
   timerResolved : Bool := false
+  queryCalls : Nat := 0
+  queryHistoryLengths : Array Nat := #[]
+  queryTimestamps : Array Int64 := #[]
 
 private def sessionFrontend : Frontend SessionState String := {
   initial := {}
-  activate := fun state store activation => do
-    let some startedEventId :=
-        activation.metadata.workflowTaskStartedEventId.map (·.toInt64)
-      | throw "retained activation omitted its Started Event ID"
-    let state := {
-      state with
-      startedEventIds := state.startedEventIds.push startedEventId
-      historyLengths := state.historyLengths.push
-        activation.metadata.historyLength
-    }
-    match state.phase with
-    | 0 => do
-        unless startedEventId == 3 do
-          throw "retained Workflow start moved to another task"
+  activate := fun state store activation =>
+    match activation.metadata.workflowTaskStartedEventId with
+    | some startedEventId => do
+        let startedEventId := startedEventId.toInt64
+        let state := {
+          state with
+          startedEventIds := state.startedEventIds.push startedEventId
+          historyLengths := state.historyLengths.push
+            activation.metadata.historyLength
+        }
+        match state.phase with
+        | 0 => do
+            unless startedEventId == 3 do
+              throw "retained Workflow start moved to another task"
+            unless activation.jobs.size == 1 do
+              throw "retained Workflow start job count changed"
+            let some startJob := activation.jobs[0]?
+              | throw "retained Workflow start job was missing"
+            match startJob.variant with
+            | .startWorkflow _ => pure ()
+            | _ => throw "retained Workflow start job changed family"
+            let allocation ← fromStore "retained Timer allocation failed" <|
+              Machine.Store.createTimer store timerAttributes
+            pure {
+              state := {
+                state with
+                phase := 1
+                timerSeq := some allocation.seq
+              }
+              store := allocation.store
+            }
+        | 1 => do
+            unless activation.jobs.size == 1 do
+              throw "retained Timer activation job count changed"
+            let some timerJob := activation.jobs[0]?
+              | throw "retained Timer resolution was missing"
+            let some expectedSeq := state.timerSeq
+              | throw "retained Timer sequence was lost"
+            match timerJob.variant with
+            | .resolveTimer resolution =>
+                unless resolution.seq == expectedSeq &&
+                    resolution.resolution == .fired do
+                  throw "retained Timer resolution changed"
+            | _ => throw "retained Timer resolution changed family"
+            let allocation ← fromStore "retained Activity allocation failed" <|
+              Machine.Store.createActivity store .tryCancel activityAttributes
+            pure {
+              state := {
+                state with
+                phase := 2
+                timerResolved := true
+              }
+              store := allocation.store
+              forceCreateNewWorkflowTask := true
+            }
+        | _ => do
+            unless activation.jobs.isEmpty do
+              throw "quiet retained activation received an unexpected job"
+            pure {
+              state := { state with phase := state.phase + 1 }
+              store
+            }
+    | none => do
         unless activation.jobs.size == 1 do
-          throw "retained Workflow start job count changed"
-        let some startJob := activation.jobs[0]?
-          | throw "retained Workflow start job was missing"
-        match startJob.variant with
-        | .startWorkflow _ => pure ()
-        | _ => throw "retained Workflow start job changed family"
-        let allocation ← fromStore "retained Timer allocation failed" <|
-          Machine.Store.createTimer store timerAttributes
+          throw "retained Query activation job count changed"
+        let some queryJob := activation.jobs[0]?
+          | throw "retained Query job was missing"
+        match queryJob.variant with
+        | .queryWorkflow query =>
+            unless query.id == .legacy && query.name == "status" do
+              throw "retained Query identity changed"
+        | _ => throw "retained Query job changed family"
         pure {
           state := {
             state with
-            phase := 1
-            timerSeq := some allocation.seq
+            queryCalls := state.queryCalls + 1
+            queryHistoryLengths := state.queryHistoryLengths.push
+              activation.metadata.historyLength
+            queryTimestamps := state.queryTimestamps.push
+              activation.metadata.timestamp.seconds
           }
-          store := allocation.store
-        }
-    | 1 => do
-        unless activation.jobs.size == 1 do
-          throw "retained Timer activation job count changed"
-        let some timerJob := activation.jobs[0]?
-          | throw "retained Timer resolution was missing"
-        let some expectedSeq := state.timerSeq
-          | throw "retained Timer sequence was lost"
-        match timerJob.variant with
-        | .resolveTimer resolution =>
-            unless resolution.seq == expectedSeq &&
-                resolution.resolution == .fired do
-              throw "retained Timer resolution changed"
-        | _ => throw "retained Timer resolution changed family"
-        let allocation ← fromStore "retained Activity allocation failed" <|
-          Machine.Store.createActivity store .tryCancel activityAttributes
-        pure {
-          state := {
-            state with
-            phase := 2
-            timerResolved := true
-          }
-          store := allocation.store
-          forceCreateNewWorkflowTask := true
-        }
-    | _ => do
-        unless activation.jobs.isEmpty do
-          throw "quiet retained activation received an unexpected job"
-        pure {
-          state := { state with phase := state.phase + 1 }
           store
+          queryResults := #[{
+            id := .legacy
+            outcome := .answered {
+              payloads := #[{ data := bytes #[UInt8.ofNat state.phase] }]
+            }
+          }]
         }
 }
 
@@ -1102,6 +1141,233 @@ private def assertAdvancedSessionShape
           attributes.activity_type.map (·.name) == some "Process")
         "incremental Activity command identity changed"
   | _ => fail "incremental current completion lost its Activity"
+
+private def retainedLegacyQueryTask
+    (events : Option (Array Event) := none)
+    (previousStartedEventId : Int64 := 3) : WorkflowTask := {
+  sessionInitialTask with
+  history := events.map fun events => { events }
+  previous_started_event_id := previousStartedEventId
+  started_event_id := 0
+  query := some { query_type := "status" }
+}
+
+private def assertRetainedLegacyAnswer
+    (detail : String) (expectedPhase : UInt8)
+    (result : Result SessionState) : IO Unit := do
+  let some legacy := result.completion.legacyQueryResult
+    | fail s!"{detail}: legacy result was missing"
+  expect (legacy.result_type == Temporal.Proto.queryResultTypeAnswered)
+    s!"{detail}: legacy result was not answered"
+  let some answer := legacy.answer
+    | fail s!"{detail}: legacy answer payloads were missing"
+  let some payload := answer.payloads[0]?
+    | fail s!"{detail}: legacy answer payload was missing"
+  expect (payload.data == bytes #[expectedPhase])
+    s!"{detail}: legacy answer observed the wrong cached phase"
+  expect (result.completion.intents.isEmpty &&
+      result.completion.commands.isEmpty &&
+      result.completion.messages.isEmpty &&
+      result.completion.queryResults.isEmpty &&
+      !result.completion.forceCreateNewWorkflowTask)
+    s!"{detail}: retained Query fabricated Workflow Task output"
+
+private def testRetainedLegacyQueryIsImmutable : IO Unit := do
+  let started ← getOk "retained Query session start failed" <|
+    Engine.startSession "payments" sessionFrontend sessionInitialTask
+
+  let cached ← getOk "History-free retained Query failed" <|
+    Engine.querySession "payments" started.session retainedLegacyQueryTask
+  assertRetainedLegacyAnswer "History-free retained Query" 1 cached
+  expect (cached.activationCount == 1 &&
+      cached.matchedCommands.isEmpty &&
+      cached.finalState.phase == 1 &&
+      cached.finalState.queryCalls == 1 &&
+      cached.finalState.queryHistoryLengths == #[3] &&
+      cached.finalState.queryTimestamps == #[1_700_000_000])
+    "History-free retained Query did not use the exact cached snapshot"
+
+  let settledTail := #[
+    workflowTaskCompleted 4 2 3,
+    timerStarted 5 4
+  ]
+  let settled ← getOk "retained Query settlement delta failed" <|
+    Engine.querySession "payments" started.session
+      (retainedLegacyQueryTask (some settledTail))
+  assertRetainedLegacyAnswer "retained Query settlement delta" 1 settled
+  expect (settled.activationCount == 1 &&
+      settled.finalState.queryCalls == 1 &&
+      settled.finalState.queryHistoryLengths == #[5] &&
+      settled.finalState.queryTimestamps == #[1_700_000_000] &&
+      settled.matchedCommands.map (·.eventId) == #[5] &&
+      settled.matchedCommands.map (·.kind) == #[.startTimer])
+    "retained Query did not validate its optional command-settlement delta"
+  let some timer := settled.finalStore.timers[0]?
+    | fail "retained Query settlement lost its Timer machine"
+  match timer.machine.state with
+  | .started => pure ()
+  | _ => fail "retained Query settlement did not start its Timer machine"
+
+  for (name, outcome) in #[
+      ("failed", workflowTaskFailed 8 6 7),
+      ("timed-out", workflowTaskTimedOut 8 6 7)
+    ] do
+    let physicalAttempt := #[
+      workflowTaskCompleted 4 2 3,
+      timerStarted 5 4,
+      workflowTaskScheduled 6,
+      workflowTaskStarted 7 6,
+      outcome
+    ]
+    let folded ← getOk s!"retained Query {name} attempt failed" <|
+      Engine.querySession "payments" started.session
+        (retainedLegacyQueryTask (some physicalAttempt))
+    assertRetainedLegacyAnswer s!"retained Query {name} attempt" 1 folded
+    expect (folded.activationCount == 1 &&
+        folded.finalState.phase == 1 &&
+        folded.finalState.queryHistoryLengths == #[8] &&
+        folded.finalState.queryTimestamps == #[1_700_000_000] &&
+        folded.matchedCommands.map (·.eventId) == #[5])
+      s!"retained Query activated a {name} physical Workflow Task"
+
+  let catchUpTail := sessionDeltaHistory ++ #[
+    workflowTaskCompleted 9 7 8,
+    activityScheduled 10 9
+  ]
+  let caughtUp ← getOk "retained Query replay catch-up failed" <|
+    Engine.querySession "payments" started.session
+      (retainedLegacyQueryTask (some catchUpTail) 8)
+  assertRetainedLegacyAnswer "retained Query replay catch-up" 2 caughtUp
+  expect (caughtUp.activationCount == 2 &&
+      caughtUp.finalState.phase == 2 &&
+      caughtUp.finalState.timerResolved &&
+      caughtUp.finalState.queryCalls == 1 &&
+      caughtUp.finalState.queryHistoryLengths == #[10] &&
+      caughtUp.finalState.queryTimestamps == #[1_700_000_100] &&
+      caughtUp.matchedCommands.map (·.eventId) == #[5, 10] &&
+      caughtUp.matchedCommands.map (·.kind) ==
+        #[.startTimer, .scheduleActivity])
+    "retained Query did not replay committed activations on its cursor copy"
+
+  let repeated ← getOk "repeated retained Query failed" <|
+    Engine.querySession "payments" started.session retainedLegacyQueryTask
+  assertRetainedLegacyAnswer "repeated retained Query" 1 repeated
+  expect (repeated.finalState.queryCalls == 1 &&
+      repeated.finalState.queryHistoryLengths == #[3] &&
+      repeated.finalState.queryTimestamps == #[1_700_000_000] &&
+      repeated.matchedCommands.isEmpty)
+    "retained Query-local state or settlement leaked into the cached session"
+
+  let advanced ← getOk "retained session changed after Query" <|
+    Engine.advanceSession "payments" started.session sessionDeltaTask
+  expect (advanced.finalState.queryCalls == 0 &&
+      advanced.finalState.queryHistoryLengths.isEmpty &&
+      advanced.finalState.queryTimestamps.isEmpty)
+    "retained Query state was published into the execution session"
+  assertAdvancedSessionShape advanced
+
+private def testRetainedLegacyQueryValidation : IO Unit := do
+  let started ← getOk "retained Query validation session start failed" <|
+    Engine.startSession "payments" sessionFrontend sessionInitialTask
+
+  match Engine.querySession "other" started.session
+      retainedLegacyQueryTask with
+  | .error (.sessionNamespaceMismatch "payments" "other") => pure ()
+  | .error error => fail s!"retained Query namespace error changed: {repr error}"
+  | .ok _ => fail "a retained Query crossed namespaces"
+
+  let wrongWorkflow : WorkflowTask := {
+    retainedLegacyQueryTask with
+    workflow_execution := some {
+      workflow_id := "workflow-2"
+      run_id := "run-1"
+    }
+  }
+  match Engine.querySession "payments" started.session wrongWorkflow with
+  | .error (.sessionWorkflowIdMismatch "workflow-1" "workflow-2") => pure ()
+  | .error error =>
+      fail s!"retained Query Workflow ID error changed: {repr error}"
+  | .ok _ => fail "a retained Query crossed Workflow IDs"
+
+  let wrongRun : WorkflowTask := {
+    retainedLegacyQueryTask with
+    workflow_execution := some {
+      workflow_id := "workflow-1"
+      run_id := "run-2"
+    }
+  }
+  match Engine.querySession "payments" started.session wrongRun with
+  | .error (.sessionRunIdMismatch "run-1" "run-2") => pure ()
+  | .error error => fail s!"retained Query Run ID error changed: {repr error}"
+  | .ok _ => fail "a retained Query crossed Run IDs"
+
+  let wrongType : WorkflowTask := {
+    retainedLegacyQueryTask with
+    workflow_type := some { name := "OtherWorkflow" }
+  }
+  match Engine.querySession "payments" started.session wrongType with
+  | .error (.sessionWorkflowTypeMismatch
+      "EngineWorkflow" "OtherWorkflow") => pure ()
+  | .error error =>
+      fail s!"retained Query Workflow type error changed: {repr error}"
+  | .ok _ => fail "a retained Query crossed Workflow types"
+
+  match Engine.querySession "payments" started.session
+      (retainedLegacyQueryTask none 4) with
+  | .error (.history (.previousStartedEventMismatch 4 3)) => pure ()
+  | .error error => fail s!"retained Query frontier error changed: {repr error}"
+  | .ok _ => fail "a retained Query moved ahead without History"
+
+  let wrongCompletion := #[workflowTaskCompleted 4 2 99]
+  match Engine.querySession "payments" started.session
+      (retainedLegacyQueryTask (some wrongCompletion)) with
+  | .error (.semanticHistory
+      (.workflowTaskOutcomeStartMismatch 4 3 99)) => pure ()
+  | .error error =>
+      fail s!"retained Query completion-reference error changed: {repr error}"
+  | .ok _ => fail "a retained Query settled a foreign cached Workflow Task"
+
+  let gappedCompletion := #[workflowTaskCompleted 5 2 3]
+  match Engine.querySession "payments" started.session
+      (retainedLegacyQueryTask (some gappedCompletion)) with
+  | .error (.history (.noncontiguousEventId 4 5)) => pure ()
+  | .error error => fail s!"retained Query Event gap error changed: {repr error}"
+  | .ok _ => fail "a retained Query accepted an Event ID gap"
+
+  let unstable := #[
+    workflowTaskCompleted 4 2 3,
+    timerStarted 5 4,
+    workflowTaskScheduled 6,
+    workflowTaskStarted 7 6
+  ]
+  match Engine.querySession "payments" started.session
+      (retainedLegacyQueryTask (some unstable) 7) with
+  | .error (.history .querySnapshotNotStable) => pure ()
+  | .error error => fail s!"retained Query stability error changed: {repr error}"
+  | .ok _ => fail "a retained Query accepted an open Workflow Task"
+
+  match Engine.querySession "payments" started.session {
+      retainedLegacyQueryTask with next_page_token := bytes #[0xaa]
+    } with
+  | .error (.incompleteHistory 1) => pure ()
+  | .error error => fail s!"retained Query pagination error changed: {repr error}"
+  | .ok _ => fail "a partially paginated retained Query was executed"
+
+  match Engine.querySession "payments" started.session {
+      retainedLegacyQueryTask with query := none
+    } with
+  | .error .missingRetainedLegacyQuery => pure ()
+  | .error error => fail s!"missing retained Query error changed: {repr error}"
+  | .ok _ => fail "retained Query execution admitted a non-Query task"
+
+  let mutating ← getOk "mutating retained Query session start failed" <|
+    Engine.startSession "payments" (mutatingQueryFrontend true false)
+      currentOnlyTask
+  match Engine.querySession "payments" mutating.session
+      retainedLegacyQueryTask with
+  | .error (.querySnapshotMutation 1 false) => pure ()
+  | .error error => fail s!"retained Query mutation error changed: {repr error}"
+  | .ok _ => fail "a retained Query command was silently discarded"
 
 private def testRetainedSessionMatchesFullReplay : IO Unit := do
   let started ← getOk "retained session start failed" <|
@@ -1475,6 +1741,8 @@ def runTests : IO Unit := do
   testDirectQueryMutationIsRejected
   testFailedPhysicalAttemptIsFolded
   testTerminalFinalization
+  testRetainedLegacyQueryIsImmutable
+  testRetainedLegacyQueryValidation
   testRetainedSessionMatchesFullReplay
   testRetainedSessionValidationAndRollback
   testRetainedSessionFoldsFailedPhysicalAttempt

@@ -24,6 +24,12 @@ lean_library(
 )
 
 lean_library(
+    name = "workflow_cache",
+    srcs = ["WorkflowCache.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "connection",
     srcs = ["Connection.lean"],
     deps = [
@@ -63,6 +69,7 @@ lean_library(
         ":capabilities",
         ":connection",
         ":liveness",
+        ":workflow_cache",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:payloads",
         "//lean/Temporal/Workflow:query_boundary",
