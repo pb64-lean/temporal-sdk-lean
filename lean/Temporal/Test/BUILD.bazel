@@ -52,6 +52,13 @@ lean_test(
 )
 
 lean_test(
+    name = "workflow_task_completion_test",
+    srcs = ["WorkflowTaskCompletion.lean"],
+    deps = ["//lean/Temporal/Worker:workflow_task_completion"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "local_activity_admission_test",
     srcs = ["LocalActivityAdmission.lean"],
     deps = ["//lean/Temporal/Worker:local_activity_admission"],

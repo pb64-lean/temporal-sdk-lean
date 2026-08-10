@@ -54,6 +54,20 @@ and execution support a configurable bounded set of task owners.  With multiple
 slots, one slow Workflow Task does not monopolize the worker; all accepted tasks
 are still joined before shutdown completes.
 
+Workflow Task completions are measured against the connection's exact outbound
+message ceiling. When the namespace advertises completion pagination, oversized
+replies are planned completely before transmission, sent as intermediate pages
+carrying command output plus the required routing/version envelope followed by
+one final page, and constrained by the namespace's cumulative buffered-Command
+limit. Ordinary transport retries resend one frozen page; Temporal's canonical
+typed buffer-loss response restarts the same frozen plan at page zero without
+rerunning Workflow code or releasing eager Activity reservations. Capability
+absence is fail-closed, and an unrepresentable reply settles its accepted
+Workflow Task as a task-local failure before polling continues. Configure the
+transport ceilings through
+`Temporal.Worker.Connection.Access.maxSendMessageBytes` and
+`maxReceiveMessageBytes`; both default to 4 MiB.
+
 Deterministic execution also enforces explicit scheduler-step and local-turn
 budgets. Exhaustion is reported as a structured cooperative Workflow Task stall,
 not as a Workflow application failure. These budgets bound code which continues

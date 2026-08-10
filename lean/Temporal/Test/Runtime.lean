@@ -12,6 +12,8 @@ private abbrev WorkflowQueryResult :=
 private abbrev ProtocolMessage := _root_.temporal.api.protocol.v1.Message
 private abbrev UpdateRequest := _root_.temporal.api.update.v1.Request
 private abbrev Failure := _root_.temporal.api.failure.v1.Failure
+private abbrev WorkflowCompletionRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest
 
 private def fail (detail : String) : IO α :=
   throw (IO.userError detail)
@@ -125,6 +127,77 @@ private def encodedBody {ε : Type}
   match encoded with
   | .ok bytes => pure bytes
   | .error _ => fail s!"{context} did not encode"
+
+private def markerCommand (name : String) :
+    _root_.temporal.api.command.v1.Command := {
+  command_type := Temporal.Proto.commandRecordMarker
+  attributes := some (.record_marker_command_attributes {
+    marker_name := name
+  })
+}
+
+private def expectedWorkflowCompletionRequest
+    (commands : Array _root_.temporal.api.command.v1.Command)
+    (forceCreateNewWorkflowTask : Bool := false) : WorkflowCompletionRequest := {
+  task_token := workflowTask.task_token
+  commands
+  identity := "worker-1"
+  worker_instance_key := "worker-1"
+  force_create_new_workflow_task := forceCreateNewWorkflowTask
+  «namespace» := "default"
+  resource_id := workflowResourceId
+  sdk_metadata := some
+    (Temporal.Worker.Capabilities.workflowTaskCompletedMetadataWithCoreFlags #[])
+}
+
+private def encodedWorkflowCompletion
+    (request : WorkflowCompletionRequest) : IO ByteArray :=
+  match
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode
+        request
+  with
+  | .ok bytes => pure bytes
+  | .error _ => fail "Workflow Task completion request did not encode"
+
+private def encodedWorkflowCompletions
+    (requests : Array WorkflowCompletionRequest) : IO (Array ByteArray) := do
+  let mut result := Array.emptyWithCapacity requests.size
+  for request in requests do
+    result := result.push (← encodedWorkflowCompletion request)
+  pure result
+
+private def paginationFixture
+    (request : WorkflowCompletionRequest) (minimumPages : Nat := 2) :
+    IO (Nat × Array WorkflowCompletionRequest) := do
+  let fullSize := (← encodedWorkflowCompletion request).size
+  for maximumRequestBytes in [1:fullSize] do
+    match Temporal.Worker.WorkflowTaskCompletion.plan true
+        maximumRequestBytes 0 request with
+    | .ok planned =>
+        let pages := planned.pages
+        if pages.size >= minimumPages then
+          return (maximumRequestBytes, pages)
+    | .error _ => pure ()
+  fail s!"could not construct a {minimumPages}-page completion fixture"
+
+private def workflowTaskCompletionBufferLost :
+    IO Temporal.WorkerClient.Error := do
+  let detail ← encodedBody "Workflow Task completion buffer-loss detail" <|
+    _root_.temporal.api.errordetails.v1.WorkflowTaskCompletionBufferLostFailure.encode
+      {}
+  let status ← encodedBody "Workflow Task completion buffer-loss status" <|
+    _root_.google.rpc.Status.encode {
+      code := 10
+      «message» := "buffer lost"
+      details := #[{
+        type_url :=
+          Temporal.Worker.RpcDetails.workflowTaskCompletionBufferLostTypeUrl
+        value := detail
+      }]
+    }
+  pure (.transport (.rpc
+    (Grpc.Status.error .aborted "Workflow Task completion buffer lost")
+    (some status)))
 
 private def updateRequest (updateId : String) : UpdateRequest := {
   «meta» := some {
@@ -251,7 +324,11 @@ private def runtime
     (maxConcurrentActivities : Nat := 512)
     (maxConcurrentWorkflowTasks : Nat := 1)
     (maxConcurrentLocalActivities : Nat := 100)
-    (maxEagerActivityReservationsPerWorkflowTask : Nat := 3) :
+    (maxEagerActivityReservationsPerWorkflowTask : Nat := 3)
+    (workflowTaskCompletionPaginationSupported : Bool := false)
+    (workflowTaskCompletionSizeLimitError : Nat := 0)
+    (workflowTaskCompletionMaximumRequestBytes : Nat :=
+      Temporal.Transport.defaultMaxMessageBytes) :
     WorkerRuntime :=
   Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "queue-1" "worker-1" handlers effects maxConcurrentActivities
@@ -259,6 +336,12 @@ private def runtime
     (maxConcurrentLocalActivities := maxConcurrentLocalActivities)
     (maxEagerActivityReservationsPerWorkflowTask :=
       maxEagerActivityReservationsPerWorkflowTask)
+    (workflowTaskCompletionPaginationSupported :=
+      workflowTaskCompletionPaginationSupported)
+    (workflowTaskCompletionSizeLimitError :=
+      workflowTaskCompletionSizeLimitError)
+    (workflowTaskCompletionMaximumRequestBytes :=
+      workflowTaskCompletionMaximumRequestBytes)
 
 private partial def waitForActivityOwnership
     (owner : Temporal.Worker.Runtime.Owner)
@@ -1137,15 +1220,21 @@ private def testWorkflowTaskCompletionConfigHasDeterministicDefaults : IO Unit :
     "direct Runtime default fabricated Workflow Task completion pagination"
   expectEq defaults.workflowTaskCompletionSizeLimitError 0
     "direct Runtime default fabricated a Workflow Task completion size limit"
+  expectEq defaults.workflowTaskCompletionMaximumRequestBytes
+    Temporal.Transport.defaultMaxMessageBytes
+    "direct Runtime changed the default transport request ceiling"
   let configured :=
     Temporal.Worker.Runtime.Runtime.createForTest service
       "default" "queue-1" "worker-1" handlers
       (workflowTaskCompletionPaginationSupported := true)
       (workflowTaskCompletionSizeLimitError := 4096)
+      (workflowTaskCompletionMaximumRequestBytes := 8192)
   expect configured.workflowTaskCompletionPaginationSupported
     "direct Runtime seam lost Workflow Task completion pagination support"
   expectEq configured.workflowTaskCompletionSizeLimitError 4096
     "direct Runtime seam changed the Workflow Task completion size limit"
+  expectEq configured.workflowTaskCompletionMaximumRequestBytes 8192
+    "direct Runtime seam changed the transport request ceiling"
 
 private def testGenerationScopesSdkMetadataCapabilityProbe : IO Unit := do
   let expectedNamespaceIdentity :=
@@ -2029,16 +2118,6 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
         "rejected activity claim close lost the original failure"
   | .ok () => fail "rejected-claim worker close reported success"
 
-private def encodeCompletion
-    (request :
-      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) :
-    IO ByteArray :=
-  match
-      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode
-        request with
-  | .ok bytes => pure bytes
-  | .error _ => fail "workflow completion did not encode"
-
 private def testHistoryAndImmutableReplyRetry : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
@@ -2112,9 +2191,652 @@ private def testHistoryAndImmutableReplyRetry : IO Unit := do
   let requests ← completionRequests.get
   expectEq requests.size 2
     "workflow completion retry count changed"
-  expect ((← encodeCompletion requests[0]!) ==
-    (← encodeCompletion requests[1]!))
+  expect ((← encodedWorkflowCompletion requests[0]!) ==
+    (← encodedWorkflowCompletion requests[1]!))
     "workflow completion retry mutated the terminal response"
+
+private def testPaginatedCompletionRestartsFrozenPages : IO Unit := do
+  let commands := #[
+    markerCommand (String.ofList (List.replicate 220 'a')),
+    markerCommand (String.ofList (List.replicate 220 'b')),
+    markerCommand (String.ofList (List.replicate 220 'c'))
+  ]
+  let expectedRequest :=
+    expectedWorkflowCompletionRequest commands true
+  let (maximumRequestBytes, pages) ← paginationFixture expectedRequest 3
+  let bufferLost ← workflowTaskCompletionBufferLost
+  let delivered ← IO.mkRef false
+  let lost ← IO.mkRef false
+  let handlerCalls ← IO.mkRef 0
+  let sleeps ← IO.mkRef 0
+  let failures ← IO.mkRef 0
+  let completionAck : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let completionRequests ←
+    IO.mkRef (#[] : Array WorkflowCompletionRequest)
+  let service := baseService
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some workflowTask))
+      else
+        workflowRepoll.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+    (fun _ _ => fail "a Workflow-only pagination worker polled Activities")
+  let service : Service := {
+    service with
+    completeWorkflowTask := fun request => do
+      completionRequests.modify (·.push request)
+      if request.page_number == 1 && !(← lost.get) then
+        lost.set true
+        pure (.error bufferLost)
+      else if request.intermediate_page then
+        pure (.ok {})
+      else
+        completionAck.resolve (some ())
+        pure (.ok {})
+    failWorkflowTask := fun _ => do
+      failures.modify (· + 1)
+      pure (.ok ())
+  }
+  let pagedHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    pollerMode := .workflowOnly
+    workflow := fun _ => do
+      handlerCalls.modify (· + 1)
+      pure (.ok {
+        commands
+        forceCreateNewWorkflowTask := true
+      })
+  }
+  let effects : Temporal.Worker.Runtime.Effects := {
+    sleepMs := fun _ => sleeps.modify (· + 1)
+  }
+  let worker := runtime service pagedHandlers effects
+    (workflowTaskCompletionPaginationSupported := true)
+    (workflowTaskCompletionMaximumRequestBytes := maximumRequestBytes)
+  let owner ← match ← worker.start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"paginated Workflow worker failed to start: {repr error}"
+  awaitSignal completionAck
+  awaitSignal workflowRepoll
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"paginated Workflow worker failed to close: {repr error}"
+  expectEq (← handlerCalls.get) 1
+    "completion buffer-loss restart reran the Workflow handler"
+  expectEq (← sleeps.get) 1
+    "completion buffer loss did not use exactly one restart delay"
+  expectEq (← failures.get) 0
+    "successful completion pagination failed the Workflow Task"
+  let observed ← encodedWorkflowCompletions (← completionRequests.get)
+  let expected ← encodedWorkflowCompletions
+    (pages.extract 0 2 ++ pages)
+  expect (observed == expected)
+    "completion buffer loss did not restart the exact frozen page sequence"
+  expect (pages.drop 1 |>.all fun page =>
+      page.task_token == pages[0]!.task_token)
+    "pagination fixture changed the opaque Workflow Task token"
+  expect (pages[0]!.intermediate_page &&
+      !pages.back!.intermediate_page &&
+      pages.back!.force_create_new_workflow_task &&
+      pages.back!.sdk_metadata.isSome)
+    "paginated completion changed its intermediate/final field boundary"
+
+private def testExhaustedBufferLossSettlesOriginalLease : IO Unit := do
+  let commands := #[
+    markerCommand (String.ofList (List.replicate 220 'l')),
+    markerCommand (String.ofList (List.replicate 220 'm')),
+    markerCommand (String.ofList (List.replicate 220 'n'))
+  ]
+  let expectedRequest := expectedWorkflowCompletionRequest commands
+  let (maximumRequestBytes, pages) ← paginationFixture expectedRequest 3
+  let bufferLost ← workflowTaskCompletionBufferLost
+  let delivered ← IO.mkRef false
+  let handlerCalls ← IO.mkRef 0
+  let sleeps ← IO.mkRef 0
+  let completionRequests ←
+    IO.mkRef (#[] : Array WorkflowCompletionRequest)
+  let failedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let service := baseService
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some workflowTask))
+      else
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+    (fun _ _ => fail "a Workflow-only buffer-loss worker polled Activities")
+  let service : Service := {
+    service with
+    completeWorkflowTask := fun request => do
+      completionRequests.modify (·.push request)
+      if request.page_number == 1 then
+        pure (.error bufferLost)
+      else
+        pure (.ok {})
+    failWorkflowTask := fun request => do
+      failedRequests.modify (·.push request)
+      pure (.ok ())
+  }
+  let pagedHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    pollerMode := .workflowOnly
+    workflow := fun _ => do
+      handlerCalls.modify (· + 1)
+      pure (.ok { commands })
+  }
+  let effects : Temporal.Worker.Runtime.Effects := {
+    sleepMs := fun _ => sleeps.modify (· + 1)
+  }
+  let worker := runtime service pagedHandlers effects
+    (workflowTaskCompletionPaginationSupported := true)
+    (workflowTaskCompletionMaximumRequestBytes := maximumRequestBytes)
+  let owner ← match ← worker.start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"buffer-loss exhaustion worker failed to start: {repr error}"
+  match ← owner.await with
+  | .ok () => fail "buffer-loss exhaustion reported clean completion"
+  | .error error =>
+      expectEq error.phase .workflowResponse
+        "buffer-loss exhaustion changed its failure phase"
+      expectEq (error.peerStatus?.map (·.code)) (some .aborted)
+        "buffer-loss exhaustion lost its canonical peer status"
+  expectEq (← handlerCalls.get) 1
+    "buffer-loss exhaustion reran the Workflow handler"
+  expectEq (← sleeps.get) 2
+    "buffer-loss exhaustion changed its bounded restart count"
+  let observed ← encodedWorkflowCompletions (← completionRequests.get)
+  let epoch ← encodedWorkflowCompletions (pages.extract 0 2)
+  expect (observed == epoch ++ epoch ++ epoch)
+    "buffer-loss exhaustion changed its exact page-zero restart epochs"
+  let failures ← failedRequests.get
+  expectEq failures.size 1
+    "buffer-loss exhaustion did not settle the original task exactly once"
+  expect (failures[0]!.task_token == workflowTask.task_token)
+    "buffer-loss exhaustion changed the original Workflow Task token"
+  let some failure := failures[0]!.failure
+    | fail "buffer-loss exhaustion omitted its settlement diagnostic"
+  expect (failure.«message».contains "buffer-loss restart budget")
+    "buffer-loss exhaustion lost its bounded settlement diagnostic"
+  match ← owner.close with
+  | .ok () => fail "close lost the buffer-loss exhaustion failure"
+  | .error error =>
+      expectEq error.phase .workflowResponse
+        "close changed the buffer-loss exhaustion failure"
+
+private def testPaginationRetainsEagerReservationAcrossRestart : IO Unit := do
+  let eagerId := "paginated-eager"
+  let commands := #[
+    eagerActivityCommandFor eagerId,
+    markerCommand (String.ofList (List.replicate 220 'd')),
+    markerCommand (String.ofList (List.replicate 220 'e'))
+  ]
+  let expectedRequest := expectedWorkflowCompletionRequest commands
+  let (maximumRequestBytes, pages) ← paginationFixture expectedRequest 3
+  let eagerWasBuffered := pages.extract 0 (pages.size - 1) |>.any fun page =>
+    page.commands.any fun command =>
+      match command.attributes with
+      | some (.schedule_activity_task_command_attributes attributes) =>
+          attributes.activity_id == eagerId &&
+            attributes.request_eager_execution
+      | _ => false
+  expect eagerWasBuffered
+    "eager pagination fixture did not place its reservation on an intermediate page"
+  let bufferLost ← workflowTaskCompletionBufferLost
+  let returned := {
+    activityTask with
+    task_token := ByteArray.mk #[0x81, 0x00, 0xfb, 0x82]
+    activity_id := eagerId
+  }
+  let activityPollEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityPollExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let bufferLossEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let allowBufferLoss : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityCompleted : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowDelivered ← IO.mkRef false
+  let activityPollCalls ← IO.mkRef 0
+  let workflowHandlerCalls ← IO.mkRef 0
+  let activityHandlerCalls ← IO.mkRef 0
+  let lost ← IO.mkRef false
+  let activityFailures ← IO.mkRef 0
+  let completionRequests ←
+    IO.mkRef (#[] : Array WorkflowCompletionRequest)
+  let pollWorkflow := fun cancellation _ => do
+    if !(← workflowDelivered.get) then
+      workflowDelivered.set true
+      awaitSignal activityPollEntered
+      pure (.ok (some workflowTask))
+    else
+      workflowRepoll.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService pollWorkflow
+    (blockingActivityPoll activityPollEntered activityPollExited
+      activityPollCalls)
+  let service : Service := {
+    base with
+    completeWorkflowTask := fun request => do
+      completionRequests.modify (·.push request)
+      if request.page_number == 1 && !(← lost.get) then
+        bufferLossEntered.resolve (some ())
+        awaitSignal allowBufferLoss
+        lost.set true
+        pure (.error bufferLost)
+      else if request.intermediate_page then
+        pure (.ok {})
+      else
+        pure (.ok { activity_tasks := #[returned] })
+    completeActivityTask := fun request => do
+      expect (request.task_token == returned.task_token)
+        "paginated eager execution changed its returned Activity token"
+      activityCompleted.resolve (some ())
+      pure (.ok ())
+    failActivityTask := fun _ => do
+      activityFailures.modify (· + 1)
+      pure (.ok ())
+  }
+  let eagerHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    workflow := fun _ => do
+      workflowHandlerCalls.modify (· + 1)
+      pure (.ok { commands })
+    activity := fun _ => do
+      activityHandlerCalls.modify (· + 1)
+      pure (.ok (.completed none))
+  }
+  let effects : Temporal.Worker.Runtime.Effects := {
+    sleepMs := fun _ => pure ()
+  }
+  let worker := runtime service eagerHandlers effects 2
+    (workflowTaskCompletionPaginationSupported := true)
+    (workflowTaskCompletionMaximumRequestBytes := maximumRequestBytes)
+  let owner ← match ← worker.start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"paginated eager worker failed to start: {repr error}"
+  awaitSignal bufferLossEntered
+  let buffered ← owner.activitySupervisorSnapshot
+  expect buffered.valid
+    "paginated eager reservation violated the Activity ownership invariant"
+  expectEq buffered.owned 2
+    "paginated eager reservation did not remain owned across pages"
+  expectEq buffered.reservedSequences.length 2
+    "paginated eager reservation escaped private custody before the final page"
+  expectEq (← workflowHandlerCalls.get) 1
+    "paginated eager preparation reran the Workflow handler"
+  expectEq (← activityHandlerCalls.get) 0
+    "paginated eager Activity executed before the final response"
+  allowBufferLoss.resolve (some ())
+  awaitSignal activityCompleted
+  awaitSignal workflowRepoll
+  expectEq (← workflowHandlerCalls.get) 1
+    "buffer-loss restart reran paginated eager preparation"
+  let afterActivity ← waitForActivityOwnership owner 1
+  expect afterActivity.valid
+    "paginated eager execution damaged Activity ownership"
+  expectEq (← activityHandlerCalls.get) 1
+    "paginated eager Activity did not execute exactly once"
+  expectEq (← activityFailures.get) 0
+    "paginated eager Activity was defensively failed"
+  let observed ← encodedWorkflowCompletions (← completionRequests.get)
+  let expected ← encodedWorkflowCompletions
+    (pages.extract 0 2 ++ pages)
+  expect (observed == expected)
+    "paginated eager restart changed the frozen completion pages"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"paginated eager worker failed to close: {repr error}"
+  awaitSignal activityPollExited
+  let closed ← owner.activitySupervisorSnapshot
+  expect closed.valid
+    "paginated eager close violated the Activity ownership invariant"
+  expectEq closed.owned 0
+    "paginated eager close retained Activity ownership"
+
+private def testCompletionPlanningFailureFailsExactLeaseAndContinues :
+    IO Unit := do
+  let eagerId := "planning-failure-eager"
+  let huge := markerCommand (String.ofList (List.replicate 2000 'z'))
+  let badCommands := #[eagerActivityCommandFor eagerId, huge]
+  let badRequest := expectedWorkflowCompletionRequest badCommands
+  let emptyFinal := { badRequest with commands := #[], page_number := 1 }
+  let emptyIntermediate : WorkflowCompletionRequest := {
+    task_token := badRequest.task_token
+    identity := badRequest.identity
+    «namespace» := badRequest.«namespace»
+    resource_id := badRequest.resource_id
+    worker_instance_key := badRequest.worker_instance_key
+    intermediate_page := true
+  }
+  let eagerIntermediate := {
+    emptyIntermediate with commands := #[badCommands[0]!]
+  }
+  let maximumRequestBytes := max
+    (← encodedWorkflowCompletion emptyFinal).size
+    (← encodedWorkflowCompletion eagerIntermediate).size
+  match Temporal.Worker.WorkflowTaskCompletion.plan true
+      maximumRequestBytes 0 badRequest with
+  | .error (.commandTooLarge 1) => pure ()
+  | .error error =>
+      fail s!"planning-failure fixture changed its error: {repr error}"
+  | .ok _ => fail "planning-failure fixture unexpectedly fit"
+  let good := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x61, 0x00, 0xfe, 0x62]
+  }
+  let workflowPolls ← IO.mkRef 0
+  let handlerCalls ← IO.mkRef 0
+  let activityHandlerCalls ← IO.mkRef 0
+  let activityFailures ← IO.mkRef 0
+  let activityPollCalls ← IO.mkRef 0
+  let activityPollEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityPollExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let completionRequests ←
+    IO.mkRef (#[] : Array WorkflowCompletionRequest)
+  let failedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let goodCompletion : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let service := baseService
+    (fun cancellation _ => do
+      let call ← workflowPolls.modifyGet fun count => (count, count + 1)
+      if call == 0 then
+        awaitSignal activityPollEntered
+        pure (.ok (some workflowTask))
+      else if call == 1 then
+        pure (.ok (some good))
+      else
+        workflowRepoll.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+    (blockingActivityPoll activityPollEntered activityPollExited
+      activityPollCalls)
+  let service : Service := {
+    service with
+    completeWorkflowTask := fun request => do
+      completionRequests.modify (·.push request)
+      goodCompletion.resolve (some ())
+      pure (.ok {})
+    failWorkflowTask := fun request => do
+      failedRequests.modify (·.push request)
+      pure (.ok ())
+    failActivityTask := fun _ => do
+      activityFailures.modify (· + 1)
+      pure (.ok ())
+  }
+  let planningHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    workflow := fun task => do
+      handlerCalls.modify (· + 1)
+      if task.task_token == workflowTask.task_token then
+        pure (.ok { commands := badCommands })
+      else
+        pure (.ok { commands := #[] })
+    activity := fun _ => do
+      activityHandlerCalls.modify (· + 1)
+      pure (.ok (.completed none))
+  }
+  let worker := runtime service planningHandlers {} 2
+    (workflowTaskCompletionPaginationSupported := true)
+    (workflowTaskCompletionMaximumRequestBytes := maximumRequestBytes)
+  let owner ← match ← worker.start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"planning-failure Workflow worker failed to start: {repr error}"
+  awaitSignal goodCompletion
+  awaitSignal workflowRepoll
+  expectEq (← handlerCalls.get) 2
+    "planning failure reran or blocked a Workflow handler"
+  let afterPlanningFailure ← waitForActivityOwnership owner 1
+  expect afterPlanningFailure.valid
+    "planning failure cleanup damaged Activity ownership"
+  expectEq afterPlanningFailure.reservedSequences.length 1
+    "planning failure retained its private eager reservation"
+  expectEq (← activityHandlerCalls.get) 0
+    "planning failure executed an unreturned eager Activity"
+  expectEq (← activityFailures.get) 0
+    "planning failure fabricated an eager Activity token"
+  let failures ← failedRequests.get
+  expectEq failures.size 1
+    "planning failure did not settle the original Workflow Task exactly once"
+  expect (failures[0]!.task_token == workflowTask.task_token)
+    "planning failure changed the opaque Workflow Task token"
+  expectEq failures[0]!.resource_id workflowResourceId
+    "planning failure changed the Workflow resource ID"
+  expectEq failures[0]!.cause.toInt32
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure.toInt32
+    "planning failure changed its generic Temporal failure cause"
+  let some failure := failures[0]!.failure
+    | fail "planning failure omitted its bounded diagnostic"
+  expect (failure.«message».contains "configured request limits")
+    "planning failure lost its bounded request-limit diagnostic"
+  let completions ← completionRequests.get
+  expectEq completions.size 1
+    "planning failure sent a partial page or blocked the valid successor"
+  expect (completions[0]!.task_token == good.task_token)
+    "the valid successor completion changed its opaque task token"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"settled planning failure killed the worker: {repr error}"
+  awaitSignal activityPollExited
+
+private def testIntermediateCompletionResponseContainsTransferredTokens :
+    IO Unit := do
+  let commands := #[
+    markerCommand (String.ofList (List.replicate 220 'x')),
+    markerCommand (String.ofList (List.replicate 220 'y'))
+  ]
+  let expectedRequest := expectedWorkflowCompletionRequest commands
+  let (maximumRequestBytes, pages) ← paginationFixture expectedRequest 2
+  let followup := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x71, 0x00, 0xfd, 0x72]
+    workflow_execution := some {
+      workflow_id := "intermediate-followup"
+      run_id := "intermediate-followup-run"
+    }
+  }
+  let returnedActivity := {
+    activityTask with
+    task_token := ByteArray.mk #[0x73, 0x00, 0xfc, 0x74]
+    activity_id := "intermediate-activity"
+  }
+  let workflowPolls ← IO.mkRef 0
+  let handlerCalls ← IO.mkRef 0
+  let completionRequests ←
+    IO.mkRef (#[] : Array WorkflowCompletionRequest)
+  let workflowFailures ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let activityFailures ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
+  let settlementOrder ← IO.mkRef (#[] : Array String)
+  let service := baseService
+    (fun cancellation _ => do
+      let call ← workflowPolls.modifyGet fun count => (count, count + 1)
+      if call == 0 then
+        pure (.ok (some workflowTask))
+      else
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+    (fun _ _ => fail "a Workflow-only anomaly worker polled Activities")
+  let service : Service := {
+    service with
+    completeWorkflowTask := fun request => do
+      completionRequests.modify (·.push request)
+      pure (.ok {
+        workflow_task := some followup
+        activity_tasks := #[returnedActivity]
+        reset_history_event_id := 9
+      })
+    failActivityTask := fun request => do
+      settlementOrder.modify (·.push "activity")
+      activityFailures.modify (·.push request)
+      pure (.ok ())
+    failWorkflowTask := fun request => do
+      if request.task_token == followup.task_token then
+        settlementOrder.modify (·.push "workflow-followup")
+      else
+        settlementOrder.modify (·.push "workflow-original")
+      workflowFailures.modify (·.push request)
+      pure (.ok ())
+  }
+  let anomalyHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    pollerMode := .workflowOnly
+    workflow := fun _ => do
+      handlerCalls.modify (· + 1)
+      pure (.ok { commands })
+  }
+  let worker := runtime service anomalyHandlers
+    (workflowTaskCompletionPaginationSupported := true)
+    (workflowTaskCompletionMaximumRequestBytes := maximumRequestBytes)
+  let owner ← match ← worker.start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"intermediate-response worker failed to start: {repr error}"
+  match ← owner.await with
+  | .ok () => fail "intermediate response anomaly reported clean completion"
+  | .error error =>
+      expectEq error.phase .workflowResponse
+        "intermediate response anomaly changed its failure phase"
+  expectEq (← handlerCalls.get) 1
+    "intermediate response anomaly reran the Workflow handler"
+  expectEq (← workflowPolls.get) 1
+    "intermediate response anomaly polled more Workflow work"
+  let completions ← completionRequests.get
+  expectEq completions.size 1
+    "intermediate response anomaly sent a later completion page"
+  expect ((← encodedWorkflowCompletion completions[0]!) ==
+      (← encodedWorkflowCompletion pages[0]!))
+    "intermediate response anomaly changed the first frozen page"
+  let activitySettlements ← activityFailures.get
+  expectEq activitySettlements.size 1
+    "intermediate response anomaly did not settle its Activity token once"
+  expect (activitySettlements[0]!.task_token == returnedActivity.task_token)
+    "intermediate response anomaly changed its Activity task token"
+  let workflowSettlements ← workflowFailures.get
+  expectEq workflowSettlements.size 2
+    "intermediate response anomaly did not settle both Workflow tokens once"
+  expect (workflowSettlements[0]!.task_token == followup.task_token)
+    "intermediate response anomaly changed its follow-up Workflow token"
+  expectEq workflowSettlements[0]!.resource_id "intermediate-followup"
+    "intermediate response anomaly changed the follow-up resource ID"
+  expect (workflowSettlements[1]!.task_token == workflowTask.task_token)
+    "intermediate response anomaly changed its original Workflow token"
+  expectEq workflowSettlements[1]!.resource_id workflowResourceId
+    "intermediate response anomaly changed the original resource ID"
+  expectEq (← settlementOrder.get) #[
+    "activity", "workflow-followup", "workflow-original"
+  ]
+    "intermediate response anomaly changed transferred-token containment order"
+  match ← owner.close with
+  | .ok () => fail "close lost the intermediate response anomaly"
+  | .error error =>
+      expectEq error.phase .workflowResponse
+        "close changed the intermediate response anomaly"
+
+private def testIntermediateCompletionResponseDefersOriginalTokenAlias :
+    IO Unit := do
+  let commands := #[
+    markerCommand (String.ofList (List.replicate 220 'u')),
+    markerCommand (String.ofList (List.replicate 220 'v'))
+  ]
+  let expectedRequest := expectedWorkflowCompletionRequest commands
+  let (maximumRequestBytes, pages) ← paginationFixture expectedRequest 2
+  let alias := {
+    workflowTask with
+    task_token := workflowTask.task_token
+    workflow_execution := some {
+      workflow_id := "untrusted-alias"
+      run_id := "untrusted-alias-run"
+    }
+    query := some { query_type := "fabricated-query" }
+  }
+  let delivered ← IO.mkRef false
+  let handlerCalls ← IO.mkRef 0
+  let completionRequests ←
+    IO.mkRef (#[] : Array WorkflowCompletionRequest)
+  let workflowFailures ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let querySettlements ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest)
+  let service := baseService
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some workflowTask))
+      else
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+    (fun _ _ => fail "a Workflow-only alias worker polled Activities")
+  let service : Service := {
+    service with
+    completeWorkflowTask := fun request => do
+      completionRequests.modify (·.push request)
+      pure (.ok { workflow_task := some alias })
+    failWorkflowTask := fun request => do
+      workflowFailures.modify (·.push request)
+      pure (.ok ())
+    respondQueryTaskCompleted := fun request => do
+      querySettlements.modify (·.push request)
+      pure (.ok ())
+  }
+  let aliasHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    pollerMode := .workflowOnly
+    workflow := fun _ => do
+      handlerCalls.modify (· + 1)
+      pure (.ok { commands })
+  }
+  let worker := runtime service aliasHandlers
+    (workflowTaskCompletionPaginationSupported := true)
+    (workflowTaskCompletionMaximumRequestBytes := maximumRequestBytes)
+  let owner ← match ← worker.start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"intermediate-alias worker failed to start: {repr error}"
+  match ← owner.await with
+  | .ok () => fail "intermediate token alias reported clean completion"
+  | .error error =>
+      expectEq error.phase .workflowResponse
+        "intermediate token alias changed its failure phase"
+  expectEq (← handlerCalls.get) 1
+    "intermediate token alias reran the Workflow handler"
+  let completions ← completionRequests.get
+  expectEq completions.size 1
+    "intermediate token alias sent a later completion page"
+  expect ((← encodedWorkflowCompletion completions[0]!) ==
+      (← encodedWorkflowCompletion pages[0]!))
+    "intermediate token alias changed the first frozen page"
+  expectEq (← querySettlements.get).size 0
+    "intermediate token alias trusted a fabricated query classification"
+  let failures ← workflowFailures.get
+  expectEq failures.size 1
+    "intermediate token alias did not settle the original task exactly once"
+  expect (failures[0]!.task_token == workflowTask.task_token)
+    "intermediate token alias changed the original Workflow token"
+  expectEq failures[0]!.resource_id workflowResourceId
+    "intermediate token alias trusted a fabricated Workflow resource ID"
+  match ← owner.close with
+  | .ok () => fail "close lost the intermediate token-alias anomaly"
+  | .error error =>
+      expectEq error.phase .workflowResponse
+        "close changed the intermediate token-alias anomaly"
 
 private structure TaskLocalWorkflowFailureCase where
   name : String
@@ -5963,11 +6685,12 @@ private def testStartupGenerationFailureFailsStartSynchronously : IO Unit := do
     "a failed startup generation entered the reconnect delay"
 
 /--
-The connection owner is authoritative for the polled queue and identity: a
-record update on a connection-backed runtime is rebound to the connection's
-published values before any poller starts, so `Owner.taskQueue` and the
-polled queue can never diverge.  The shared-queue default also holds here:
-the restored queue is exactly the provider's queue, with no suffix.
+The connection owner is authoritative for the polled queue, identity, and
+local request ceiling: a record update on a connection-backed runtime is
+rebound to the connection's published values before any poller starts, so
+`Owner.taskQueue` and the polled queue can never diverge. The shared-queue
+default also holds here: the restored queue is exactly the provider's queue,
+with no suffix.
 -/
 private def testConnectionAuthorityRebindsQueueAndIdentity : IO Unit := do
   let connection ← match ← Temporal.Worker.Connection.createWithHooks
@@ -5975,6 +6698,8 @@ private def testConnectionAuthorityRebindsQueueAndIdentity : IO Unit := do
         address := "http://127.0.0.1:1"
         temporalNamespace := "authority-namespace"
         taskQueue := "authority-queue"
+        maxSendMessageBytes := 65536
+        maxReceiveMessageBytes := 131072
       })) {} with
     | .ok owner => pure owner
     | .error error =>
@@ -5982,11 +6707,14 @@ private def testConnectionAuthorityRebindsQueueAndIdentity : IO Unit := do
   try
     let base := Temporal.Worker.Runtime.Runtime.ofConnection connection
       handlers
+    expectEq base.workflowTaskCompletionMaximumRequestBytes 65536
+      "production Runtime lost the connection's outbound request ceiling"
     let hijacked := {
       base with
       temporalNamespace := "hijacked-namespace"
       taskQueue := "hijacked-queue"
       identity := "hijacked-identity"
+      workflowTaskCompletionMaximumRequestBytes := 1
     }
     let restored := hijacked.withConnectionAuthority connection
     expectEq restored.taskQueue connection.taskQueue
@@ -5995,6 +6723,9 @@ private def testConnectionAuthorityRebindsQueueAndIdentity : IO Unit := do
       "connection authority did not restore the namespace"
     expectEq restored.identity connection.identity
       "connection authority did not restore the worker identity"
+    expectEq restored.workflowTaskCompletionMaximumRequestBytes
+      connection.maxSendMessageBytes
+      "connection authority did not restore the outbound request ceiling"
     expectEq restored.taskQueue "authority-queue"
       "the shared-queue default changed the connection's polled queue"
   finally
@@ -7206,6 +7937,12 @@ def main : IO Unit := do
   testCloseCancelsAndJoinsBothExactPolls
   testRejectedClaimDrainsPublishedOwner
   testHistoryAndImmutableReplyRetry
+  testPaginatedCompletionRestartsFrozenPages
+  testExhaustedBufferLossSettlesOriginalLease
+  testPaginationRetainsEagerReservationAcrossRestart
+  testCompletionPlanningFailureFailsExactLeaseAndContinues
+  testIntermediateCompletionResponseContainsTransferredTokens
+  testIntermediateCompletionResponseDefersOriginalTokenAlias
   testLegacyQuerySettlesThroughDirectRpc
   testWorkflowTaskLocalValidationFailuresContinue
   testHandlerFailureFailsLeaseAndContinues

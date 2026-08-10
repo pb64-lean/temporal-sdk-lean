@@ -21,6 +21,17 @@ lean_library(
 )
 
 lean_library(
+    name = "workflow_task_completion",
+    srcs = ["WorkflowTaskCompletion.lean"],
+    deps = [
+        ":client",
+        ":rpc_details",
+        "//lean/Temporal/Proto:worker_wire",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "capabilities",
     srcs = ["Capabilities.lean"],
     deps = ["//lean/Temporal/Proto:worker_wire"],
@@ -102,6 +113,7 @@ lean_library(
         ":liveness",
         ":local_activity_admission",
         ":poller_groups",
+        ":workflow_task_completion",
         ":workflow_cache",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:payloads",

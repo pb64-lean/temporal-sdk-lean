@@ -27,6 +27,7 @@ import Temporal.Worker.PollerGroups
 import Temporal.Worker.Runtime
 import Temporal.Worker.WorkflowCache
 import Temporal.Worker.WorkflowEngine
+import Temporal.Worker.WorkflowTaskCompletion
 import Temporal.Workflow.Activation
 import Temporal.Workflow.ActivationBuilder
 import Temporal.Workflow.API
@@ -66,7 +67,8 @@ together with generated canonical Temporal WorkflowService bindings, Worker
 runtime, and the language-neutral full-history and retained-session Workflow
 replay foundation. The Worker supports bounded sticky execution with
 incremental replay and full-history cache-miss recovery, plus capacity-reserved
-same-queue eager Activity execution with exact response correlation.
+same-queue eager Activity execution with exact response correlation and
+capability-gated, exact-size Workflow Task completion pagination.
 The Local Activity foundation provides Core-compatible durable markers, typed
 registration, bounded local retry execution, and retained streaming ownership
 across forced heartbeat Workflow Tasks, including durable pre-handoff and

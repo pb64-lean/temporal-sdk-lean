@@ -6,6 +6,7 @@ import Temporal.Worker.Liveness
 import Temporal.Worker.LocalActivityAdmission
 import Temporal.Worker.PollerGroups
 import Temporal.Worker.WorkflowCache
+import Temporal.Worker.WorkflowTaskCompletion
 import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.TaskFailure
 import Std.Sync.Mutex
@@ -885,10 +886,19 @@ structure Runtime where
   -/
   workflowTaskCompletionPaginationSupported : Bool := false
   /--
-  Generation-local server error threshold for a Workflow Task completion, in
-  bytes. Zero means that no usable threshold was advertised.
+  Generation-local maximum cumulative encoded size of standalone Commands the
+  server buffers across intermediate completion pages. The pagination-capable
+  service currently exposes its per-Workflow-Task buffer setting through this
+  field and charges each intermediate Command's standalone protobuf-encoded
+  size. Zero disables this buffer cap; it does not disable pagination.
   -/
   workflowTaskCompletionSizeLimitError : Nat := 0
+  /--
+  Local transport ceiling for one encoded Workflow Task completion request.
+  This stays stable across connection generations.
+  -/
+  workflowTaskCompletionMaximumRequestBytes : Nat :=
+    Temporal.Transport.defaultMaxMessageBytes
   /-- Deterministic retained-scope seam; production uses `connection`. -/
   runWorkerGenerationForTest : Option GenerationRunner := none
   /-- True only while the worker is running inside an exact retained scope. -/
@@ -970,6 +980,7 @@ def Runtime.ofConnection
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
+  workflowTaskCompletionMaximumRequestBytes := connection.maxSendMessageBytes
   temporalNamespace := connection.temporalNamespace
   taskQueue := connection.taskQueue
   identity := connection.identity
@@ -1007,12 +1018,15 @@ def Runtime.createForTest
       Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds)
     (maxEagerActivityReservationsPerWorkflowTask : Nat := 3)
     (workflowTaskCompletionPaginationSupported : Bool := false)
-    (workflowTaskCompletionSizeLimitError : Nat := 0) : Runtime := {
+    (workflowTaskCompletionSizeLimitError : Nat := 0)
+    (workflowTaskCompletionMaximumRequestBytes : Nat :=
+      Temporal.Transport.defaultMaxMessageBytes) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
   workflowTaskCompletionPaginationSupported
   workflowTaskCompletionSizeLimitError
+  workflowTaskCompletionMaximumRequestBytes
   runWorkerGenerationForTest
   temporalNamespace
   taskQueue
@@ -2750,46 +2764,89 @@ private def fetchHistoryFromStart
     next_page_token := ByteArray.empty
   })
 
+private inductive WorkflowCompletionError where
+  | planning (error : Temporal.Worker.WorkflowTaskCompletion.Error)
+  | delivery (error : Error)
+  /-- Completion preflight or delivery proved the original token safe to settle. -/
+  | safeToSettle (error : Error)
+  | intermediateResponse
+      (response :
+        _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse)
+
+private def workflowCompletionDeliveryError :
+    Temporal.Worker.WorkflowTaskCompletion.DeliveryError →
+      WorkflowCompletionError
+  | .invalidPlan =>
+      .safeToSettle (.localFailure .workflowResponse
+        "Workflow Task completion pagination produced an invalid page plan")
+  | .rpc error =>
+      .delivery (.remote .workflowResponse
+        "could not complete the Temporal workflow task" error)
+  | .retryDelay =>
+      .delivery (.localFailure .workflowResponse
+        "Workflow Task completion page retry delay failed")
+  | .actionRaised =>
+      .delivery (.localFailure .workflowResponse
+        "Workflow Task completion page RPC threw unexpectedly")
+  | .bufferLost error =>
+      .safeToSettle (.remote .workflowResponse
+        "Workflow Task completion buffer-loss restart budget was exhausted"
+        error)
+  | .bufferLostRetryDelay error =>
+      .safeToSettle (.remote .workflowResponse
+        "Workflow Task completion buffer-loss restart delay failed" error)
+  | .intermediateResponse response => .intermediateResponse response
+
 private def completeWorkflowLease
     (runtime : Runtime) (task : WorkflowTask)
     (resourceId : String) (reply : WorkflowReply)
     (advertiseSticky : Bool := false) :
-    IO (Except Error
+    IO (Except WorkflowCompletionError
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse) := do
-  let response ← match ← replyWithRetry runtime .workflowResponse
-      "could not complete the Temporal workflow task" 2 <|
-      runtime.service.completeWorkflowTask {
-        task_token := task.task_token
-        commands := reply.commands
-        messages := reply.messages
-        identity := runtime.identity
-        worker_instance_key := runtime.identity
-        sticky_attributes :=
-          if advertiseSticky then
-            runtime.sticky.map fun sticky => {
-              worker_task_queue := some {
-                name := sticky.taskQueue
-                kind := Temporal.Proto.taskQueueKindSticky
-                normal_name := runtime.taskQueue
-              }
-              schedule_to_start_timeout := some {
-                seconds := Int64.ofNat sticky.scheduleToStartTimeoutSeconds
-              }
-            }
-          else
-            none
-        return_new_workflow_task := false
-        force_create_new_workflow_task := reply.forceCreateNewWorkflowTask
-        query_results := reply.queryResults
-        «namespace» := runtime.temporalNamespace
-        resource_id := resourceId
-        sdk_metadata := some
-          (Temporal.Worker.Capabilities.workflowTaskCompletedMetadataWithCoreFlags
-            reply.coreUsedFlags)
-      } with
-    | .ok response => pure response
-    | .error error => return .error error
-  pure (.ok response)
+  let request :
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest := {
+    task_token := task.task_token
+    commands := reply.commands
+    messages := reply.messages
+    identity := runtime.identity
+    worker_instance_key := runtime.identity
+    sticky_attributes :=
+      if advertiseSticky then
+        runtime.sticky.map fun sticky => {
+          worker_task_queue := some {
+            name := sticky.taskQueue
+            kind := Temporal.Proto.taskQueueKindSticky
+            normal_name := runtime.taskQueue
+          }
+          schedule_to_start_timeout := some {
+            seconds := Int64.ofNat sticky.scheduleToStartTimeoutSeconds
+          }
+        }
+      else
+        none
+    return_new_workflow_task := false
+    force_create_new_workflow_task := reply.forceCreateNewWorkflowTask
+    query_results := reply.queryResults
+    «namespace» := runtime.temporalNamespace
+    resource_id := resourceId
+    sdk_metadata := some
+      (Temporal.Worker.Capabilities.workflowTaskCompletedMetadataWithCoreFlags
+        reply.coreUsedFlags)
+  }
+  let pages ← match Temporal.Worker.WorkflowTaskCompletion.plan
+      runtime.workflowTaskCompletionPaginationSupported
+      runtime.workflowTaskCompletionMaximumRequestBytes
+      runtime.workflowTaskCompletionSizeLimitError request with
+    | .ok pages => pure pages
+    | .error error => return .error (.planning error)
+  let backoff : IO (Except Unit Unit) := do
+    match ← sleepRetry runtime .workflowResponse with
+    | .ok () => pure (.ok ())
+    | .error _ => pure (.error ())
+  match ← Temporal.Worker.WorkflowTaskCompletion.deliver pages
+      (retryable runtime) backoff runtime.service.completeWorkflowTask with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (workflowCompletionDeliveryError error))
 
 private def heartbeat
     (runtime : Runtime)
@@ -3273,20 +3330,27 @@ private def handleEagerActivityTasks
   | none => pure (.ok ())
   | some error => pure (.error error)
 
-private def containUnexpectedFollowupWorkflowTask
-    (runtime : Runtime) (followup : Option WorkflowTask) :
+private def settleUnexpectedFollowupWorkflowTask
+    (runtime : Runtime) (followup : Option WorkflowTask)
+    (detail : String) :
     IO (Except Error Unit) := do
   let some followup := followup | return .ok ()
-  let detail :=
-    "Temporal returned an unexpected follow-up workflow task while immediate return was disabled"
   if followup.task_token.isEmpty then
     pure (.error (.localFailure .workflowResponse detail))
   else
     let resourceId :=
       (workflowResourceId? followup.workflow_execution).getD ""
-    match ← failTaskLease runtime followup resourceId detail with
-    | .ok () => pure (.error (.localFailure .workflowResponse detail))
-    | .error cleanup => pure (.error cleanup)
+    failTaskLease runtime followup resourceId detail
+
+private def containUnexpectedFollowupWorkflowTask
+    (runtime : Runtime) (followup : Option WorkflowTask) :
+    IO (Except Error Unit) := do
+  let some _ := followup | return .ok ()
+  let detail :=
+    "Temporal returned an unexpected follow-up workflow task while immediate return was disabled"
+  match ← settleUnexpectedFollowupWorkflowTask runtime followup detail with
+  | .ok () => pure (.error (.localFailure .workflowResponse detail))
+  | .error cleanup => pure (.error cleanup)
 
 private abbrev WorkflowCacheLease :=
   Temporal.Worker.WorkflowCache.Lease RetainedWorkflow
@@ -3908,7 +3972,88 @@ private partial def workflowLoop
                     | .error error => pure (.error error)
                     | .ok () =>
                         workflowLoop runtime signals activities readiness .clear
-        | .error error =>
+        | .error (.planning planningError) =>
+            let detail :=
+              s!"Workflow Task completion could not be represented within the configured request limits: {repr planningError}"
+            let reservationCleanup ← releaseEagerActivityReservations
+              activities eagerCompletion.reservations
+            let preparedCleanup ← dropPrepared runtime prepared true
+            -- No completion page was sent, so the original Workflow Task
+            -- token remains ours and must receive one terminal failure. Drop
+            -- retained state and reset sticky routing before that publication
+            -- can enqueue a successor task.
+            let taskSettlement ← failTaskLease runtime task resourceId detail
+            match taskSettlement with
+            | .error cleanup => pure (.error cleanup)
+            | .ok () =>
+                match reservationCleanup with
+                | .error cleanup => pure (.error cleanup)
+                | .ok () =>
+                    match preparedCleanup with
+                    | .error cleanup => pure (.error cleanup)
+                    | .ok () =>
+                        workflowLoop runtime signals activities readiness .clear
+        | .error (.safeToSettle error) =>
+            let reservationCleanup ← releaseEagerActivityReservations
+              activities eagerCompletion.reservations
+            let preparedCleanup ← dropPrepared runtime prepared true
+            -- Plan validation happens before transmission, while canonical
+            -- buffer loss proves the server cleared every accepted page. Both
+            -- leave the original token valid. Settle it only after sticky/cache
+            -- state is dropped.
+            let taskSettlement ←
+              failTaskLease runtime task resourceId error.detail
+            match taskSettlement with
+            | .error cleanup => pure (.error cleanup)
+            | .ok () =>
+                match reservationCleanup with
+                | .error cleanup => pure (.error cleanup)
+                | .ok () =>
+                    match preparedCleanup with
+                    | .error cleanup => pure (.error cleanup)
+                    | .ok () => pure (.error error)
+        | .error (.intermediateResponse response) =>
+            -- A nonterminal acknowledgement must be empty. If a peer
+            -- transfers either token kind anyway, settle every transferred
+            -- token before cache cleanup or the protocol failure can stop us.
+            let detail :=
+              "Temporal returned task data for an intermediate Workflow Task completion page"
+            let eagerSettlement ← handleEagerActivityTasks activities
+              task.workflow_execution
+              (task.workflow_type.map (·.name) |>.getD "") false
+              eagerCompletion.reservations response.activity_tasks
+            let originalReturned := response.workflow_task.any fun followup =>
+              followup.task_token == task.task_token
+            -- A returned copy of the original token is not a new transfer.
+            -- Ignore its untrusted query/execution metadata and settle it below
+            -- through the accepted task and resource identity. Distinct tokens
+            -- remain separate obligations and are contained first.
+            let followupSettlement ← if originalReturned then
+                pure (.ok ())
+              else
+                settleUnexpectedFollowupWorkflowTask
+                  runtime response.workflow_task detail
+            let preparedCleanup ← dropPrepared runtime prepared true
+            -- An intermediate request never consumes the original token. If
+            -- the malformed response aliases it as a follow-up, settle it only
+            -- here, from trusted original metadata, after sticky/cache state is
+            -- dropped. This also settles the original after distinct transfers.
+            let originalSettlement ←
+              failTaskLease runtime task resourceId detail
+            let anomaly := Error.localFailure .workflowResponse detail
+            match eagerSettlement with
+            | .error cleanup => pure (.error cleanup)
+            | .ok () =>
+                match followupSettlement with
+                | .error cleanup => pure (.error cleanup)
+                | .ok () =>
+                    match originalSettlement with
+                    | .error cleanup => pure (.error cleanup)
+                    | .ok () =>
+                        match preparedCleanup with
+                        | .error cleanup => pure (.error cleanup)
+                        | .ok () => pure (.error anomaly)
+        | .error (.delivery error) =>
             let reservationCleanup ← releaseEagerActivityReservations
               activities eagerCompletion.reservations
             let preparedCleanup ← dropPrepared runtime prepared true
@@ -4802,7 +4947,8 @@ private def Runtime.startOnGeneration
 
 /--
 Rebind the polled queue, namespace, worker identity, and service to the
-connection owner's authoritative values.  `Runtime.start` applies this before
+connection owner's authoritative values, including its local request ceiling.
+`Runtime.start` applies this before
 starting any connection-backed worker, so a record update on the runtime can
 never desync the polled queue from the connection's published
 `Owner.taskQueue`.
@@ -4815,6 +4961,7 @@ def Runtime.withConnectionAuthority
   temporalNamespace := connection.temporalNamespace
   taskQueue := connection.taskQueue
   identity := connection.identity
+  workflowTaskCompletionMaximumRequestBytes := connection.maxSendMessageBytes
 }
 
 private def Runtime.startOnConnection

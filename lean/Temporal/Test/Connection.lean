@@ -70,6 +70,14 @@ private def processPrivateProvider
     taskQueuePolicy := .processPrivate
   })
 
+private def recordingHooks
+    (configurations : IO.Ref (Array Temporal.Transport.Configuration)) :
+    Temporal.Worker.Connection.CreationHooks := {
+  createChannel := fun configuration => do
+    configurations.modify (·.push configuration)
+    Temporal.Transport.SharedChannel.create configuration
+}
+
 private def closeOwner
     (owner : Temporal.Worker.Connection.Owner) : IO Unit := do
   match ← owner.close with
@@ -118,6 +126,61 @@ private def testSharedTaskQueueIsDefault : IO Unit := do
   finally
     closeOwner first
     closeOwner second
+
+private def testMessageSizeConfigurationAndDefaults : IO Unit := do
+  let defaultCalls ← IO.mkRef (0 : Nat)
+  let defaultConfigurations ←
+    IO.mkRef (#[] : Array Temporal.Transport.Configuration)
+  let defaultOwner ← match ←
+      Temporal.Worker.Connection.createWithHooks
+        (provider defaultCalls) (recordingHooks defaultConfigurations) with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"default message-size connection failed: {repr error}"
+  try
+    let configurations ← defaultConfigurations.get
+    expectEq configurations.size 2
+      "default connection did not configure both owned channels"
+    expect (configurations.all fun configuration =>
+        configuration.maxSendMessageBytes ==
+          Temporal.Transport.defaultMaxMessageBytes &&
+        configuration.maxReceiveMessageBytes ==
+          Temporal.Transport.defaultMaxMessageBytes)
+      "Access defaults did not reach both transport channel configurations"
+    expectEq defaultOwner.maxSendMessageBytes
+      Temporal.Transport.defaultMaxMessageBytes
+      "connection owner changed the default outbound request ceiling"
+  finally
+    closeOwner defaultOwner
+
+  let configuredSend := 6 * 1024 * 1024
+  let configuredReceive := 9 * 1024 * 1024
+  let configuredConfigurations ←
+    IO.mkRef (#[] : Array Temporal.Transport.Configuration)
+  let configuredOwner ← match ←
+      Temporal.Worker.Connection.createWithHooks
+        (pure (.ok {
+          address := "http://127.0.0.1:1"
+          temporalNamespace := "configured-namespace"
+          taskQueue := "configured-queue"
+          maxSendMessageBytes := configuredSend
+          maxReceiveMessageBytes := configuredReceive
+        })) (recordingHooks configuredConfigurations) with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"configured message-size connection failed: {repr error}"
+  try
+    let configurations ← configuredConfigurations.get
+    expectEq configurations.size 2
+      "configured connection did not configure both owned channels"
+    expect (configurations.all fun configuration =>
+        configuration.maxSendMessageBytes == configuredSend &&
+        configuration.maxReceiveMessageBytes == configuredReceive)
+      "configured message ceilings did not reach both transport channels"
+    expectEq configuredOwner.maxSendMessageBytes configuredSend
+      "connection owner lost its configured outbound request ceiling"
+  finally
+    closeOwner configuredOwner
 
 private def testProcessPrivateQueuePolicyMintsFreshSuffixes : IO Unit := do
   let calls ← IO.mkRef (0 : Nat)
@@ -214,6 +277,7 @@ private def testProviderFailureIsOwnerFree : IO Unit := do
 
 def main : IO Unit := do
   testSharedTaskQueueIsDefault
+  testMessageSizeConfigurationAndDefaults
   testProcessPrivateQueuePolicyMintsFreshSuffixes
   testInvalidAccessFailsOwnerFree
   testProviderFailureIsOwnerFree

@@ -32,8 +32,8 @@ Every acquisition mints a fresh UUIDv4 worker identity under either policy.
 
 Connection configuration and credential rotation are deliberately separate
 seams.  The `AccessProvider` supplies *where and as whom* — endpoint,
-namespace, task queue, deadline — and is consulted exactly once per
-acquisition; those identities are pinned for the life of the returned owner
+namespace, task queue, deadline, and message ceilings — and is consulted once
+per acquisition; those identities are pinned for the life of the returned owner
 and the provider is never re-invoked.  Rotating credential material must not
 be fetched there: it flows through
 `Temporal.Transport.CallCredentials.ofProvider` inside `Access.credentials`,
@@ -73,6 +73,7 @@ deriving BEq, DecidableEq, Repr
 The complete connection material one acquisition needs.  `taskQueue` is the
 queue this worker serves; `taskQueuePolicy` selects whether the owner polls
 it directly (the default) or derives a fresh process-private queue from it.
+The message ceilings become the exact limits on both owned transport channels.
 -/
 structure Access where
   /-- `http[s]://host[:port]` endpoint text, parsed with the SDK policy. -/
@@ -82,6 +83,10 @@ structure Access where
   taskQueuePolicy : TaskQueuePolicy := .shared
   credentials : Temporal.Transport.CallCredentials := .anonymous
   deadline : Temporal.Transport.RpcDeadline := .default
+  /-- Maximum uncompressed bytes accepted for one outbound request message. -/
+  maxSendMessageBytes : Nat := Temporal.Transport.defaultMaxMessageBytes
+  /-- Maximum bytes accepted for one inbound response message. -/
+  maxReceiveMessageBytes : Nat := Temporal.Transport.defaultMaxMessageBytes
 
 /--
 Caller-supplied acquisition effect resolving the connection configuration —
@@ -201,6 +206,8 @@ structure Owner where
   endpointIdentity : String
   taskQueue : String
   identity : String
+  /-- Actual outbound request-message ceiling applied to both owned channels. -/
+  maxSendMessageBytes : Nat
   private workflowChannel :
     Temporal.Transport.SharedChannel Grpc.Client.Connection
   /--
@@ -310,6 +317,8 @@ private def refinedConfiguration
     endpoint
     credentials := access.credentials
     deadline := access.deadline
+    maxSendMessageBytes := access.maxSendMessageBytes
+    maxReceiveMessageBytes := access.maxReceiveMessageBytes
   }
 
 /--
@@ -401,6 +410,7 @@ def createWithHooks
         endpointIdentity := configuration.endpoint.canonicalIdentity
         taskQueue
         identity := identityPrefix ++ nonce
+        maxSendMessageBytes := configuration.maxSendMessageBytes
         workflowChannel
         workerChannel
         close := do

@@ -76,8 +76,11 @@ structure NamespaceDescription where
   /-- Whether this namespace accepts paginated Workflow Task completions. -/
   workflowTaskCompletionPaginationSupported : Bool := false
   /--
-  Server error threshold for one Workflow Task completion, in bytes. Zero
-  means that no usable threshold was advertised.
+  Maximum cumulative encoded size of standalone Commands Temporal buffers
+  across intermediate Workflow Task completion pages. The pagination-capable
+  service currently exposes its per-Workflow-Task buffer setting through this
+  field and charges each intermediate Command's standalone protobuf-encoded
+  size. Zero disables this buffer cap; it does not disable pagination.
   -/
   workflowTaskCompletionSizeLimitError : Nat := 0
   pollerGroupsInfo : Option PollerGroupsInfo := none
