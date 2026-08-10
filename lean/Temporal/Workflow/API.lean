@@ -649,6 +649,105 @@ end Activity
 
 namespace LocalActivity
 
+abbrev RetryPolicy := _root_.temporal.api.common.v1.RetryPolicy
+abbrev CloseTimeouts := Activity.CloseTimeouts
+
+/--
+Workflow-side policy for one typed worker-local Activity invocation. Unlike
+the raw Worker compatibility boundary, this typed boundary rejects malformed
+timeout and RetryPolicy fields deterministically before scheduler allocation.
+-/
+structure Options where
+  closeTimeouts : CloseTimeouts
+  activityId : String := ""
+  header : Option Activation.Header := none
+  scheduleToStartTimeout : Option Duration := none
+  retryPolicy : Option RetryPolicy := none
+  localRetryThreshold : Option Duration := none
+  cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED
+  cancellationScope : CancellationScope := .inherit
+
+/-- Duration field attribution for deterministic typed-option failures. -/
+inductive DurationField where
+  | scheduleToClose
+  | scheduleToStart
+  | startToClose
+  | retryInitialInterval
+  | retryMaximumInterval
+  | localRetryThreshold
+deriving BEq, DecidableEq, Repr
+
+/-- A typed Local Activity option rejected before scheduler allocation. -/
+inductive OptionsError where
+  | invalidActivityType (value : String)
+  | invalidActivityId (value : String)
+  | invalidDuration (field : DurationField)
+  | invalidRetryBackoffCoefficient (value : Float)
+  | invalidRetryMaximumAttempts (value : Int32)
+  | unknownCancellationType (value : Int32)
+deriving Repr
+
+private def positiveCanonicalDuration (value : Duration) : Bool :=
+  value.seconds >= 0 && value.seconds <= 315_576_000_000 &&
+    value.nanos >= 0 && value.nanos < 1_000_000_000 &&
+    (value.seconds > 0 || value.nanos > 0)
+
+private def nonnegativeCanonicalDuration (value : Duration) : Bool :=
+  value.seconds >= 0 && value.seconds <= 315_576_000_000 &&
+    value.nanos >= 0 && value.nanos < 1_000_000_000
+
+private def validatePositiveDuration
+    (field : DurationField) (value : Duration) : Except OptionsError Unit :=
+  unless positiveCanonicalDuration value do
+    throw (.invalidDuration field)
+
+private def validateOptionalPositiveDuration
+    (field : DurationField) (value : Option Duration) :
+    Except OptionsError Unit := do
+  if let some duration := value then
+    validatePositiveDuration field duration
+
+private def validateOptionalNonnegativeDuration
+    (field : DurationField) (value : Option Duration) :
+    Except OptionsError Unit := do
+  if let some duration := value then
+    unless nonnegativeCanonicalDuration duration do
+      throw (.invalidDuration field)
+
+/-- Validate a typed Local Activity invocation before it owns scheduler state. -/
+def Options.validate
+    (options : Options) (activityType : String) : Except OptionsError Unit := do
+  unless _root_.Temporal.Identifiers.isSafeNonBlank activityType do
+    throw (.invalidActivityType activityType)
+  unless options.activityId.isEmpty ||
+      _root_.Temporal.Identifiers.isSafeNonBlank options.activityId do
+    throw (.invalidActivityId options.activityId)
+  match options.closeTimeouts with
+  | .scheduleToClose timeout =>
+      validatePositiveDuration .scheduleToClose timeout
+  | .startToClose timeout =>
+      validatePositiveDuration .startToClose timeout
+  | .both scheduleToClose startToClose =>
+      validatePositiveDuration .scheduleToClose scheduleToClose
+      validatePositiveDuration .startToClose startToClose
+  validateOptionalPositiveDuration .scheduleToStart
+    options.scheduleToStartTimeout
+  validateOptionalNonnegativeDuration .localRetryThreshold
+    options.localRetryThreshold
+  if let some retryPolicy := options.retryPolicy then
+    validateOptionalNonnegativeDuration .retryInitialInterval
+      retryPolicy.initial_interval
+    validateOptionalNonnegativeDuration .retryMaximumInterval
+      retryPolicy.maximum_interval
+    let coefficient := retryPolicy.backoff_coefficient
+    unless coefficient == 0.0 ||
+        (coefficient.isFinite && coefficient >= 1.0) do
+      throw (.invalidRetryBackoffCoefficient coefficient)
+    unless retryPolicy.maximum_attempts >= 0 do
+      throw (.invalidRetryMaximumAttempts retryPolicy.maximum_attempts)
+  unless options.cancellationType.isKnown do
+    throw (.unknownCancellationType options.cancellationType.toInt32)
+
 /-- A deterministic future for one worker-local Activity execution. -/
 structure Handle where
   private mk ::
@@ -657,9 +756,10 @@ deriving BEq, Repr
 
 /--
 Queue one generated SDK Core Local Activity request. The operation sequence is
-owned by the Workflow scheduler, and the SDK-owned cancellation argument uses
-SDK Core's `TRY_CANCEL` language default. Callers should leave the generated
-`seq` and `cancellation_type` fields at zero and select non-default policy here.
+owned by the Workflow scheduler. This raw compatibility API retains its
+historical `TRY_CANCEL` default; the typed API uses SDK Core's recommended
+`WAIT_CANCELLATION_COMPLETED` language default. Callers should leave the
+generated `seq` and `cancellation_type` fields at zero and select policy here.
 -/
 def start
     (request : Request)
@@ -713,6 +813,70 @@ private def backoffTimerAttributes
   start_to_fire_timeout := some duration
 }
 
+private def canonicalTimestamp
+    (value : _root_.google.protobuf.Timestamp) : Bool :=
+  -62_135_596_800 <= value.seconds &&
+    value.seconds <= 253_402_300_799 &&
+    value.nanos >= 0 && value.nanos < 1_000_000_000
+
+private inductive BackoffValidation where
+  | rawCompatible
+  | strictTyped
+
+private def checkedBackoff
+    (validation : BackoffValidation)
+    (backoff : _root_.coresdk.activity_result.DoBackoff) :
+    Except String
+      (UInt32 × Duration × Option _root_.google.protobuf.Timestamp) := do
+  if backoff.attempt == 0 then
+    throw "durable backoff omitted its next attempt"
+  let some duration := backoff.backoff_duration
+    | throw "durable backoff omitted its duration"
+  match validation with
+  | .rawCompatible =>
+      pure (backoff.attempt, duration, backoff.original_schedule_time)
+  | .strictTyped =>
+      unless nonnegativeCanonicalDuration duration do
+        throw "durable backoff duration is not canonical and nonnegative"
+      let some originalScheduleTime := backoff.original_schedule_time
+        | throw "durable backoff omitted its original schedule time"
+      unless canonicalTimestamp originalScheduleTime do
+        throw "durable backoff original schedule time is not canonical"
+      pure (backoff.attempt, duration, some originalScheduleTime)
+
+private partial def awaitTerminal
+    (handle : Handle)
+    (request : Request)
+    (cancellationType : CancellationType)
+    (cancellationScope : CancellationScope)
+    (backoffValidation : BackoffValidation) :
+    StatefulWorkflow Shared Activation.LocalActivityResolution := do
+  let resolution ← await handle
+  match resolution.status with
+  | some (.backoff backoff) =>
+      match checkedBackoff backoffValidation backoff with
+      | .error detail => malformedResolution detail
+      | .ok (attempt, duration, originalScheduleTime) =>
+          let timer ← Timer.sleep
+            (backoffTimerAttributes handle attempt duration)
+            cancellationScope
+          match timer with
+          | .canceled => pure canceledDuringBackoff
+          | .fired =>
+              let nextRequest := {
+                request with
+                seq := 0
+                attempt
+                original_schedule_time := originalScheduleTime
+              }
+              let nextHandle ← start nextRequest cancellationType
+                cancellationScope
+              awaitTerminal nextHandle nextRequest cancellationType
+                cancellationScope backoffValidation
+  | some (.completed _) | some (.failed _) | some (.cancelled _) =>
+      pure resolution
+  | none => malformedResolution "status is missing"
+
 /--
 Execute a Local Activity through any durable backoff requested by SDK Core.
 Each durable wait is an ordinary Temporal Timer, followed by a fresh global
@@ -720,37 +884,204 @@ operation sequence carrying Core's next attempt and original schedule time.
 Cancellation during that Timer returns a direct canceled Core resolution and
 does not create another attempt.
 -/
-partial def execute
+def execute
     (request : Request)
     (cancellationType : CancellationType := .TRY_CANCEL)
     (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Activation.LocalActivityResolution := do
   let handle ← start request cancellationType cancellationScope
-  let resolution ← await handle
+  awaitTerminal handle request cancellationType cancellationScope
+    .rawCompatible
+
+/-- A typed future for exactly one Local Activity attempt group. -/
+structure TypedHandle (Output : Type) where
+  private mk ::
+  private raw : Handle
+  activityName : String
+  activityId : String
+  private request : Request
+  private cancellationScope : CancellationScope
+  private outputCodec : Payloads.Codec Output
+
+/--
+The resolution of one Local Activity attempt group. Durable backoff remains
+explicit because it starts a Timer and then a new scheduler operation.
+-/
+inductive AttemptResult (Output : Type) where
+  | completed (value : Output)
+  | failed (failure : Failure)
+  | canceled (failure : Failure)
+  | backoff (value : _root_.coresdk.activity_result.DoBackoff)
+
+/-- Terminal typed Local Activity result after following durable backoff. -/
+inductive Result (Output : Type) where
+  | completed (value : Output)
+  | failed (failure : Failure)
+  | canceled (failure : Failure)
+deriving Inhabited
+
+private def durationLessThan (left right : Duration) : Bool :=
+  left.seconds < right.seconds ||
+    (left.seconds == right.seconds && left.nanos < right.nanos)
+
+private def minimumDuration (left right : Duration) : Duration :=
+  if durationLessThan left right then left else right
+
+private def closeTimeoutValues :
+    CloseTimeouts → Option Duration × Option Duration
+  | .scheduleToClose timeout => (some timeout, none)
+  | .startToClose timeout => (none, some timeout)
+  | .both scheduleToClose startToClose =>
+      (some scheduleToClose, some startToClose)
+
+private def normalizedRetryPolicy : Option RetryPolicy → Option RetryPolicy
+  | none => none
+  | some policy =>
+      let initial := policy.initial_interval.getD { seconds := 1 }
+      let maximum := policy.maximum_interval.map fun value =>
+        if durationLessThan value initial then initial else value
+      some {
+        policy with
+        backoff_coefficient :=
+          if policy.backoff_coefficient == 0.0 then 2.0
+          else policy.backoff_coefficient
+        maximum_interval := maximum
+      }
+
+private def typedRequest
+    (definition : _root_.Temporal.Activity.Definition Input Output)
+    (input : Input) (options : Options) (activityId : String) : Request :=
+  let (scheduleToClose, requestedStartToClose) :=
+    closeTimeoutValues options.closeTimeouts
+  let scheduleToStart := match scheduleToClose,
+      options.scheduleToStartTimeout with
+    | some total, some waiting => some (minimumDuration waiting total)
+    | some total, none => some total
+    | none, waiting => waiting
+  let startToClose := match scheduleToClose, requestedStartToClose with
+    | some total, some running => some (minimumDuration running total)
+    | _, running => running
+  {
+    activity_id := activityId
+    activity_type := definition.name
+    headers := options.header.map (fun header => header.fields) |>.getD {}
+    arguments := (definition.inputCodec.encode input).payloads
+    schedule_to_close_timeout := scheduleToClose
+    schedule_to_start_timeout := scheduleToStart
+    start_to_close_timeout := startToClose
+    retry_policy := normalizedRetryPolicy options.retryPolicy
+    local_retry_threshold := some <|
+      options.localRetryThreshold.getD { seconds := 60 }
+    cancellation_type := options.cancellationType
+  }
+
+private def invalidTypedOptions
+    (definition : _root_.Temporal.Activity.Definition Input Output)
+    (error : OptionsError) : StatefulWorkflow Shared α :=
+  ⟨fun _ => .abort (.handlerFailure
+    s!"Local Activity '{definition.name}' options are invalid: {repr error}")⟩
+
+/-- Schedule one typed Local Activity attempt group in deterministic order. -/
+def startTyped
+    (definition : _root_.Temporal.Activity.Definition Input Output)
+    (input : Input) (options : Options) :
+    StatefulWorkflow Shared (TypedHandle Output) :=
+  match options.validate definition.name with
+  | .error error => invalidTypedOptions definition error
+  | .ok () =>
+      ⟨fun next =>
+        .allocateOperation .localActivity fun seq =>
+          let activityId :=
+            if options.activityId.isEmpty then toString seq.value
+            else options.activityId
+          let request := typedRequest definition input options activityId
+          .emit (.createLocalActivity seq request options.cancellationScope)
+            (next ⟨⟨seq⟩, definition.name, activityId, request,
+              options.cancellationScope, definition.outputCodec⟩)⟩
+
+/-- Request cancellation of this exact typed Local Activity attempt group. -/
+def cancelTyped (handle : TypedHandle Output) :
+    StatefulWorkflow Shared Unit :=
+  cancel handle.raw
+
+private def malformedTypedResolution
+    (handle : TypedHandle Output) (detail : String) :
+    StatefulWorkflow Shared α :=
+  ⟨fun _ => .abort (.malformedData
+    s!"Local Activity '{handle.activityName}' ('{handle.activityId}') resolution is invalid: {detail}")⟩
+
+private def decodeTypedResolution
+    (handle : TypedHandle Output)
+    (resolution : Activation.LocalActivityResolution) :
+    StatefulWorkflow Shared (AttemptResult Output) := do
   match resolution.status with
+  | some (.completed completed) =>
+      let some payload := completed.result
+        | malformedTypedResolution handle "completed result payload is missing"
+      match handle.outputCodec.decode { payloads := #[payload] } with
+      | .ok value => pure (.completed value)
+      | .error error =>
+          malformedTypedResolution handle
+            s!"completed result data cannot be decoded: {repr error}"
+  | some (.failed failed) =>
+      let some failure := failed.failure
+        | malformedTypedResolution handle "failure is missing"
+      pure (.failed failure)
+  | some (.cancelled canceled) =>
+      let some failure := canceled.failure
+        | malformedTypedResolution handle "cancellation failure is missing"
+      pure (.canceled failure)
   | some (.backoff backoff) =>
-      if backoff.attempt == 0 then
-        malformedResolution "durable backoff omitted its next attempt"
-      else
-        let some duration := backoff.backoff_duration
-          | malformedResolution "durable backoff omitted its duration"
-        let timer ← Timer.sleep
-          (backoffTimerAttributes handle backoff.attempt duration)
-          cancellationScope
-        match timer with
-        | .fired =>
-            execute {
-                request with
-                seq := 0
-                attempt := backoff.attempt
-                original_schedule_time := backoff.original_schedule_time
-              } cancellationType
-              cancellationScope
-        | .canceled =>
-            pure canceledDuringBackoff
-  | some (.completed _) | some (.failed _) | some (.cancelled _) =>
-      pure resolution
-  | none => malformedResolution "status is missing"
+      match checkedBackoff .strictTyped backoff with
+      | .ok _ => pure (.backoff backoff)
+      | .error detail => malformedTypedResolution handle detail
+  | none => malformedTypedResolution handle "status is missing"
+
+/-- Await one typed attempt group, retaining durable backoff as a value. -/
+def awaitTyped (handle : TypedHandle Output) :
+    StatefulWorkflow Shared (AttemptResult Output) := do
+  decodeTypedResolution handle (← await handle.raw)
+
+/--
+Schedule and await exactly one typed Local Activity attempt group. This is an
+inspection/custom-control-flow API: a returned backoff is not itself a typed
+continuation. Use `executeTyped` to preserve the frozen request automatically
+through its Timer and later attempt.
+-/
+def executeOnceTyped
+    (definition : _root_.Temporal.Activity.Definition Input Output)
+    (input : Input) (options : Options) :
+    StatefulWorkflow Shared (AttemptResult Output) := do
+  let handle ← startTyped definition input options
+  awaitTyped handle
+
+/--
+Execute a typed Local Activity through every durable backoff Timer. The
+cancellation scope, stable identity, arguments, headers, and retry settings
+are preserved when a later attempt receives a fresh operation sequence.
+-/
+def executeTyped
+    (definition : _root_.Temporal.Activity.Definition Input Output)
+    (input : Input) (options : Options) :
+    StatefulWorkflow Shared (Result Output) := do
+  let handle ← startTyped definition input options
+  let resolution ← awaitTerminal handle.raw handle.request
+    handle.request.cancellation_type handle.cancellationScope .strictTyped
+  match ← decodeTypedResolution handle resolution with
+  | .completed value => pure (.completed value)
+  | .failed failure => pure (.failed failure)
+  | .canceled failure => pure (.canceled failure)
+  | .backoff _ =>
+      malformedTypedResolution handle
+        "terminal durable driver returned an unresolved backoff"
+
+/-- Execute a typed Local Activity and propagate its exact terminal Failure. -/
+def executeTypedOrFail
+    (definition : _root_.Temporal.Activity.Definition Input Output)
+    (input : Input) (options : Options) : StatefulWorkflow Shared Output := do
+  match ← executeTyped definition input options with
+  | .completed value => pure value
+  | .failed failure | .canceled failure => Workflow.fail failure
 
 end LocalActivity
 

@@ -75,10 +75,10 @@ same-queue eager Activity execution with exact response correlation and
 capability-gated, exact-size Workflow Task completion pagination.
 Server Activities share one typed name/input/output contract between Workflow
 invocation and Worker registration, with canonical result-failure envelopes.
-The Local Activity foundation provides Core-compatible durable markers, typed
-registration, bounded local retry execution, and retained streaming ownership
-across forced heartbeat Workflow Tasks, including durable pre-handoff and
-policy-correct retained in-flight cancellation.
+The Local Activity foundation provides Core-compatible durable markers, shared
+typed invocation and registration, bounded local retry execution, and retained
+streaming ownership across forced heartbeat Workflow Tasks, including durable
+pre-handoff and policy-correct retained in-flight cancellation.
 The Workflow boundary includes canonical protocol-message Update delivery and
 synchronous acceptance, rejection, and completion handling, plus durable
 patch/deprecation decisions for replay-compatible Workflow code evolution.

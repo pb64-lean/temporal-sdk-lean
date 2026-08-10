@@ -1,3 +1,4 @@
+import Temporal.Activity
 import Temporal.Worker.LocalActivity
 
 namespace Temporal.Test.LocalActivityWorker
@@ -37,6 +38,25 @@ private def multiplePayloadCodec : Payloads.Codec String := {
     payloads := #[Payloads.stringPayload value, Payloads.stringPayload value]
   }
   decode := stringCodec.decode
+}
+
+private def definitionInputCodec : Payloads.Codec String := {
+  encode := stringCodec.encode
+  decode := fun payloads => do
+    let value ← stringCodec.decode payloads
+    pure ("definition-input:" ++ value)
+}
+
+private def definitionOutputCodec : Payloads.Codec String := {
+  encode := fun value => stringCodec.encode ("definition-output:" ++ value)
+  decode := stringCodec.decode
+}
+
+private def localActivityDefinition :
+    Temporal.Activity.Definition String String := {
+  name := "definition-echo"
+  inputCodec := definitionInputCodec
+  outputCodec := definitionOutputCodec
 }
 
 private def durationMilliseconds (milliseconds : Nat) : LocalActivity.Duration := {
@@ -221,6 +241,47 @@ private def testRegistryTypedSuccessAndNormalization : IO Unit := do
       | .ok value => expectEq value "world" "typed result"
       | .error error => fail s!"result was not a string payload: {repr error}"
   | none => fail "typed body did not produce a generated completed result"
+
+private def testRegisterDefinitionUsesSharedContract : IO Unit := do
+  let sawHandler ← IO.mkRef false
+  let handler : LocalActivity.Handler String String :=
+    fun input context cancellation => do
+      expectEq input "definition-input:hello" "definition input codec"
+      expectEq context.request.activity_type localActivityDefinition.name
+        "definition activity name dispatch"
+      expectEq context.attempt 1 "definition handler attempt"
+      expect (!(← cancellation.isCancelled))
+        "definition handler was unexpectedly cancelled"
+      sawHandler.set true
+      pure (.ok (input ++ ":handled"))
+  let registry ←
+    match LocalActivity.Registry.empty.registerDefinition
+        localActivityDefinition handler with
+    | .ok registry => pure registry
+    | .error error =>
+        fail s!"definition registration failed: {repr error}"
+  expectEq registry.names #[localActivityDefinition.name]
+    "definition registered name"
+  match registry.registerDefinition localActivityDefinition handler with
+  | .error (.duplicateName name) =>
+      expectEq name localActivityDefinition.name
+        "definition duplicate name"
+  | .error error =>
+      fail s!"definition duplicate changed error: {repr error}"
+  | .ok _ => fail "duplicate definition registration succeeded"
+  let completion ← executeOk registry
+    (request (activityType := localActivityDefinition.name))
+  expect (← sawHandler.get) "definition handler was not dispatched"
+  match completedPayload? completion with
+  | some payload =>
+      match Payloads.stringAt #[payload] 0 "definition result" with
+      | .ok value =>
+          expectEq value
+            "definition-output:definition-input:hello:handled"
+            "definition output codec"
+      | .error error =>
+          fail s!"definition result was not a string payload: {repr error}"
+  | none => fail "definition handler did not produce a completed result"
 
 private def testBoundaryFailuresAreTerminal : IO Unit := do
   let registry ← register
@@ -2866,6 +2927,7 @@ private def testBatchOwnerCancellationJoinsBodies : IO Unit := do
 
 def run : IO Unit := do
   testRegistryTypedSuccessAndNormalization
+  testRegisterDefinitionUsesSharedContract
   testBoundaryFailuresAreTerminal
   testBoundedExponentialRetry
   testNextRetryDelayOverride

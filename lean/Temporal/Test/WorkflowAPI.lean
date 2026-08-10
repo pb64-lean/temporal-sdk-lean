@@ -2380,6 +2380,7 @@ private def testLocalActivityBackoffCancellationScope : IO Unit := do
       match (final.actions[0]? : Option Action.Action) with
       | some (.createLocalActivity operationSeq request actualScope) =>
           expect (operationSeq.value == 3 && request.attempt == 2 &&
+              request.original_schedule_time.isNone &&
               actualScope == .detached)
             "detached Local Activity backoff did not preserve its retry chain"
       | _ => fail "fired detached backoff did not create its next attempt"

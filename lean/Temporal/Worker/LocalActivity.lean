@@ -2,6 +2,7 @@ import Coresdk.ActivityResult.activity_result
 import Coresdk.WorkflowCommands.workflow_commands
 import Std.Sync.Mutex
 import Std.Time.DateTime.Timestamp
+import Temporal.Activity
 import Temporal.Cancellation
 import Temporal.Identifiers
 import Temporal.Payloads
@@ -152,6 +153,17 @@ def register
               (codecFailure "LocalActivityOutputEncodeError" "result") true
         pure (.succeeded result)
   pure { entries := registry.entries.push { name, run } }
+
+/--
+Register a shared typed Activity definition for Local Activity execution.
+Validation and type erasure use the same path as direct registry registration.
+-/
+def registerDefinition
+    (registry : Registry)
+    (definition : Temporal.Activity.Definition Input Output)
+    (handler : Handler Input Output) : Except RegistrationError Registry :=
+  registry.register definition.name definition.inputCodec
+    definition.outputCodec handler
 
 end Registry
 

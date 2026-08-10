@@ -193,9 +193,21 @@ heartbeat Workflow Tasks. Its `maxCachedWorkflows` must be at least
 `maxConcurrentWorkflowTasks`, preventing cache saturation from falling back to
 synchronous full replay.
 
-Typed Local Activities are installed through a
-`Temporal.Worker.LocalActivity.Registry` and its `BatchExecutor`, then attached
-to the Workflow Engine registry. `maxConcurrentLocalActivities` on
+The same `Temporal.Activity.Definition` used by server Activities is also the
+typed Local Activity contract. Workflow code calls
+`Workflow.LocalActivity.startTyped`, `executeOnceTyped`, or `executeTyped`;
+Workers install that definition with
+`Temporal.Worker.LocalActivity.Registry.registerDefinition` and attach its
+`BatchExecutor` to the Workflow Engine registry. One-attempt waits preserve a
+validated durable-backoff result, while `executeTyped` runs the ordinary Timer
+and later attempt sequence to a completed, failed, or canceled typed result.
+The one-attempt result is inspect-only; `executeTyped` is the API that retains
+the frozen typed request across retries. Typed options reject malformed timeout
+and RetryPolicy fields before scheduler allocation, while the raw Worker
+boundary retains its Core-compatible field normalization.
+Core Local Activity success contains exactly one Payload, so a registered
+output codec must encode exactly one; input codecs may encode any number.
+`maxConcurrentLocalActivities` on
 `Runtime.ofConnection` bounds physical Local Activity attempts across every
 normal and sticky Workflow poller (default 100). Waiting for that Worker-wide
 permit counts toward Schedule-to-Start; local retry backoff releases the permit
@@ -213,13 +225,26 @@ Workflow code can cancel a Local Activity handle before Worker handoff under
 all three Core cancellation policies; this records the canonical cancellation
 marker without registry lookup, admission, or body execution, and replay
 consumes that marker without redispatch. After Worker handoff,
-`TRY_CANCEL` is the Workflow API default. It signals the exact execution and
-resolves the Workflow handle immediately;
+the typed API defaults to `WAIT_CANCELLATION_COMPLETED`, as recommended by SDK
+Core. The raw compatibility API retains its prior `TRY_CANCEL` default.
+`TRY_CANCEL` signals the exact execution and resolves the Workflow handle
+immediately;
 `WAIT_CANCELLATION_COMPLETED` signals the exact execution and waits for its
 actual physical terminal result (completion, failure, confirmed cancellation,
 or timeout), while `ABANDON` resolves immediately without signaling the body.
 Late TRY/ABANDON results remain under exact Worker custody but cannot produce a
 second marker or resolution.
+
+A typed Local Activity handle and `cancelTyped` address one attempt group. A
+durable backoff starts an ordinary Timer and then a new operation sequence;
+`executeTyped` composes that logical chain, whose cancellation follows its
+inherited or detached root scope. WAIT cancellation is cooperative and can
+remain blocked if an arbitrary `IO` handler never observes its cancellation
+token. Local Activity markers persist and replay the stable sequence, ID, type,
+and result, but do not compare inputs, headers, timeouts, retry settings, or
+cancellation policy. Changing those fields can therefore go undetected;
+changing the output codec can make a persisted success undecodable. Patch
+incompatible Workflow-code changes before histories cross that call site.
 
 Set `maxConcurrentActivityPollers` on `Runtime.ofConnection` to own more than
 one Activity long poll. It must be positive and no greater than

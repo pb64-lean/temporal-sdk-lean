@@ -153,6 +153,7 @@ lean_library(
     srcs = ["LocalActivity.lean"],
     deps = [
         ":local_activity_admission",
+        "//lean/Temporal:activity",
         "//lean/Temporal:cancellation",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:payloads",
