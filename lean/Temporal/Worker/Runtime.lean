@@ -3057,6 +3057,23 @@ private structure PreparedWorkflow where
   disposeCandidateOnDrop : Bool := false
   publish : IO Unit := pure ()
 
+/-- Result of preparing an already-accepted Workflow Task for settlement. -/
+private inductive WorkflowPreparation where
+  | prepared (workflow : PreparedWorkflow)
+  | handlerFailure (error : WorkflowHandlerError)
+  /-- Shutdown linearized before this accepted task acquired cache ownership. -/
+  | shutdown
+
+private def workflowShutdownPreparationDetail : String :=
+  "Temporal workflow worker stopped before execution"
+
+private def WorkflowPreparation.ofHandlerResult
+    (result : Except WorkflowHandlerError PreparedWorkflow) :
+    WorkflowPreparation :=
+  match result with
+  | .ok workflow => .prepared workflow
+  | .error error => .handlerFailure error
+
 private def completeHistoryPresent (task : WorkflowTask) : Bool :=
   match task.history.bind (·.events[0]?) with
   | some event =>
@@ -3210,7 +3227,7 @@ private def retainedAdvance
 private def prepareWorkflow
     (runtime : Runtime) (signals : StopSignals)
     (ingestionTimeMilliseconds : Nat) (task : WorkflowTask) :
-    IO (Except Error (Except WorkflowHandlerError PreparedWorkflow)) := do
+    IO (Except Error WorkflowPreparation) := do
   let execution? := cacheExecution? task.workflow_execution
   match runtime.workflowCache, execution? with
   | none, _ | _, none =>
@@ -3218,17 +3235,18 @@ private def prepareWorkflow
         pure (.error (.localFailure .supervisor
           "required retained Workflow execution was unavailable"))
       else
-        pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown
+        pure (.ok (.ofHandlerResult <| (← rawWorkflowAttempt runtime signals.shutdown
             ingestionTimeMilliseconds task).map fun reply => {
           task, reply
         }))
   | some cache, some execution =>
-      let begun ← cache.beginOwned execution
+      let begun ← cache.beginOwnedWithCancellation signals.shutdown execution
       let acquisition ← match begun with
         | .error error => return .error (cacheFailure
             "could not acquire a Workflow cache lease" error)
         | .ok (.acquired acquisition) => pure (some acquisition)
-        | .ok .saturated | .ok .closed => pure none
+        | .ok .saturated => pure none
+        | .ok .closed => return .ok .shutdown
       let some acquisition := acquisition
         | do
           if runtime.handlers.requiresRetainedWorkflowTasks then
@@ -3239,7 +3257,7 @@ private def prepareWorkflow
             match ← fetchHistoryFromStart runtime signals task with
             | .ok task => pure task
             | .error error => return .error error
-          pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown
+          pure (.ok (.ofHandlerResult <| (← rawWorkflowAttempt runtime signals.shutdown
               ingestionTimeMilliseconds task).map fun reply => {
             task, reply, execution := some execution
           }))
@@ -3292,9 +3310,9 @@ private def prepareWorkflow
               | .ok () =>
                   unless (evicted.map (·.execution)).contains execution do
                     resetStickyExecution runtime execution
-                  pure (.ok (.error handlerError))
+                  pure (.ok (.handlerFailure handlerError))
       | .ok (attempt, candidate) =>
-          pure (.ok (.ok {
+          pure (.ok (.prepared {
             task
             reply := attempt.reply
             execution := some execution
@@ -3312,28 +3330,29 @@ private def prepareWorkflow
 private def prepareLegacyQuery
     (runtime : Runtime) (signals : StopSignals)
     (ingestionTimeMilliseconds : Nat) (task : WorkflowTask) :
-    IO (Except Error (Except WorkflowHandlerError PreparedWorkflow)) := do
+    IO (Except Error WorkflowPreparation) := do
   let execution? := cacheExecution? task.workflow_execution
   match runtime.workflowCache, execution? with
   | none, _ | _, none =>
-      pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown
+      pure (.ok (.ofHandlerResult <| (← rawWorkflowAttempt runtime signals.shutdown
           ingestionTimeMilliseconds task).map fun reply => {
         task, reply
       }))
   | some cache, some execution =>
-      let begun ← cache.beginExisting execution
+      let begun ← cache.beginExistingWithCancellation signals.shutdown execution
       let acquisition ← match begun with
         | .error error => return .error (cacheFailure
             "could not acquire a Workflow Query cache lease" error)
         | .ok (.acquired acquisition) => pure (some acquisition)
-        | .ok .miss | .ok .closed => pure none
+        | .ok .miss => pure none
+        | .ok .closed => return .ok .shutdown
       let some acquisition := acquisition
         | do
           let task ← if completeHistoryPresent task then pure task else
             match ← fetchHistoryFromStart runtime signals task with
             | .ok task => pure task
             | .error error => return .error error
-          pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown
+          pure (.ok (.ofHandlerResult <| (← rawWorkflowAttempt runtime signals.shutdown
               ingestionTimeMilliseconds task).map fun reply => {
             task, reply, execution := some execution
           }))
@@ -3348,10 +3367,10 @@ private def prepareLegacyQuery
       match queryResult with
       | .error handlerError =>
           match ← rollbackWorkflowCacheLease runtime acquisition.lease with
-          | .ok () => pure (.ok (.error handlerError))
+          | .ok () => pure (.ok (.handlerFailure handlerError))
           | .error cleanup => pure (.error cleanup)
       | .ok reply =>
-          pure (.ok (.ok {
+          pure (.ok (.prepared {
             task
             reply
             execution := some execution
@@ -3509,11 +3528,16 @@ private partial def workflowLoop
                   return ← workflowLoop runtime signals activities readiness .clear
                 else
                   return .error error
-        | .ok (.ok prepared) => pure prepared
-        | .ok (.error handlerError) =>
+        | .ok (.prepared prepared) => pure prepared
+        | .ok (.handlerFailure handlerError) =>
             match ← failWorkflowHandlerLease runtime task resourceId handlerError with
             | .ok () =>
                 return ← workflowLoop runtime signals activities readiness .clear
+            | .error cleanup => return .error cleanup
+        | .ok .shutdown =>
+            match ← failTaskLease runtime task resourceId
+                workflowShutdownPreparationDetail with
+            | .ok () => return .ok ()
             | .error cleanup => return .error cleanup
       let task := prepared.task
       let reply := prepared.reply

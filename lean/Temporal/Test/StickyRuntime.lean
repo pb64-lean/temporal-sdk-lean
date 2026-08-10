@@ -24,6 +24,17 @@ private def awaitSignal (signal : IO.Promise (Option Unit)) : IO Unit := do
   let some (some ()) ← IO.wait signal.result?
     | fail "test synchronization promise was dropped"
 
+private partial def waitForCancellationWaiter
+    (cancellation : Temporal.Cancellation)
+    (remaining : Nat := 500) : IO Unit := do
+  if 0 < (← Temporal.Cancellation.TestSupport.registeredWaiters cancellation) then
+    pure ()
+  else if remaining == 0 then
+    fail "Runtime cache acquisition did not register its shutdown waiter"
+  else
+    IO.sleep 1
+    waitForCancellationWaiter cancellation (remaining - 1)
+
 private def cancelled : Temporal.WorkerClient.Error :=
   .transport (.rpc (Grpc.Status.error .cancelled "poll cancelled"))
 
@@ -102,6 +113,208 @@ private def runtime
       scheduleToStartTimeoutSeconds := 7
       pollerCount := 1
     })
+
+private def runRetainedWaiterShutdownCase
+    (legacyQuery : Bool) : IO Unit := do
+  let name := if legacyQuery then "legacy Query" else "Workflow Task"
+  let active := workflowTask #[0xe1, 0x00, 0x01] #[1] 0 1
+  let contenderBase := workflowTask
+    (if legacyQuery then #[0xe3, 0x00, 0x03] else #[0xe2, 0x00, 0x02])
+    #[2] 1 2
+  let contender := if legacyQuery then
+      { contenderBase with
+        history := none
+        query := some { query_type := "shutdown-status" }
+        poller_group_id := "shutdown-query-group"
+      }
+    else
+      contenderBase
+  let activeEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseActive : IO.Promise (Option Unit) ← IO.Promise.new
+  let contenderPolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let contenderSettled : IO.Promise (Option Unit) ← IO.Promise.new
+  let observedShutdown ← IO.mkRef
+    (none : Option Temporal.Cancellation)
+  let normalPolls ← IO.mkRef (0 : Nat)
+  let stickyPolls ← IO.mkRef (0 : Nat)
+  let rawCalls ← IO.mkRef (0 : Nat)
+  let startCalls ← IO.mkRef (0 : Nat)
+  let advanceCalls ← IO.mkRef (0 : Nat)
+  let queryCalls ← IO.mkRef (0 : Nat)
+  let publishCalls ← IO.mkRef (0 : Nat)
+  let disposeCalls ← IO.mkRef (0 : Nat)
+  let completions ← IO.mkRef (#[] : Array CompletionRequest)
+  let failures ← IO.mkRef (#[] : Array FailureRequest)
+  let queryResponses ← IO.mkRef
+    (#[] : Array Temporal.WorkerClient.CompleteQueryRequest)
+  let resets ← IO.mkRef
+    (#[] : Array Temporal.WorkerClient.ResetStickyTaskQueueRequest)
+  let retained : Temporal.Worker.Runtime.RetainedWorkflow := {
+    advance := fun _ => do
+      advanceCalls.modify (· + 1)
+      pure (.error "shutdown contender reached retained advance")
+    query := fun _ => do
+      queryCalls.modify (· + 1)
+      pure (.error "shutdown contender reached retained Query")
+    dispose := disposeCalls.modify (· + 1)
+  }
+  let handler : Temporal.Worker.Runtime.WorkflowTaskHandler := {
+    handle := fun _ => do
+      rawCalls.modify (· + 1)
+      pure (.error "shutdown contender reached raw replay")
+    startRetainedWithContext? := some fun context => do
+      startCalls.modify (· + 1)
+      if context.task.task_token == active.task_token then
+        observedShutdown.set (some context.shutdown)
+        activeEntered.resolve (some ())
+        awaitSignal releaseActive
+        pure (.ok {
+          reply := { commands := #[] }
+          publish := publishCalls.modify (· + 1)
+          retained
+        })
+      else
+        pure (.error "shutdown contender reached retained start")
+  }
+  let pollWorkflow := fun cancellation request => do
+    let some queue := request.task_queue
+      | return .error (.transport .actionFailed)
+    if queue.kind == Temporal.Proto.taskQueueKindNormal then
+      let call ← normalPolls.modifyGet fun count => (count, count + 1)
+      if call == 0 then
+        pure (.ok (some active))
+      else
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled)
+    else if queue.kind == Temporal.Proto.taskQueueKindSticky then
+      let call ← stickyPolls.modifyGet fun count => (count, count + 1)
+      if call == 0 then
+        awaitSignal activeEntered
+        contenderPolled.resolve (some ())
+        pure (.ok (some contender))
+      else
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled)
+    else
+      pure (.error (.transport .actionFailed))
+  let workerService := service pollWorkflow
+    (fun request => do
+      completions.modify (·.push request)
+      if request.task_token == contender.task_token then
+        contenderSettled.resolve (some ())
+      pure (.ok {}))
+    (reset := fun request => do
+      resets.modify (·.push request)
+      pure (.ok ()))
+    (respondQuery := fun request => do
+      queryResponses.modify (·.push request)
+      if request.task_token == contender.task_token then
+        contenderSettled.resolve (some ())
+      pure (.ok ()))
+    (failWorkflow := fun request => do
+      failures.modify (·.push request)
+      if request.task_token == contender.task_token then
+        contenderSettled.resolve (some ())
+      pure (.ok ()))
+  let owner ← match ← (runtime workerService handler).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"same-run {name} shutdown worker failed to start: {repr error}"
+  awaitSignal activeEntered
+  awaitSignal contenderPolled
+  let some shutdown ← observedShutdown.get
+    | fail s!"same-run {name} shutdown lost the worker signal"
+  waitForCancellationWaiter shutdown
+  expect (!(← shutdown.isCancelled))
+    s!"same-run {name} waiter observed premature shutdown"
+  owner.requestClose
+  awaitSignal contenderSettled
+  expect (← shutdown.isCancelled)
+    s!"same-run {name} close did not cancel the worker signal"
+  expectEq
+    (← Temporal.Cancellation.TestSupport.registeredWaiters shutdown) 0
+    s!"same-run {name} waiter remained registered after shutdown"
+  expectEq (← completions.get).size 0
+    s!"same-run {name} shutdown settled the active owner before release"
+  expectEq (← publishCalls.get) 0
+    s!"same-run {name} shutdown published the active owner before release"
+  releaseActive.resolve (some ())
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"same-run {name} shutdown became worker-fatal: {repr error}"
+  let completed := ← completions.get
+  expectEq completed.size 1
+    s!"same-run {name} shutdown did not preserve the active completion"
+  expect (completed[0]!.task_token == active.task_token)
+    s!"same-run {name} shutdown changed the active task token"
+  expectEq (← publishCalls.get) 1
+    s!"same-run {name} shutdown did not publish the accepted active owner"
+  expectEq (← disposeCalls.get) 1
+    s!"same-run {name} shutdown did not dispose the published session once"
+  let resetRequests ← resets.get
+  expectEq resetRequests.size 1
+    s!"same-run {name} shutdown reset the active execution more than once"
+  expectEq (resetRequests[0]!.execution.map
+      fun execution => (execution.workflow_id, execution.run_id))
+    (some ("workflow-1", "run-1"))
+    s!"same-run {name} shutdown reset the wrong execution"
+  expectEq (← normalPolls.get) 1
+    s!"same-run {name} shutdown repolled the normal queue"
+  expectEq (← stickyPolls.get) 1
+    s!"same-run {name} shutdown repolled the sticky queue"
+  expectEq (← rawCalls.get) 0
+    s!"same-run {name} shutdown invoked raw replay"
+  expectEq (← startCalls.get) 1
+    s!"same-run {name} shutdown invoked retained start for the contender"
+  expectEq (← advanceCalls.get) 0
+    s!"same-run {name} shutdown invoked retained advance for the contender"
+  expectEq (← queryCalls.get) 0
+    s!"same-run {name} shutdown invoked the retained Query handler"
+  let shutdownDetail :=
+    "Temporal workflow worker stopped before execution"
+  if legacyQuery then
+    expectEq (← failures.get).size 0
+      "legacy Query shutdown used RespondWorkflowTaskFailed"
+    let responses ← queryResponses.get
+    expectEq responses.size 1
+      "legacy Query shutdown was not settled exactly once"
+    let response := responses[0]!
+    expect (response.task_token == contender.task_token)
+      "legacy Query shutdown changed its opaque task token"
+    expectEq response.poller_group_id contender.poller_group_id
+      "legacy Query shutdown changed its poller group"
+    expectEq response.completed_type.toInt32
+      Temporal.Proto.queryResultTypeFailed.toInt32
+      "legacy Query shutdown did not return a failed result"
+    expectEq response.error_message shutdownDetail
+      "legacy Query shutdown changed its stable diagnostic"
+    expectEq (response.failure.map (·.«message»)) (some shutdownDetail)
+      "legacy Query shutdown omitted its structured failure"
+    expectEq response.cause.toInt32
+      Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure.toInt32
+      "legacy Query shutdown changed its failure cause"
+  else
+    expectEq (← queryResponses.get).size 0
+      "Workflow Task shutdown used RespondQueryTaskCompleted"
+    let failed := ← failures.get
+    expectEq failed.size 1
+      "Workflow Task shutdown was not failed exactly once"
+    let request := failed[0]!
+    expect (request.task_token == contender.task_token)
+      "Workflow Task shutdown changed its opaque task token"
+    expectEq request.resource_id "workflow-1"
+      "Workflow Task shutdown changed its workflow resource ID"
+    expectEq (request.failure.map (·.«message»))
+      (some shutdownDetail)
+      "Workflow Task shutdown changed its stable diagnostic"
+    expectEq request.cause.toInt32
+      Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure.toInt32
+      "Workflow Task shutdown changed its failure cause"
+
+private def testRetainedWaiterShutdownSettlesBlockedTasks : IO Unit := do
+  runRetainedWaiterShutdownCase false
+  runRetainedWaiterShutdownCase true
 
 private def testTransactionalStickyAdvance : IO Unit := do
   let initial := workflowTask #[0x01] #[1] 0 1
@@ -831,6 +1044,7 @@ private def testNonStickyShutdownNotification : IO Unit := do
     "non-sticky shutdown notification changed its worker type"
 
 def run : IO Unit := do
+  testRetainedWaiterShutdownSettlesBlockedTasks
   testTransactionalStickyAdvance
   testCompleteHistoryReplacesRetainedOwner
   testCompletionFailureDisposesRetainedOwner

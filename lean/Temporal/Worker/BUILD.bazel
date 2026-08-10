@@ -33,6 +33,7 @@ lean_library(
 lean_library(
     name = "workflow_cache",
     srcs = ["WorkflowCache.lean"],
+    deps = ["//lean/Temporal:cancellation"],
     strip_module_prefix = "lean",
 )
 

@@ -47,6 +47,12 @@ and execution support a configurable bounded set of task owners.  With multiple
 slots, one slow Workflow Task does not monopolize the worker; all accepted tasks
 are still joined before shutdown completes.
 
+Deterministic execution also enforces explicit scheduler-step and local-turn
+budgets. Exhaustion is reported as a structured cooperative Workflow Task stall,
+not as a Workflow application failure. These budgets bound code which continues
+to yield through the deterministic runtime; they are not wall-clock preemption
+of arbitrary blocking Lean code.
+
 Workers keep independent versioned poller-group routing state for normal
 Workflow, sticky Workflow, and Activity polls. They seed it from namespace
 capabilities, retain the highest version across connection generations, and
@@ -64,7 +70,10 @@ sticky queue polling with a bounded, per-run LRU session cache. Candidate
 sessions publish only after Temporal accepts the corresponding completion;
 cache misses fetch History from event 1 and settle the original task token,
 evictions reset server routing, direct legacy Queries use immutable cached
-snapshots, and shutdown drains and resets retained runs. Its
+snapshots, and shutdown drains and resets retained runs. Shutdown-aware cache
+acquisition wakes same-run contenders without transferring session ownership;
+their already-accepted task tokens are settled as failures without starting
+user code, while active owners finish before cache disposal. Its
 explicit state machines cover Activities, Timers, Child Workflows, external
 operations, markers, and terminal lifecycles; its canonical protocol boundary
 covers retained Workflow Update admission, rejection, acceptance, and

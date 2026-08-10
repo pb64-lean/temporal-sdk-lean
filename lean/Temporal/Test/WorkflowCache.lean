@@ -61,6 +61,19 @@ private def expectValid
   expect snapshot.valid s!"{context} violated the cache invariant"
   pure snapshot
 
+private partial def waitForCancellationWaiter
+    (cancellation : Temporal.Cancellation)
+    (remaining : Nat := 1000) : IO Unit := do
+  let registered ←
+    Temporal.Cancellation.TestSupport.registeredWaiters cancellation
+  if 0 < registered then
+    pure ()
+  else if remaining == 0 then
+    fail "cache acquisition did not register its shutdown waiter"
+  else
+    IO.sleep 1
+    waitForCancellationWaiter cancellation (remaining - 1)
+
 private def expectExactEvictions
     (actual expected : Array Execution) (context : String) : IO Unit := do
   expect (actual.size == expected.size &&
@@ -213,6 +226,122 @@ private def testSameRunWaitsAndReacquires : IO Unit := do
   | .error error => fail s!"waiter commit failed: {repr error}"
   discard <| expectValid cache "same-run handoff"
 
+private def testCancelledAcquisitionNeverReserves : IO Unit := do
+  let cache ← create 1
+  let shutdown ← Temporal.Cancellation.create
+  shutdown.cancel
+  match ← cache.beginOwnedWithCancellation shutdown runA with
+  | .ok .closed => pure ()
+  | .ok _ => fail "pre-cancelled owned acquisition reserved cache capacity"
+  | .error error =>
+      fail s!"pre-cancelled owned acquisition failed: {repr error}"
+  match ← cache.beginWithCancellation shutdown runA with
+  | .ok .closed => pure ()
+  | .ok _ => fail "pre-cancelled acquisition reserved cache capacity"
+  | .error error => fail s!"pre-cancelled acquisition failed: {repr error}"
+  match ← cache.beginExistingWithCancellation shutdown runA with
+  | .ok .closed => pure ()
+  | .ok _ => fail "pre-cancelled existing lookup observed cache state"
+  | .error error =>
+      fail s!"pre-cancelled existing lookup failed: {repr error}"
+  let snapshot ← expectValid cache "pre-cancelled acquisitions"
+  expect (snapshot.available.isEmpty && snapshot.busy.isEmpty &&
+      !snapshot.closing)
+    "pre-cancelled acquisition mutated the open cache"
+
+private def testOwnedWaiterWakesForShutdownWithoutOwnership : IO Unit := do
+  let cache ← create 1
+  commitVacant cache runA "session-a"
+  let owner ← acquireOwned cache runA
+  let shutdown ← Temporal.Cancellation.create
+  let waiter ← IO.asTask
+    (cache.beginOwnedWithCancellation shutdown runA)
+    Task.Priority.dedicated
+  waitForCancellationWaiter shutdown
+  expect (!(← IO.hasFinished waiter))
+    "same-run owned waiter returned before lease release or shutdown"
+  shutdown.cancel
+  match ← IO.wait waiter with
+  | .ok (.ok .closed) => pure ()
+  | .ok (.ok _) => fail "shutdown granted the same-run waiter ownership"
+  | .ok (.error error) =>
+      fail s!"shutdown-aware owned waiter failed: {repr error}"
+  | .error _ => fail "shutdown-aware owned waiter task raised"
+  expect ((← Temporal.Cancellation.TestSupport.registeredWaiters shutdown) == 0)
+    "settled owned waiter remained registered on shutdown"
+  let during ← expectValid cache "owned waiter shutdown"
+  expect (during.available.isEmpty && during.busy == #[runA] &&
+      !during.closing)
+    "shutdown-aware waiter changed the current owner's cache state"
+  match ← owner.lease.rollbackOwned with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted #[] "owned shutdown waiter cleanup"
+  | .error error => fail s!"owned waiter cleanup failed: {repr error}"
+  let restored ← expectValid cache "owned waiter cleanup"
+  expect (restored.available == #[runA] && restored.busy.isEmpty)
+    "shutdown-aware waiter lost the current owner's prior session"
+
+private def testActiveOwnedWaiterStillReacquires : IO Unit := do
+  let cache ← create 1
+  commitVacant cache runA "session-a"
+  let owner ← acquireOwned cache runA
+  let shutdown ← Temporal.Cancellation.create
+  let waiter ← IO.asTask
+    (cache.beginOwnedWithCancellation shutdown runA)
+    Task.Priority.dedicated
+  waitForCancellationWaiter shutdown
+  match ← owner.lease.rollbackOwned with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted #[] "active waiter owner rollback"
+  | .error error => fail s!"active waiter owner rollback failed: {repr error}"
+  let acquired ← match ← IO.wait waiter with
+    | .ok (.ok (.acquired acquisition)) => pure acquisition
+    | .ok (.ok _) => fail "active shutdown signal prevented reacquisition"
+    | .ok (.error error) =>
+        fail s!"active cancellation-aware waiter failed: {repr error}"
+    | .error _ => fail "active cancellation-aware waiter task raised"
+  expect (acquired.session == some "session-a")
+    "active cancellation-aware waiter lost the prior session"
+  expect (!(← shutdown.isCancelled))
+    "cache acquisition consumed its caller's active shutdown signal"
+  expect ((← Temporal.Cancellation.TestSupport.registeredWaiters shutdown) == 0)
+    "reacquired waiter remained registered on shutdown"
+  match ← acquired.lease.commitOwned "session-a-2" with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted #[] "active waiter commit"
+  | .error error => fail s!"active waiter commit failed: {repr error}"
+  discard <| expectValid cache "active cancellation-aware handoff"
+
+private def testExistingWaiterShutdownBeatsLeaseWake : IO Unit := do
+  let cache ← create 1
+  commitVacant cache runA "session-a"
+  let owner ← match ← cache.beginExisting runA with
+    | .ok (.acquired acquisition) => pure acquisition
+    | .ok _ => fail "existing owner did not acquire the cached session"
+    | .error error => fail s!"existing owner acquisition failed: {repr error}"
+  let shutdown ← Temporal.Cancellation.create
+  let waiter ← IO.asTask
+    (cache.beginExistingWithCancellation shutdown runA)
+    Task.Priority.dedicated
+  waitForCancellationWaiter shutdown
+  shutdown.cancel
+  match ← owner.lease.rollbackOwned with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted #[] "existing owner rollback"
+  | .error error => fail s!"existing owner rollback failed: {repr error}"
+  match ← IO.wait waiter with
+  | .ok (.ok .closed) => pure ()
+  | .ok (.ok _) =>
+      fail "published shutdown lost to the later existing-lease wake"
+  | .ok (.error error) =>
+      fail s!"shutdown-aware existing waiter failed: {repr error}"
+  | .error _ => fail "shutdown-aware existing waiter task raised"
+  expect ((← Temporal.Cancellation.TestSupport.registeredWaiters shutdown) == 0)
+    "settled existing waiter remained registered on shutdown"
+  let restored ← expectValid cache "existing waiter shutdown"
+  expect (restored.available == #[runA] && restored.busy.isEmpty)
+    "shutdown-aware existing waiter acquired or lost the restored session"
+
 private def testExistingMissDoesNotEvict : IO Unit := do
   let cache ← create 2
   commitVacant cache runA "session-a"
@@ -358,6 +487,10 @@ def run : IO Unit := do
   testExactExecutionKeyAndLru
   testSaturationNeverEvictsBusy
   testSameRunWaitsAndReacquires
+  testCancelledAcquisitionNeverReserves
+  testOwnedWaiterWakesForShutdownWithoutOwnership
+  testActiveOwnedWaiterStillReacquires
+  testExistingWaiterShutdownBeatsLeaseWake
   testExistingMissDoesNotEvict
   testCloseDrainsAndWakesWithoutEvictingBusy
   testCommitLinearizedAfterCloseReturnsReset

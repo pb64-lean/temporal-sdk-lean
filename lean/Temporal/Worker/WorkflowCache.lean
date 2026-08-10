@@ -1,4 +1,6 @@
+import Std.Async
 import Std.Sync.Mutex
+import Temporal.Cancellation
 
 /-!
 # Transactional Workflow session cache
@@ -67,7 +69,7 @@ private structure Busy (Session : Type) where
   execution : Execution
   leaseId : Nat
   prior : Option (Entry Session)
-  wake : IO.Promise Unit
+  wake : Temporal.Cancellation
 
 private structure State (Session : Type) where
   capacity : Nat
@@ -147,7 +149,7 @@ inductive BeginResult (Session : Type) where
   | acquired (acquisition : Acquisition Session)
   /-- A new execution found every bounded slot owned by another lease. -/
   | saturated
-  /-- Closing has linearized and no new lease may be issued. -/
+  /-- Cache close or a caller-owned acquisition cancellation has linearized. -/
   | closed
 
 /--
@@ -161,7 +163,10 @@ structure OwnedAcquisition (Session : Type) where
   /-- Exact available LRU entries removed to reserve this slot. -/
   evicted : Array (OwnedEviction Session) := #[]
 
-/-- Resource-owning counterpart of `BeginResult`. -/
+/--
+Resource-owning counterpart of `BeginResult`; `closed` also represents a
+caller-owned cancellation for the cancellation-aware acquisition method.
+-/
 inductive OwnedBeginResult (Session : Type) where
   | acquired (acquisition : OwnedAcquisition Session)
   | saturated
@@ -172,6 +177,10 @@ structure ExistingAcquisition (Session : Type) where
   lease : Lease Session
   session : Session
 
+/--
+Result of an exact existing-session lookup; `closed` also represents a
+caller-owned cancellation for the cancellation-aware lookup method.
+-/
 inductive ExistingBeginResult (Session : Type) where
   | acquired (acquisition : ExistingAcquisition Session)
   | miss
@@ -193,66 +202,83 @@ def create (capacity : Nat) : IO (Except Error (Cache Session)) := do
 private inductive BeginDecision (Session : Type) where
   | acquired (leaseId : Nat) (session : Option Session)
       (evicted : Array (OwnedEviction Session))
-  | wait (wake : IO.Promise Unit)
+  | wait (wake : Temporal.Cancellation)
   | saturated
   | closed
 
+private inductive WaitDecision where
+  | notified
+  | cancelled
+
+private def waitForLeaseWake
+    (wake : Temporal.Cancellation)
+    (cancellation : Option Temporal.Cancellation)
+    (execution : Execution) : IO (Except Error WaitDecision) := do
+  match cancellation with
+  | none =>
+      wake.wait
+      pure (.ok .notified)
+  | some cancellation =>
+      let selected : Except IO.Error WaitDecision ← try
+        pure (Except.ok (← (Std.Async.Selectable.one #[
+          Std.Async.Selectable.case wake.selector fun _ =>
+            pure WaitDecision.notified,
+          Std.Async.Selectable.case cancellation.selector fun _ =>
+            pure WaitDecision.cancelled
+        ]).block))
+      catch error =>
+        pure (Except.error error)
+      match selected with
+      | .ok decision => pure (.ok decision)
+      | .error _ => pure (.error (.waiterDropped execution))
+
+private def whileCancellationActive
+    (cancellation : Option Temporal.Cancellation)
+    (action : IO α) : IO (Option α) :=
+  -- Lock order is caller cancellation, then cache state. Settlement and close
+  -- must continue publishing their per-lease wake only after releasing state.
+  match cancellation with
+  | none => some <$> action
+  | some cancellation => cancellation.linearizeIfActive action
+
 private partial def beginOwnedLoop
-    (cache : Cache Session) (execution : Execution) :
+    (cache : Cache Session)
+    (cancellation : Option Temporal.Cancellation)
+    (execution : Execution) :
     IO (Except Error (OwnedBeginResult Session)) := do
-  let freshWake : IO.Promise Unit ← IO.Promise.new
-  let decision : Except Error (BeginDecision Session) ←
-      cache.state.atomically do
-    let state ← get
-    if !state.valid then
-      return .error (.invariantViolation "cache acquisition source")
-    if state.closing then
-      return .ok .closed
-    match state.busy.find? (·.execution == execution) with
-    | some busy => return .ok (.wait busy.wake)
-    | none => pure ()
-    let leaseId := state.nextLeaseId
-    match state.available.find? (·.execution == execution) with
-    | some prior =>
-        let candidate : State Session := {
-          state with
-          available := state.available.filter (·.execution != execution)
-          busy := state.busy.push {
-            execution
-            leaseId
-            prior := some prior
-            wake := freshWake
-          }
-          nextLeaseId := leaseId + 1
-        }
-        if !candidate.valid then
-          return .error (.invariantViolation "cache hit acquisition")
-        set candidate
-        pure (.ok (.acquired leaseId (some prior.session) #[]))
-    | none =>
-        if state.owned < state.capacity then
-          let candidate : State Session := {
-            state with
-            busy := state.busy.push {
-              execution
-              leaseId
-              prior := none
-              wake := freshWake
+  let freshWake ← Temporal.Cancellation.create
+  let decision? : Option (Except Error (BeginDecision Session)) ←
+      whileCancellationActive cancellation <| cache.state.atomically do
+        let state ← get
+        if !state.valid then
+          return .error (.invariantViolation "cache acquisition source")
+        if state.closing then
+          return .ok .closed
+        match state.busy.find? (·.execution == execution) with
+        | some busy => return .ok (.wait busy.wake)
+        | none => pure ()
+        let leaseId := state.nextLeaseId
+        match state.available.find? (·.execution == execution) with
+        | some prior =>
+            let candidate : State Session := {
+              state with
+              available := state.available.filter (·.execution != execution)
+              busy := state.busy.push {
+                execution
+                leaseId
+                prior := some prior
+                wake := freshWake
+              }
+              nextLeaseId := leaseId + 1
             }
-            nextLeaseId := leaseId + 1
-          }
-          if !candidate.valid then
-            return .error (.invariantViolation "vacant cache acquisition")
-          set candidate
-          pure (.ok (.acquired leaseId none #[]))
-        else
-          match leastRecent? state.available with
-          | none => pure (.ok .saturated)
-          | some least =>
+            if !candidate.valid then
+              return .error (.invariantViolation "cache hit acquisition")
+            set candidate
+            pure (.ok (.acquired leaseId (some prior.session) #[]))
+        | none =>
+            if state.owned < state.capacity then
               let candidate : State Session := {
                 state with
-                available := state.available.filter
-                  (·.execution != least.execution)
                 busy := state.busy.push {
                   execution
                   leaseId
@@ -262,12 +288,34 @@ private partial def beginOwnedLoop
                 nextLeaseId := leaseId + 1
               }
               if !candidate.valid then
-                return .error (.invariantViolation "LRU cache acquisition")
+                return .error (.invariantViolation "vacant cache acquisition")
               set candidate
-              pure (.ok (.acquired leaseId none #[{
-                execution := least.execution
-                session := least.session
-              }]))
+              pure (.ok (.acquired leaseId none #[]))
+            else
+              match leastRecent? state.available with
+              | none => pure (.ok .saturated)
+              | some least =>
+                  let candidate : State Session := {
+                    state with
+                    available := state.available.filter
+                      (·.execution != least.execution)
+                    busy := state.busy.push {
+                      execution
+                      leaseId
+                      prior := none
+                      wake := freshWake
+                    }
+                    nextLeaseId := leaseId + 1
+                  }
+                  if !candidate.valid then
+                    return .error (.invariantViolation "LRU cache acquisition")
+                  set candidate
+                  pure (.ok (.acquired leaseId none #[{
+                    execution := least.execution
+                    session := least.session
+                  }]))
+  let some decision := decision?
+    | return .ok .closed
   match decision with
   | .error error => pure (.error error)
   | .ok .closed => pure (.ok .closed)
@@ -279,9 +327,10 @@ private partial def beginOwnedLoop
         evicted
       }))
   | .ok (.wait wake) =>
-      let some () ← IO.wait wake.result?
-        | return .error (.waiterDropped execution)
-      beginOwnedLoop cache execution
+      match ← waitForLeaseWake wake cancellation execution with
+      | .error error => pure (.error error)
+      | .ok .cancelled => pure (.ok .closed)
+      | .ok .notified => beginOwnedLoop cache cancellation execution
 
 /--
 Acquire one exact execution and transfer ownership of every displaced LRU
@@ -291,7 +340,21 @@ identical to `begin`.
 def beginOwned
     (cache : Cache Session) (execution : Execution) :
     IO (Except Error (OwnedBeginResult Session)) :=
-  beginOwnedLoop cache execution
+  beginOwnedLoop cache none execution
+
+/--
+Acquire one exact execution while a caller-owned shutdown remains active.
+Same-run contention waits on both the current lease generation and shutdown.
+If shutdown wins, this returns `closed` without reserving a slot; a lease wake
+always rechecks shutdown under its cancellation linearization lock before it
+may grant ownership.
+-/
+def beginOwnedWithCancellation
+    (cache : Cache Session)
+    (shutdown : Temporal.Cancellation)
+    (execution : Execution) :
+    IO (Except Error (OwnedBeginResult Session)) :=
+  beginOwnedLoop cache (some shutdown) execution
 
 /--
 Acquire one exact execution. Same-run contention waits for the current lease;
@@ -309,44 +372,63 @@ def begin
     | .saturated => .saturated
     | .closed => .closed
 
+/-- Non-resource-owning view of `beginOwnedWithCancellation`. -/
+def beginWithCancellation
+    (cache : Cache Session)
+    (shutdown : Temporal.Cancellation)
+    (execution : Execution) :
+    IO (Except Error (BeginResult Session)) := do
+  pure <| (← cache.beginOwnedWithCancellation shutdown execution).map fun
+    | .acquired acquisition => .acquired {
+        lease := acquisition.lease
+        session := acquisition.session
+        evicted := acquisition.evicted.map (·.execution)
+      }
+    | .saturated => .saturated
+    | .closed => .closed
+
 private inductive ExistingDecision (Session : Type) where
   | acquired (leaseId : Nat) (session : Session)
-  | wait (wake : IO.Promise Unit)
+  | wait (wake : Temporal.Cancellation)
   | miss
   | closed
 
 private partial def beginExistingLoop
-    (cache : Cache Session) (execution : Execution) :
+    (cache : Cache Session)
+    (cancellation : Option Temporal.Cancellation)
+    (execution : Execution) :
     IO (Except Error (ExistingBeginResult Session)) := do
-  let freshWake : IO.Promise Unit ← IO.Promise.new
-  let decision : Except Error (ExistingDecision Session) ←
-      cache.state.atomically do
-    let state ← get
-    if !state.valid then
-      return .error (.invariantViolation "cache lookup source")
-    if state.closing then
-      return .ok .closed
-    match state.busy.find? (·.execution == execution) with
-    | some busy => return .ok (.wait busy.wake)
-    | none => pure ()
-    let some prior := state.available.find? (·.execution == execution)
-      | return .ok .miss
-    let leaseId := state.nextLeaseId
-    let candidate : State Session := {
-      state with
-      available := state.available.filter (·.execution != execution)
-      busy := state.busy.push {
-        execution
-        leaseId
-        prior := some prior
-        wake := freshWake
-      }
-      nextLeaseId := leaseId + 1
-    }
-    if !candidate.valid then
-      return .error (.invariantViolation "cache lookup acquisition")
-    set candidate
-    pure (.ok (.acquired leaseId prior.session))
+  let freshWake ← Temporal.Cancellation.create
+  let decision? : Option (Except Error (ExistingDecision Session)) ←
+      whileCancellationActive cancellation <| cache.state.atomically do
+        let state ← get
+        if !state.valid then
+          return .error (.invariantViolation "cache lookup source")
+        if state.closing then
+          return .ok .closed
+        match state.busy.find? (·.execution == execution) with
+        | some busy => return .ok (.wait busy.wake)
+        | none => pure ()
+        let some prior := state.available.find? (·.execution == execution)
+          | return .ok .miss
+        let leaseId := state.nextLeaseId
+        let candidate : State Session := {
+          state with
+          available := state.available.filter (·.execution != execution)
+          busy := state.busy.push {
+            execution
+            leaseId
+            prior := some prior
+            wake := freshWake
+          }
+          nextLeaseId := leaseId + 1
+        }
+        if !candidate.valid then
+          return .error (.invariantViolation "cache lookup acquisition")
+        set candidate
+        pure (.ok (.acquired leaseId prior.session))
+  let some decision := decision?
+    | return .ok .closed
   match decision with
   | .error error => pure (.error error)
   | .ok .closed => pure (.ok .closed)
@@ -357,9 +439,10 @@ private partial def beginExistingLoop
         session
       }))
   | .ok (.wait wake) =>
-      let some () ← IO.wait wake.result?
-        | return .error (.waiterDropped execution)
-      beginExistingLoop cache execution
+      match ← waitForLeaseWake wake cancellation execution with
+      | .error error => pure (.error error)
+      | .ok .cancelled => pure (.ok .closed)
+      | .ok .notified => beginExistingLoop cache cancellation execution
 
 /--
 Acquire an existing exact execution without reserving a vacant slot. Same-run
@@ -369,7 +452,19 @@ without changing LRU ownership.
 def beginExisting
     (cache : Cache Session) (execution : Execution) :
     IO (Except Error (ExistingBeginResult Session)) :=
-  beginExistingLoop cache execution
+  beginExistingLoop cache none execution
+
+/--
+Acquire an existing exact execution while a caller-owned shutdown remains
+active. A same-run waiter returns `closed` promptly when shutdown wins and
+never converts that notification into session ownership.
+-/
+def beginExistingWithCancellation
+    (cache : Cache Session)
+    (shutdown : Temporal.Cancellation)
+    (execution : Execution) :
+    IO (Except Error (ExistingBeginResult Session)) :=
+  beginExistingLoop cache (some shutdown) execution
 
 /-- Inspect immutable ownership evidence without exposing cached sessions. -/
 def snapshot (cache : Cache Session) : IO Snapshot :=
@@ -382,7 +477,7 @@ private inductive Settlement (Session : Type) where
   | drop
 
 private structure Settled (Session : Type) where
-  wake : IO.Promise Unit
+  wake : Temporal.Cancellation
   evicted : Array (OwnedEviction Session)
 
 private def settleOwned
@@ -445,7 +540,7 @@ private def settleOwned
   match result with
   | .error error => pure (.error error)
   | .ok settled =>
-      settled.wake.resolve ()
+      settled.wake.cancel
       pure (.ok settled.evicted)
 
 private def settle
@@ -512,7 +607,7 @@ def closeOwned
     (cache : Cache Session) :
     IO (Except Error (Array (OwnedEviction Session))) := do
   let result : Except Error
-      (Array (OwnedEviction Session) × Array (IO.Promise Unit)) ←
+      (Array (OwnedEviction Session) × Array Temporal.Cancellation) ←
       cache.state.atomically do
     let state ← get
     if !state.valid then
@@ -535,7 +630,7 @@ def closeOwned
   | .error error => pure (.error error)
   | .ok (evicted, wakes) =>
       for wake in wakes do
-        wake.resolve ()
+        wake.cancel
       pure (.ok evicted)
 
 /--
