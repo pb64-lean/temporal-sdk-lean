@@ -795,11 +795,6 @@ private def applyChunk
   let jobs :=
     mergeUpdateJobs drained.jobs updateDelivery.jobs ++
       (if current then delivery.jobs else #[])
-  let absoluteHistoryLength :=
-    if task.started_event_id > 0 then
-      some task.started_event_id.toNatClampNeg
-    else
-      none
   -- Marker-derived Local Activity jobs are indexed from the following
   -- completion frame. Build validates only jobs sourced inside this physical
   -- chunk, then the retained logical activation owns those lookahead jobs.
@@ -814,7 +809,7 @@ private def applyChunk
     else
       jobs
   let activation ← match ActivationBuilder.build temporalNamespace task chunk
-      activationJobs sideEffects patches absoluteHistoryLength with
+      activationJobs sideEffects patches with
     | .ok activation => pure activation
     | .error error => throw (.activationBuilder error)
   let activation ←
@@ -838,12 +833,10 @@ private def applyChunk
         if current && retainedActivation.metadata.replaying then
           activation
         else
-          retainedActivation
-      let cursor :=
-        if current && retainedActivation.metadata.replaying then
-          { cursor with localActivityContinuation := some activation }
-        else
-          cursor
+          retainedActivation.withMetadata activation.metadata
+      let cursor := {
+        cursor with localActivityContinuation := some continuedActivation
+      }
       if jobs.isEmpty && sideEffects.isEmpty && patches.isEmpty then
         driveChunk frontend {
           cursor

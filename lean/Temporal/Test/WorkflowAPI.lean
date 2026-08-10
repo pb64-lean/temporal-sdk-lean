@@ -99,6 +99,28 @@ private def workflowTaskStarted
   })
 }
 
+private abbrev SuggestContinueAsNewReason :=
+  _root_.temporal.api.enums.v1.SuggestContinueAsNewReason
+
+private def contextualWorkflowTaskStarted
+    (eventId scheduledEventId seconds : Int64)
+    (historySizeBytes : Int64)
+    (continueAsNewSuggested : Bool)
+    (reasons : Array SuggestContinueAsNewReason)
+    (targetWorkerDeploymentVersionChanged : Bool)
+    (nanos : Int32 := 0) : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskStarted with
+  event_time := some { seconds, nanos }
+  attributes := some (.workflow_task_started_event_attributes {
+    scheduled_event_id := scheduledEventId
+    history_size_bytes := historySizeBytes
+    suggest_continue_as_new := continueAsNewSuggested
+    suggest_continue_as_new_reasons := reasons
+    target_worker_deployment_version_changed :=
+      targetWorkerDeploymentVersionChanged
+  })
+}
+
 private def workflowTaskCompleted
     (eventId scheduledEventId startedEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskCompleted with
@@ -1927,6 +1949,242 @@ private def terminalString
           fail s!"{detail}: Workflow result was invalid: {repr error}"
   | _ => fail s!"{detail}: Workflow did not complete successfully"
 
+private def contextHistorySizeReason : SuggestContinueAsNewReason :=
+  .SUGGEST_CONTINUE_AS_NEW_REASON_HISTORY_SIZE_TOO_LARGE
+
+private def contextUpdateCountReason : SuggestContinueAsNewReason :=
+  .SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_UPDATES
+
+private def unknownContextReason (raw : Int32) : SuggestContinueAsNewReason :=
+  _root_.temporal.api.enums.v1.SuggestContinueAsNewReason.fromInt32 raw
+
+private def contextInitialStarted : Event :=
+  contextualWorkflowTaskStarted 3 2 1_700_000_000
+    (-17) true #[contextHistorySizeReason, unknownContextReason 9001] true 7
+
+private def contextCurrentStarted : Event :=
+  contextualWorkflowTaskStarted 8 7 1_700_000_100
+    8192 false #[contextUpdateCountReason, unknownContextReason 9002] false 8
+
+private def contextTask
+    (events : Array Event) (previousStartedEventId startedEventId : Int64) :
+    Engine.WorkflowTask :=
+  let current := task events startedEventId
+  { current with
+    previous_started_event_id := previousStartedEventId
+    workflow_execution_task_queue := some {
+      name := "context-queue"
+      kind := Temporal.Proto.taskQueueKindNormal
+    }
+  }
+
+private def contextInitialHistory : Array Event := #[
+  workflowStarted,
+  workflowTaskScheduled 2,
+  contextInitialStarted
+]
+
+private def contextDeltaHistory : Array Event := #[
+  workflowTaskCompleted 4 2 3,
+  timerStarted 5 4,
+  timerFired 6 5,
+  workflowTaskScheduled 7,
+  contextCurrentStarted
+]
+
+private def contextInitialTask : Engine.WorkflowTask :=
+  contextTask contextInitialHistory 0 3
+
+private def contextDeltaTask : Engine.WorkflowTask :=
+  contextTask contextDeltaHistory 3 8
+
+private def contextFullTask : Engine.WorkflowTask :=
+  contextTask (contextInitialHistory ++ contextDeltaHistory) 3 8
+
+private def renderContextReasons
+    (reasons : Array SuggestContinueAsNewReason) : String :=
+  String.intercalate "," <| reasons.toList.map fun reason =>
+    toString reason.toInt32
+
+/-- Render only replay-stable fields; `isReplaying` is tested separately. -/
+private def renderStableContext
+    (context : Temporal.Workflow.Context) : String :=
+  String.intercalate "|" [
+    context.temporalNamespace,
+    context.workflowId,
+    context.runId,
+    context.workflowType,
+    context.taskQueue,
+    toString context.historyLength,
+    toString context.historySizeBytes,
+    toString context.continueAsNewSuggested,
+    renderContextReasons context.suggestContinueAsNewReasons,
+    toString context.targetWorkerDeploymentVersionChanged
+  ]
+
+private def expectedInitialContext
+    (isReplaying : Bool) : Temporal.Workflow.Context := {
+  temporalNamespace := "payments"
+  workflowId := "workflow-1"
+  runId := "run-1"
+  workflowType := "PublicWorkflow"
+  taskQueue := "context-queue"
+  isReplaying
+  historyLength := 3
+  historySizeBytes := 0
+  continueAsNewSuggested := true
+  suggestContinueAsNewReasons :=
+    #[contextHistorySizeReason, unknownContextReason 9001]
+  targetWorkerDeploymentVersionChanged := true
+}
+
+private def expectedCurrentContext : Temporal.Workflow.Context := {
+  temporalNamespace := "payments"
+  workflowId := "workflow-1"
+  runId := "run-1"
+  workflowType := "PublicWorkflow"
+  taskQueue := "context-queue"
+  isReplaying := false
+  historyLength := 8
+  historySizeBytes := 8192
+  continueAsNewSuggested := false
+  -- Preserve advisory reasons independently from the suggestion flag and keep
+  -- the generated open-enum representation of an unknown future reason.
+  suggestContinueAsNewReasons :=
+    #[contextUpdateCountReason, unknownContextReason 9002]
+  targetWorkerDeploymentVersionChanged := false
+}
+
+private def contextProjectionWorkflow (_ : Unit) : Workflow String := do
+  let initial ← Workflow.context
+  let attributes :=
+    if renderStableContext initial ==
+        renderStableContext (expectedInitialContext initial.isReplaying) then
+      timerAttributes
+    else
+      { timerAttributes with timer_id := "context-projection-mismatch" }
+  let _ ← Timer.sleep attributes
+  let current ← Workflow.context
+  pure s!"{renderStableContext initial}\n{renderStableContext current}"
+
+private def contextProjectionRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := contextProjectionWorkflow
+}
+
+private def expectedStableContextProjection : String :=
+  renderStableContext (expectedInitialContext false) ++ "\n" ++
+    renderStableContext expectedCurrentContext
+
+private structure ContextReplayObservation where
+  initial : Option Bool := none
+  resumed : Option Bool := none
+deriving BEq, Repr
+
+private def contextReplayObservationWorkflow
+    (_ : Unit) : StatefulWorkflowStart ContextReplayObservation Unit := {
+  state := {}
+  workflow := do
+    let initial ← Workflow.context
+    WorkflowState.modify fun state => {
+      state with initial := some initial.isReplaying
+    }
+    let _ ← Timer.sleep timerAttributes
+    let resumed ← Workflow.context
+    WorkflowState.modify fun state => {
+      state with resumed := some resumed.isReplaying
+    }
+}
+
+private def contextReplayObservationRegistration :
+    StatefulRegistered Unit ContextReplayObservation Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := contextReplayObservationWorkflow
+}
+
+private def contextDoesNotAllocateWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Workflow.context
+  let _ ← Workflow.context
+  let _ ← Timer.start timerAttributes
+  Workflow.quiesce
+
+private def contextDoesNotAllocateRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := contextDoesNotAllocateWorkflow
+}
+
+private def testWorkflowContextProjectionAndRefresh : IO Unit := do
+  let started ← getOk "Workflow.context retained start failed" <|
+    Registered.startSession contextProjectionRegistration "payments"
+      contextInitialTask
+  expect (started.completion.intents.size == 1)
+    "Workflow.context retained start emitted an extra command"
+  match started.completion.intents[0]? with
+  | some (Command.Intent.startTimer attributes) =>
+      expect (attributes.timer_id == "timer-1")
+        "Workflow.context projected the initial activation incorrectly"
+  | _ => fail "Workflow.context retained start omitted its Timer"
+
+  let advanced ← getOk "Workflow.context retained advance failed" <|
+    Registered.advanceSession "payments" started.session contextDeltaTask
+  expect (advanced.completion.intents.size == 1)
+    "Workflow.context retained advance emitted an extra command"
+  expect ((← terminalString advanced.completion.intents
+      "Workflow.context retained projection") == expectedStableContextProjection)
+    "Workflow.context did not refresh exact metadata after blocking"
+
+  let replayed ← getOk "Workflow.context full replay failed" <|
+    Engine.run "payments" contextProjectionRegistration.frontend contextFullTask
+  expect (replayed.matchedCommands.map (fun command => command.eventId) == #[5])
+    "Workflow.context used current advisory data for a historical decision"
+  expect ((← terminalString replayed.completion.intents
+      "Workflow.context replay projection") == expectedStableContextProjection)
+    "Workflow.context stable projection changed between retained execution and replay"
+
+private def testWorkflowContextReplayDiagnostic : IO Unit := do
+  let live ← getOk "live Workflow.context diagnostic failed" <|
+    StatefulRegistered.startSession contextReplayObservationRegistration
+      "payments" contextInitialTask
+  let some liveObservation := live.finalState.shared
+    | fail "live Workflow.context diagnostic lost typed state"
+  expect (liveObservation == {
+      initial := some false
+      resumed := none
+    }) "live Workflow.context reported replay mode"
+
+  let replayed ← getOk "replayed Workflow.context diagnostic failed" <|
+    Engine.run "payments" contextReplayObservationRegistration.frontend
+      contextFullTask
+  let some replayObservation := replayed.finalState.shared
+    | fail "replayed Workflow.context diagnostic lost typed state"
+  expect (replayObservation == {
+      initial := some true
+      resumed := some false
+    }) "Workflow.context did not expose replay/current mode diagnostically"
+  expect (replayed.completion.intents.map commandKind == #[.terminal])
+    "diagnostic replay mode observation changed durable command selection"
+
+private def testWorkflowContextDoesNotAllocate : IO Unit := do
+  let result ← getOk "non-allocating Workflow.context failed" <|
+    Engine.run "payments" contextDoesNotAllocateRegistration.frontend
+      contextInitialTask
+  expect (result.completion.intents.map commandKind == #[.timer])
+    "Workflow.context emitted a command or changed command ordering"
+  match result.completion.intents[0]? with
+  | some (Command.Intent.startTimer attributes) =>
+      expect (attributes.timer_id == "timer-1")
+        "Workflow.context changed the following Timer"
+  | _ => fail "effect-free Workflow.context omitted the following Timer"
+  let some scheduler := result.finalState.scheduler
+    | fail "effect-free Workflow.context lost scheduler state"
+  expect (scheduler.nextOperationValue == 2 &&
+      scheduler.nextSideEffectValue == 1 && scheduler.nextFiberValue == 1 &&
+      result.finalStore.nextOperationSeq == 2)
+    "Workflow.context consumed an operation, SideEffect, or Fiber sequence"
+
 private def expectTypedActivityResult
     (label expected : String) (terminal : Event) : IO Unit := do
   let result ← getOk s!"{label} typed Activity replay failed" <|
@@ -3621,6 +3879,9 @@ def runTests : IO Unit := do
   testStatefulNonStickyReplay
   testStatefulAsyncUpdateAcrossSuspension
   testCodecsTimeAndEventWaits
+  testWorkflowContextProjectionAndRefresh
+  testWorkflowContextReplayDiagnostic
+  testWorkflowContextDoesNotAllocate
   testTypedActivityOptions
   testTypedActivityResults
   testMalformedTypedActivityResult

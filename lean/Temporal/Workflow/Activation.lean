@@ -23,6 +23,14 @@ abbrev Header := _root_.temporal.api.common.v1.Header
 abbrev Failure := _root_.temporal.api.failure.v1.Failure
 abbrev WorkflowExecution :=
   _root_.temporal.api.common.v1.WorkflowExecution
+abbrev SuggestContinueAsNewReason :=
+  _root_.temporal.api.enums.v1.SuggestContinueAsNewReason
+
+/-- Stable numeric rendering for the canonical open protobuf enum. -/
+private instance : Repr SuggestContinueAsNewReason where
+  reprPrec reason _ := Std.Format.text
+    s!"SuggestContinueAsNewReason({reason.toInt32})"
+
 /-- The canonical SDK Core result delivered for one Local Activity. -/
 abbrev LocalActivityResolution :=
   _root_.coresdk.activity_result.ActivityResolution
@@ -276,6 +284,30 @@ structure Job where
 ## Activation metadata and ordering invariant
 -/
 
+/--
+Immutable SDK context for the physical Workflow activation currently driving
+one continuation. Identity is validated poll metadata, while the frontier and
+advisories come from canonical History. `isReplaying` is intentionally
+diagnostic and must not control durable Workflow behavior because it differs
+between original execution and replay.
+-/
+structure WorkflowContext where
+  temporalNamespace : String
+  workflowId : String
+  runId : String
+  workflowType : String
+  taskQueue : String
+  isReplaying : Bool
+  /-- Event ID of the most recently processed History event. -/
+  historyLength : Nat
+  /-- Server-recorded History size at the latest Workflow Task start. -/
+  historySizeBytes : UInt64
+  continueAsNewSuggested : Bool
+  /-- Canonical enum values, including generated unknown-value variants. -/
+  suggestContinueAsNewReasons : Array SuggestContinueAsNewReason
+  targetWorkerDeploymentVersionChanged : Bool
+deriving BEq, Repr
+
 structure Metadata where
   temporalNamespace : String
   workflowId : String
@@ -288,7 +320,26 @@ structure Metadata where
   replaying : Bool
   workflowTaskAttempt : Nat := 1
   historyLength : Nat := 0
+  historySizeBytes : UInt64 := 0
+  continueAsNewSuggested : Bool := false
+  suggestContinueAsNewReasons : Array SuggestContinueAsNewReason := #[]
+  targetWorkerDeploymentVersionChanged : Bool := false
 deriving Repr
+
+def Metadata.workflowContext (metadata : Metadata) : WorkflowContext := {
+  temporalNamespace := metadata.temporalNamespace
+  workflowId := metadata.workflowId
+  runId := metadata.runId
+  workflowType := metadata.workflowType
+  taskQueue := metadata.workflowTaskQueue
+  isReplaying := metadata.replaying
+  historyLength := metadata.historyLength
+  historySizeBytes := metadata.historySizeBytes
+  continueAsNewSuggested := metadata.continueAsNewSuggested
+  suggestContinueAsNewReasons := metadata.suggestContinueAsNewReasons
+  targetWorkerDeploymentVersionChanged :=
+    metadata.targetWorkerDeploymentVersionChanged
+}
 
 private def orderedFrom : Option EventId → List Job → Bool
   | _, [] => true
@@ -333,6 +384,15 @@ def appendJobs?
     Option WorkflowActivation :=
   create? activation.metadata (activation.jobs ++ jobs)
     activation.sideEffects activation.patches
+
+/--
+Refresh only physical-task metadata while retaining the exact logical
+activation jobs and replay ledgers across a Local Activity continuation.
+-/
+def withMetadata
+    (activation : WorkflowActivation) (metadata : Metadata) :
+    WorkflowActivation :=
+  .mk metadata activation.jobs activation.sideEffects activation.patches
 
 end WorkflowActivation
 

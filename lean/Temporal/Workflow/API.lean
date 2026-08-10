@@ -9,6 +9,14 @@ import Temporal.Workflow.SideEffect
 
 namespace Temporal.Workflow
 
+/--
+Immutable information for the physical Workflow activation currently driving
+the computation. Identity comes from the validated poll envelope, while the
+frontier and advisories come from canonical History. Except for `isReplaying`,
+which is diagnostic only, these values are replay-stable inputs.
+-/
+abbrev Context := Activation.WorkflowContext
+
 namespace Internal
 
 /-!
@@ -41,6 +49,8 @@ inductive Program (Shared : Type := Unit) where
   | patch
       (id : String) (deprecated : Bool)
       (resume : Bool → Program Shared)
+  | context
+      (resume : Temporal.Workflow.Context → Program Shared)
   | now (resume : Activation.WorkflowTimestamp → Program Shared)
   | yieldNow (next : Program Shared)
   | quiesce (next : Program Shared)
@@ -99,11 +109,16 @@ private def unavailableTimeFailure : Activation.Failure := {
   «message» := "workflow time is unavailable"
 }
 
+private def unavailableContextFailure : Activation.Failure := {
+  «message» := "workflow context is unavailable"
+}
+
 structure Context where
   replaying : Bool := false
   markers : Array Activation.SideEffectMarker := #[]
   provider : SideEffect.Provider := SideEffect.Provider.pure
   workflowTaskQueue : String := ""
+  workflowContext : Option Temporal.Workflow.Context := none
 
 private def inheritActivityTaskQueue
     (workflowTaskQueue : String) : Action.Action → Action.Action
@@ -190,6 +205,10 @@ def statefulDriver
             .emit (.emitImmediate (.setPatchMarker { id, deprecated })) next
           else
             next
+    | .context resume =>
+        match context.workflowContext with
+        | some value => .yieldNow (resume value)
+        | none => .fail unavailableContextFailure
     | .now resume =>
         match timestamp with
         | some value => .yieldNow (resume value)
@@ -260,6 +279,14 @@ instance (priority := high) : Monad Workflow where
 
 def now : StatefulWorkflow Shared Activation.WorkflowTimestamp :=
   ⟨fun next => .now next⟩
+
+/--
+Read the immutable snapshot for the activation currently making progress as
+one ordinary cooperative scheduler step. This allocates no Workflow operation,
+Side Effect, or fiber identity.
+-/
+def context : StatefulWorkflow Shared Temporal.Workflow.Context :=
+  ⟨fun next => .context next⟩
 
 def yieldNow : StatefulWorkflow Shared Unit :=
   ⟨fun next => .yieldNow (next ())⟩
@@ -1764,6 +1791,7 @@ def definition
     markers := activation.sideEffects
     provider := registered.sideEffectProvider
     workflowTaskQueue := activation.metadata.workflowTaskQueue
+    workflowContext := some activation.metadata.workflowContext
   }
   terminal := fun
     | .value payloads => do
@@ -1921,6 +1949,7 @@ def definition
     markers := activation.sideEffects
     provider := registered.sideEffectProvider
     workflowTaskQueue := activation.metadata.workflowTaskQueue
+    workflowContext := some activation.metadata.workflowContext
   }
   terminal := fun
     | .value payloads => do

@@ -129,6 +129,11 @@ synchronous and asynchronous Updates, and typed application state whose atomic
 transitions are scheduled and replayed with Workflow fibers. Queries and Update
 validators receive read-only snapshots; accepted Update handlers and ordinary
 Workflow code can change the live state through deterministic instructions.
+`Workflow.context` exposes the current namespace, execution and Workflow type,
+normal Task Queue, History frontier and size, and canonical Continue-As-New
+advisories. These replay-stable values refresh across sticky tasks, full
+replay, and Local Activity heartbeat continuations. Its `isReplaying` field is
+diagnostic only and must not control durable Workflow decisions.
 A shared `Workflow.Definition` supplies one authoritative Workflow type name and
 input/result codecs to Client starts, Worker registration, and typed Child
 invocation. Codec-backed `Registered` and `StatefulRegistered` Workflow

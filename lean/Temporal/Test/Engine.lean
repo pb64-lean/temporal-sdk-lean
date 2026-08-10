@@ -50,11 +50,21 @@ private def workflowTaskScheduled
 
 private def workflowTaskStarted
     (eventId scheduledEventId : Int64)
-    (seconds : Int64 := 1_700_000_000) : Event := {
+    (seconds : Int64 := 1_700_000_000)
+    (historySizeBytes : Int64 := 0)
+    (continueAsNewSuggested : Bool := false)
+    (suggestContinueAsNewReasons :
+      Array Activation.SuggestContinueAsNewReason := #[])
+    (targetWorkerDeploymentVersionChanged : Bool := false) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskStarted with
   event_time := some { seconds, nanos := 123 }
   attributes := some (.workflow_task_started_event_attributes {
     scheduled_event_id := scheduledEventId
+    history_size_bytes := historySizeBytes
+    suggest_continue_as_new := continueAsNewSuggested
+    suggest_continue_as_new_reasons := suggestContinueAsNewReasons
+    target_worker_deployment_version_changed :=
+      targetWorkerDeploymentVersionChanged
   })
 }
 
@@ -136,6 +146,10 @@ private def task
     run_id := "run-1"
   }
   workflow_type := some { name := "EngineWorkflow" }
+  workflow_execution_task_queue := some {
+    name := "workflow-queue"
+    kind := Temporal.Proto.taskQueueKindNormal
+  }
   previous_started_event_id := previousStartedEventId
   started_event_id := currentStartedEventId
   history := some { events }
@@ -968,10 +982,70 @@ private structure SessionState where
   timerSeq : Option Activation.OperationSeq := none
   startedEventIds : Array Int64 := #[]
   historyLengths : Array Nat := #[]
+  contexts : Array Activation.WorkflowContext := #[]
   timerResolved : Bool := false
   queryCalls : Nat := 0
   queryHistoryLengths : Array Nat := #[]
   queryTimestamps : Array Int64 := #[]
+  queryContexts : Array Activation.WorkflowContext := #[]
+
+private def sameDurableContext
+    (left right : Activation.WorkflowContext) : Bool :=
+  left.temporalNamespace == right.temporalNamespace &&
+    left.workflowId == right.workflowId &&
+    left.runId == right.runId &&
+    left.workflowType == right.workflowType &&
+    left.taskQueue == right.taskQueue &&
+    left.historyLength == right.historyLength &&
+    left.historySizeBytes == right.historySizeBytes &&
+    left.continueAsNewSuggested == right.continueAsNewSuggested &&
+    left.suggestContinueAsNewReasons == right.suggestContinueAsNewReasons &&
+    left.targetWorkerDeploymentVersionChanged ==
+      right.targetWorkerDeploymentVersionChanged
+
+private def sameDurableContexts
+    (left right : Array Activation.WorkflowContext) : Bool :=
+  left.size == right.size &&
+    (left.zip right).all fun contexts =>
+      sameDurableContext contexts.1 contexts.2
+
+private def expectedContext
+    (historyLength : Nat) (historySizeBytes : UInt64)
+    (isReplaying : Bool)
+    (continueAsNewSuggested : Bool := false)
+    (suggestContinueAsNewReasons :
+      Array Activation.SuggestContinueAsNewReason := #[])
+    (targetWorkerDeploymentVersionChanged : Bool := false) :
+    Activation.WorkflowContext := {
+  temporalNamespace := "payments"
+  workflowId := "workflow-1"
+  runId := "run-1"
+  workflowType := "EngineWorkflow"
+  taskQueue := "workflow-queue"
+  isReplaying
+  historyLength
+  historySizeBytes
+  continueAsNewSuggested
+  suggestContinueAsNewReasons
+  targetWorkerDeploymentVersionChanged
+}
+
+private def initialSessionContext (isReplaying : Bool) :
+    Activation.WorkflowContext :=
+  expectedContext 3 300 isReplaying
+
+private def timerSessionContext (isReplaying : Bool) :
+    Activation.WorkflowContext :=
+  expectedContext 8 800 isReplaying true #[
+    .SUGGEST_CONTINUE_AS_NEW_REASON_HISTORY_SIZE_TOO_LARGE,
+    .SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_HISTORY_EVENTS
+  ] true
+
+private def caughtUpSessionContext (isReplaying : Bool) :
+    Activation.WorkflowContext :=
+  expectedContext 12 1200 isReplaying true #[
+    .SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_UPDATES
+  ]
 
 private def sessionFrontend : Frontend SessionState String := {
   initial := {}
@@ -984,6 +1058,7 @@ private def sessionFrontend : Frontend SessionState String := {
           startedEventIds := state.startedEventIds.push startedEventId
           historyLengths := state.historyLengths.push
             activation.metadata.historyLength
+          contexts := state.contexts.push activation.metadata.workflowContext
         }
         match state.phase with
         | 0 => do
@@ -1055,6 +1130,8 @@ private def sessionFrontend : Frontend SessionState String := {
               activation.metadata.historyLength
             queryTimestamps := state.queryTimestamps.push
               activation.metadata.timestamp.seconds
+            queryContexts := state.queryContexts.push
+              activation.metadata.workflowContext
           }
           store
           queryResults := #[{
@@ -1069,7 +1146,7 @@ private def sessionFrontend : Frontend SessionState String := {
 private def sessionInitialHistory : Array Event := #[
   workflowStarted,
   workflowTaskScheduled 2,
-  workflowTaskStarted 3 2
+  workflowTaskStarted 3 2 (historySizeBytes := 300)
 ]
 
 private def sessionDeltaHistory : Array Event := #[
@@ -1078,6 +1155,13 @@ private def sessionDeltaHistory : Array Event := #[
   timerFired 6 5,
   workflowTaskScheduled 7,
   workflowTaskStarted 8 7 1_700_000_100
+    (historySizeBytes := 800)
+    (continueAsNewSuggested := true)
+    (suggestContinueAsNewReasons := #[
+      .SUGGEST_CONTINUE_AS_NEW_REASON_HISTORY_SIZE_TOO_LARGE,
+      .SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_HISTORY_EVENTS
+    ])
+    (targetWorkerDeploymentVersionChanged := true)
 ]
 
 private def sessionInitialTask : WorkflowTask :=
@@ -1100,7 +1184,12 @@ private def assertAdvancedSessionShape
       result.finalState.startedEventIds == #[3, 8])
     "retained Timer state did not advance exactly once"
   expect (result.finalState.historyLengths == #[3, 8])
-    "incremental activation did not report the absolute History length"
+    "incremental activation did not report each absolute History frontier"
+  expect (result.finalState.contexts == #[
+      initialSessionContext false,
+      timerSessionContext false
+    ])
+    "incremental activation changed canonical Workflow context metadata"
   expect (result.activationCount == 1)
     "an incremental poll executed the wrong number of logical activations"
   expect (result.matchedCommands.map (·.eventId) == #[5] &&
@@ -1184,7 +1273,8 @@ private def testRetainedLegacyQueryIsImmutable : IO Unit := do
       cached.finalState.phase == 1 &&
       cached.finalState.queryCalls == 1 &&
       cached.finalState.queryHistoryLengths == #[3] &&
-      cached.finalState.queryTimestamps == #[1_700_000_000])
+      cached.finalState.queryTimestamps == #[1_700_000_000] &&
+      cached.finalState.queryContexts == #[initialSessionContext true])
     "History-free retained Query did not use the exact cached snapshot"
 
   let settledTail := #[
@@ -1199,6 +1289,7 @@ private def testRetainedLegacyQueryIsImmutable : IO Unit := do
       settled.finalState.queryCalls == 1 &&
       settled.finalState.queryHistoryLengths == #[5] &&
       settled.finalState.queryTimestamps == #[1_700_000_000] &&
+      settled.finalState.queryContexts == #[expectedContext 5 300 true] &&
       settled.matchedCommands.map (·.eventId) == #[5] &&
       settled.matchedCommands.map (·.kind) == #[.startTimer])
     "retained Query did not validate its optional command-settlement delta"
@@ -1216,7 +1307,13 @@ private def testRetainedLegacyQueryIsImmutable : IO Unit := do
       workflowTaskCompleted 4 2 3,
       timerStarted 5 4,
       workflowTaskScheduled 6,
-      workflowTaskStarted 7 6,
+      workflowTaskStarted 7 6 1_700_000_050
+        (historySizeBytes := 700)
+        (continueAsNewSuggested := true)
+        (suggestContinueAsNewReasons := #[
+          .SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_UPDATES
+        ])
+        (targetWorkerDeploymentVersionChanged := true),
       outcome
     ]
     let folded ← getOk s!"retained Query {name} attempt failed" <|
@@ -1226,7 +1323,10 @@ private def testRetainedLegacyQueryIsImmutable : IO Unit := do
     expect (folded.activationCount == 1 &&
         folded.finalState.phase == 1 &&
         folded.finalState.queryHistoryLengths == #[8] &&
-        folded.finalState.queryTimestamps == #[1_700_000_000] &&
+        folded.finalState.queryTimestamps == #[1_700_000_050] &&
+        folded.finalState.queryContexts == #[expectedContext 8 700 true true #[
+          .SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_UPDATES
+        ] true] &&
         folded.matchedCommands.map (·.eventId) == #[5])
       s!"retained Query activated a {name} physical Workflow Task"
 
@@ -1244,6 +1344,9 @@ private def testRetainedLegacyQueryIsImmutable : IO Unit := do
       caughtUp.finalState.queryCalls == 1 &&
       caughtUp.finalState.queryHistoryLengths == #[10] &&
       caughtUp.finalState.queryTimestamps == #[1_700_000_100] &&
+      caughtUp.finalState.queryContexts == #[{
+        timerSessionContext true with historyLength := 10
+      }] &&
       caughtUp.matchedCommands.map (·.eventId) == #[5, 10] &&
       caughtUp.matchedCommands.map (·.kind) ==
         #[.startTimer, .scheduleActivity])
@@ -1255,6 +1358,7 @@ private def testRetainedLegacyQueryIsImmutable : IO Unit := do
   expect (repeated.finalState.queryCalls == 1 &&
       repeated.finalState.queryHistoryLengths == #[3] &&
       repeated.finalState.queryTimestamps == #[1_700_000_000] &&
+      repeated.finalState.queryContexts == #[initialSessionContext true] &&
       repeated.matchedCommands.isEmpty)
     "retained Query-local state or settlement leaked into the cached session"
 
@@ -1262,7 +1366,8 @@ private def testRetainedLegacyQueryIsImmutable : IO Unit := do
     Engine.advanceSession "payments" started.session sessionDeltaTask
   expect (advanced.finalState.queryCalls == 0 &&
       advanced.finalState.queryHistoryLengths.isEmpty &&
-      advanced.finalState.queryTimestamps.isEmpty)
+      advanced.finalState.queryTimestamps.isEmpty &&
+      advanced.finalState.queryContexts.isEmpty)
     "retained Query state was published into the execution session"
   assertAdvancedSessionShape advanced
 
@@ -1376,6 +1481,7 @@ private def testRetainedSessionMatchesFullReplay : IO Unit := do
       started.finalState.phase == 1 &&
       started.finalState.startedEventIds == #[3] &&
       started.finalState.historyLengths == #[3] &&
+      started.finalState.contexts == #[initialSessionContext false] &&
       started.matchedCommands.isEmpty &&
       started.completion.intents.size == 1)
     "retained session start result changed"
@@ -1402,7 +1508,13 @@ private def testRetainedSessionMatchesFullReplay : IO Unit := do
         advanced.finalState.timerSeq.map (·.value) &&
       replayed.finalState.startedEventIds ==
         advanced.finalState.startedEventIds &&
-      replayed.finalState.historyLengths == #[8, 8])
+      replayed.finalState.historyLengths == #[3, 8] &&
+      replayed.finalState.contexts == #[
+        initialSessionContext true,
+        timerSessionContext false
+      ] &&
+      sameDurableContexts replayed.finalState.contexts
+        advanced.finalState.contexts)
     "retained execution diverged from full replay state"
   expect (replayed.matchedCommands.map (·.eventId) == #[5] &&
       replayed.finalStore.nextOperationSeq ==
@@ -1551,6 +1663,11 @@ private def testRetainedSessionCatchesUpSuccessfulTask : IO Unit := do
     activityScheduled 10 9,
     workflowTaskScheduled 11,
     workflowTaskStarted 12 11 1_700_000_200
+      (historySizeBytes := 1200)
+      (continueAsNewSuggested := true)
+      (suggestContinueAsNewReasons := #[
+        .SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_UPDATES
+      ])
   ]
   let advanced ← getOk "retained successful-task catch-up failed" <|
     Engine.advanceSession "payments" started.session
@@ -1558,7 +1675,12 @@ private def testRetainedSessionCatchesUpSuccessfulTask : IO Unit := do
   expect (advanced.activationCount == 2 &&
       advanced.finalState.phase == 3 &&
       advanced.finalState.startedEventIds == #[3, 8, 12] &&
-      advanced.finalState.historyLengths == #[3, 12, 12] &&
+      advanced.finalState.historyLengths == #[3, 8, 12] &&
+      advanced.finalState.contexts == #[
+        initialSessionContext false,
+        timerSessionContext true,
+        caughtUpSessionContext false
+      ] &&
       advanced.matchedCommands.map (·.eventId) == #[5, 10] &&
       advanced.matchedCommands.map (·.kind) ==
         #[.startTimer, .scheduleActivity] &&
@@ -1571,7 +1693,14 @@ private def testRetainedSessionCatchesUpSuccessfulTask : IO Unit := do
       replayed.finalState.phase == advanced.finalState.phase &&
       replayed.finalState.startedEventIds ==
         advanced.finalState.startedEventIds &&
-      replayed.finalState.historyLengths == #[12, 12, 12] &&
+      replayed.finalState.historyLengths == #[3, 8, 12] &&
+      replayed.finalState.contexts == #[
+        initialSessionContext true,
+        timerSessionContext true,
+        caughtUpSessionContext false
+      ] &&
+      sameDurableContexts replayed.finalState.contexts
+        advanced.finalState.contexts &&
       replayed.matchedCommands.map (·.eventId) == #[5, 10] &&
       replayed.completion.intents.isEmpty)
     "retained catch-up diverged from full replay"

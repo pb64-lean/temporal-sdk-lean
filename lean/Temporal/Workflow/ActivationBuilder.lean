@@ -47,6 +47,13 @@ private def requireIdentity
 private def findEvent? (eventId : Int64) (events : Array Event) : Option Event :=
   events.find? (fun event => event.event_id == eventId)
 
+private def latestStartedEventId? (events : Array Event) : Option Int64 :=
+  events.foldl (fun latest event =>
+    if event.event_type == Temporal.Proto.eventWorkflowTaskStarted then
+      some event.event_id
+    else
+      latest) none
+
 private def outsideJobEventId?
     (events : Array Event) (jobs : Array Job) : Option Int64 :=
   jobs.findSome? fun job =>
@@ -60,6 +67,10 @@ private structure Boundary where
   startedEventId : EventId
   timestamp : WorkflowTimestamp
   attempt : Nat
+  historySizeBytes : UInt64
+  continueAsNewSuggested : Bool
+  suggestContinueAsNewReasons : Array SuggestContinueAsNewReason
+  targetWorkerDeploymentVersionChanged : Bool
 
 private def boundary (chunk : Chunk) : Except Error Boundary := do
   let startedEventIdValue ← match chunk.ending with
@@ -92,12 +103,23 @@ private def boundary (chunk : Chunk) : Except Error Boundary := do
     startedEventId
     timestamp
     attempt := if attempt == 0 then 1 else attempt
+    -- Match SDK Core's defensive projection of this advisory signed wire
+    -- field: malformed negative values become zero instead of failing replay.
+    historySizeBytes := UInt64.ofNat
+      startedAttributes.history_size_bytes.toNatClampNeg
+    continueAsNewSuggested := startedAttributes.suggest_continue_as_new
+    suggestContinueAsNewReasons :=
+      startedAttributes.suggest_continue_as_new_reasons
+    targetWorkerDeploymentVersionChanged :=
+      startedAttributes.target_worker_deployment_version_changed
   }
 
 /--
-Build one activation from validated poll identity and logical boundary.
-`absoluteHistoryLength` supplies the validated total when `task.history`
-contains only an incremental suffix.
+Build one activation from validated poll identity and logical boundary. History
+length is the current chunk's positive Workflow Task Started Event ID, matching
+SDK Core's most-recently-processed-event definition during both live execution
+and full replay. `absoluteHistoryLength` is a source-compatibility parameter;
+the canonical boundary remains authoritative and the value cannot override it.
 -/
 def build
     (temporalNamespace : String)
@@ -108,6 +130,7 @@ def build
     (patches : Array PatchMarker := #[])
     (absoluteHistoryLength : Option Nat := none) :
     Except Error WorkflowActivation := do
+  let _compatibilityHistoryLength := absoluteHistoryLength
   let temporalNamespace ← requireIdentity .temporalNamespace temporalNamespace
   let some execution := task.workflow_execution
     | throw (.missingIdentity .workflowId)
@@ -116,8 +139,8 @@ def build
   let some workflowTypeProto := task.workflow_type
     | throw (.missingIdentity .workflowType)
   let workflowType ← requireIdentity .workflowType workflowTypeProto.name
-  let some history := task.history
-    | throw .missingHistory
+  unless task.history.isSome do
+    throw .missingHistory
   let boundary ← boundary chunk
   if let some eventId := outsideJobEventId? chunk.events jobs then
     throw (.jobOutsideChunk eventId)
@@ -132,7 +155,12 @@ def build
     timestamp := boundary.timestamp
     replaying := chunk.replayActivation
     workflowTaskAttempt := boundary.attempt
-    historyLength := absoluteHistoryLength.getD history.events.size
+    historyLength := boundary.startedEventId.toInt64.toNatClampNeg
+    historySizeBytes := boundary.historySizeBytes
+    continueAsNewSuggested := boundary.continueAsNewSuggested
+    suggestContinueAsNewReasons := boundary.suggestContinueAsNewReasons
+    targetWorkerDeploymentVersionChanged :=
+      boundary.targetWorkerDeploymentVersionChanged
   }
   match WorkflowActivation.create? metadata jobs sideEffects patches with
   | some activation => pure activation
@@ -140,8 +168,10 @@ def build
 
 /--
 Build the isolated ancillary activation used after a direct-query snapshot has
-been completely replayed. Its deterministic time comes from the last committed
-Workflow Task, but it deliberately owns no Workflow Task Started Event ID.
+been completely replayed. Its deterministic time and advisory metadata come
+from the latest physical Workflow Task Started event available in the snapshot,
+including a failed or timed-out attempt, but it deliberately owns no Workflow
+Task Started Event ID.
 -/
 def buildQuerySnapshot
     (temporalNamespace : String)
@@ -163,6 +193,19 @@ def buildQuerySnapshot
     | none, some history => pure history.events.size
     | none, none => throw .missingHistory
   let replayBoundary ← boundary lastReplayChunk
+  -- Failed and timed-out physical attempts do not create language activations,
+  -- but SDK Core still refreshes Workflow Task Started metadata while applying
+  -- their History events. Prefer that latest physical boundary when present.
+  let metadataBoundary ← match task.history with
+    | none => pure replayBoundary
+    | some history =>
+        match latestStartedEventId? history.events with
+        | none => pure replayBoundary
+        | some startedEventId => boundary {
+            events := history.events
+            ending := .workflowTask startedEventId
+            replayActivation := true
+          }
   if let some eventId := jobs.findSome? (fun job =>
       job.sourceEventId.map (·.toInt64)) then
     throw (.jobOutsideChunk eventId)
@@ -174,12 +217,17 @@ def buildQuerySnapshot
     workflowTaskQueue :=
       task.workflow_execution_task_queue.map (fun queue => queue.name) |>.getD ""
     workflowTaskStartedEventId := none
-    timestamp := replayBoundary.timestamp
+    timestamp := metadataBoundary.timestamp
     -- An all-Query activation evaluates its Query job against the immutable
     -- replay snapshot, so its metadata remains in replay mode.
     replaying := true
-    workflowTaskAttempt := 1
+    workflowTaskAttempt := metadataBoundary.attempt
     historyLength
+    historySizeBytes := metadataBoundary.historySizeBytes
+    continueAsNewSuggested := metadataBoundary.continueAsNewSuggested
+    suggestContinueAsNewReasons := metadataBoundary.suggestContinueAsNewReasons
+    targetWorkerDeploymentVersionChanged :=
+      metadataBoundary.targetWorkerDeploymentVersionChanged
   }
   match WorkflowActivation.create? metadata jobs with
   | some activation => pure activation

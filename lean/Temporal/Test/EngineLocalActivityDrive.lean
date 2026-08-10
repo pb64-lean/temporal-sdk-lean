@@ -55,11 +55,20 @@ private def workflowTaskScheduled (eventId : Int64) : Event := {
 
 private def workflowTaskStarted
     (eventId scheduledEventId seconds : Int64)
-    (nanos : Int32 := 0) : Event := {
+    (nanos : Int32 := 0)
+    (historySizeBytes : Int64 := 0)
+    (continueAsNewSuggested : Bool := false)
+    (reasons : Array Activation.SuggestContinueAsNewReason := #[])
+    (targetWorkerDeploymentVersionChanged : Bool := false) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskStarted with
   event_time := some { seconds, nanos }
   attributes := some (.workflow_task_started_event_attributes {
     scheduled_event_id := scheduledEventId
+    history_size_bytes := historySizeBytes
+    suggest_continue_as_new := continueAsNewSuggested
+    suggest_continue_as_new_reasons := reasons
+    target_worker_deployment_version_changed :=
+      targetWorkerDeploymentVersionChanged
   })
 }
 
@@ -202,10 +211,32 @@ private def checkpointWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← LocalActivity.executeOnce (request 1)
   Workflow.quiesce
 
+private def contextTimerId (context : Temporal.Workflow.Context) : String :=
+  let reason := context.suggestContinueAsNewReasons[0]?
+    |>.map (·.toInt32.toInt) |>.getD (-1)
+  s!"context-{context.historyLength}-{context.historySizeBytes}-\
+{context.continueAsNewSuggested}-{context.targetWorkerDeploymentVersionChanged}-\
+{reason}"
+
+private def contextRefreshWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← LocalActivity.executeOnce (request 1)
+  let context ← Workflow.context
+  let _ ← Timer.start {
+    timer_id := contextTimerId context
+    start_to_fire_timeout := some (duration 60)
+  }
+  Workflow.quiesce
+
 private def checkpointRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
   workflow := checkpointWorkflow
+}
+
+private def contextRefreshRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := contextRefreshWorkflow
 }
 
 private def registration : Registered Unit Unit := {
@@ -560,6 +591,115 @@ private def testHeartbeatReplayChain : IO Unit := do
   | some (Command.Intent.completeWorkflow _) => pure ()
   | _ => fail "heartbeat replay did not resume past explicit quiescence"
 
+private def testHeartbeatRefreshesWorkflowContext : IO Unit := do
+  let initial := task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 123
+      (historySizeBytes := 30)
+  ] 0 3
+  let first ← getOk "context heartbeat start failed" <|
+    Engine.startSessionDriven "payments" contextRefreshRegistration.frontend
+      initial
+  let firstSuspension ← match first.view with
+    | .suspended suspension => pure suspension
+    | .complete _ => fail "context heartbeat start did not suspend"
+  let requests ← executableRequests firstSuspension.work
+  expect (requests.size == 1)
+    "context heartbeat start changed its Local Activity work"
+  let some firstCheckpoint := firstSuspension.heartbeatCheckpoint
+    | fail "context heartbeat start omitted its checkpoint"
+
+  let reason :=
+    _root_.temporal.api.enums.v1.SuggestContinueAsNewReason.fromInt32 9001
+  let middleTask := task #[
+    workflowTaskCompleted 4 2 3 #[1],
+    workflowTaskScheduled 5,
+    workflowTaskStarted 6 5 1_700_000_030
+      (historySizeBytes := 60)
+  ] 3 6
+  let middle ← getOk "first context heartbeat replacement failed" <|
+    Engine.advanceSessionDriven "payments" firstCheckpoint.session middleTask
+  let middleSuspension ← match middle.view with
+    | .suspended suspension => pure suspension
+    | .complete _ => fail "first context heartbeat replacement did not suspend"
+  expect (middleSuspension.work.isEmpty &&
+      middleSuspension.heartbeatCheckpoint.isSome)
+    "first context heartbeat replacement retransferred Local Activity work"
+  let some middleCheckpoint := middleSuspension.heartbeatCheckpoint
+    | fail "first context heartbeat replacement omitted its checkpoint"
+
+  let latestTask := task #[
+    workflowTaskCompleted 7 5 6,
+    workflowTaskScheduled 8,
+    workflowTaskStarted 9 8 1_700_000_060
+      (historySizeBytes := 90)
+      (continueAsNewSuggested := true)
+      (reasons := #[reason])
+      (targetWorkerDeploymentVersionChanged := true)
+  ] 6 9
+  let latest ← getOk "second context heartbeat replacement failed" <|
+    Engine.advanceSessionDriven "payments" middleCheckpoint.session latestTask
+  let latestSuspension ← match latest.view with
+    | .suspended suspension => pure suspension
+    | .complete _ => fail "second context heartbeat replacement did not suspend"
+  expect (latestSuspension.work.isEmpty &&
+      latestSuspension.heartbeatCheckpoint.isSome)
+    "second context heartbeat replacement retransferred Local Activity work"
+
+  let resumed ← getOk "latest context heartbeat completion failed" <|
+    Engine.resumeLocalActivities latestSuspension #[
+      completion requests[0]! "done" 1_700_000_070
+    ]
+  let resumed ← match resumed.view with
+    | .complete result => pure result
+    | .suspended next =>
+        fail s!"context heartbeat requested {next.work.size} extra activities"
+  let expectedTimerId := "context-9-90-true-true-9001"
+  let timerIds := resumed.completion.intents.filterMap fun
+    | .startTimer attributes => some attributes.timer_id
+    | _ => none
+  expect (resumed.activationCount == 0 && timerIds == #[expectedTimerId])
+    "Local Activity resume observed stale physical Workflow context"
+  let marker ← markerAttributesAt resumed.completion.intents 0
+
+  let replayHistory := #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 123
+      (historySizeBytes := 30),
+    workflowTaskCompleted 4 2 3 #[1],
+    workflowTaskScheduled 5,
+    workflowTaskStarted 6 5 1_700_000_030
+      (historySizeBytes := 60),
+    workflowTaskCompleted 7 5 6,
+    workflowTaskScheduled 8,
+    workflowTaskStarted 9 8 1_700_000_060
+      (historySizeBytes := 90)
+      (continueAsNewSuggested := true)
+      (reasons := #[reason])
+      (targetWorkerDeploymentVersionChanged := true),
+    workflowTaskCompleted 10 8 9,
+    markerRecorded 11 10 marker,
+    timerStarted 12 10 expectedTimerId,
+    workflowTaskScheduled 13,
+    workflowTaskStarted 14 13 1_700_000_100
+      (historySizeBytes := 140)
+  ]
+  let replay ← getOk "context heartbeat replay failed" <|
+    Engine.runDriven "payments" contextRefreshRegistration.frontend
+      (task replayHistory 9 14)
+  let replayed ← match replay.view with
+    | .complete result => pure result
+    | .suspended unexpected =>
+        fail s!"context heartbeat replay dispatched {unexpected.work.size} work"
+  expect (replayed.activationCount == 2 &&
+      replayed.matchedCommands.map (fun matched => matched.eventId) == #[12])
+    "context heartbeat replay used a later or earlier physical boundary"
+  match replayed.completion.intents.back? with
+  | some (.completeWorkflow _) => pure ()
+  | _ => fail "context heartbeat replay did not finish on the current task"
+
 private def testHeartbeatCrashRedispatch : IO Unit := do
   let history := #[
     workflowStarted,
@@ -689,6 +829,7 @@ def main : IO Unit := do
   testStagedLiveDriveAndReplay
   testCommandBearingHeartbeatCheckpoint
   testHeartbeatReplayChain
+  testHeartbeatRefreshesWorkflowContext
   testHeartbeatCrashRedispatch
   testQueuedCancellationDriveAndReplay
   IO.println "Engine Local Activity drive tests passed"
