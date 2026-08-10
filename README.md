@@ -33,7 +33,14 @@ recursive Failure conversion, and typed clients with exact-start ownership.  The
 high-level Client and exact-run Workflow handles cover start, result polling
 across linked runs, Signals, Queries, Workflow Update start/poll/execute,
 cancellation, termination, describe, and cancellable Workflow visibility
-listing/counting. Visibility callers can fetch one canonical page directly or
+listing/counting. Typed Start options carry execution/run/task timeouts, retry
+policy, cron or start delay, Header, Memo, Search Attributes, completion
+callbacks, user metadata, Links, versioning override, and Priority into the
+immutable exact-start request. Exact ownership deliberately pins Workflow-ID
+reuse to `REJECT_DUPLICATE`, conflicts to `FAIL`, and eager Start off.
+Supplied Retry Policies require a positive maximum-attempt count so event-1
+reconciliation cannot depend on a cluster-level default.
+Visibility callers can fetch one canonical page directly or
 use the bounded collector; opaque continuation tokens are preserved exactly,
 and grouped Count responses retain their canonical Payload values.
 

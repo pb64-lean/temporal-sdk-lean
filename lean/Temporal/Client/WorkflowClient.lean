@@ -226,17 +226,8 @@ def Description.hasStartedRequest
       evidence.eventId == 1 &&
       !evidence.buffered
 
-structure StartEvidence where
-  workflowType : Option
-    _root_.temporal.api.common.v1.WorkflowType
-  taskQueue : Option
-    _root_.temporal.api.taskqueue.v1.TaskQueue
-  input : Option
-    _root_.temporal.api.common.v1.Payloads
-  originalExecutionRunId : String
-  identity : String
-  firstExecutionRunId : String
-  attempt : Int32
+/-- Canonical event-1 evidence retained for exact Start reconciliation. -/
+abbrev StartEvidence := HistoryEvent
 
 structure CompletedClose where
   result : Payloads
@@ -824,22 +815,13 @@ def getStartEvidence
   let events := normalized.events
   let some event := events[0]?
     | return .error .invalidHistoryResponse
-  if events.size != 1 ||
-      event.event_id != 1 ||
+  if event.event_id != 1 ||
       event.event_type != Temporal.Proto.eventWorkflowExecutionStarted then
     return .error .invalidHistoryResponse
-  let some (.workflow_execution_started_event_attributes attributes) :=
+  let some (.workflow_execution_started_event_attributes _) :=
       event.attributes
     | return .error .invalidHistoryResponse
-  pure (.ok {
-    workflowType := attributes.workflow_type
-    taskQueue := attributes.task_queue
-    input := attributes.input
-    originalExecutionRunId := attributes.original_execution_run_id
-    identity := attributes.identity
-    firstExecutionRunId := attributes.first_execution_run_id
-    attempt := attributes.attempt
-  })
+  pure (.ok event)
 
 private def present : Option α → Nat
   | some _ => 1

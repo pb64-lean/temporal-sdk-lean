@@ -52,6 +52,102 @@ private def workflow : Temporal.Workflow.Definition LaunchInput RunResult := {
   resultCodec
 }
 
+private def duration
+    (seconds : Int64) (nanos : Int32 := 0) : Duration := {
+  seconds
+  nanos
+}
+
+private def configuredRetryPolicy : RetryPolicy := {
+  initial_interval := some (duration 1 2)
+  backoff_coefficient := 2.5
+  maximum_interval := some (duration 5 6)
+  maximum_attempts := 7
+  non_retryable_error_types := #["Fatal"]
+}
+
+private def configuredHeader : Header := {
+  fields := (Std.HashMap.emptyWithCapacity 1).insert
+    "trace" (Temporal.Payloads.stringPayload "trace-value")
+}
+
+private def configuredMemo : Memo := {
+  fields := (Std.HashMap.emptyWithCapacity 2)
+    |>.insert "note" (Temporal.Payloads.stringPayload "memo-value")
+    |>.insert "empty" { data := ByteArray.empty }
+}
+
+private def configuredSearchAttributePayload :=
+  let payload := Temporal.Payloads.stringPayload "tenant-value"
+  { payload with
+    metadata := payload.metadata.insert "type" "Keyword".toUTF8
+  }
+
+private def configuredSearchAttributes : SearchAttributes := {
+  indexed_fields := (Std.HashMap.emptyWithCapacity 2)
+    |>.insert "Tenant" configuredSearchAttributePayload
+    |>.insert "empty" { data := "[]".toUTF8 }
+}
+
+private def configuredCallbackLink : Link := {
+  variant := some (.workflow {
+    «namespace» := "payments"
+    workflow_id := "callback-linked-workflow"
+    run_id := "callback-linked-run"
+    reason := "callback-origin"
+  })
+}
+
+private def configuredCallback : Callback := {
+  variant := some (.nexus {
+    url := "https://callbacks.example.test/complete"
+    header := (Std.HashMap.emptyWithCapacity 1).insert "X-Test" "callback"
+  })
+  links := #[configuredCallbackLink]
+}
+
+private def configuredLink : Link := {
+  variant := some (.workflow {
+    «namespace» := "payments"
+    workflow_id := "linked-workflow"
+    run_id := "linked-run"
+    reason := "origin"
+  })
+}
+
+private def configuredUserMetadata : UserMetadata := {
+  summary := some (Temporal.Payloads.stringPayload "summary")
+  details := some (Temporal.Payloads.stringPayload "details")
+}
+
+private def configuredVersioningOverride : VersioningOverride := {
+  override := some (.auto_upgrade true)
+}
+
+private def configuredPriority : Priority := {
+  priority_key := 2
+  fairness_key := "tenant-a"
+  fairness_weight := 1.5
+}
+
+private def configuredWorkflowOptions : WorkflowOptions := {
+  workflowId := "workflow-configured"
+  taskQueue := some "payments-configured"
+  workflowExecutionTimeout := some (duration 60 1)
+  workflowRunTimeout := some (duration 50 2)
+  workflowTaskTimeout := some (duration 10 3)
+  retryPolicy := some configuredRetryPolicy
+  cronSchedule := "0 12 * * *"
+  memo := some configuredMemo
+  searchAttributes := some configuredSearchAttributes
+  header := some configuredHeader
+  completionCallbacks := #[configuredCallback]
+  userMetadata := some configuredUserMetadata
+  links := #[configuredCallbackLink, configuredLink]
+  versioningOverride := some configuredVersioningOverride
+  priority := some configuredPriority
+}
+
 private def config : Config := {
   temporalNamespace := "payments"
   defaultTaskQueue := "payments-default"
@@ -155,9 +251,20 @@ private def encodeStart (request : StartRequest) : IO ByteArray :=
   | .ok bytes => pure bytes
   | .error _ => fail "could not encode captured Start request"
 
+private def durationValue (value : Option Duration) : Option (Int64 × Int32) :=
+  value.map fun duration => (duration.seconds, duration.nanos)
+
+private def payloadString
+    (payload : _root_.temporal.api.common.v1.Payload)
+    (detail : String) : IO String :=
+  match Temporal.Payloads.stringAt #[payload] 0 detail with
+  | .ok value => pure value
+  | .error error => fail s!"{detail} was invalid: {repr error}"
+
 private def testRequestConstructionAndDefaults : IO Unit := do
-  let h ← harness [started "run-1", started "run-2" "workflow-2"]
-  let ids ← generator ["request-1", "request-2"]
+  let h ← harness [started "run-1", started "run-2" "workflow-2",
+    started "run-3" "workflow-3"]
+  let ids ← generator ["request-1", "request-2", "request-3"]
   let sleeps ← IO.mkRef 0
   let client ← makeClient h ids (effects sleeps)
   let input : LaunchInput := { name := "batch", count := 41 }
@@ -180,9 +287,16 @@ private def testRequestConstructionAndDefaults : IO Unit := do
   | .ok (.confirmed _) => pure ()
   | .ok (.uncertain _) => fail "override Start became uncertain"
   | .error error => fail s!"override Start failed: {repr error}"
+  match ← client.startWorkflow workflow input {
+      workflowId := "workflow-3"
+      workflowExecutionTimeout := some (duration 5)
+    } with
+  | .ok (.confirmed _) => pure ()
+  | .ok (.uncertain _) => fail "finite execution timeout became uncertain"
+  | .error error => fail s!"finite execution timeout failed: {repr error}"
 
   let captured := (← h.captured.get).starts
-  expect (captured.size == 2) "typed Client issued the wrong Start count"
+  expect (captured.size == 3) "typed Client issued the wrong Start count"
   let first := captured[0]!
   expect (first.«namespace» == "payments" &&
       first.workflow_id == "workflow-1" &&
@@ -211,14 +325,167 @@ private def testRequestConstructionAndDefaults : IO Unit := do
         Temporal.Proto.workflowIdConflictFail &&
       !first.request_eager_execution)
     "Start did not pin exact-ownership-safe policies"
+  expect (durationValue first.workflow_execution_timeout == some (0, 0) &&
+      durationValue first.workflow_run_timeout == some (0, 0) &&
+      durationValue first.workflow_task_timeout == some (10, 0) &&
+      first.retry_policy.isNone &&
+      first.cron_schedule.isEmpty && first.memo.isNone &&
+      first.search_attributes.isNone &&
+      first.header.map (·.fields.isEmpty) == some true &&
+      durationValue first.workflow_start_delay == some (0, 0) &&
+      first.completion_callbacks.isEmpty && first.user_metadata.isNone &&
+      first.links.isEmpty && first.versioning_override.isNone &&
+      first.priority.isNone && first.time_skipping_config.isNone)
+    "default Start did not freeze its exact server defaults"
 
   let second := captured[1]!
   expect (second.task_queue.map (·.name) == some "payments-priority" &&
       second.task_queue.map (·.normal_name) == some "" &&
       second.request_id == "request-2" && !second.request_eager_execution)
     "Workflow options changed the task queue or enabled unowned eager work"
-  expect ((← ids.calls.get) == 2 && (← sleeps.get) == 0)
+  let third := captured[2]!
+  expect (durationValue third.workflow_execution_timeout == some (5, 0) &&
+      durationValue third.workflow_run_timeout == some (5, 0) &&
+      durationValue third.workflow_task_timeout == some (5, 0))
+    "finite execution timeout defaults were not frozen before exact Start"
+  expect ((← ids.calls.get) == 3 && (← sleeps.get) == 0)
     "successful Starts changed request-ID or retry effects"
+
+private def testConfiguredWorkflowOptions : IO Unit := do
+  let h ← harness [started "run-configured" "workflow-configured",
+    started "run-delayed" "workflow-delayed",
+    started "run-retry-defaults" "workflow-retry-defaults"]
+  let ids ← generator
+    ["configured-request", "delayed-request", "retry-defaults-request"]
+  let sleeps ← IO.mkRef 0
+  let client ← makeClient h ids (effects sleeps)
+  let input : LaunchInput := { name := "configured", count := 8 }
+
+  match ← client.startWorkflow workflow input configuredWorkflowOptions with
+  | .ok (.confirmed _) => pure ()
+  | .ok (.uncertain _) => fail "configured Start became uncertain"
+  | .error error => fail s!"configured Start failed: {repr error}"
+  match ← client.startWorkflow workflow input {
+      workflowId := "workflow-delayed"
+      workflowStartDelay := some (duration 9 4)
+    } with
+  | .ok (.confirmed _) => pure ()
+  | .ok (.uncertain _) => fail "delayed Start became uncertain"
+  | .error error => fail s!"delayed Start failed: {repr error}"
+  match ← client.startWorkflow workflow input {
+      workflowId := "workflow-retry-defaults"
+      retryPolicy := some { maximum_attempts := 1 }
+    } with
+  | .ok (.confirmed _) => pure ()
+  | .ok (.uncertain _) => fail "normalized RetryPolicy Start became uncertain"
+  | .error error => fail s!"normalized RetryPolicy Start failed: {repr error}"
+
+  let requests := (← h.captured.get).starts
+  expect (requests.size == 3)
+    "configured Workflow options issued the wrong Start count"
+  let request := requests[0]!
+  expect (durationValue request.workflow_execution_timeout == some (60, 1) &&
+      durationValue request.workflow_run_timeout == some (50, 2) &&
+      durationValue request.workflow_task_timeout == some (10, 3))
+    "configured Workflow timeouts changed at the Start boundary"
+  let some retry := request.retry_policy
+    | fail "configured Start omitted its RetryPolicy"
+  expect (durationValue retry.initial_interval == some (1, 2) &&
+      durationValue retry.maximum_interval == some (5, 6) &&
+      retry.backoff_coefficient == 2.5 && retry.maximum_attempts == 7 &&
+      retry.non_retryable_error_types == #["Fatal"])
+    "configured Start changed its RetryPolicy"
+  expect (request.cron_schedule == "0 12 * * *" &&
+      request.workflow_start_delay.isNone)
+    "configured Start changed its cron or delay policy"
+
+  let some header := request.header
+    | fail "configured Start omitted its Header"
+  let some trace := header.fields.get? "trace"
+    | fail "configured Start omitted its Header value"
+  expect ((← payloadString trace "Header value") == "trace-value")
+    "configured Start changed its Header"
+  let some memo := request.memo
+    | fail "configured Start omitted its Memo"
+  let some note := memo.fields.get? "note"
+    | fail "configured Start omitted its Memo value"
+  expect ((← payloadString note "Memo value") == "memo-value" &&
+      memo.fields.size == 1)
+    "configured Start changed its Memo"
+  let some searchAttributes := request.search_attributes
+    | fail "configured Start omitted its Search Attributes"
+  let some tenant := searchAttributes.indexed_fields.get? "Tenant"
+    | fail "configured Start omitted its Search Attribute value"
+  let tenantValue := { tenant with
+    metadata := tenant.metadata.erase "type"
+  }
+  expect ((← payloadString tenantValue "Search Attribute") == "tenant-value" &&
+      tenant.metadata.get? "type" == some "Keyword".toUTF8 &&
+      searchAttributes.indexed_fields.size == 1)
+    "configured Start changed its Search Attributes"
+
+  let some callback := request.completion_callbacks[0]?
+    | fail "configured Start omitted its completion callback"
+  match callback.variant with
+  | some (.nexus nexus) =>
+      expect (nexus.url == "https://callbacks.example.test/complete" &&
+          nexus.header.get? "x-test" == some "callback" &&
+          callback.links.size == 1)
+        "configured Start changed its completion callback"
+  | _ => fail "configured Start changed its completion callback family"
+  match callback.links[0]!.variant with
+  | some (.workflow linked) =>
+      expect (linked.workflow_id == "callback-linked-workflow" &&
+          linked.run_id == "callback-linked-run")
+        "configured Start changed its callback Link"
+  | _ => fail "configured Start changed its callback Link family"
+  let some metadata := request.user_metadata
+    | fail "configured Start omitted its user metadata"
+  let some summary := metadata.summary
+    | fail "configured Start omitted its user summary"
+  let some details := metadata.details
+    | fail "configured Start omitted its user details"
+  expect ((← payloadString summary "user summary") == "summary" &&
+      (← payloadString details "user details") == "details")
+    "configured Start changed its user metadata"
+  expect (request.links.size == 1)
+    "configured Start retained a Link duplicated by its Nexus callback"
+  let some link := request.links[0]?
+    | fail "configured Start omitted its Link"
+  match link.variant with
+  | some (.workflow linked) =>
+      expect (linked.«namespace» == "payments" &&
+          linked.workflow_id == "linked-workflow" &&
+          linked.run_id == "linked-run" && linked.reason == "origin")
+        "configured Start changed its Link"
+  | _ => fail "configured Start changed its Link family"
+  let some versioning := request.versioning_override
+    | fail "configured Start omitted its VersioningOverride"
+  match versioning.override with
+  | some (.auto_upgrade true) => pure ()
+  | _ => fail "configured Start changed its VersioningOverride"
+  let some priority := request.priority
+    | fail "configured Start omitted its Priority"
+  expect (priority.priority_key == 2 &&
+      priority.fairness_key == "tenant-a" &&
+      priority.fairness_weight == 1.5)
+    "configured Start changed its Priority"
+  expect request.time_skipping_config.isNone
+    "configured Start enabled unsupported time skipping"
+
+  let delayed := requests[1]!
+  expect (durationValue delayed.workflow_start_delay == some (9, 4) &&
+      delayed.cron_schedule.isEmpty)
+    "Start Delay did not cross the typed Client boundary"
+  let some normalizedRetry := requests[2]!.retry_policy
+    | fail "RetryPolicy default normalization omitted the policy"
+  expect (durationValue normalizedRetry.initial_interval == some (1, 0) &&
+      durationValue normalizedRetry.maximum_interval == some (100, 0) &&
+      normalizedRetry.backoff_coefficient == 2.0 &&
+      normalizedRetry.maximum_attempts == 1)
+    "RetryPolicy defaults were not frozen before exact Start"
+  expect ((← ids.calls.get) == 3 && (← sleeps.get) == 0)
+    "configured Starts changed request-ID or retry effects"
 
 private def testTypedExecute : IO Unit := do
   let expected : RunResult := { summary := "processed-41" }
@@ -281,6 +548,123 @@ private def testValidationBeforeEffects : IO Unit := do
     | .error (.invalidField _ _) => pure ()
     | .error error => fail s!"invalid Workflow options returned {repr error}"
     | .ok _ => fail "invalid Workflow options reached exact Start"
+
+  let invalidOptions : Array WorkflowOptions := #[
+    { workflowId := "workflow-1"
+      workflowExecutionTimeout := some (duration (-1)) },
+    { workflowId := "workflow-1"
+      workflowExecutionTimeout := some (duration 0) },
+    { workflowId := "workflow-1"
+      workflowExecutionTimeout := some (duration 3_153_600_001) },
+    { workflowId := "workflow-1"
+      workflowExecutionTimeout := some (duration 3_153_600_000 1) },
+    { workflowId := "workflow-1"
+      workflowExecutionTimeout := some (duration 10)
+      workflowRunTimeout := some (duration 11) },
+    { workflowId := "workflow-1"
+      workflowRunTimeout := some (duration 10)
+      workflowTaskTimeout := some (duration 11) },
+    { workflowId := "workflow-1"
+      workflowTaskTimeout := some (duration 120 1) },
+    { workflowId := "workflow-1"
+      workflowTaskTimeout := some (duration 121) },
+    { workflowId := "workflow-1"
+      retryPolicy := some { backoff_coefficient := 0.5 } },
+    { workflowId := "workflow-1"
+      retryPolicy := some { maximum_attempts := 0 } },
+    { workflowId := "workflow-1"
+      retryPolicy := some { maximum_attempts := -1 } },
+    { workflowId := "workflow-1"
+      retryPolicy := some {
+        initial_interval := some (duration 5)
+        maximum_interval := some (duration 4)
+      } },
+    { workflowId := "workflow-1"
+      retryPolicy := some {
+        maximum_interval := some (duration 0 500_000_000)
+      } },
+    { workflowId := "workflow-1"
+      retryPolicy := some {
+        initial_interval := some (duration (-1))
+        backoff_coefficient := 0.5
+        maximum_attempts := 1
+      } },
+    { workflowId := "workflow-1"
+      retryPolicy := some {
+        non_retryable_error_types := #["TemporalTimeout:bogus"]
+      } },
+    { workflowId := "workflow-1"
+      cronSchedule := "0 12 * * *"
+      workflowStartDelay := some (duration 1) },
+    { workflowId := "workflow-1"
+      priority := some { priority_key := -1 } },
+    { workflowId := "workflow-1"
+      priority := some {
+        fairness_key := String.ofList (List.replicate 65 'a')
+      } },
+    { workflowId := "workflow-1"
+      priority := some { fairness_weight := -1.0
+      } },
+    { workflowId := "workflow-1"
+      completionCallbacks := #[{
+        variant := some (.nexus {
+          url := "https://callbacks.example.test/collision"
+          header := (Std.HashMap.emptyWithCapacity 2)
+            |>.insert "X-Test" "one"
+            |>.insert "x-test" "two"
+        })
+      }] },
+    { workflowId := "workflow-1"
+      completionCallbacks := #[{}] },
+    { workflowId := "workflow-1"
+      searchAttributes := some {
+        indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
+          "Tenant" (Temporal.Payloads.stringPayload "tenant-value")
+      } },
+    { workflowId := "workflow-1"
+      searchAttributes := some {
+        indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert "Tenant" {
+          configuredSearchAttributePayload with
+          metadata := configuredSearchAttributePayload.metadata.insert
+            "type" "Bogus".toUTF8
+        }
+      } },
+    { workflowId := "workflow-1"
+      versioningOverride := some {} },
+    { workflowId := "workflow-1"
+      versioningOverride := some {
+        behavior := .VERSIONING_BEHAVIOR_PINNED
+      } },
+    { workflowId := "workflow-1"
+      versioningOverride := some {
+        override := some (.one_time {})
+      } }
+  ]
+  for options in invalidOptions do
+    match ← client.startWorkflow workflow { name := "x", count := 1 }
+        options with
+    | .error (.invalidWorkflowOptions _) => pure ()
+    | .error error => fail s!"invalid typed Start returned {repr error}"
+    | .ok _ => fail "invalid typed Start reached exact Start"
+  let acceptedOptions : Array WorkflowOptions := #[
+    { workflowId := "workflow-1"
+      priority := some {
+        fairness_key := "tab\tkey"
+        fairness_weight := 1.0
+      } },
+    { workflowId := "workflow-1"
+      retryPolicy := some {
+        backoff_coefficient := 1.0
+        maximum_attempts := 1
+        non_retryable_error_types :=
+          #["TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE"]
+      } }
+  ]
+  for options in acceptedOptions do
+    match options.validate with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"valid Workflow options were rejected: {repr error}"
   expect ((← ids.calls.get) == 0 && (← h.captured.get).starts.isEmpty &&
       (← sleeps.get) == 0)
     "validation ran request-ID or service effects"
@@ -307,7 +691,8 @@ private def testUncertainStartPropagation : IO Unit := do
   let cancellation ← Temporal.Cancellation.create
   let retained ← match ← client.executeWorkflow workflow
       { name := "uncertain", count := 9 }
-      { workflowId := "workflow-uncertain" } cancellation with
+      { configuredWorkflowOptions with
+        workflowId := "workflow-uncertain" } cancellation with
     | .ok (.uncertainStart request) => pure request
     | .ok (.finished _) => fail "ambiguous Start fabricated a Workflow result"
     | .error error => fail s!"ambiguous Start escaped as {repr error}"
@@ -361,6 +746,7 @@ private def testExistingHandle : IO Unit := do
 
 def run : IO Unit := do
   testRequestConstructionAndDefaults
+  testConfiguredWorkflowOptions
   testTypedExecute
   testValidationBeforeEffects
   testUncertainStartPropagation

@@ -399,12 +399,44 @@ private def startRequest : StartRequest := {
   workflow_execution_timeout := some { seconds := 3600 }
   workflow_run_timeout := some { seconds := 1800 }
   workflow_task_timeout := some { seconds := 10 }
+  retry_policy := some {
+    initial_interval := some { seconds := 1 }
+    backoff_coefficient := 2.0
+    maximum_interval := some { seconds := 10 }
+    maximum_attempts := 4
+    non_retryable_error_types := #["Fatal"]
+  }
+  memo := some { fields := {} }
+  search_attributes := some { indexed_fields := {} }
+  header := some { fields := {} }
   identity := "client-instance"
   request_id := "request-7"
   workflow_id_reuse_policy :=
     Temporal.Proto.workflowIdReuseAllowDuplicate
   request_eager_execution := false
+  workflow_start_delay := some { seconds := 5 }
+  completion_callbacks := #[{
+    variant := some (.nexus { url := "https://callbacks.example.test/start" })
+  }]
+  user_metadata := some {}
+  links := #[{
+    variant := some (.workflow {
+      «namespace» := "default"
+      workflow_id := "linked-workflow"
+      run_id := "linked-run"
+    })
+  }]
+  versioning_override := some { override := some (.auto_upgrade true) }
   workflow_id_conflict_policy := Temporal.Proto.workflowIdConflictFail
+  priority := some {
+    priority_key := 2
+    fairness_key := "tenant"
+    fairness_weight := 1.5
+  }
+  time_skipping_config := some {
+    enabled := true
+    max_session_skip_count := 3
+  }
 }
 
 private def cancelRequest : CancelRequest := {
@@ -570,15 +602,36 @@ private def startHistoryRequest : HistoryRequest := {
 private def startedEvent : HistoryEvent := {
   event_id := 1
   event_type := Temporal.Proto.eventWorkflowExecutionStarted
+  user_metadata := startRequest.user_metadata
+  links := startRequest.links
   attributes := some (.workflow_execution_started_event_attributes {
     workflow_type := startRequest.workflow_type
     task_queue := startRequest.task_queue
     input := startRequest.input
+    workflow_execution_timeout := startRequest.workflow_execution_timeout
+    workflow_run_timeout := startRequest.workflow_run_timeout
+    workflow_task_timeout := startRequest.workflow_task_timeout
+    retry_policy := startRequest.retry_policy
+    cron_schedule := startRequest.cron_schedule
+    first_workflow_task_backoff := startRequest.workflow_start_delay
+    memo := startRequest.memo
+    search_attributes := startRequest.search_attributes
+    header := startRequest.header
+    completion_callbacks := startRequest.completion_callbacks
+    versioning_override := startRequest.versioning_override
+    priority := startRequest.priority
+    time_skipping_config := startRequest.time_skipping_config
     original_execution_run_id := "run-7"
     identity := startRequest.identity
     first_execution_run_id := "run-7"
     attempt := 1
   })
+}
+
+private def firstWorkflowTaskScheduledEvent : HistoryEvent := {
+  event_id := 2
+  event_type := Temporal.Proto.eventWorkflowTaskScheduled
+  attributes := some (.workflow_task_scheduled_event_attributes {})
 }
 
 private def testStartOwnershipEvidence : IO Unit := do
@@ -621,34 +674,63 @@ private def testStartOwnershipEvidence : IO Unit := do
     "Describe fabricated request-ID ownership"
 
   h.historyResponse.set {
-    history := some { events := #[startedEvent] }
+    history := some {
+      events := #[startedEvent, firstWorkflowTaskScheduledEvent]
+    }
   }
   let evidence ← match ← WorkflowClient.getStartEvidence
       (Harness.client h) startHistoryRequest with
     | .ok evidence => pure evidence
     | .error error => fail s!"start-event evidence failed: {repr error}"
-  match evidence.workflowType with
+  expect (evidence.event_id == 1 &&
+      evidence.event_type == Temporal.Proto.eventWorkflowExecutionStarted)
+    "start evidence changed the canonical History event identity"
+  let some (.workflow_execution_started_event_attributes attributes) :=
+      evidence.attributes
+    | fail "start evidence omitted canonical Started attributes"
+  match attributes.workflow_type with
   | some workflowType =>
       expectEq workflowType.name exampleWorkflowType
         "start evidence lost the workflow type"
   | none => fail "start evidence omitted the workflow type"
-  match evidence.taskQueue with
+  match attributes.task_queue with
   | some taskQueue =>
       expectEq taskQueue.name "client-instance"
         "start evidence lost the task queue"
   | none => fail "start evidence omitted the task queue"
-  match evidence.input with
+  match attributes.input with
   | some input =>
       expectEq input.payloads.size 1
         "start evidence lost the input"
   | none => fail "start evidence omitted the input"
-  expectEq evidence.originalExecutionRunId "run-7"
+  expect (attributes.workflow_execution_timeout.map (·.seconds) == some 3600 &&
+      attributes.workflow_run_timeout.map (·.seconds) == some 1800 &&
+      attributes.workflow_task_timeout.map (·.seconds) == some 10)
+    "start evidence lost configured Workflow timeouts"
+  let some retryPolicy := attributes.retry_policy
+    | fail "start evidence omitted the RetryPolicy"
+  expect (retryPolicy.initial_interval.map (·.seconds) == some 1 &&
+      retryPolicy.maximum_interval.map (·.seconds) == some 10 &&
+      retryPolicy.backoff_coefficient == 2.0 &&
+      retryPolicy.maximum_attempts == 4)
+    "start evidence changed the RetryPolicy"
+  expect (attributes.cron_schedule.isEmpty &&
+      attributes.first_workflow_task_backoff.map (·.seconds) == some 5 &&
+      attributes.memo.isSome && attributes.search_attributes.isSome &&
+      attributes.header.isSome)
+    "start evidence lost timing or payload policy"
+  expect (attributes.completion_callbacks.size == 1 &&
+      evidence.user_metadata.isSome && evidence.links.size == 1 &&
+      attributes.versioning_override.isSome && attributes.priority.isSome &&
+      attributes.time_skipping_config.isSome)
+    "start evidence lost callback, metadata, Link, or routing policy"
+  expectEq attributes.original_execution_run_id "run-7"
     "start evidence lost the original run"
-  expectEq evidence.identity startRequest.identity
+  expectEq attributes.identity startRequest.identity
     "start evidence lost the starter identity"
-  expectEq evidence.firstExecutionRunId "run-7"
+  expectEq attributes.first_execution_run_id "run-7"
     "start evidence lost the first-run fence"
-  expectEq evidence.attempt 1
+  expectEq attributes.attempt 1
     "start evidence accepted a non-initial attempt"
 
   let captured ← h.captured.get
@@ -669,6 +751,26 @@ private def testStartOwnershipEvidence : IO Unit := do
   expect ((← encodeHistory captured.histories[0]!) ==
     (← encodeHistory startHistoryRequest))
     "start evidence history selector changed"
+
+  let rawHistory ← match _root_.temporal.api.history.v1.History.encode {
+      events := #[startedEvent, firstWorkflowTaskScheduledEvent]
+    } with
+  | .ok rawHistory => pure rawHistory
+  | .error _ => fail "could not encode raw start-evidence history"
+  h.historyResponse.set {
+    raw_history := #[{
+      encoding_type := Temporal.Proto.encodingTypeProto3
+      data := rawHistory
+    }]
+  }
+  match ← WorkflowClient.getStartEvidence
+      (Harness.client h) startHistoryRequest with
+  | .ok evidence =>
+      expect (evidence.event_id == 1 &&
+          evidence.event_type == Temporal.Proto.eventWorkflowExecutionStarted)
+        "raw history batch changed event-1 Start evidence"
+  | .error error =>
+      fail s!"raw batched start-event evidence failed: {repr error}"
 
   h.historyResponse.set {
     history := some { events := #[{ startedEvent with event_id := 2 }] }

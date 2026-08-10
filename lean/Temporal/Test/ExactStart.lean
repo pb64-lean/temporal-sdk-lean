@@ -52,11 +52,16 @@ private def validRequest : StartRequest := {
   input := some {
     payloads := #[validPayload]
   }
+  workflow_execution_timeout := some {}
+  workflow_run_timeout := some {}
+  workflow_task_timeout := some { seconds := 10 }
   identity := "lean-exact-start@test"
   request_id := "request-exact-start-41"
   workflow_id_reuse_policy :=
     Temporal.Proto.workflowIdReuseRejectDuplicate
   workflow_id_conflict_policy := Temporal.Proto.workflowIdConflictFail
+  header := some {}
+  workflow_start_delay := some {}
 }
 
 private def validOutcome
@@ -92,16 +97,128 @@ private def firstDescription
   })]
 }
 
+private abbrev StartedAttributes :=
+  _root_.temporal.api.history.v1.WorkflowExecutionStartedEventAttributes
+
+private def attributesForRequest
+    (request : StartRequest)
+    (identity : String := request.identity) : StartedAttributes := {
+  workflow_type := request.workflow_type
+  task_queue := request.task_queue
+  input := request.input
+  workflow_execution_timeout := request.workflow_execution_timeout
+  workflow_run_timeout := request.workflow_run_timeout
+  workflow_task_timeout := request.workflow_task_timeout
+  retry_policy := request.retry_policy
+  cron_schedule := request.cron_schedule
+  first_workflow_task_backoff := request.workflow_start_delay
+  memo := request.memo
+  search_attributes := request.search_attributes
+  header := request.header
+  completion_callbacks := request.completion_callbacks
+  versioning_override := request.versioning_override
+  priority := request.priority
+  time_skipping_config := request.time_skipping_config
+  original_execution_run_id := firstRunId
+  identity
+  first_execution_run_id := firstRunId
+  attempt := 1
+}
+
+private def evidenceForRequest
+    (request : StartRequest)
+    (identity : String := request.identity) :
+    Temporal.WorkflowClient.StartEvidence := {
+  event_id := 1
+  event_type := Temporal.Proto.eventWorkflowExecutionStarted
+  user_metadata := request.user_metadata
+  links := request.links
+  attributes := some (.workflow_execution_started_event_attributes
+    (attributesForRequest request identity))
+}
+
 private def matchingEvidence
     (identity : String := validRequest.identity) :
-    Temporal.WorkflowClient.StartEvidence := {
-  workflowType := validRequest.workflow_type
-  taskQueue := validRequest.task_queue
-  input := validRequest.input
-  originalExecutionRunId := firstRunId
-  identity
-  firstExecutionRunId := firstRunId
-  attempt := 1
+    Temporal.WorkflowClient.StartEvidence :=
+  evidenceForRequest validRequest identity
+
+private def updateAttributes
+    (evidence : Temporal.WorkflowClient.StartEvidence)
+    (update : StartedAttributes → StartedAttributes) :
+    Temporal.WorkflowClient.StartEvidence :=
+  match evidence.attributes with
+  | some (.workflow_execution_started_event_attributes attributes) =>
+      { evidence with
+        attributes := some (.workflow_execution_started_event_attributes
+          (update attributes)) }
+  | _ => evidence
+
+private def richPayload (value : String) :
+    _root_.temporal.api.common.v1.Payload := {
+  metadata := ({} : Std.HashMap String ByteArray).insert
+    "encoding" "json/plain".toUTF8
+  data := value.toUTF8
+}
+
+private def richSearchAttributePayload (value type : String) :
+    _root_.temporal.api.common.v1.Payload :=
+  let payload := richPayload value
+  { payload with metadata := payload.metadata.insert "type" type.toUTF8 }
+
+private def richRequest : StartRequest := {
+  validRequest with
+  workflow_execution_timeout := some { seconds := 300, nanos := 1 }
+  workflow_run_timeout := some { seconds := 240, nanos := 2 }
+  workflow_task_timeout := some { seconds := 30, nanos := 3 }
+  retry_policy := some {
+    initial_interval := some { seconds := 1, nanos := 4 }
+    backoff_coefficient := 2.0
+    maximum_interval := some { seconds := 9, nanos := 5 }
+    maximum_attempts := 6
+    non_retryable_error_types := #["Fatal"]
+  }
+  memo := some {
+    fields := (Std.HashMap.emptyWithCapacity 2)
+      |>.insert "memo" (richPayload "\"memo\"")
+      |>.insert "memo-extra" (richPayload "\"memo-extra\"")
+  }
+  search_attributes := some {
+    indexed_fields := (Std.HashMap.emptyWithCapacity 2)
+      |>.insert "Tenant" (richSearchAttributePayload "\"tenant\"" "Keyword")
+      |>.insert "Region" (richSearchAttributePayload "\"region\"" "Keyword")
+  }
+  header := some {
+    fields := (Std.HashMap.emptyWithCapacity 2)
+      |>.insert "trace" (richPayload "\"trace\"")
+      |>.insert "baggage" (richPayload "\"baggage\"")
+  }
+  workflow_start_delay := some { seconds := 8, nanos := 6 }
+  completion_callbacks := #[{
+    variant := some (.nexus {
+      url := "https://callbacks.example.test/exact-start"
+      header := (Std.HashMap.emptyWithCapacity 2)
+        |>.insert "x-first" "first"
+        |>.insert "x-second" "second"
+    })
+  }]
+  user_metadata := some {
+    summary := some (richPayload "\"summary\"")
+    details := some (richPayload "\"details\"")
+  }
+  links := #[{
+    variant := some (.workflow {
+      «namespace» := temporalNamespace
+      workflow_id := "linked-workflow"
+      run_id := "linked-run"
+      reason := "proof"
+    })
+  }]
+  versioning_override := some { override := some (.auto_upgrade true) }
+  priority := some {
+    priority_key := 2
+    fairness_key := "tenant"
+    fairness_weight := 1.5
+  }
 }
 
 private def unavailable (detail : String) : ClientError :=
@@ -195,9 +312,10 @@ private def testMalformedOkRemainsUncertain : IO Unit := do
     "malformed Start outcomes changed the bounded retry delay count"
 
 /-!
-The preflight fence is deliberately outside `Scope.run`.  Blank identities,
-unsafe reuse policy, and a namespace/scope mismatch therefore make no RPC and
-cannot use replay's `ALREADY_EXISTS`/`NOT_FOUND` absence rule.
+The preflight fence is deliberately outside `Scope.run`. Blank identities,
+unsafe ownership policies, eager or server-internal payloads, and a
+namespace/scope mismatch therefore make no RPC and cannot use replay's
+`ALREADY_EXISTS`/`NOT_FOUND` absence rule.
 -/
 private def testInvalidPreflightMakesNoRpc : IO Unit := do
   let rpcCalls ← IO.mkRef (0 : Nat)
@@ -247,6 +365,29 @@ private def testInvalidPreflightMakesNoRpc : IO Unit := do
     ({ validRequest with workflow_id_conflict_policy :=
         _root_.temporal.api.enums.v1.WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED },
       temporalNamespace),
+    ({ validRequest with request_eager_execution := true },
+      temporalNamespace),
+    ({ validRequest with continued_failure := some {} }, temporalNamespace),
+    ({ validRequest with last_completion_result := some {} },
+      temporalNamespace),
+    ({ validRequest with on_conflict_options := some {} },
+      temporalNamespace),
+    ({ validRequest with eager_worker_deployment_options := some {} },
+      temporalNamespace),
+    ({ validRequest with time_skipping_config := some {
+        enabled := true
+        max_session_skip_count := 1
+      } }, temporalNamespace),
+    ({ validRequest with search_attributes := some {
+        indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
+          "Tenant" (richPayload "\"tenant\"")
+      } }, temporalNamespace),
+    ({ validRequest with versioning_override := some {
+        behavior := .VERSIONING_BEHAVIOR_PINNED
+      } }, temporalNamespace),
+    ({ validRequest with versioning_override := some {
+        override := some (.one_time {})
+      } }, temporalNamespace),
     (validRequest, "different-temporal-namespace")
   ]
   for (candidate, scopeNamespace) in cases do
@@ -604,39 +745,48 @@ private def testAlreadyExistsRequiresCompleteProof : IO Unit := do
 
   let evidenceProofCases :
       Array (String × Temporal.WorkflowClient.StartEvidence) := #[
-    ("wrong workflow type", { matchingEvidence with
-      workflowType := some { name := "ForeignWorkflow" }
+    ("wrong History event ID", { matchingEvidence with event_id := 2 }),
+    ("wrong History event type", { matchingEvidence with
+      event_type := Temporal.Proto.eventWorkflowExecutionCompleted
     }),
-    ("wrong task queue", { matchingEvidence with
-      taskQueue := some {
+    ("wrong History attributes", { matchingEvidence with attributes := none }),
+    ("wrong workflow type", updateAttributes matchingEvidence fun attributes =>
+      { attributes with workflow_type := some { name := "ForeignWorkflow" } }),
+    ("wrong task queue", updateAttributes matchingEvidence fun attributes =>
+      { attributes with task_queue := some {
         name := "foreign-task-queue"
         kind := Temporal.Proto.taskQueueKindNormal
         normal_name := "exact-start-task-queue"
-      }
-    }),
-    ("wrong payload", { matchingEvidence with
-      input := some {
+      } }),
+    ("wrong payload", updateAttributes matchingEvidence fun attributes =>
+      { attributes with input := some {
         payloads := #[{ validPayload with
           data := "{\"input\":99}".toUTF8
         }]
-      }
-    }),
-    ("wrong payload metadata", { matchingEvidence with
-      input := some {
+      } }),
+    ("wrong payload metadata", updateAttributes matchingEvidence fun attributes =>
+      { attributes with input := some {
         payloads := #[{ validPayload with
           metadata := ({} : Std.HashMap String ByteArray).insert
             "encoding" "binary/plain".toUTF8
         }]
-      }
-    }),
-    ("wrong original first run", { matchingEvidence with
-      originalExecutionRunId := "foreign-first-run"
-    }),
-    ("wrong first execution run", { matchingEvidence with
-      firstExecutionRunId := "foreign-first-run"
-    }),
+      } }),
+    ("wrong external payload details",
+      updateAttributes matchingEvidence fun attributes =>
+      { attributes with input := some {
+        payloads := #[{ validPayload with
+          external_payloads := #[{ size_bytes := 41 }]
+        }]
+      } }),
+    ("wrong original first run",
+      updateAttributes matchingEvidence fun attributes =>
+      { attributes with original_execution_run_id := "foreign-first-run" }),
+    ("wrong first execution run",
+      updateAttributes matchingEvidence fun attributes =>
+      { attributes with first_execution_run_id := "foreign-first-run" }),
     ("wrong identity", matchingEvidence "foreign-worker@test"),
-    ("wrong attempt", { matchingEvidence with attempt := 2 })
+    ("wrong attempt", updateAttributes matchingEvidence fun attributes =>
+      { attributes with attempt := 2 })
   ]
   for (label, evidence) in evidenceProofCases do
     let negativeStarts ← IO.mkRef (0 : Nat)
@@ -671,6 +821,230 @@ private def testAlreadyExistsRequiresCompleteProof : IO Unit := do
       s!"{label} bypassed one of the two Describe proofs"
     expectEq (← negativeHistories.get) 1
       s!"{label} changed Start-evidence count"
+
+private def configuredProofService
+    (evidence : Temporal.WorkflowClient.StartEvidence) : Service := {
+  start := fun _ =>
+    pure (.error (alreadyExists "configured exact replay reached a chain"))
+  describe := fun _ => fail "configured proof used bare Describe"
+  describeDetailed := fun request =>
+    if request.execution.map (·.run_id) == some "" then
+      pure (.ok currentDescription)
+    else
+      pure (.ok firstDescription)
+  getStartEvidence := fun _ => pure (.ok evidence)
+  requestCancel := fun _ => fail "configured proof emitted cancellation"
+  getClosePage := fun _ _ => fail "configured proof polled close history"
+}
+
+private def expectConfiguredProof
+    (request : StartRequest)
+    (evidence : Temporal.WorkflowClient.StartEvidence)
+    (shouldConfirm : Bool) (label : String) : IO Unit := do
+  match ← replayUncertainStart (scope (configuredProofService evidence))
+      request with
+  | .confirmed _ =>
+      unless shouldConfirm do fail s!"{label} acquired ownership"
+  | .unresolved .invalidHistoryResponse =>
+      if shouldConfirm then fail s!"{label} rejected matching evidence"
+  | .unresolved error =>
+      fail s!"{label} returned the wrong proof error: {repr error}"
+  | .absent => fail s!"{label} fabricated absence"
+
+/-!
+Every immutable Start option exposed by the high-level Client participates in
+post-ambiguity event-1 certification. Equivalent protobuf maps are compared
+with deterministic encoding, independent of hash-map insertion order.
+-/
+private def testConfiguredStartRequiresCompleteEvidence : IO Unit := do
+  let matching := evidenceForRequest richRequest
+  expectConfiguredProof richRequest matching true "configured Start"
+  let reorderedMaps := updateAttributes matching fun attributes =>
+    let attributes := { attributes with memo := some {
+      fields := (Std.HashMap.emptyWithCapacity 8)
+        |>.insert "memo-extra" (richPayload "\"memo-extra\"")
+        |>.insert "memo" (richPayload "\"memo\"")
+    } }
+    let attributes := { attributes with search_attributes := some {
+      indexed_fields := (Std.HashMap.emptyWithCapacity 8)
+        |>.insert "Region"
+          (richSearchAttributePayload "\"region\"" "Keyword")
+        |>.insert "Tenant"
+          (richSearchAttributePayload "\"tenant\"" "Keyword")
+    } }
+    let attributes := { attributes with header := some {
+      fields := (Std.HashMap.emptyWithCapacity 8)
+        |>.insert "baggage" (richPayload "\"baggage\"")
+        |>.insert "trace" (richPayload "\"trace\"")
+    } }
+    { attributes with completion_callbacks := #[{
+      variant := some (.nexus {
+        url := "https://callbacks.example.test/exact-start"
+        header := (Std.HashMap.emptyWithCapacity 8)
+          |>.insert "x-second" "second"
+          |>.insert "x-first" "first"
+      })
+    }]
+    }
+  expectConfiguredProof richRequest reorderedMaps true
+    "configured Start map insertion order"
+  let keptMemo := richPayload "\"kept\""
+  let searchValue := richPayload "\"tenant\""
+  let typedSearchValue := { searchValue with
+    metadata := searchValue.metadata.insert "type" "Keyword".toUTF8
+  }
+  let normalizedMapsRequest := { validRequest with
+    memo := some {
+      fields := (Std.HashMap.emptyWithCapacity 3)
+        |>.insert "empty" { data := ByteArray.empty }
+        |>.insert "empty-array" { data := "[]".toUTF8 }
+        |>.insert "kept" keptMemo
+    }
+    search_attributes := some {
+      indexed_fields := (Std.HashMap.emptyWithCapacity 2)
+        |>.insert "empty" { data := ByteArray.empty }
+        |>.insert "Tenant" typedSearchValue
+    }
+  }
+  let normalizedMapsEvidence :=
+    updateAttributes (evidenceForRequest normalizedMapsRequest) fun attributes =>
+      { attributes with
+        memo := some {
+          fields := (Std.HashMap.emptyWithCapacity 1).insert "kept" keptMemo
+        }
+        search_attributes := some {
+          indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
+            "Tenant" typedSearchValue
+        }
+      }
+  expectConfiguredProof normalizedMapsRequest normalizedMapsEvidence true
+    "server-normalized Memo and Search Attributes"
+  expectConfiguredProof normalizedMapsRequest
+    (updateAttributes normalizedMapsEvidence fun attributes =>
+      { attributes with search_attributes := some {
+        indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert "Tenant"
+          { typedSearchValue with
+            metadata := searchValue.metadata.insert "type" "Text".toUTF8
+          }
+      } })
+    false "wrong canonical Search Attribute type"
+  let emptyMapsRequest := { validRequest with
+    memo := some {}
+    search_attributes := some {}
+  }
+  let emptyMapsEvidence :=
+    updateAttributes (evidenceForRequest emptyMapsRequest) fun attributes =>
+      { attributes with memo := none, search_attributes := none }
+  expectConfiguredProof emptyMapsRequest emptyMapsEvidence true
+    "empty Memo and Search Attributes"
+  let mismatches : Array
+      (String × Temporal.WorkflowClient.StartEvidence) := #[
+    ("execution timeout", updateAttributes matching fun attributes =>
+      { attributes with workflow_execution_timeout := none }),
+    ("run timeout", updateAttributes matching fun attributes =>
+      { attributes with workflow_run_timeout := none }),
+    ("task timeout", updateAttributes matching fun attributes =>
+      { attributes with workflow_task_timeout := none }),
+    ("RetryPolicy", updateAttributes matching fun attributes =>
+      { attributes with retry_policy := none }),
+    ("start delay", updateAttributes matching fun attributes =>
+      { attributes with first_workflow_task_backoff := none }),
+    ("Memo", updateAttributes matching fun attributes =>
+      { attributes with memo := none }),
+    ("Search Attributes", updateAttributes matching fun attributes =>
+      { attributes with search_attributes := none }),
+    ("Header", updateAttributes matching fun attributes =>
+      { attributes with header := none }),
+    ("completion callbacks", updateAttributes matching fun attributes =>
+      { attributes with completion_callbacks := #[] }),
+    ("user metadata", { matching with user_metadata := none }),
+    ("Links", { matching with links := #[] }),
+    ("versioning override", updateAttributes matching fun attributes =>
+      { attributes with versioning_override := none }),
+    ("Priority", updateAttributes matching fun attributes =>
+      { attributes with priority := none })
+  ]
+  for (label, evidence) in mismatches do
+    expectConfiguredProof richRequest evidence false label
+
+  let cronRequest := {
+    richRequest with
+    workflow_start_delay := none
+    cron_schedule := "0 12 * * *"
+  }
+  let cronEvidence := updateAttributes (evidenceForRequest cronRequest)
+    fun attributes =>
+      { attributes with first_workflow_task_backoff := some { seconds := 47 } }
+  expectConfiguredProof cronRequest cronEvidence true "cron Start"
+  expectConfiguredProof cronRequest
+    (updateAttributes cronEvidence fun attributes =>
+      { attributes with cron_schedule := "15 12 * * *" })
+    false "cron schedule"
+
+  let unexpectedDefaults : Array
+      (String × Temporal.WorkflowClient.StartEvidence) := #[
+    ("unexpected execution timeout",
+      updateAttributes matchingEvidence fun attributes =>
+      { attributes with workflow_execution_timeout := some { seconds := 1 } }),
+    ("unexpected run timeout",
+      updateAttributes matchingEvidence fun attributes =>
+      { attributes with workflow_run_timeout := some { seconds := 1 } }),
+    ("unexpected task timeout",
+      updateAttributes matchingEvidence fun attributes =>
+      { attributes with workflow_task_timeout := some { seconds := 11 } }),
+    ("unexpected RetryPolicy",
+      updateAttributes matchingEvidence fun attributes =>
+      { attributes with retry_policy := some {
+        initial_interval := some { seconds := 1 }
+        backoff_coefficient := 2.0
+        maximum_interval := some { seconds := 100 }
+      } }),
+    ("unexpected cron schedule",
+      updateAttributes matchingEvidence fun attributes =>
+      { attributes with cron_schedule := "0 12 * * *" }),
+    ("unexpected start delay",
+      updateAttributes matchingEvidence fun attributes =>
+      { attributes with first_workflow_task_backoff := some { seconds := 1 } }),
+    ("unexpected Memo", updateAttributes matchingEvidence fun attributes =>
+      { attributes with memo := some {
+        fields := (Std.HashMap.emptyWithCapacity 1).insert
+          "unexpected" (richPayload "\"memo\"")
+      } }),
+    ("unexpected Search Attributes",
+      updateAttributes matchingEvidence fun attributes =>
+      { attributes with search_attributes := some {
+        indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
+          "Tenant" (richPayload "\"tenant\"")
+      } }),
+    ("unexpected Header", updateAttributes matchingEvidence fun attributes =>
+      { attributes with header := some {
+        fields := (Std.HashMap.emptyWithCapacity 1).insert
+          "unexpected" (richPayload "\"header\"")
+      } }),
+    ("unexpected callback", updateAttributes matchingEvidence fun attributes =>
+      { attributes with completion_callbacks := #[{
+        variant := some (.nexus { url := "https://unexpected.test" })
+      }] }),
+    ("unexpected user metadata", { matchingEvidence with
+      user_metadata := some {}
+    }),
+    ("unexpected Link", { matchingEvidence with
+      links := #[{
+        variant := some (.workflow {
+          «namespace» := temporalNamespace
+          workflow_id := "unexpected"
+        })
+      }]
+    }),
+    ("unexpected versioning override",
+      updateAttributes matchingEvidence fun attributes =>
+      { attributes with
+        versioning_override := some { override := some (.auto_upgrade true) } }),
+    ("unexpected Priority", updateAttributes matchingEvidence fun attributes =>
+      { attributes with priority := some { priority_key := 1 } })
+  ]
+  for (label, evidence) in unexpectedDefaults do
+    expectConfiguredProof validRequest evidence false label
 
 /-!
 `NOT_FOUND` means absence only after a valid immutable replay receives
@@ -717,6 +1091,7 @@ def main : IO Unit := do
   testAcquisitionAlreadyExistsBoundaries
   testThrowingScopeIsFailClosed
   testAlreadyExistsRequiresCompleteProof
+  testConfiguredStartRequiresCompleteEvidence
   testExactReplayFenceCanProveAbsence
   IO.println "Temporal exact-Start ownership tests passed"
 

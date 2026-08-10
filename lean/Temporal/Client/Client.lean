@@ -28,6 +28,17 @@ abbrev ListWorkflowExecutionsResponse :=
   Temporal.WorkflowClient.ListResponse
 abbrev CountWorkflowExecutionsResponse :=
   Temporal.WorkflowClient.CountResponse
+abbrev Duration := _root_.google.protobuf.Duration
+abbrev RetryPolicy := _root_.temporal.api.common.v1.RetryPolicy
+abbrev Header := _root_.temporal.api.common.v1.Header
+abbrev Memo := _root_.temporal.api.common.v1.Memo
+abbrev SearchAttributes := _root_.temporal.api.common.v1.SearchAttributes
+abbrev Callback := _root_.temporal.api.common.v1.Callback
+abbrev Link := _root_.temporal.api.common.v1.Link
+abbrev UserMetadata := _root_.temporal.api.sdk.v1.UserMetadata
+abbrev VersioningOverride :=
+  _root_.temporal.api.workflow.v1.VersioningOverride
+abbrev Priority := _root_.temporal.api.common.v1.Priority
 
 inductive Field where
   | temporalNamespace
@@ -39,8 +50,38 @@ inductive Field where
   | requestId
 deriving BEq, DecidableEq, Repr
 
+/-- Duration-bearing fields whose wire values are validated before Start. -/
+inductive DurationField where
+  | workflowExecutionTimeout
+  | workflowRunTimeout
+  | workflowTaskTimeout
+  | workflowStartDelay
+  | retryInitialInterval
+  | retryMaximumInterval
+deriving BEq, DecidableEq, Repr
+
+/-- Invalid combinations or scalar values in a typed Workflow Start. -/
+inductive WorkflowOptionsError where
+  | invalidDuration (field : DurationField)
+  | invalidRetryBackoffCoefficient (value : Float)
+  | invalidRetryMaximumAttempts (value : Int32)
+  | invalidRetryTimeoutFailureType (value : String)
+  | retryMaximumIntervalBeforeInitial
+  | workflowRunTimeoutExceedsExecutionTimeout
+  | workflowTaskTimeoutExceedsRunTimeout
+  | cronScheduleWithStartDelay
+  | invalidPriorityKey (value : Int32)
+  | invalidFairnessWeight (value : Float32)
+  | fairnessKeyTooLong (bytes : Nat)
+  | callbackHeaderKeyCollision (key : String)
+  | invalidCompletionCallback
+  | invalidSearchAttributeType (key : String)
+  | unsupportedVersioningOverride
+deriving Repr
+
 inductive Error where
   | invalidField (field : Field) (value : String)
+  | invalidWorkflowOptions (error : WorkflowOptionsError)
   | requestIdGeneration
   | invalidVisibilityPageSize (pageSize : Nat)
   | invalidVisibilityPageLimit (maximumPages : Nat)
@@ -90,14 +131,193 @@ abbrev WorkflowDefinition (Input Result : Type) :=
   Temporal.Workflow.Definition Input Result
 
 /--
-Options whose exact-start-safe policies are not caller-configurable.  Every
-request uses `REJECT_DUPLICATE` and `FAIL`; allowing `USE_EXISTING` here would
-invalidate the ownership proof returned by `ExactStart`.
+Typed options for one exact Workflow Start. Canonical Temporal messages remain
+available where their contents are intentionally open-ended, so Headers,
+Memo, Search Attributes, callbacks, links, versioning, and priority cross this
+facade without lossy SDK-owned copies. Omitted timeouts and partial Retry
+Policies are frozen to stable wire defaults before the immutable request is
+first sent; explicit duration values must be positive and within Temporal's
+persistence bound. A supplied Retry Policy must use a positive maximum-attempt
+count because a zero value can be replaced by cluster policy before event-1
+evidence is persisted.
+
+Workflow-ID reuse is fixed to `REJECT_DUPLICATE`, conflict handling is fixed to
+`FAIL`, and eager Workflow Start is disabled. `USE_EXISTING` and eager Start
+return different ownership capabilities and cannot safely be represented by
+the exact-run handle returned from this operation.
 -/
 structure WorkflowOptions where
   workflowId : String
   taskQueue : Option String := none
-deriving BEq, Repr
+  workflowExecutionTimeout : Option Duration := none
+  workflowRunTimeout : Option Duration := none
+  workflowTaskTimeout : Option Duration := none
+  retryPolicy : Option RetryPolicy := none
+  cronSchedule : String := ""
+  memo : Option Memo := none
+  searchAttributes : Option SearchAttributes := none
+  header : Option Header := none
+  workflowStartDelay : Option Duration := none
+  completionCallbacks : Array Callback := #[]
+  userMetadata : Option UserMetadata := none
+  links : Array Link := #[]
+  versioningOverride : Option VersioningOverride := none
+  priority : Option Priority := none
+
+private def retainedStartMapPayload
+    (payload : _root_.temporal.api.common.v1.Payload) : Bool :=
+  !payload.data.isEmpty && payload.data != "[]".toUTF8
+
+namespace WorkflowOptions
+
+private def maximumDurationSeconds : Int64 :=
+  3_153_600_000
+
+private def canonicalDuration (duration : Duration) : Bool :=
+  duration.seconds >= 0 && duration.seconds <= maximumDurationSeconds &&
+    duration.nanos >= 0 && duration.nanos < 1_000_000_000 &&
+    (duration.seconds < maximumDurationSeconds || duration.nanos == 0)
+
+private def positiveDuration (duration : Duration) : Bool :=
+  canonicalDuration duration &&
+    (duration.seconds > 0 || duration.nanos > 0)
+
+private def durationLessThan (left right : Duration) : Bool :=
+  left.seconds < right.seconds ||
+    (left.seconds == right.seconds && left.nanos < right.nanos)
+
+private def validWorkflowTaskTimeout (duration : Duration) : Bool :=
+  duration.seconds < 120 ||
+    (duration.seconds == 120 && duration.nanos == 0)
+
+private def validateDuration
+    (field : DurationField) (duration : Option Duration) :
+    Except Error Unit := do
+  if let some duration := duration then
+    unless positiveDuration duration do
+      throw (.invalidWorkflowOptions (.invalidDuration field))
+
+private def validTimeoutFailureType (value : String) : Bool :=
+  value == "TemporalTimeout:StartToClose" ||
+    value == "TemporalTimeout:ScheduleToStart" ||
+    value == "TemporalTimeout:ScheduleToClose" ||
+    value == "TemporalTimeout:Heartbeat" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_SCHEDULE_TO_START" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_SCHEDULE_TO_CLOSE" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_HEARTBEAT"
+
+private def validateRetryPolicy
+    (retryPolicy : Option RetryPolicy) : Except Error Unit := do
+  let some retryPolicy := retryPolicy | return
+  validateDuration .retryInitialInterval retryPolicy.initial_interval
+  validateDuration .retryMaximumInterval retryPolicy.maximum_interval
+  let coefficient := retryPolicy.backoff_coefficient
+  unless coefficient == 0.0 ||
+      (coefficient.isFinite && coefficient >= 1.0) do
+    throw (.invalidWorkflowOptions
+      (.invalidRetryBackoffCoefficient coefficient))
+  unless retryPolicy.maximum_attempts > 0 do
+    throw (.invalidWorkflowOptions
+      (.invalidRetryMaximumAttempts retryPolicy.maximum_attempts))
+  if let some maximum := retryPolicy.maximum_interval then
+    let initial := retryPolicy.initial_interval.getD { seconds := 1 }
+    if durationLessThan maximum initial then
+      throw (.invalidWorkflowOptions .retryMaximumIntervalBeforeInitial)
+  for failureType in retryPolicy.non_retryable_error_types do
+    if failureType.startsWith "TemporalTimeout:" &&
+        !validTimeoutFailureType failureType then
+      throw (.invalidWorkflowOptions
+        (.invalidRetryTimeoutFailureType failureType))
+
+private def validatePriority
+    (priority : Option Priority) : Except Error Unit := do
+  let some priority := priority | return
+  unless priority.priority_key >= 0 do
+    throw (.invalidWorkflowOptions
+      (.invalidPriorityKey priority.priority_key))
+  let fairnessKeyBytes := priority.fairness_key.toUTF8.size
+  if fairnessKeyBytes > 64 then
+    throw (.invalidWorkflowOptions (.fairnessKeyTooLong fairnessKeyBytes))
+  if !priority.fairness_weight.isFinite ||
+      priority.fairness_weight < 0.0 then
+    throw (.invalidWorkflowOptions
+      (.invalidFairnessWeight priority.fairness_weight))
+
+private def validateCallbacks
+    (callbacks : Array Callback) : Except Error Unit := do
+  for callback in callbacks do
+    let some (.nexus nexus) := callback.variant
+      | throw (.invalidWorkflowOptions .invalidCompletionCallback)
+    let normalizedKeys := nexus.header.toList.map fun (key, _) => key.toLower
+    for key in normalizedKeys do
+      if (normalizedKeys.filter (· == key)).length > 1 then
+        throw (.invalidWorkflowOptions (.callbackHeaderKeyCollision key))
+
+private def canonicalSearchAttributeType (value : ByteArray) : Bool :=
+  #["Text", "Keyword", "Int", "Double", "Bool", "Datetime", "KeywordList"]
+    |>.any fun candidate => candidate.toUTF8 == value
+
+private def validateSearchAttributes
+    (attributes : Option SearchAttributes) : Except Error Unit := do
+  let some attributes := attributes | return
+  for (key, payload) in attributes.indexed_fields.toList do
+    if retainedStartMapPayload payload then
+      let some attributeType := payload.metadata.get? "type"
+        | throw (.invalidWorkflowOptions (.invalidSearchAttributeType key))
+      unless canonicalSearchAttributeType attributeType do
+        throw (.invalidWorkflowOptions (.invalidSearchAttributeType key))
+
+private def validateVersioningOverride
+    (versioning : Option VersioningOverride) : Except Error Unit := do
+  let some versioning := versioning | return
+  let currentOnly : VersioningOverride := { override := versioning.override }
+  let usesOnlyCurrentFields := match
+      _root_.temporal.api.workflow.v1.VersioningOverride.encodeWithOptions
+        Protobuf.Encoding.EncodeOptions.withDeterministic versioning,
+      _root_.temporal.api.workflow.v1.VersioningOverride.encodeWithOptions
+        Protobuf.Encoding.EncodeOptions.withDeterministic currentOnly with
+    | .ok versioning, .ok currentOnly => versioning == currentOnly
+    | _, _ => false
+  unless usesOnlyCurrentFields do
+    throw (.invalidWorkflowOptions .unsupportedVersioningOverride)
+  match versioning.override with
+  | some (.pinned _) | some (.auto_upgrade _) => pure ()
+  | _ => throw (.invalidWorkflowOptions .unsupportedVersioningOverride)
+
+def validate (options : WorkflowOptions) : Except Error Unit := do
+  validateDuration .workflowExecutionTimeout options.workflowExecutionTimeout
+  validateDuration .workflowRunTimeout options.workflowRunTimeout
+  validateDuration .workflowTaskTimeout options.workflowTaskTimeout
+  if let some task := options.workflowTaskTimeout then
+    unless validWorkflowTaskTimeout task do
+      throw (.invalidWorkflowOptions
+        (.invalidDuration .workflowTaskTimeout))
+  validateDuration .workflowStartDelay options.workflowStartDelay
+  validateRetryPolicy options.retryPolicy
+  validatePriority options.priority
+  validateCallbacks options.completionCallbacks
+  validateSearchAttributes options.searchAttributes
+  validateVersioningOverride options.versioningOverride
+  match options.workflowExecutionTimeout, options.workflowRunTimeout with
+  | some execution, some run =>
+      if durationLessThan execution run then
+        throw (.invalidWorkflowOptions
+          .workflowRunTimeoutExceedsExecutionTimeout)
+  | _, _ => pure ()
+  let effectiveRunTimeout :=
+    options.workflowRunTimeout.orElse fun _ =>
+      options.workflowExecutionTimeout
+  match effectiveRunTimeout, options.workflowTaskTimeout with
+  | some run, some task =>
+      if durationLessThan run task then
+        throw (.invalidWorkflowOptions
+          .workflowTaskTimeoutExceedsRunTimeout)
+  | _, _ => pure ()
+  if !options.cronSchedule.isEmpty && options.workflowStartDelay.isSome then
+    throw (.invalidWorkflowOptions .cronScheduleWithStartDelay)
+
+end WorkflowOptions
 
 /-- Options shared by one page of the Workflow visibility listing API. -/
 structure WorkflowListPageOptions where
@@ -213,6 +433,7 @@ private def validateStart
   Config.validateField .workflowId options.workflowId
   let taskQueue := options.taskQueue.getD client.config.defaultTaskQueue
   Config.validateField .taskQueue taskQueue
+  options.validate
   pure taskQueue
 
 private def nextRequestId (client : Client) : IO (Except Error String) := do
@@ -227,12 +448,116 @@ private def nextRequestId (client : Client) : IO (Except Error String) := do
       | .ok () => pure (.ok requestId)
       | .error error => pure (.error error)
 
+private def zeroDuration : Duration := {}
+
+private def durationIsPositive (duration : Duration) : Bool :=
+  duration.seconds > 0 || duration.nanos > 0
+
+private def durationBefore (left right : Duration) : Bool :=
+  left.seconds < right.seconds ||
+    (left.seconds == right.seconds && left.nanos < right.nanos)
+
+private def requestExecutionTimeout (options : WorkflowOptions) : Duration :=
+  options.workflowExecutionTimeout.getD zeroDuration
+
+private def requestRunTimeout (options : WorkflowOptions) : Duration :=
+  let execution := requestExecutionTimeout options
+  options.workflowRunTimeout.getD
+    (if durationIsPositive execution then execution else zeroDuration)
+
+private def requestTaskTimeout (options : WorkflowOptions) : Duration :=
+  let run := requestRunTimeout options
+  let requested := options.workflowTaskTimeout.getD { seconds := 10 }
+  if durationIsPositive run && durationBefore run requested then run
+  else requested
+
+private def hundredfoldCapped (duration : Duration) : Duration :=
+  let nanosPerSecond : Nat := 1_000_000_000
+  let maximumSeconds : Nat := 3_153_600_000
+  let totalNanos :=
+    duration.seconds.toInt.toNat * nanosPerSecond +
+      duration.nanos.toInt.toNat
+  let capped := min (totalNanos * 100) (maximumSeconds * nanosPerSecond)
+  {
+    seconds := Int64.ofNat (capped / nanosPerSecond)
+    nanos := Int32.ofNat (capped % nanosPerSecond)
+  }
+
+private def requestRetryPolicy
+    (policy : Option RetryPolicy) : Option RetryPolicy :=
+  policy.map fun policy =>
+    let initial := policy.initial_interval.getD { seconds := 1 }
+    {
+      policy with
+      initial_interval := some initial
+      backoff_coefficient :=
+        if policy.backoff_coefficient == 0.0 then 2.0
+        else policy.backoff_coefficient
+      maximum_interval := some <|
+        policy.maximum_interval.getD (hundredfoldCapped initial)
+    }
+
+private def filteredPayloadMap
+    (fields : Std.HashMap String _root_.temporal.api.common.v1.Payload) :
+    Std.HashMap String _root_.temporal.api.common.v1.Payload :=
+  fields.toList.foldl (fun retained (key, payload) =>
+    if retainedStartMapPayload payload then retained.insert key payload
+    else retained) {}
+
+private def requestMemo (memo : Option Memo) : Option Memo := do
+  let memo ← memo
+  let fields := filteredPayloadMap memo.fields
+  if fields.isEmpty then none else some { memo with fields }
+
+private def requestSearchAttributes
+    (attributes : Option SearchAttributes) : Option SearchAttributes := do
+  let attributes ← attributes
+  let indexedFields := filteredPayloadMap attributes.indexed_fields
+  if indexedFields.isEmpty then none
+  else some { attributes with indexed_fields := indexedFields }
+
+private def linksEqual (left right : Link) : Bool :=
+  match
+      _root_.temporal.api.common.v1.Link.encodeWithOptions
+        Protobuf.Encoding.EncodeOptions.withDeterministic left,
+      _root_.temporal.api.common.v1.Link.encodeWithOptions
+        Protobuf.Encoding.EncodeOptions.withDeterministic right with
+  | .ok left, .ok right => left == right
+  | _, _ => false
+
+private def nexusCallbackLinks (callbacks : Array Callback) : Array Link :=
+  callbacks.foldl (fun links callback =>
+    match callback.variant with
+    | some (.nexus _) => links ++ callback.links
+    | _ => links) #[]
+
+private def requestLinks
+    (callbacks : Array Callback) (links : Array Link) : Array Link :=
+  let callbackLinks := nexusCallbackLinks callbacks
+  links.filter fun link => !callbackLinks.any (linksEqual link)
+
+private def lowercaseCallbackHeaders
+    (header : Std.HashMap String String) : Std.HashMap String String :=
+  header.toList.foldl (fun normalized (key, value) =>
+    normalized.insert key.toLower value) {}
+
+private def requestCallbacks (callbacks : Array Callback) : Array Callback :=
+  callbacks.map fun callback =>
+    match callback.variant with
+    | some (.nexus nexus) =>
+        { callback with variant := some (.nexus {
+          nexus with header := lowercaseCallbackHeaders nexus.header
+        }) }
+    | _ => callback
+
 private def startRequest
     (client : Client)
     (workflow : WorkflowDefinition Input Result)
     (options : WorkflowOptions)
     (taskQueue requestId : String)
-    (input : Input) : StartRequest := {
+    (input : Input) : StartRequest :=
+  let callbacks := requestCallbacks options.completionCallbacks
+  {
   «namespace» := client.config.temporalNamespace
   workflow_id := options.workflowId
   workflow_type := some { name := workflow.name }
@@ -242,13 +567,30 @@ private def startRequest
     normal_name := ""
   }
   input := some (workflow.inputCodec.encode input)
+  workflow_execution_timeout := some (requestExecutionTimeout options)
+  workflow_run_timeout := some (requestRunTimeout options)
+  workflow_task_timeout := some (requestTaskTimeout options)
   identity := client.config.identity
   request_id := requestId
   workflow_id_reuse_policy := Temporal.Proto.workflowIdReuseRejectDuplicate
   workflow_id_conflict_policy := Temporal.Proto.workflowIdConflictFail
+  retry_policy := requestRetryPolicy options.retryPolicy
+  cron_schedule := options.cronSchedule
+  memo := requestMemo options.memo
+  search_attributes := requestSearchAttributes options.searchAttributes
+  header := some (options.header.getD {})
   -- Eager Start transfers a Workflow Task lease in the Start response. Keep
   -- it disabled until that lease is handed directly to the Worker runtime.
   request_eager_execution := false
+  workflow_start_delay :=
+    if options.cronSchedule.isEmpty then
+      some (options.workflowStartDelay.getD zeroDuration)
+    else none
+  completion_callbacks := callbacks
+  user_metadata := options.userMetadata
+  links := requestLinks callbacks options.links
+  versioning_override := options.versioningOverride
+  priority := options.priority
 }
 
 /--

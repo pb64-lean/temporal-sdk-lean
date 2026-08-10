@@ -15,6 +15,12 @@ the immutable namespace identity and retain one exact connection generation
 for each compound RPC action.  The optional first-attempt action may install a
 local cancellation capability; all later retries deliberately use
 `Service.start`, because the original local cancellation may already be set.
+
+Low-level callers must freeze defaultable request fields to the values the
+server will persist in event 1. The high-level `Temporal.Client.Client` does
+this before handing a request to this module. A raw request that the server
+normalizes remains safely unresolved after ambiguity rather than receiving a
+fabricated ownership proof.
 -/
 
 namespace Temporal.ExactStart
@@ -150,10 +156,49 @@ private def isSafeNonBlank (value : String) : Bool :=
 private def validIdentifier (value : String) : Bool :=
   isSafeNonBlank value
 
+private def retainedMapPayload
+    (payload : _root_.temporal.api.common.v1.Payload) : Bool :=
+  !payload.data.isEmpty && payload.data != "[]".toUTF8
+
+private def canonicalSearchAttributeType (value : ByteArray) : Bool :=
+  #["Text", "Keyword", "Int", "Double", "Bool", "Datetime", "KeywordList"]
+    |>.any fun candidate => candidate.toUTF8 == value
+
+private def evidenceStableSearchAttributes
+    (attributes : Option
+      _root_.temporal.api.common.v1.SearchAttributes) : Bool :=
+  match attributes with
+  | none => true
+  | some attributes =>
+      attributes.indexed_fields.toList.all fun (_, payload) =>
+        !retainedMapPayload payload ||
+          (payload.metadata.get? "type").any canonicalSearchAttributeType
+
+private def evidenceStableVersioningOverride
+    (versioning : Option
+      _root_.temporal.api.workflow.v1.VersioningOverride) : Bool :=
+  match versioning with
+  | none => true
+  | some versioning =>
+      let currentOnly : _root_.temporal.api.workflow.v1.VersioningOverride := {
+        override := versioning.override
+      }
+      let currentFieldsOnly := match
+          _root_.temporal.api.workflow.v1.VersioningOverride.encodeWithOptions
+            Protobuf.Encoding.EncodeOptions.withDeterministic versioning,
+          _root_.temporal.api.workflow.v1.VersioningOverride.encodeWithOptions
+            Protobuf.Encoding.EncodeOptions.withDeterministic currentOnly with
+        | .ok versioning, .ok currentOnly => versioning == currentOnly
+        | _, _ => false
+      currentFieldsOnly && match versioning.override with
+        | some (.pinned _) | some (.auto_upgrade _) => true
+        | _ => false
+
 /--
 An OK response is ownership evidence only with safe nonblank workflow and
-immutable request IDs plus reject/fail workflow-ID policy.  `USE_EXISTING`
-would make the same bare response insufficient.
+immutable request IDs plus reject/fail workflow-ID policy. Eager execution and
+server-internal or conflict-only payloads are outside this ownership
+capability; `USE_EXISTING` would make the same bare response insufficient.
 -/
 private def successfulStartIsFenced (request : StartRequest) : Bool :=
   validIdentifier request.workflow_id &&
@@ -161,7 +206,15 @@ private def successfulStartIsFenced (request : StartRequest) : Bool :=
     request.workflow_id_reuse_policy ==
       Temporal.Proto.workflowIdReuseRejectDuplicate &&
     request.workflow_id_conflict_policy ==
-      Temporal.Proto.workflowIdConflictFail
+      Temporal.Proto.workflowIdConflictFail &&
+    !request.request_eager_execution &&
+    request.continued_failure.isNone &&
+    request.last_completion_result.isNone &&
+    request.on_conflict_options.isNone &&
+    request.eager_worker_deployment_options.isNone &&
+    request.time_skipping_config.isNone &&
+    evidenceStableSearchAttributes request.search_attributes &&
+    evidenceStableVersioningOverride request.versioning_override
 
 private def requestMatchesScope
     (scope : Scope) (request : StartRequest) : Bool :=
@@ -245,8 +298,44 @@ private def payloadMatches
     (expected actual : _root_.temporal.api.common.v1.Payload) : Bool :=
   expected.data == actual.data &&
     expected.metadata.size == actual.metadata.size &&
-    expected.metadata.toList.all fun (key, value) =>
-      actual.metadata.get? key == some value
+    (expected.metadata.toList.all fun (key, value) =>
+      actual.metadata.get? key == some value) &&
+    expected.external_payloads.size == actual.external_payloads.size &&
+    (List.range expected.external_payloads.size).all fun index =>
+      expected.external_payloads[index]!.size_bytes ==
+        actual.external_payloads[index]!.size_bytes
+
+private def filteredPayloadMapMatches
+    (valueMatches :
+      _root_.temporal.api.common.v1.Payload →
+        _root_.temporal.api.common.v1.Payload → Bool)
+    (expected actual :
+      Std.HashMap String _root_.temporal.api.common.v1.Payload) : Bool :=
+  let expectedEntries := expected.toList.filter fun (_, payload) =>
+    retainedMapPayload payload
+  let actualEntries := actual.toList.filter fun (_, payload) =>
+    retainedMapPayload payload
+  expectedEntries.length == actualEntries.length &&
+    expectedEntries.all fun (key, expectedPayload) =>
+      match actual.get? key with
+      | some actualPayload =>
+          retainedMapPayload actualPayload &&
+            valueMatches expectedPayload actualPayload
+      | none => false
+
+private def memoMatches
+    (expected actual : Option _root_.temporal.api.common.v1.Memo) : Bool :=
+  let expectedFields := expected.map (·.fields) |>.getD {}
+  let actualFields := actual.map (·.fields) |>.getD {}
+  filteredPayloadMapMatches payloadMatches expectedFields actualFields
+
+private def searchAttributesMatch
+    (expected actual :
+      Option _root_.temporal.api.common.v1.SearchAttributes) : Bool :=
+  let expectedFields := expected.map (·.indexed_fields) |>.getD {}
+  let actualFields := actual.map (·.indexed_fields) |>.getD {}
+  filteredPayloadMapMatches
+    payloadMatches expectedFields actualFields
 
 private def payloadsMatch
     (expected actual :
@@ -258,17 +347,106 @@ private def payloadsMatch
           payloadMatches expected.payloads[index]! actual.payloads[index]!
   | _, _ => false
 
+private def encodedMatches
+    (encode :
+      Protobuf.Encoding.EncodeOptions → Value →
+        Except EncodeError ByteArray)
+    (expected actual : Value) : Bool :=
+  match encode Protobuf.Encoding.EncodeOptions.withDeterministic expected,
+      encode Protobuf.Encoding.EncodeOptions.withDeterministic actual with
+  | .ok expected, .ok actual => expected == actual
+  | _, _ => false
+
+private def optionalEncodedMatches
+    (encode :
+      Protobuf.Encoding.EncodeOptions → Value →
+        Except EncodeError ByteArray)
+    (expected actual : Option Value) : Bool :=
+  match expected, actual with
+  | none, none => true
+  | some expected, some actual => encodedMatches encode expected actual
+  | _, _ => false
+
+private def encodedArrayMatches
+    (encode :
+      Protobuf.Encoding.EncodeOptions → Value →
+        Except EncodeError ByteArray)
+    (expected actual : Array Value) : Bool :=
+  expected.size == actual.size &&
+    (List.range expected.size).all fun index =>
+      match expected[index]?, actual[index]? with
+      | some expected, some actual => encodedMatches encode expected actual
+      | _, _ => false
+
+/-- Cron backoff is derived by the server from the matched cron schedule. -/
+private def firstWorkflowTaskBackoffMatches
+    (request : StartRequest) (actual : Option _root_.google.protobuf.Duration) :
+    Bool :=
+  if request.cron_schedule.isEmpty then
+    optionalEncodedMatches
+      _root_.google.protobuf.Duration.encodeWithOptions
+      request.workflow_start_delay actual
+  else
+    request.workflow_start_delay.isNone
+
 private def startEvidenceMatches
     (request : StartRequest)
     (chain : WorkflowChain)
     (evidence : StartEvidence) : Bool :=
-  workflowTypeMatches request.workflow_type evidence.workflowType &&
-    taskQueueMatches request.task_queue evidence.taskQueue &&
-    payloadsMatch request.input evidence.input &&
-    evidence.originalExecutionRunId == chain.firstRunId &&
-    evidence.identity == request.identity &&
-    evidence.firstExecutionRunId == chain.firstRunId &&
-    evidence.attempt == 1
+  if evidence.event_id != 1 ||
+      evidence.event_type != Temporal.Proto.eventWorkflowExecutionStarted then
+    false
+  else
+    match evidence.attributes with
+    | some (.workflow_execution_started_event_attributes attributes) =>
+        workflowTypeMatches request.workflow_type attributes.workflow_type &&
+          taskQueueMatches request.task_queue attributes.task_queue &&
+          payloadsMatch request.input attributes.input &&
+          optionalEncodedMatches
+            _root_.google.protobuf.Duration.encodeWithOptions
+            request.workflow_execution_timeout
+            attributes.workflow_execution_timeout &&
+          optionalEncodedMatches
+            _root_.google.protobuf.Duration.encodeWithOptions
+            request.workflow_run_timeout attributes.workflow_run_timeout &&
+          optionalEncodedMatches
+            _root_.google.protobuf.Duration.encodeWithOptions
+            request.workflow_task_timeout attributes.workflow_task_timeout &&
+          optionalEncodedMatches
+            _root_.temporal.api.common.v1.RetryPolicy.encodeWithOptions
+            request.retry_policy attributes.retry_policy &&
+          request.cron_schedule == attributes.cron_schedule &&
+          firstWorkflowTaskBackoffMatches
+            request attributes.first_workflow_task_backoff &&
+          memoMatches request.memo attributes.memo &&
+          searchAttributesMatch
+            request.search_attributes attributes.search_attributes &&
+          optionalEncodedMatches
+            _root_.temporal.api.common.v1.Header.encodeWithOptions
+            request.header attributes.header &&
+          encodedArrayMatches
+            _root_.temporal.api.common.v1.Callback.encodeWithOptions
+            request.completion_callbacks attributes.completion_callbacks &&
+          optionalEncodedMatches
+            _root_.temporal.api.sdk.v1.UserMetadata.encodeWithOptions
+            request.user_metadata evidence.user_metadata &&
+          encodedArrayMatches
+            _root_.temporal.api.common.v1.Link.encodeWithOptions
+            request.links evidence.links &&
+          optionalEncodedMatches
+            _root_.temporal.api.workflow.v1.VersioningOverride.encodeWithOptions
+            request.versioning_override attributes.versioning_override &&
+          optionalEncodedMatches
+            _root_.temporal.api.common.v1.Priority.encodeWithOptions
+            request.priority attributes.priority &&
+          optionalEncodedMatches
+            _root_.temporal.api.common.v1.TimeSkippingConfig.encodeWithOptions
+            request.time_skipping_config attributes.time_skipping_config &&
+          attributes.original_execution_run_id == chain.firstRunId &&
+          attributes.identity == request.identity &&
+          attributes.first_execution_run_id == chain.firstRunId &&
+          attributes.attempt == 1
+    | _ => false
 
 private inductive Reconciliation where
   | found (chain : WorkflowChain)
