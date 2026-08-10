@@ -57,6 +57,21 @@ transport outcomes retain the complete canonical request as reconciliation
 evidence instead of splitting the operation into separate Start and Signal
 calls. Its request ID is not a lifecycle-wide replay fence after execution
 closure or Workflow-ID reuse.
+Typed Update-With-Start likewise issues exactly one canonical
+`ExecuteMultiOperation` request containing Start followed by Update. Callers
+choose an explicit current conflict policy and a nondeprecated closed-ID reuse
+policy; cron, delayed, and eager Starts are unrepresentable. The generated
+Start request ID and both caller-owned Update IDs are frozen once, and a valid
+response yields Workflow and Update handles pinned to the same acknowledged
+run. Update Headers, completion callbacks, and Links cross both the ordinary
+Update and compound paths unchanged. An early valid response returns pending
+exact handles together with its raw outcome and frozen request; terminal
+decoding or handle-refinement failures retain the raw committed outcome and
+every capability already constructed. Canonical
+all-operation rich failures are returned as typed errors; partial, malformed,
+canceled, or otherwise ambiguous evidence retains the complete compound
+request and any decoded response evidence without falling back to separate
+RPCs or replaying it across a possible Workflow lifecycle boundary.
 Visibility callers can fetch one canonical page directly or
 use the bounded collector; opaque continuation tokens are preserved exactly,
 and grouped Count responses retain their canonical Payload values.

@@ -74,6 +74,11 @@ replay foundation. The Worker supports bounded sticky execution with
 incremental replay and full-history cache-miss recovery, plus capacity-reserved
 same-queue eager Activity execution with exact response correlation and
 capability-gated, exact-size Workflow Task completion pagination.
+The high-level Client owns atomic Signal-With-Start and Update-With-Start
+operations without decomposing them into weaker RPC sequences; successful
+compound updates return same-run Workflow and Update capabilities, while
+ambiguous outcomes retain the exact canonical request as reconciliation
+evidence.
 Modern Worker Deployment options propagate across polls and task settlements,
 with worker defaults and per-Workflow pinned or auto-upgrade behavior.
 Server Activities share one typed name/input/output contract between Workflow

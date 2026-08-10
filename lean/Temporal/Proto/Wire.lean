@@ -47,6 +47,9 @@ abbrev updateWorkflowExecutionMethod : Grpc.MethodName :=
 abbrev pollWorkflowExecutionUpdateMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.PollWorkflowExecutionUpdateMethod
 
+abbrev executeMultiOperationMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ExecuteMultiOperationMethod
+
 abbrev getWorkflowExecutionHistoryMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.GetWorkflowExecutionHistoryMethod
 
@@ -98,6 +101,9 @@ abbrev updateLifecycleStageCompleted : UpdateLifecycleStage :=
 abbrev workflowIdReuseAllowDuplicate :=
   _root_.temporal.api.enums.v1.WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
 
+abbrev workflowIdReuseAllowDuplicateFailedOnly :=
+  _root_.temporal.api.enums.v1.WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY
+
 /--
 Never permit recovery replay of an exact StartWorkflow request to create a
 second run after the original run has already closed.
@@ -110,6 +116,9 @@ abbrev workflowIdConflictFail :=
 
 abbrev workflowIdConflictUseExisting :=
   _root_.temporal.api.enums.v1.WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
+
+abbrev workflowIdConflictTerminateExisting :=
+  _root_.temporal.api.enums.v1.WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING
 
 abbrev workflowExecutionStatusUnspecified :=
   _root_.temporal.api.enums.v1.WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED

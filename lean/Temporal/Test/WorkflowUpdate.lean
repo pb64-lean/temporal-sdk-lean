@@ -436,6 +436,9 @@ private def definition : Temporal.WorkflowHandle.UpdateDefinition String String 
 private def options : Temporal.WorkflowHandle.UpdateOptions := {
   updateId := "update-1"
   requestId := "request-1"
+  header := some {}
+  completionCallbacks := #[{}]
+  links := #[{}]
 }
 
 private def testTypedStartAndPoll : IO Unit := do
@@ -485,6 +488,7 @@ private def testTypedStartAndPoll : IO Unit := do
     "typed Update changed request ID"
   let some input := updateRequest.input
     | fail "typed Update omitted its input"
+  expect input.header.isSome "typed Update omitted its Header"
   expectEq input.name "set-value" "typed Update changed handler name"
   let some arguments := input.args
     | fail "typed Update omitted encoded arguments"
@@ -493,6 +497,10 @@ private def testTypedStartAndPoll : IO Unit := do
       expectEq value "typed-input" "typed Update input codec was bypassed"
   | .error error =>
       fail s!"typed Update input did not decode: {repr error}"
+  expectEq updateRequest.completion_callbacks.size 1
+    "typed Update omitted its completion callback"
+  expectEq updateRequest.links.size 1
+    "typed Update omitted its Link"
   let some waitPolicy := update.wait_policy
     | fail "typed Update start omitted its wait policy"
   expect (waitPolicy.lifecycle_stage ==

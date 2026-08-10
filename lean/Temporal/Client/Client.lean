@@ -23,7 +23,10 @@ abbrev WireClient := Temporal.WorkflowClient.Client
 abbrev Service := Temporal.WorkflowClient.Service
 abbrev StartRequest := Temporal.WorkflowClient.StartRequest
 abbrev SignalWithStartRequest := Temporal.WorkflowClient.SignalWithStartRequest
+abbrev UpdateWithStartRequest :=
+  Temporal.WorkflowClient.UpdateWithStartRequest
 abbrev ClientError := Temporal.WorkflowClient.Error
+abbrev UpdateWithStartError := Temporal.WorkflowClient.UpdateWithStartError
 abbrev WorkflowExecutionInfo := Temporal.WorkflowClient.WorkflowExecutionInfo
 abbrev ListWorkflowExecutionsResponse :=
   Temporal.WorkflowClient.ListResponse
@@ -40,6 +43,11 @@ abbrev UserMetadata := _root_.temporal.api.sdk.v1.UserMetadata
 abbrev VersioningOverride :=
   _root_.temporal.api.workflow.v1.VersioningOverride
 abbrev Priority := _root_.temporal.api.common.v1.Priority
+abbrev WorkflowIdReusePolicy :=
+  _root_.temporal.api.enums.v1.WorkflowIdReusePolicy
+abbrev WorkflowIdConflictPolicy :=
+  _root_.temporal.api.enums.v1.WorkflowIdConflictPolicy
+abbrev OnConflictOptions := _root_.temporal.api.workflow.v1.OnConflictOptions
 
 inductive Field where
   | temporalNamespace
@@ -81,9 +89,17 @@ inductive WorkflowOptionsError where
   | unsupportedVersioningOverride
 deriving Repr
 
+/-- Invalid policy combinations specific to atomic Update-With-Start. -/
+inductive UpdateWithStartOptionsError where
+  | unsupportedReusePolicy (value : Int32)
+  | unsupportedConflictPolicy (value : Int32)
+  | onConflictOptionsRequireUseExisting
+deriving Repr
+
 inductive Error where
   | invalidField (field : Field) (value : String)
   | invalidWorkflowOptions (error : WorkflowOptionsError)
+  | invalidUpdateWithStartOptions (error : UpdateWithStartOptionsError)
   | requestIdGeneration
   | invalidVisibilityPageSize (pageSize : Nat)
   | invalidVisibilityPageLimit (maximumPages : Nat)
@@ -91,6 +107,7 @@ inductive Error where
   | visibility (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
+  | updateWithStart (error : UpdateWithStartError)
   | handle (error : Temporal.WorkflowHandle.Error)
 deriving Repr
 
@@ -193,6 +210,33 @@ structure SignalWithStartOptions where
   versioningOverride : Option VersioningOverride := none
   priority : Option Priority := none
 
+/--
+Typed Start configuration for one atomic Update-With-Start operation.
+Temporal requires an explicit running-execution conflict policy for this API;
+only the three current policies and the three nondeprecated closed-ID reuse
+policies are accepted. Cron, delayed, and eager Starts are absent because the
+canonical compound RPC forbids them.
+-/
+structure UpdateWithStartOptions where
+  workflowId : String
+  workflowIdConflictPolicy : WorkflowIdConflictPolicy
+  workflowIdReusePolicy : WorkflowIdReusePolicy :=
+    Temporal.Proto.workflowIdReuseAllowDuplicate
+  taskQueue : Option String := none
+  workflowExecutionTimeout : Option Duration := none
+  workflowRunTimeout : Option Duration := none
+  workflowTaskTimeout : Option Duration := none
+  retryPolicy : Option RetryPolicy := none
+  memo : Option Memo := none
+  searchAttributes : Option SearchAttributes := none
+  header : Option Header := none
+  completionCallbacks : Array Callback := #[]
+  userMetadata : Option UserMetadata := none
+  links : Array Link := #[]
+  versioningOverride : Option VersioningOverride := none
+  onConflictOptions : Option OnConflictOptions := none
+  priority : Option Priority := none
+
 private def SignalWithStartOptions.workflowOptions
     (options : SignalWithStartOptions) : WorkflowOptions := {
   workflowId := options.workflowId
@@ -206,6 +250,24 @@ private def SignalWithStartOptions.workflowOptions
   searchAttributes := options.searchAttributes
   header := options.header
   workflowStartDelay := options.workflowStartDelay
+  userMetadata := options.userMetadata
+  links := options.links
+  versioningOverride := options.versioningOverride
+  priority := options.priority
+}
+
+private def UpdateWithStartOptions.workflowOptions
+    (options : UpdateWithStartOptions) : WorkflowOptions := {
+  workflowId := options.workflowId
+  taskQueue := options.taskQueue
+  workflowExecutionTimeout := options.workflowExecutionTimeout
+  workflowRunTimeout := options.workflowRunTimeout
+  workflowTaskTimeout := options.workflowTaskTimeout
+  retryPolicy := options.retryPolicy
+  memo := options.memo
+  searchAttributes := options.searchAttributes
+  header := options.header
+  completionCallbacks := options.completionCallbacks
   userMetadata := options.userMetadata
   links := options.links
   versioningOverride := options.versioningOverride
@@ -367,6 +429,34 @@ def validate (options : WorkflowOptions) : Except Error Unit := do
 
 end WorkflowOptions
 
+namespace UpdateWithStartOptions
+
+private def validReusePolicy (policy : WorkflowIdReusePolicy) : Bool :=
+  policy == Temporal.Proto.workflowIdReuseAllowDuplicate ||
+    policy == Temporal.Proto.workflowIdReuseAllowDuplicateFailedOnly ||
+    policy == Temporal.Proto.workflowIdReuseRejectDuplicate
+
+private def validConflictPolicy (policy : WorkflowIdConflictPolicy) : Bool :=
+  policy == Temporal.Proto.workflowIdConflictFail ||
+    policy == Temporal.Proto.workflowIdConflictUseExisting ||
+    policy == Temporal.Proto.workflowIdConflictTerminateExisting
+
+private def validatePolicies
+    (options : UpdateWithStartOptions) : Except Error Unit := do
+  unless validReusePolicy options.workflowIdReusePolicy do
+    throw (.invalidUpdateWithStartOptions
+      (.unsupportedReusePolicy options.workflowIdReusePolicy.toInt32))
+  unless validConflictPolicy options.workflowIdConflictPolicy do
+    throw (.invalidUpdateWithStartOptions
+      (.unsupportedConflictPolicy options.workflowIdConflictPolicy.toInt32))
+  if options.onConflictOptions.isSome &&
+      options.workflowIdConflictPolicy !=
+        Temporal.Proto.workflowIdConflictUseExisting then
+    throw (.invalidUpdateWithStartOptions
+      .onConflictOptionsRequireUseExisting)
+
+end UpdateWithStartOptions
+
 /-- Options shared by one page of the Workflow visibility listing API. -/
 structure WorkflowListPageOptions where
   /-- Temporal Visibility Query Language expression; empty means all executions. -/
@@ -407,6 +497,79 @@ inductive SignalWithStartResult (Result : Type) where
   lifecycle-wide safe replay capability after execution closure or ID reuse.
   -/
   | uncertain (request : SignalWithStartRequest)
+
+/-- Durable lifecycle stage accepted by the compound operation. -/
+inductive UpdateWithStartWaitStage where
+  | accepted
+  | completed
+deriving BEq, DecidableEq, Repr
+
+namespace UpdateWithStartWaitStage
+
+private def toWire : UpdateWithStartWaitStage →
+    _root_.temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage
+  | .accepted => Temporal.Proto.updateLifecycleStageAccepted
+  | .completed => Temporal.Proto.updateLifecycleStageCompleted
+
+end UpdateWithStartWaitStage
+
+/-- Typed exact-run capabilities proven by one compound service response. -/
+structure UpdateWithStartConfirmation (WorkflowResult UpdateResult : Type) where
+  workflowHandle : Temporal.WorkflowHandle.Handle WorkflowResult
+  update : Temporal.WorkflowHandle.StartedUpdate UpdateResult
+  disposition : Temporal.WorkflowClient.StartDisposition
+  status : Int32
+  firstExecutionRunId : String
+  startLink : Option Link := none
+  updateLink : Option Link := none
+
+/--
+An OK compound response whose exact capabilities could not be fully refined or
+whose terminal Update outcome could not be decoded. The canonical response is
+retained together with every capability that was safely constructed, so a
+definite commit never collapses into an owner-free language error.
+-/
+structure UpdateWithStartCommittedUnrefined
+    (WorkflowResult UpdateResult : Type) where
+  request : UpdateWithStartRequest
+  outcome : Temporal.WorkflowClient.UpdateWithStartOutcome
+  workflowHandle : Option (Temporal.WorkflowHandle.Handle WorkflowResult) := none
+  updateHandle : Option (Temporal.WorkflowHandle.UpdateHandle UpdateResult) := none
+  error : Temporal.WorkflowHandle.Error
+
+/--
+Exact handles plus frozen recovery evidence from a valid response which has
+not yet reached the caller's requested durable Update stage.
+-/
+structure UpdateWithStartPending (WorkflowResult UpdateResult : Type) where
+  request : UpdateWithStartRequest
+  outcome : Temporal.WorkflowClient.UpdateWithStartOutcome
+  confirmation : UpdateWithStartConfirmation WorkflowResult UpdateResult
+
+/-- Evidence retained when the single compound RPC may have committed. -/
+structure UpdateWithStartUncertainty where
+  request : UpdateWithStartRequest
+  error : UpdateWithStartError
+
+inductive UpdateWithStartResult (WorkflowResult UpdateResult : Type) where
+  | confirmed
+      (confirmation :
+        UpdateWithStartConfirmation WorkflowResult UpdateResult)
+  /--
+  The server returned an exact correlated response before the requested
+  accepted/completed wait stage. Poll the retained exact Update handle; do not
+  replay the compound request across a possible Workflow lifecycle boundary.
+  -/
+  | pending
+      (evidence : UpdateWithStartPending WorkflowResult UpdateResult)
+  | committedUnrefined
+      (evidence :
+        UpdateWithStartCommittedUnrefined WorkflowResult UpdateResult)
+  /--
+  The byte-stable canonical request remains caller-owned evidence. It is not a
+  generally safe delayed replay capability after Workflow closure or ID reuse.
+  -/
+  | uncertain (evidence : UpdateWithStartUncertainty)
 
 inductive ExecuteResult (Result : Type) where
   | finished (outcome : Temporal.WorkflowHandle.Outcome Result)
@@ -525,6 +688,25 @@ private def validateSignalWithStart
     (options : SignalWithStartOptions) : Except Error String := do
   Config.validateField .signalName signalName
   client.validateStart workflow options.workflowOptions
+
+private def validateUpdateText
+    (field : Temporal.WorkflowHandle.RequestField)
+    (value : String) : Except Error Unit := do
+  unless Temporal.Identifiers.isSafeNonBlank value do
+    throw (.handle (.invalidRequest field value))
+
+private def validateUpdateWithStart
+    (client : Client)
+    (workflow : WorkflowDefinition Input WorkflowResult)
+    (update : Temporal.WorkflowHandle.UpdateDefinition UpdateInput UpdateResult)
+    (updateOptions : Temporal.WorkflowHandle.UpdateOptions)
+    (options : UpdateWithStartOptions) : Except Error String := do
+  let taskQueue ← client.validateStart workflow options.workflowOptions
+  options.validatePolicies
+  validateUpdateText .updateName update.name
+  validateUpdateText .updateId updateOptions.updateId
+  validateUpdateText .requestId updateOptions.requestId
+  pure taskQueue
 
 private def nextRequestId (client : Client) : IO (Except Error String) := do
   let generated : Except Error String ← try
@@ -728,6 +910,59 @@ private def signalWithStartRequest
     priority := options.priority
   }
 
+private def updateWithStartRequest
+    (client : Client)
+    (workflow : WorkflowDefinition Input WorkflowResult)
+    (workflowInput : Input)
+    (update : Temporal.WorkflowHandle.UpdateDefinition UpdateInput UpdateResult)
+    (updateInput : UpdateInput)
+    (updateOptions : Temporal.WorkflowHandle.UpdateOptions)
+    (options : UpdateWithStartOptions)
+    (taskQueue startRequestId : String)
+    (waitFor : UpdateWithStartWaitStage) : UpdateWithStartRequest :=
+  let baseStart := client.startRequest workflow options.workflowOptions
+    taskQueue startRequestId workflowInput
+  let start : Temporal.WorkflowClient.StartRequest := {
+    baseStart with
+    workflow_id_reuse_policy := options.workflowIdReusePolicy
+    workflow_id_conflict_policy := options.workflowIdConflictPolicy
+    cron_schedule := ""
+    request_eager_execution := false
+    workflow_start_delay := none
+    on_conflict_options := options.onConflictOptions
+  }
+  let updateRequest : Temporal.WorkflowClient.UpdateRequest := {
+    «namespace» := client.config.temporalNamespace
+    workflow_execution := some {
+      workflow_id := options.workflowId
+      run_id := ""
+    }
+    first_execution_run_id := ""
+    wait_policy := some { lifecycle_stage := waitFor.toWire }
+    request := some {
+      «meta» := some {
+        update_id := updateOptions.updateId
+        identity := client.config.identity
+      }
+      input := some {
+        header := updateOptions.header
+        name := update.name
+        args := some (update.inputCodec.encode updateInput)
+      }
+      request_id := updateOptions.requestId
+      completion_callbacks := updateOptions.completionCallbacks
+      links := updateOptions.links
+    }
+  }
+  {
+    «namespace» := client.config.temporalNamespace
+    operations := #[
+      { operation := some (.start_workflow start) },
+      { operation := some (.update_workflow updateRequest) },
+    ]
+    resource_id := options.workflowId
+  }
+
 private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .invalidSignalWithStartResponse | .invalidStartResponse => true
   | .invalidNamespaceResponse
@@ -851,6 +1086,104 @@ def signalWithStartWorkflow
         firstExecutionRunId := outcome.firstExecutionRunId
         signalLink := outcome.signalLink
       }))
+
+/--
+Atomically start a Workflow (or apply the selected running-ID policy) and
+admit one typed Workflow Update through exactly one `ExecuteMultiOperation`
+RPC. The Start request ID is generated once; both caller-owned Update IDs and
+the complete canonical request remain unchanged for the logical operation.
+
+A confirmed result contains two capabilities pinned to the same exact run. A
+valid earlier-stage response returns those capabilities as `pending`, while a
+typed-refinement or terminal-decoding failure retains the raw committed
+outcome and every capability already built. Transport or malformed-response
+ambiguity retains its cause beside the frozen compound request. The operation
+never falls back to separate Start and Update calls and never automatically
+replays across a possible Workflow lifecycle boundary.
+-/
+def startUpdateWithStartWorkflow
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (workflow : WorkflowDefinition Input WorkflowResult)
+    (workflowInput : Input)
+    (update : Temporal.WorkflowHandle.UpdateDefinition UpdateInput UpdateResult)
+    (updateInput : UpdateInput)
+    (updateOptions : Temporal.WorkflowHandle.UpdateOptions)
+    (options : UpdateWithStartOptions)
+    (waitFor : UpdateWithStartWaitStage := .accepted) :
+    IO (Except Error
+      (UpdateWithStartResult WorkflowResult UpdateResult)) := do
+  let taskQueue ← match client.validateUpdateWithStart workflow update
+      updateOptions options with
+    | .ok taskQueue => pure taskQueue
+    | .error error => return .error error
+  let startRequestId ← match ← client.nextRequestId with
+    | .ok requestId => pure requestId
+    | .error error => return .error error
+  let request := client.updateWithStartRequest workflow workflowInput update
+    updateInput updateOptions options taskQueue startRequestId waitFor
+  let attempted : Except UpdateWithStartError
+      Temporal.WorkflowClient.UpdateWithStartOutcome ← try
+    client.service.executeUpdateWithStart cancellation request
+  catch _ =>
+    pure (.error (.update (.client (.transport .actionFailed))))
+  match attempted with
+  | .error error =>
+      if error.mayHaveCommitted then
+        pure (.ok (.uncertain { request, error }))
+      else
+        pure (.error (.updateWithStart error))
+  | .ok outcome =>
+      let identity ← match Temporal.WorkflowHandle.Identity.ofExecution
+          client.config.temporalNamespace outcome.start.execution with
+        | .ok identity => pure identity
+        | .error error => return .ok (.committedUnrefined {
+            request
+            outcome
+            error
+          })
+      let workflowHandle := Temporal.WorkflowHandle.Handle.ofService
+        client.service identity workflow.resultCodec client.config.identity
+      let updateHandle ← match
+          workflowHandle.updateHandleFromObservation update updateOptions
+            outcome.update with
+        | .ok handle => pure handle
+        | .error error => return .ok (.committedUnrefined {
+            request
+            outcome
+            workflowHandle := some workflowHandle
+            error
+          })
+      let startedUpdate ← match
+          workflowHandle.startedUpdateFromObservation update updateOptions
+            outcome.update with
+        | .ok started => pure started
+        | .error error => return .ok (.committedUnrefined {
+            request
+            outcome
+            workflowHandle := some workflowHandle
+            updateHandle := some updateHandle
+            error
+          })
+      let confirmation :
+          UpdateWithStartConfirmation WorkflowResult UpdateResult := {
+        workflowHandle
+        update := startedUpdate
+        disposition := outcome.start.disposition
+        status := outcome.start.status
+        firstExecutionRunId := outcome.start.firstExecutionRunId
+        startLink := outcome.startLink
+        updateLink := outcome.updateLink
+      }
+      let reachedRequestedStage : Bool := match waitFor with
+        | .accepted =>
+            outcome.update.stage == .accepted ||
+              outcome.update.stage == .completed
+        | .completed => outcome.update.stage == .completed
+      if reachedRequestedStage then
+        pure (.ok (.confirmed confirmation))
+      else
+        pure (.ok (.pending { request, outcome, confirmation }))
 
 /--
 Obtain a typed handle for an already-known exact run in this Client's

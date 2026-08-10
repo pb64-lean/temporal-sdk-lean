@@ -29,6 +29,9 @@ abbrev ClientError := Temporal.WorkflowClient.Error
 abbrev Service := Temporal.WorkflowClient.Service
 abbrev StartOutcome := Temporal.WorkflowClient.StartOutcome
 abbrev Payloads := _root_.temporal.api.common.v1.Payloads
+abbrev Header := _root_.temporal.api.common.v1.Header
+abbrev Callback := _root_.temporal.api.common.v1.Callback
+abbrev Link := _root_.temporal.api.common.v1.Link
 
 inductive IdentityField where
   | temporalNamespace
@@ -121,14 +124,19 @@ structure UpdateDefinition (Input Output : Type) where
   inputCodec : Temporal.Payloads.Codec Input
   outputCodec : Temporal.Payloads.Codec Output
 
-/-- Stable identifiers and failure bounds for one logical Workflow Update. -/
+/-- Stable identifiers, canonical metadata, and failure bounds for one Update. -/
 structure UpdateOptions where
   /-- Workflow-scoped logical Update and result-correlation identifier. -/
   updateId : String
   /-- Stable identifier carried by the initiating service request. -/
   requestId : String
+  /-- Header propagated to the deterministic Update handler input. -/
+  header : Option Header := none
+  /-- Server-owned callbacks for terminal Update completion. -/
+  completionCallbacks : Array Callback := #[]
+  /-- Canonical links associated with this Update. -/
+  links : Array Link := #[]
   failureLimits : Temporal.Failure.Limits := Temporal.Failure.defaultLimits
-deriving BEq, DecidableEq, Repr
 
 /-- Typed terminal outcome of a completed Workflow Update. -/
 inductive UpdateOutcome (Output : Type) where
@@ -371,6 +379,46 @@ def updateHandle
   }
 
 /--
+Refine the durable reference in an already-correlated wire observation into an
+ordinary exact typed Update handle without decoding a terminal payload. This
+keeps capability custody available when the server committed an Update whose
+result cannot be decoded by the selected language codec.
+-/
+def updateHandleFromObservation
+    (handle : Handle Result)
+    (update : UpdateDefinition Input Output)
+    (options : UpdateOptions)
+    (observation : Temporal.WorkflowClient.UpdateObservation) :
+    Except Error (UpdateHandle Output) := do
+  let updateHandle ← handle.updateHandle options.updateId update.outputCodec
+    options.failureLimits
+  if observation.reference.execution.workflowId !=
+        handle.identity.workflowId ||
+      observation.reference.execution.runId !=
+        updateHandle.identity.runId ||
+      observation.reference.updateId != options.updateId then
+    throw (.updateClient .referenceMismatch)
+  pure updateHandle
+
+/--
+Decode an already-correlated wire Update observation and pair it with the
+ordinary exact Update capability. Compound Client operations use
+`updateHandleFromObservation` first so a decoding failure cannot discard a
+definitely committed handle.
+-/
+def startedUpdateFromObservation
+    (handle : Handle Result)
+    (update : UpdateDefinition Input Output)
+    (options : UpdateOptions)
+    (observation : Temporal.WorkflowClient.UpdateObservation) :
+    Except Error (StartedUpdate Output) := do
+  let updateHandle ← handle.updateHandleFromObservation update options
+    observation
+  let typed ← typedUpdateObservation update.outputCodec options.failureLimits
+    observation
+  pure { handle := updateHandle, observation := typed }
+
+/--
 Start one typed Workflow Update on this handle's addressed run. The two
 caller-provided IDs retain their canonical roles: `updateId` identifies the
 logical Update while `requestId` identifies the initiating service request.
@@ -408,10 +456,13 @@ def startUpdate
           identity := handle.clientIdentity
         }
         input := some {
+          header := options.header
           name := update.name
           args := some (update.inputCodec.encode input)
         }
         request_id := options.requestId
+        completion_callbacks := options.completionCallbacks
+        links := options.links
       }
     } with
   | .error error => pure (.error (.updateClient error))

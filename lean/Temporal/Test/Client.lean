@@ -25,6 +25,16 @@ private structure WakeSignal where
   urgency : Int
 deriving BEq, Repr
 
+private structure AdjustInput where
+  delta : Int
+  reason : String
+deriving BEq, Repr
+
+private structure AdjustResult where
+  total : Int
+  receipt : String
+deriving BEq, Repr
+
 private def inputCodec : Temporal.Payloads.Codec LaunchInput := {
   encode := fun input => {
     payloads := #[
@@ -67,10 +77,54 @@ private def wakeSignalCodec : Temporal.Payloads.Codec WakeSignal := {
     }
 }
 
+private def adjustInputCodec : Temporal.Payloads.Codec AdjustInput := {
+  encode := fun input => {
+    payloads := #[
+      Temporal.Payloads.integerPayload input.delta,
+      Temporal.Payloads.stringPayload input.reason
+    ]
+  }
+  decode := fun payloads => do
+    if payloads.payloads.size != 2 then
+      throw (.payloadCount "Adjust input" 2 payloads.payloads.size)
+    pure {
+      delta := ← Temporal.Payloads.integerAt payloads.payloads 0 "delta"
+      reason := ← Temporal.Payloads.stringAt payloads.payloads 1 "reason"
+    }
+}
+
+private def adjustResultCodec : Temporal.Payloads.Codec AdjustResult := {
+  encode := fun result => {
+    payloads := #[
+      Temporal.Payloads.integerPayload result.total,
+      Temporal.Payloads.stringPayload result.receipt
+    ]
+  }
+  decode := fun payloads => do
+    if payloads.payloads.size != 2 then
+      throw (.payloadCount "Adjust result" 2 payloads.payloads.size)
+    pure {
+      total := ← Temporal.Payloads.integerAt payloads.payloads 0 "total"
+      receipt := ← Temporal.Payloads.stringAt payloads.payloads 1 "receipt"
+    }
+}
+
 private def workflow : Temporal.Workflow.Definition LaunchInput RunResult := {
   name := "ExampleWorkflow"
   inputCodec
   resultCodec
+}
+
+private def adjustUpdate :
+    Temporal.WorkflowHandle.UpdateDefinition AdjustInput AdjustResult := {
+  name := "AdjustBalance"
+  inputCodec := adjustInputCodec
+  outputCodec := adjustResultCodec
+}
+
+private def adjustUpdateOptions : Temporal.WorkflowHandle.UpdateOptions := {
+  updateId := "adjust-update-1"
+  requestId := "adjust-request-1"
 }
 
 private def duration
@@ -186,6 +240,30 @@ private def configuredSignalWithStartOptions : SignalWithStartOptions := {
   priority := some configuredPriority
 }
 
+private def configuredUpdateWithStartOptions : UpdateWithStartOptions := {
+  workflowId := "workflow-uws-existing"
+  workflowIdConflictPolicy := Temporal.Proto.workflowIdConflictUseExisting
+  workflowIdReusePolicy := Temporal.Proto.workflowIdReuseAllowDuplicate
+  taskQueue := some "payments-uws-configured"
+  workflowExecutionTimeout := some (duration 60 1)
+  workflowRunTimeout := some (duration 50 2)
+  workflowTaskTimeout := some (duration 10 3)
+  retryPolicy := some configuredRetryPolicy
+  memo := some configuredMemo
+  searchAttributes := some configuredSearchAttributes
+  header := some configuredHeader
+  completionCallbacks := #[configuredCallback]
+  userMetadata := some configuredUserMetadata
+  links := #[configuredCallbackLink, configuredLink]
+  versioningOverride := some configuredVersioningOverride
+  onConflictOptions := some {
+    attach_request_id := true
+    attach_completion_callbacks := true
+    attach_links := true
+  }
+  priority := some configuredPriority
+}
+
 private def config : Config := {
   temporalNamespace := "payments"
   defaultTaskQueue := "payments-default"
@@ -195,6 +273,11 @@ private def config : Config := {
 private structure Captured where
   starts : Array StartRequest := #[]
   signalWithStarts : Array SignalWithStartRequest := #[]
+  updates : Array Temporal.WorkflowClient.UpdateRequest := #[]
+  updateWithStarts : Array UpdateWithStartRequest := #[]
+  updateWithStartCancellations : Array Temporal.Cancellation := #[]
+  pollUpdates : Array Temporal.WorkflowClient.PollUpdateRequest := #[]
+  pollUpdateCancellations : Array Temporal.Cancellation := #[]
   closeRequests : Array Temporal.WorkflowClient.HistoryRequest := #[]
   closeCancellations : Array Temporal.Cancellation := #[]
   signals : Array Temporal.WorkflowClient.SignalRequest := #[]
@@ -206,6 +289,12 @@ private structure Harness where
     (List (Except ClientError Temporal.WorkflowClient.StartOutcome))
   signalWithStartResults : IO.Ref
     (List (Except ClientError Temporal.WorkflowClient.SignalWithStartOutcome))
+  updateWithStartResults : IO.Ref
+    (List (Except UpdateWithStartError
+      Temporal.WorkflowClient.UpdateWithStartOutcome))
+  pollUpdateResults : IO.Ref
+    (List (Except Temporal.WorkflowClient.UpdateError
+      Temporal.WorkflowClient.UpdateObservation))
   closePages : IO.Ref (List Temporal.WorkflowClient.ClosePage)
 
 private def Harness.service (harness : Harness) : Service := {
@@ -238,6 +327,34 @@ private def Harness.service (harness : Harness) : Service := {
     | result :: rest =>
         harness.signalWithStartResults.set rest
         pure result
+  updateWorkflowExecution := fun _ request => do
+    harness.captured.modify fun captured =>
+      { captured with updates := captured.updates.push request }
+    pure (.error (.client (.transport .channelClosed)))
+  executeUpdateWithStart := fun cancellation request => do
+    harness.captured.modify fun captured => {
+      captured with
+      updateWithStarts := captured.updateWithStarts.push request
+      updateWithStartCancellations :=
+        captured.updateWithStartCancellations.push cancellation
+    }
+    match ← harness.updateWithStartResults.get with
+    | [] => fail "fake service ran out of Update-With-Start results"
+    | result :: rest =>
+        harness.updateWithStartResults.set rest
+        pure result
+  pollWorkflowExecutionUpdate := fun cancellation request => do
+    harness.captured.modify fun captured => {
+      captured with
+      pollUpdates := captured.pollUpdates.push request
+      pollUpdateCancellations :=
+        captured.pollUpdateCancellations.push cancellation
+    }
+    match ← harness.pollUpdateResults.get with
+    | [] => fail "fake service ran out of Poll Update results"
+    | result :: rest =>
+        harness.pollUpdateResults.set rest
+        pure result
   getClosePage := fun cancellation request => do
     harness.captured.modify fun captured => {
       captured with
@@ -257,11 +374,19 @@ private def harness
     (closePages : List Temporal.WorkflowClient.ClosePage := [])
     (signalWithStartResults :
       List (Except ClientError Temporal.WorkflowClient.SignalWithStartOutcome) :=
-        []) : IO Harness := do
+        [])
+    (updateWithStartResults :
+      List (Except UpdateWithStartError
+        Temporal.WorkflowClient.UpdateWithStartOutcome) := [])
+    (pollUpdateResults :
+      List (Except Temporal.WorkflowClient.UpdateError
+        Temporal.WorkflowClient.UpdateObservation) := []) : IO Harness := do
   pure {
     captured := ← IO.mkRef {}
     startResults := ← IO.mkRef startResults
     signalWithStartResults := ← IO.mkRef signalWithStartResults
+    updateWithStartResults := ← IO.mkRef updateWithStartResults
+    pollUpdateResults := ← IO.mkRef pollUpdateResults
     closePages := ← IO.mkRef closePages
   }
 
@@ -330,6 +455,52 @@ private def signalWithStartSucceeded
     signalLink
   }
 
+private def updateWithStartSucceeded
+    (workflowId runId updateId : String)
+    (stage : Temporal.WorkflowClient.UpdateStage)
+    (outcome : Option Temporal.WorkflowClient.UpdateOutcome := none)
+    (firstExecutionRunId : String := "")
+    (disposition : Temporal.WorkflowClient.StartDisposition :=
+      .freshlyStarted)
+    (status : Int32 :=
+      Temporal.Proto.workflowExecutionStatusRunning.toInt32)
+    (startLink : Option Link := none)
+    (updateLink : Option Link := none) :
+    Except UpdateWithStartError
+      Temporal.WorkflowClient.UpdateWithStartOutcome :=
+  .ok {
+    start := {
+      workflowId
+      runId
+      firstExecutionRunId
+      disposition
+      status
+    }
+    update := {
+      reference := {
+        execution := { workflowId, runId }
+        updateId
+      }
+      stage
+      outcome
+    }
+    startLink
+    updateLink
+  }
+
+private def completedUpdateObservation
+    (workflowId runId updateId : String) (result : AdjustResult) :
+    Except Temporal.WorkflowClient.UpdateError
+      Temporal.WorkflowClient.UpdateObservation :=
+  .ok {
+    reference := {
+      execution := { workflowId, runId }
+      updateId
+    }
+    stage := .completed
+    outcome := some (.succeeded (adjustResultCodec.encode result))
+  }
+
 private def encodeStart (request : StartRequest) : IO ByteArray :=
   match
       _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encode
@@ -344,6 +515,14 @@ private def encodeSignalWithStart
         request with
   | .ok bytes => pure bytes
   | .error _ => fail "could not encode captured Signal-With-Start request"
+
+private def encodeUpdateWithStart
+    (request : UpdateWithStartRequest) : IO ByteArray :=
+  match
+      _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.encode
+        request with
+  | .ok bytes => pure bytes
+  | .error _ => fail "could not encode captured Update-With-Start request"
 
 private def durationValue (value : Option Duration) : Option (Int64 × Int32) :=
   value.map fun duration => (duration.seconds, duration.nanos)
@@ -1013,9 +1192,48 @@ private def testValidationBeforeEffects : IO Unit := do
     | .error error =>
         fail s!"invalid typed Signal-With-Start returned {repr error}"
     | .ok _ => fail "invalid typed Signal-With-Start reached the service"
+  let cancellation ← Temporal.Cancellation.create
+  match ← client.startUpdateWithStartWorkflow cancellation workflow
+      { name := "invalid", count := 1 } adjustUpdate
+      { delta := 1, reason := "invalid" } adjustUpdateOptions {
+        workflowId := "workflow-uws-invalid-conflict"
+        workflowIdConflictPolicy :=
+          _root_.temporal.api.enums.v1.WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED
+      } with
+  | .error (.invalidUpdateWithStartOptions
+      (.unsupportedConflictPolicy 0)) => pure ()
+  | .error error =>
+      fail s!"invalid Update-With-Start conflict policy returned {repr error}"
+  | .ok _ => fail "invalid Update-With-Start conflict policy reached the service"
+  match ← client.startUpdateWithStartWorkflow cancellation workflow
+      { name := "invalid", count := 1 } adjustUpdate
+      { delta := 1, reason := "invalid" } adjustUpdateOptions {
+        workflowId := "workflow-uws-invalid-reuse"
+        workflowIdConflictPolicy := Temporal.Proto.workflowIdConflictFail
+        workflowIdReusePolicy :=
+          _root_.temporal.api.enums.v1.WorkflowIdReusePolicy.WORKFLOW_ID_REUSE_POLICY_UNSPECIFIED
+      } with
+  | .error (.invalidUpdateWithStartOptions
+      (.unsupportedReusePolicy 0)) => pure ()
+  | .error error =>
+      fail s!"invalid Update-With-Start reuse policy returned {repr error}"
+  | .ok _ => fail "invalid Update-With-Start reuse policy reached the service"
+  match ← client.startUpdateWithStartWorkflow cancellation workflow
+      { name := "invalid", count := 1 } adjustUpdate
+      { delta := 1, reason := "invalid" } adjustUpdateOptions {
+        workflowId := "workflow-uws-invalid-on-conflict"
+        workflowIdConflictPolicy := Temporal.Proto.workflowIdConflictFail
+        onConflictOptions := some {}
+      } with
+  | .error (.invalidUpdateWithStartOptions
+      .onConflictOptionsRequireUseExisting) => pure ()
+  | .error error =>
+      fail s!"invalid Update-With-Start on-conflict options returned {repr error}"
+  | .ok _ => fail "invalid Update-With-Start on-conflict options reached the service"
   let validatedCapture ← h.captured.get
   expect ((← ids.calls.get) == 0 && validatedCapture.starts.isEmpty &&
-      validatedCapture.signalWithStarts.isEmpty && (← sleeps.get) == 0)
+      validatedCapture.signalWithStarts.isEmpty &&
+      validatedCapture.updateWithStarts.isEmpty && (← sleeps.get) == 0)
     "validation ran request-ID or service effects"
 
   let invalidIds ← generator ["bad\u0000request"]
@@ -1050,6 +1268,492 @@ private def unavailable : ClientError :=
 
 private def invalidArgument : ClientError :=
   .transport (.rpc (Grpc.Status.error .invalidArgument "definitive"))
+
+private def testUpdateWithStartConstructionAndHandles : IO Unit := do
+  let workflowInput : LaunchInput := { name := "compound", count := 17 }
+  let updateInput : AdjustInput := { delta := 9, reason := "reconcile" }
+  let polledResult : AdjustResult := { total := 109, receipt := "poll-ok" }
+  let immediateResult : AdjustResult := {
+    total := 209
+    receipt := "response-ok"
+  }
+  let updateOptions : Temporal.WorkflowHandle.UpdateOptions := {
+    adjustUpdateOptions with
+    header := some configuredHeader
+    completionCallbacks := #[configuredCallback]
+    links := #[configuredCallbackLink, configuredLink]
+  }
+  let h ← harness [] (updateWithStartResults := [
+    updateWithStartSucceeded "workflow-uws-existing" "run-uws-existing"
+      adjustUpdateOptions.updateId .accepted
+      (firstExecutionRunId := "run-uws-first")
+      (disposition := .existingOrDeduplicated)
+      (status := 2)
+      (startLink := some configuredCallbackLink)
+      (updateLink := some configuredLink),
+    updateWithStartSucceeded "workflow-uws-fail" "run-uws-fail"
+      adjustUpdateOptions.updateId .completed
+      (some (.succeeded (adjustResultCodec.encode immediateResult))),
+    updateWithStartSucceeded "workflow-uws-terminate" "run-uws-terminate"
+      adjustUpdateOptions.updateId .accepted
+  ]) (pollUpdateResults := [
+    completedUpdateObservation "workflow-uws-existing" "run-uws-existing"
+      adjustUpdateOptions.updateId polledResult
+  ])
+  let ids ← generator ["start-id-existing", "start-id-fail",
+    "start-id-terminate"]
+  let sleeps ← IO.mkRef 0
+  let client ← makeClient h ids (effects sleeps)
+  let startCancellation ← Temporal.Cancellation.create
+
+  let accepted ← match ← client.startUpdateWithStartWorkflow
+      startCancellation workflow workflowInput adjustUpdate updateInput
+      updateOptions configuredUpdateWithStartOptions with
+    | .ok (.confirmed confirmation) => pure confirmation
+    | .ok (.pending _) =>
+        fail "accepted Update-With-Start was reported pending"
+    | .ok (.committedUnrefined _) =>
+        fail "accepted Update-With-Start could not refine its handles"
+    | .ok (.uncertain _) =>
+        fail "accepted Update-With-Start became uncertain"
+    | .error error =>
+        fail s!"accepted Update-With-Start failed: {repr error}"
+  expect (accepted.workflowHandle.identity.temporalNamespace == "payments" &&
+      accepted.workflowHandle.identity.workflowId ==
+        "workflow-uws-existing" &&
+      accepted.workflowHandle.identity.runId == "run-uws-existing" &&
+      accepted.update.handle.identity == accepted.workflowHandle.identity &&
+      accepted.update.handle.updateId == adjustUpdateOptions.updateId)
+    "Update-With-Start did not construct same-run Workflow and Update handles"
+  expect (accepted.update.observation.stage == .accepted &&
+      accepted.update.observation.outcome.isNone &&
+      accepted.disposition == .existingOrDeduplicated &&
+      accepted.status == 2 &&
+      accepted.firstExecutionRunId == "run-uws-first" &&
+      accepted.startLink.isSome && accepted.updateLink.isSome)
+    "accepted Update-With-Start lost typed observation or Start evidence"
+
+  let pollCancellation ← Temporal.Cancellation.create
+  match ← accepted.update.handle.poll pollCancellation (some .completed) with
+  | .ok observation =>
+      expect (observation.stage == .completed)
+        "same-run Update poll returned the wrong lifecycle stage"
+      match observation.outcome with
+      | some (.succeeded result) =>
+          expect (result == polledResult)
+            "same-run Update poll used the wrong output codec"
+      | some (.failed _) => fail "same-run Update poll fabricated a failure"
+      | none => fail "completed same-run Update poll omitted its result"
+  | .error error => fail s!"same-run Update poll failed: {repr error}"
+
+  let failOptions : UpdateWithStartOptions := {
+    configuredUpdateWithStartOptions with
+    workflowId := "workflow-uws-fail"
+    workflowIdConflictPolicy := Temporal.Proto.workflowIdConflictFail
+    workflowIdReusePolicy := Temporal.Proto.workflowIdReuseRejectDuplicate
+    onConflictOptions := none
+  }
+  let completed ← match ← client.startUpdateWithStartWorkflow
+      startCancellation workflow workflowInput adjustUpdate updateInput
+      updateOptions failOptions .completed with
+    | .ok (.confirmed confirmation) => pure confirmation
+    | .ok (.pending _) =>
+        fail "completed Update-With-Start was reported pending"
+    | .ok (.committedUnrefined _) =>
+        fail "completed Update-With-Start could not refine its result"
+    | .ok (.uncertain _) =>
+        fail "completed Update-With-Start became uncertain"
+    | .error error =>
+        fail s!"completed Update-With-Start failed: {repr error}"
+  expect (completed.workflowHandle.identity.runId == "run-uws-fail" &&
+      completed.update.handle.identity == completed.workflowHandle.identity)
+    "completed Update-With-Start split its exact-run capabilities"
+  match completed.update.observation.outcome with
+  | some (.succeeded result) =>
+      expect (result == immediateResult)
+        "completed Update-With-Start used the wrong output codec"
+  | some (.failed _) => fail "completed Update-With-Start fabricated a failure"
+  | none => fail "completed Update-With-Start omitted its typed result"
+
+  let terminateOptions : UpdateWithStartOptions := {
+    configuredUpdateWithStartOptions with
+    workflowId := "workflow-uws-terminate"
+    workflowIdConflictPolicy :=
+      Temporal.Proto.workflowIdConflictTerminateExisting
+    workflowIdReusePolicy :=
+      Temporal.Proto.workflowIdReuseAllowDuplicateFailedOnly
+    onConflictOptions := none
+  }
+  let pending ← match ← client.startUpdateWithStartWorkflow
+      startCancellation workflow
+      workflowInput adjustUpdate updateInput updateOptions
+      terminateOptions .completed with
+    | .ok (.pending evidence) => pure evidence
+    | .ok (.confirmed _) =>
+        fail "completed-wait Update-With-Start confirmed an accepted response"
+    | .ok (.uncertain _) =>
+        fail "terminate-existing Update-With-Start became uncertain"
+    | .ok (.committedUnrefined _) =>
+        fail "terminate-existing Update-With-Start could not refine its handles"
+    | .error error =>
+        fail s!"terminate-existing Update-With-Start failed: {repr error}"
+  expect (pending.confirmation.update.observation.stage == .accepted &&
+      pending.confirmation.update.handle.identity ==
+        pending.confirmation.workflowHandle.identity &&
+      pending.confirmation.workflowHandle.identity.runId ==
+        "run-uws-terminate" &&
+      pending.outcome.update.stage == .accepted &&
+      pending.request.resource_id == "workflow-uws-terminate")
+    "pending Update-With-Start lost accepted evidence or same-run capabilities"
+
+  let captured ← h.captured.get
+  expect (captured.updateWithStarts.size == 3 && captured.starts.isEmpty &&
+      captured.updates.isEmpty && captured.signalWithStarts.isEmpty)
+    "Update-With-Start decomposed or multiplied the compound RPC"
+  expect (captured.updateWithStartCancellations.size == 3)
+    "Update-With-Start lost a compound-RPC cancellation"
+  for observed in captured.updateWithStartCancellations do
+    expect (← Temporal.Cancellation.same observed startCancellation)
+      "Update-With-Start substituted the caller cancellation"
+
+  let request := captured.updateWithStarts[0]!
+  expect (request.«namespace» == "payments" &&
+      request.resource_id == "workflow-uws-existing" &&
+      request.operations.size == 2)
+    "Update-With-Start changed its canonical outer request"
+  let some startOperation := request.operations[0]?
+    | fail "Update-With-Start omitted its first operation"
+  let some (.start_workflow startRequest) := startOperation.operation
+    | fail "Update-With-Start did not put Start first"
+  expect (startRequest.«namespace» == "payments" &&
+      startRequest.workflow_id == "workflow-uws-existing" &&
+      startRequest.workflow_type.map (·.name) == some "ExampleWorkflow" &&
+      startRequest.task_queue.map (·.name) ==
+        some "payments-uws-configured" &&
+      startRequest.identity == "lean-client@test" &&
+      startRequest.request_id == "start-id-existing" &&
+      startRequest.workflow_id_conflict_policy ==
+        Temporal.Proto.workflowIdConflictUseExisting &&
+      startRequest.workflow_id_reuse_policy ==
+        Temporal.Proto.workflowIdReuseAllowDuplicate)
+    "Update-With-Start changed canonical embedded Start identity or policy"
+  expect (startRequest.cron_schedule.isEmpty &&
+      !startRequest.request_eager_execution &&
+      startRequest.workflow_start_delay.isNone &&
+      startRequest.on_conflict_options.map (·.attach_request_id) == some true &&
+      startRequest.on_conflict_options.map
+        (·.attach_completion_callbacks) == some true &&
+      startRequest.on_conflict_options.map (·.attach_links) == some true)
+    "Update-With-Start populated a forbidden Start field or lost conflict options"
+  expect (startRequest.completion_callbacks.size == 1 &&
+      startRequest.links.size == 1 && startRequest.memo.isSome &&
+      startRequest.search_attributes.isSome && startRequest.header.isSome &&
+      startRequest.user_metadata.isSome &&
+      startRequest.versioning_override.isSome && startRequest.priority.isSome)
+    "Update-With-Start dropped configured canonical Start fields"
+  let some encodedWorkflowInput := startRequest.input
+    | fail "Update-With-Start omitted Workflow input"
+  match inputCodec.decode encodedWorkflowInput with
+  | .ok decoded =>
+      expect (decoded == workflowInput)
+        "Update-With-Start used the wrong Workflow input codec"
+  | .error error =>
+      fail s!"Update-With-Start Workflow input did not decode: {repr error}"
+
+  let some updateOperation := request.operations[1]?
+    | fail "Update-With-Start omitted its second operation"
+  let some (.update_workflow updateRequest) := updateOperation.operation
+    | fail "Update-With-Start did not put Update second"
+  expect (updateRequest.«namespace» == "payments" &&
+      updateRequest.workflow_execution.map (·.workflow_id) ==
+        some "workflow-uws-existing" &&
+      updateRequest.workflow_execution.map (·.run_id) == some "" &&
+      updateRequest.first_execution_run_id.isEmpty &&
+      updateRequest.wait_policy.map (·.lifecycle_stage) ==
+        some Temporal.Proto.updateLifecycleStageAccepted)
+    "Update-With-Start changed canonical embedded Update targeting or wait policy"
+  let some updateBody := updateRequest.request
+    | fail "Update-With-Start omitted the Update body"
+  expect (updateBody.«meta».map (·.update_id) ==
+        some updateOptions.updateId &&
+      updateBody.«meta».map (·.identity) == some "lean-client@test" &&
+      updateBody.request_id == updateOptions.requestId &&
+      updateBody.input.map (·.name) == some "AdjustBalance" &&
+      (updateBody.input.bind (·.header)).isSome &&
+      updateBody.completion_callbacks.size == 1 &&
+      updateBody.links.size == 2)
+    "Update-With-Start changed caller-owned Update identity"
+  let some encodedUpdateInput := updateBody.input.bind (·.args)
+    | fail "Update-With-Start omitted typed Update arguments"
+  match adjustInputCodec.decode encodedUpdateInput with
+  | .ok decoded =>
+      expect (decoded == updateInput)
+        "Update-With-Start used the Workflow codec for Update input"
+  | .error error =>
+      fail s!"Update-With-Start Update input did not decode: {repr error}"
+
+  let some secondStartOperation :=
+      captured.updateWithStarts[1]!.operations[0]?
+    | fail "fail-policy request omitted Start"
+  let some (.start_workflow secondStart) := secondStartOperation.operation
+    | fail "fail-policy request changed operation order"
+  let some thirdStartOperation :=
+      captured.updateWithStarts[2]!.operations[0]?
+    | fail "terminate-policy request omitted Start"
+  let some (.start_workflow thirdStart) := thirdStartOperation.operation
+    | fail "terminate-policy request changed operation order"
+  let some thirdUpdateOperation :=
+      captured.updateWithStarts[2]!.operations[1]?
+    | fail "terminate-policy request omitted Update"
+  let some (.update_workflow thirdUpdate) := thirdUpdateOperation.operation
+    | fail "terminate-policy request changed Update operation order"
+  expect (secondStart.workflow_id_conflict_policy ==
+        Temporal.Proto.workflowIdConflictFail &&
+      secondStart.workflow_id_reuse_policy ==
+        Temporal.Proto.workflowIdReuseRejectDuplicate &&
+      secondStart.on_conflict_options.isNone &&
+      thirdStart.workflow_id_conflict_policy ==
+        Temporal.Proto.workflowIdConflictTerminateExisting &&
+      thirdStart.workflow_id_reuse_policy ==
+        Temporal.Proto.workflowIdReuseAllowDuplicateFailedOnly &&
+      thirdStart.on_conflict_options.isNone &&
+      secondStart.request_id == "start-id-fail" &&
+      thirdStart.request_id == "start-id-terminate" &&
+      thirdUpdate.wait_policy.map (·.lifecycle_stage) ==
+        some Temporal.Proto.updateLifecycleStageCompleted)
+    "Update-With-Start did not preserve all supported conflict/reuse policies"
+  expect ((← encodeUpdateWithStart pending.request) ==
+      (← encodeUpdateWithStart captured.updateWithStarts[2]!))
+    "pending Update-With-Start changed frozen request evidence"
+
+  expect (captured.pollUpdates.size == 1 &&
+      captured.pollUpdateCancellations.size == 1)
+    "same-run Update handle issued the wrong Poll count"
+  let poll := captured.pollUpdates[0]!
+  expect (poll.«namespace» == "payments" &&
+      poll.identity == "lean-client@test" &&
+      (poll.update_ref.bind (·.workflow_execution)).map (·.workflow_id) ==
+        some "workflow-uws-existing" &&
+      (poll.update_ref.bind (·.workflow_execution)).map (·.run_id) ==
+        some "run-uws-existing" &&
+      poll.update_ref.map (·.update_id) == some adjustUpdateOptions.updateId &&
+      poll.wait_policy.map (·.lifecycle_stage) ==
+        some Temporal.Proto.updateLifecycleStageCompleted)
+    "same-run Update handle Poll changed exact reference or requested stage"
+  let some observedPollCancellation := captured.pollUpdateCancellations[0]?
+    | fail "same-run Update handle Poll omitted cancellation"
+  expect (← Temporal.Cancellation.same
+      observedPollCancellation pollCancellation)
+    "same-run Update handle substituted Poll cancellation"
+  expect ((← ids.calls.get) == 3 && (← sleeps.get) == 0)
+    "Update-With-Start regenerated Start IDs or used exact-Start retries"
+
+private def testUpdateWithStartUncertaintyAndErrors : IO Unit := do
+  let malformed : Except UpdateWithStartError
+      Temporal.WorkflowClient.UpdateWithStartOutcome := .ok {
+    start := {
+      workflowId := "workflow-uws-malformed"
+      runId := "run-uws-malformed"
+    }
+    update := {
+      reference := {
+        execution := {
+          workflowId := "workflow-uws-malformed"
+          runId := "run-uws-other"
+        }
+        updateId := adjustUpdateOptions.updateId
+      }
+      stage := .accepted
+      outcome := none
+    }
+  }
+  let undecodable := updateWithStartSucceeded "workflow-uws-undecodable"
+    "run-uws-undecodable" adjustUpdateOptions.updateId .completed
+    (some (.succeeded {
+      payloads := #[Temporal.Payloads.stringPayload "missing-total"]
+    }))
+  let definitiveStatus := Grpc.Status.error .invalidArgument
+    "definitive compound failure"
+  let h ← harness [] (updateWithStartResults := [
+    .error (.update (.client unavailable)),
+    updateWithStartSucceeded "workflow-uws-invalid-run" " "
+      adjustUpdateOptions.updateId .accepted,
+    malformed,
+    updateWithStartSucceeded "workflow-uws-admitted" "run-uws-admitted"
+      adjustUpdateOptions.updateId .admitted,
+    undecodable,
+    .error (.operationFailure definitiveStatus {})
+  ])
+  let ids ← generator ["start-id-ambiguous", "start-id-invalid-run",
+    "start-id-malformed", "start-id-admitted", "start-id-undecodable",
+    "start-id-definitive"]
+  let sleeps ← IO.mkRef 0
+  let client ← makeClient h ids (effects sleeps)
+  let cancellation ← Temporal.Cancellation.create
+  let workflowInput : LaunchInput := { name := "uncertain", count := 3 }
+  let updateInput : AdjustInput := { delta := 1, reason := "uncertain" }
+
+  let ambiguous ← match ← client.startUpdateWithStartWorkflow
+      cancellation workflow workflowInput adjustUpdate updateInput
+      adjustUpdateOptions {
+        workflowId := "workflow-uws-ambiguous"
+        workflowIdConflictPolicy := Temporal.Proto.workflowIdConflictFail
+      } with
+    | .ok (.uncertain evidence) => pure evidence
+    | .ok (.confirmed _) =>
+        fail "ambiguous Update-With-Start fabricated exact-run handles"
+    | .ok (.pending _) =>
+        fail "ambiguous Update-With-Start fabricated pending handles"
+    | .ok (.committedUnrefined _) =>
+        fail "ambiguous Update-With-Start fabricated committed response evidence"
+    | .error error =>
+        fail s!"ambiguous Update-With-Start escaped as {repr error}"
+  let identityEvidence ← match ← client.startUpdateWithStartWorkflow
+      cancellation workflow workflowInput adjustUpdate updateInput
+      adjustUpdateOptions {
+        workflowId := "workflow-uws-invalid-run"
+        workflowIdConflictPolicy := Temporal.Proto.workflowIdConflictFail
+      } with
+    | .ok (.committedUnrefined evidence) => pure evidence
+    | .ok (.confirmed _) =>
+        fail "invalid-run Update-With-Start fabricated refined handles"
+    | .ok (.pending _) =>
+        fail "invalid-run Update-With-Start fabricated pending handles"
+    | .ok (.uncertain _) =>
+        fail "invalid-run committed response lost its raw outcome"
+    | .error error =>
+        fail s!"invalid-run committed response escaped as {repr error}"
+  let malformedEvidence ← match ← client.startUpdateWithStartWorkflow
+      cancellation workflow workflowInput adjustUpdate updateInput
+      adjustUpdateOptions {
+        workflowId := "workflow-uws-malformed"
+        workflowIdConflictPolicy :=
+          Temporal.Proto.workflowIdConflictUseExisting
+      } with
+    | .ok (.committedUnrefined evidence) => pure evidence
+    | .ok (.confirmed _) =>
+        fail "mismatched Update-With-Start fabricated same-run handles"
+    | .ok (.pending _) =>
+        fail "mismatched Update-With-Start fabricated pending handles"
+    | .ok (.uncertain _) =>
+        fail "definitely committed mismatch lost its raw response"
+    | .error error =>
+        fail s!"mismatched Update-With-Start escaped as {repr error}"
+  let admitted ← match ← client.startUpdateWithStartWorkflow
+      cancellation workflow workflowInput adjustUpdate updateInput
+      adjustUpdateOptions {
+        workflowId := "workflow-uws-admitted"
+        workflowIdConflictPolicy :=
+          Temporal.Proto.workflowIdConflictTerminateExisting
+      } with
+    | .ok (.pending evidence) => pure evidence
+    | .ok (.confirmed _) =>
+        fail "nonaccepted Update-With-Start fabricated durable admission"
+    | .ok (.committedUnrefined _) =>
+        fail "correlated nonaccepted Update-With-Start lost exact handles"
+    | .ok (.uncertain _) =>
+        fail "correlated nonaccepted Update-With-Start became uncertain"
+    | .error error =>
+        fail s!"nonaccepted Update-With-Start escaped as {repr error}"
+
+  let undecodableEvidence ← match ←
+      client.startUpdateWithStartWorkflow cancellation workflow workflowInput
+        adjustUpdate updateInput adjustUpdateOptions {
+          workflowId := "workflow-uws-undecodable"
+          workflowIdConflictPolicy := Temporal.Proto.workflowIdConflictFail
+        } .completed with
+    | .ok (.committedUnrefined evidence) => pure evidence
+    | .ok (.confirmed _) =>
+        fail "undecodable completed Update-With-Start fabricated typed output"
+    | .ok (.pending _) =>
+        fail "undecodable completed Update-With-Start became pending"
+    | .ok (.uncertain _) =>
+        fail "undecodable committed response lost exact evidence"
+    | .error error =>
+        fail s!"undecodable committed response escaped as {repr error}"
+
+  match ← client.startUpdateWithStartWorkflow cancellation workflow
+      workflowInput adjustUpdate updateInput adjustUpdateOptions {
+        workflowId := "workflow-uws-definitive"
+        workflowIdConflictPolicy := Temporal.Proto.workflowIdConflictFail
+      } with
+  | .error (.updateWithStart (.operationFailure status _)) =>
+      expect (status.code == .invalidArgument)
+        "definitive Update-With-Start changed peer status"
+  | .error error =>
+      fail s!"definitive Update-With-Start returned {repr error}"
+  | .ok _ =>
+      fail "definitive Update-With-Start returned reconciliation custody"
+
+  match ambiguous.error with
+  | .update (.client (.transport (.rpc status _))) =>
+      expect (status.code == .unavailable)
+        "ambiguous Update-With-Start lost its transport error"
+  | error =>
+      fail s!"ambiguous Update-With-Start retained {repr error}"
+  expect (identityEvidence.workflowHandle.isNone &&
+      identityEvidence.updateHandle.isNone &&
+      identityEvidence.outcome.start.runId == " " &&
+      identityEvidence.outcome.update.reference.execution.runId == " ")
+    "identity refinement failure discarded raw correlated outcome"
+  match identityEvidence.error with
+  | .invalidIdentity .runId " " => pure ()
+  | error => fail s!"identity refinement retained {repr error}"
+  expect (malformedEvidence.workflowHandle.isSome &&
+      malformedEvidence.updateHandle.isNone &&
+      malformedEvidence.outcome.update.reference.execution.runId ==
+        "run-uws-other")
+    "committed mismatch did not retain raw response and safe Workflow handle"
+  match malformedEvidence.error with
+  | .updateClient .referenceMismatch => pure ()
+  | error => fail s!"committed mismatch retained {repr error}"
+  expect (admitted.confirmation.workflowHandle.identity.runId ==
+        "run-uws-admitted" &&
+      admitted.confirmation.update.handle.identity ==
+        admitted.confirmation.workflowHandle.identity &&
+      admitted.confirmation.update.observation.stage == .admitted &&
+      admitted.confirmation.update.observation.outcome.isNone &&
+      admitted.outcome.update.stage == .admitted &&
+      admitted.request.resource_id == "workflow-uws-admitted")
+    "pending Update-With-Start lost raw or typed correlated observation"
+  expect (undecodableEvidence.workflowHandle.map (·.identity.runId) ==
+        some "run-uws-undecodable" &&
+      undecodableEvidence.updateHandle.map (·.identity.runId) ==
+        some "run-uws-undecodable" &&
+      undecodableEvidence.outcome.update.stage == .completed &&
+      undecodableEvidence.outcome.update.outcome.isSome)
+    "decode failure discarded raw outcome or safely-refined capabilities"
+  match undecodableEvidence.error with
+  | .updateDecoding _ => pure ()
+  | error => fail s!"committed decode failure retained {repr error}"
+
+  let captured ← h.captured.get
+  expect (captured.updateWithStarts.size == 6 && captured.starts.isEmpty &&
+      captured.updates.isEmpty && captured.pollUpdates.isEmpty)
+    "Update-With-Start error handling retried, decomposed, or polled"
+  expect (ambiguous.request.resource_id == "workflow-uws-ambiguous" &&
+      identityEvidence.request.resource_id == "workflow-uws-invalid-run" &&
+      malformedEvidence.request.resource_id == "workflow-uws-malformed" &&
+      undecodableEvidence.request.resource_id == "workflow-uws-undecodable" &&
+      captured.updateWithStarts[3]!.resource_id == "workflow-uws-admitted")
+    "Update-With-Start custody lost resource identity"
+  expect ((← encodeUpdateWithStart ambiguous.request) ==
+      (← encodeUpdateWithStart captured.updateWithStarts[0]!))
+    "ambiguous Update-With-Start changed retained request evidence"
+  expect ((← encodeUpdateWithStart identityEvidence.request) ==
+      (← encodeUpdateWithStart captured.updateWithStarts[1]!))
+    "identity-refinement failure changed retained request evidence"
+  expect ((← encodeUpdateWithStart malformedEvidence.request) ==
+      (← encodeUpdateWithStart captured.updateWithStarts[2]!))
+    "malformed Update-With-Start changed retained request evidence"
+  expect ((← encodeUpdateWithStart admitted.request) ==
+      (← encodeUpdateWithStart captured.updateWithStarts[3]!))
+    "pending Update-With-Start changed retained request evidence"
+  expect ((← encodeUpdateWithStart undecodableEvidence.request) ==
+      (← encodeUpdateWithStart captured.updateWithStarts[4]!))
+    "undecodable Update-With-Start changed retained request evidence"
+  expect ((← ids.calls.get) == 6 && (← sleeps.get) == 0)
+    "Update-With-Start uncertainty regenerated IDs or used Start retries"
 
 private def testUncertainStartPropagation : IO Unit := do
   let h ← harness [.error unavailable, .error unavailable, .error unavailable]
@@ -1166,6 +1870,8 @@ def run : IO Unit := do
   testSignalWithStartConstructionAndConfirmation
   testTypedExecute
   testValidationBeforeEffects
+  testUpdateWithStartConstructionAndHandles
+  testUpdateWithStartUncertaintyAndErrors
   testUncertainStartPropagation
   testSignalWithStartErrorCustody
   testExistingHandle

@@ -1,5 +1,7 @@
-import Temporal.Transport.Channel
+import Google.Rpc.status
+import Temporal.Api.Errordetails.V1.message
 import Temporal.Proto.Wire
+import Temporal.Transport.Channel
 
 /-!
 # Typed Temporal WorkflowService client
@@ -52,6 +54,14 @@ abbrev PollUpdateRequest :=
   _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest
 abbrev PollUpdateResponse :=
   _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateResponse
+abbrev UpdateWithStartRequest :=
+  _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationRequest
+abbrev UpdateWithStartResponse :=
+  _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationResponse
+abbrev MultiOperationFailure :=
+  _root_.temporal.api.errordetails.v1.MultiOperationExecutionFailure
+abbrev MultiOperationStatus :=
+  _root_.temporal.api.errordetails.v1.MultiOperationExecutionFailure.OperationStatus
 abbrev HistoryRequest :=
   _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest
 abbrev HistoryResponse :=
@@ -109,6 +119,52 @@ def peerStatus? : UpdateError → Option Grpc.Status
   | _ => none
 
 end UpdateError
+
+/--
+Failure boundary for the atomic Start-plus-Update service operation. A
+canonical `operationFailure` proves that neither operation was partially
+accepted. Other response or transport failures retain the ordinary Update
+error so the high-level owner can decide whether the frozen request must stay
+in reconciliation custody.
+-/
+inductive UpdateWithStartError where
+  | update (error : UpdateError)
+  | responseValidation
+      (error : UpdateError) (response : UpdateWithStartResponse)
+  | operationFailure
+      (status : Grpc.Status) (failure : MultiOperationFailure)
+
+instance : Repr UpdateWithStartError where
+  reprPrec error _ :=
+    match error with
+    | .update update =>
+        "UpdateWithStartError.update " ++ repr update
+    | .responseValidation error response =>
+        "UpdateWithStartError.responseValidation " ++ repr error ++
+          " (" ++ repr response.responses.size ++ " response envelopes)"
+    | .operationFailure status failure =>
+        "UpdateWithStartError.operationFailure " ++ repr status ++
+          " (" ++ repr failure.statuses.size ++ " operation statuses)"
+
+namespace UpdateWithStartError
+
+def peerStatus? : UpdateWithStartError → Option Grpc.Status
+  | .update error => error.peerStatus?
+  | .responseValidation _ _ => none
+  | .operationFailure status _ => some status
+
+/-- Whether this result can follow server admission of either operation. -/
+def mayHaveCommitted : UpdateWithStartError → Bool
+  | .operationFailure _ _ => false
+  | .update .invalidRequest => false
+  | .update (.client (.transport .requestEncoding))
+  | .update (.client (.transport .channelDraining))
+  | .update (.client (.transport .channelClosed))
+  | .update (.client (.transport .scopeClosed)) => false
+  | .responseValidation _ _ => true
+  | _ => true
+
+end UpdateWithStartError
 
 structure Execution where
   workflowId : String
@@ -401,6 +457,25 @@ private def invoke
   pure ((← client.invoker.invoke method encode decode deadline cancellation request)
     |>.mapError .transport)
 
+private def startOutcomeOf
+    (request : StartRequest) (response : StartResponse) :
+    Except Error StartOutcome :=
+  if request.workflow_id.isEmpty || response.run_id.isEmpty ||
+      (response.started && !response.first_execution_run_id.isEmpty &&
+        response.first_execution_run_id != response.run_id) then
+    .error .invalidStartResponse
+  else
+    .ok {
+      workflowId := request.workflow_id
+      runId := response.run_id
+      firstExecutionRunId := response.first_execution_run_id
+      disposition := if response.started then
+        .freshlyStarted
+      else
+        .existingOrDeduplicated
+      status := response.status.toInt32
+    }
+
 private def startUsing
     (client : Client)
     (cancellation : Option Temporal.Cancellation)
@@ -413,21 +488,7 @@ private def startUsing
       none cancellation request with
     | .ok response => pure response
     | .error error => return .error error
-  if request.workflow_id.isEmpty || response.run_id.isEmpty ||
-      (response.started && !response.first_execution_run_id.isEmpty &&
-        response.first_execution_run_id != response.run_id) then
-    pure (.error .invalidStartResponse)
-  else
-    pure (.ok {
-      workflowId := request.workflow_id
-      runId := response.run_id
-      firstExecutionRunId := response.first_execution_run_id
-      disposition := if response.started then
-        .freshlyStarted
-      else
-        .existingOrDeduplicated
-      status := response.status.toInt32
-    })
+  pure (startOutcomeOf request response)
 
 /--
 Start a workflow without installing a local cancellation capability.
@@ -797,6 +858,215 @@ private def validateUpdateObservation
     throw .invalidResponse
   pure { reference, stage, outcome }
 
+/-- Correlated result of the canonical atomic Start-plus-Update operation. -/
+structure UpdateWithStartOutcome where
+  start : StartOutcome
+  update : UpdateObservation
+  startLink : Option _root_.temporal.api.common.v1.Link := none
+  updateLink : Option _root_.temporal.api.common.v1.Link := none
+
+private structure UpdateWithStartExpectation where
+  startRequest : StartRequest
+  updateReference : UpdateReferenceExpectation
+
+private def validUpdateWithStartWaitPolicy
+    (policy : Option _root_.temporal.api.update.v1.WaitPolicy) : Bool :=
+  match policy with
+  | some policy =>
+      policy.lifecycle_stage == Temporal.Proto.updateLifecycleStageAccepted ||
+        policy.lifecycle_stage == Temporal.Proto.updateLifecycleStageCompleted
+  | none => false
+
+private def validUpdateWithStartReusePolicy
+    (policy : _root_.temporal.api.enums.v1.WorkflowIdReusePolicy) : Bool :=
+  policy == Temporal.Proto.workflowIdReuseAllowDuplicate ||
+    policy == Temporal.Proto.workflowIdReuseAllowDuplicateFailedOnly ||
+    policy == Temporal.Proto.workflowIdReuseRejectDuplicate
+
+private def validUpdateWithStartConflictPolicy
+    (policy : _root_.temporal.api.enums.v1.WorkflowIdConflictPolicy) : Bool :=
+  policy == Temporal.Proto.workflowIdConflictFail ||
+    policy == Temporal.Proto.workflowIdConflictUseExisting ||
+    policy == Temporal.Proto.workflowIdConflictTerminateExisting
+
+private def updateWithStartExpectation
+    (request : UpdateWithStartRequest) :
+    Except UpdateError UpdateWithStartExpectation := do
+  if request.operations.size != 2 || request.«namespace».isEmpty then
+    throw .invalidRequest
+  let some startOperation := request.operations[0]?
+    | throw .invalidRequest
+  let some updateOperation := request.operations[1]?
+    | throw .invalidRequest
+  let some (.start_workflow startRequest) := startOperation.operation
+    | throw .invalidRequest
+  let some (.update_workflow updateRequest) := updateOperation.operation
+    | throw .invalidRequest
+  let some workflowType := startRequest.workflow_type
+    | throw .invalidRequest
+  let some taskQueue := startRequest.task_queue
+    | throw .invalidRequest
+  let some updateExecution := updateRequest.workflow_execution
+    | throw .invalidRequest
+  if startRequest.«namespace» != request.«namespace» ||
+      updateRequest.«namespace» != request.«namespace» ||
+      startRequest.workflow_id.isEmpty ||
+      request.resource_id != startRequest.workflow_id ||
+      workflowType.name.isEmpty || taskQueue.name.isEmpty ||
+      startRequest.identity.isEmpty || startRequest.request_id.isEmpty ||
+      !validUpdateWithStartReusePolicy
+        startRequest.workflow_id_reuse_policy ||
+      !validUpdateWithStartConflictPolicy
+        startRequest.workflow_id_conflict_policy ||
+      (startRequest.on_conflict_options.isSome &&
+        startRequest.workflow_id_conflict_policy !=
+          Temporal.Proto.workflowIdConflictUseExisting) ||
+      !startRequest.cron_schedule.isEmpty ||
+      startRequest.request_eager_execution ||
+      startRequest.workflow_start_delay.isSome ||
+      updateExecution.workflow_id != startRequest.workflow_id ||
+      !updateExecution.run_id.isEmpty ||
+      !updateRequest.first_execution_run_id.isEmpty ||
+      !validUpdateWithStartWaitPolicy updateRequest.wait_policy then
+    throw .invalidRequest
+  let updateReference ← updateRequestReferenceExpectation updateRequest
+  unless updateReference.runId.isNone do
+    throw .invalidRequest
+  pure { startRequest, updateReference }
+
+def multiOperationFailureTypeUrl : String :=
+  "type.googleapis.com/temporal.api.errordetails.v1.MultiOperationExecutionFailure"
+
+def multiOperationAbortedTypeUrl : String :=
+  "type.googleapis.com/temporal.api.failure.v1.MultiOperationExecutionAborted"
+
+private def isCanonicalAbortedOperation
+    (status : MultiOperationStatus) : Bool :=
+  if status.code != 10 || status.details.size != 1 then
+    false
+  else
+    match status.details[0]? with
+    | some detail =>
+        detail.type_url == multiOperationAbortedTypeUrl &&
+          detail.value.isEmpty &&
+          (_root_.temporal.api.failure.v1.MultiOperationExecutionAborted.decode
+            detail.value).isOk
+    | none => false
+
+private def containsAbortedMarker
+    (status : MultiOperationStatus) : Bool :=
+  status.details.any fun detail =>
+    detail.type_url == multiOperationAbortedTypeUrl
+
+private def validNonOkGrpcCode (code : Int32) : Bool :=
+  1 <= code && code <= 16
+
+/--
+Decode only the server's conclusive all-or-nothing rejection shape: every
+operation is non-OK, every collateral abort has its canonical marker, and the
+outer status matches the first real operation failure. An OK operation,
+malformed detail, or any other shape can represent partial execution and is
+deliberately left unclassified.
+-/
+private def definitiveMultiOperationFailure?
+    (error : Error) : Option (Grpc.Status × MultiOperationFailure) :=
+  match error with
+  | .transport (.rpc outer (some encoded)) =>
+      match _root_.google.rpc.Status.decode encoded with
+      | .error _ => none
+      | .ok rich =>
+          if rich.details.size != 1 ||
+              rich.code != Int32.ofNat outer.code.toNat then
+            none
+          else
+            match rich.details[0]? with
+            | none => none
+            | some detail =>
+                if detail.type_url != multiOperationFailureTypeUrl then
+                  none
+                else
+                  match
+                      _root_.temporal.api.errordetails.v1.MultiOperationExecutionFailure.decode
+                        detail.value with
+                  | .error _ => none
+                  | .ok failure =>
+                      if failure.statuses.size != 2 then
+                        none
+                      else
+                        match failure.statuses[0]?, failure.statuses[1]? with
+                        | some first, some second =>
+                            let firstAborted := isCanonicalAbortedOperation first
+                            let secondAborted := isCanonicalAbortedOperation second
+                            let malformedAbort :=
+                              (containsAbortedMarker first && !firstAborted) ||
+                                (containsAbortedMarker second && !secondAborted)
+                            if !validNonOkGrpcCode first.code ||
+                                !validNonOkGrpcCode second.code ||
+                                malformedAbort ||
+                                (firstAborted && secondAborted) then
+                              none
+                            else
+                              let firstFailure :=
+                                if firstAborted then second else first
+                              if firstFailure.code != rich.code then
+                                none
+                              else
+                                some (outer, failure)
+                        | _, _ => none
+  | _ => none
+
+/--
+Execute the canonical atomic `[StartWorkflow, UpdateWorkflow]` operation once.
+The request is validated before transport, the 70-second Update wait bound and
+the caller's cancellation owner cover the single RPC, and every OK response is
+positionally correlated to the same exact Workflow run.
+-/
+def executeUpdateWithStart
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : UpdateWithStartRequest) :
+    IO (Except UpdateWithStartError UpdateWithStartOutcome) := do
+  let expected ← match updateWithStartExpectation request with
+    | .ok expected => pure expected
+    | .error error => return .error (.update error)
+  let response ← match ← invoke client
+      Temporal.Proto.executeMultiOperationMethod
+      _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.encode
+      _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationResponse.decode
+      (some updateDeadline) (some cancellation) request with
+    | .ok response => pure response
+    | .error error =>
+        match definitiveMultiOperationFailure? error with
+        | some (status, failure) =>
+            return .error (.operationFailure status failure)
+        | none => return .error (.update (.client error))
+  if response.responses.size != 2 then
+    return .error (.responseValidation .invalidResponse response)
+  let some startResponseEnvelope := response.responses[0]?
+    | return .error (.responseValidation .invalidResponse response)
+  let some updateResponseEnvelope := response.responses[1]?
+    | return .error (.responseValidation .invalidResponse response)
+  let some (.start_workflow startResponse) := startResponseEnvelope.response
+    | return .error (.responseValidation .invalidResponse response)
+  let some (.update_workflow updateResponse) := updateResponseEnvelope.response
+    | return .error (.responseValidation .invalidResponse response)
+  let start ← match startOutcomeOf expected.startRequest startResponse with
+    | .ok start => pure start
+    | .error error =>
+        return .error (.responseValidation (.client error) response)
+  let update ← match validateUpdateObservation expected.updateReference
+      updateResponse.update_ref updateResponse.stage updateResponse.outcome with
+    | .ok update => pure update
+    | .error error => return .error (.responseValidation error response)
+  if update.reference.execution.runId != start.runId then
+    return .error (.responseValidation .referenceMismatch response)
+  pure (.ok {
+    start
+    update
+    startLink := startResponse.link
+    updateLink := updateResponse.link
+  })
+
 /--
 Issue one Workflow Update against an exact run or the server-selected current
 run. The caller's cancellation owns the complete server wait. Every successful
@@ -1083,6 +1353,12 @@ structure Service where
     Temporal.Cancellation →
       UpdateRequest → IO (Except UpdateError UpdateObservation) :=
       fun _ _ => pure (.error (.client (.transport .channelClosed)))
+  executeUpdateWithStart :
+    Temporal.Cancellation →
+      UpdateWithStartRequest →
+        IO (Except UpdateWithStartError UpdateWithStartOutcome) :=
+      fun _ _ => pure (.error
+        (.update (.client (.transport .channelClosed))))
   pollWorkflowExecutionUpdate :
     Temporal.Cancellation →
       PollUpdateRequest → IO (Except UpdateError UpdateObservation) :=
@@ -1106,6 +1382,7 @@ def Client.service (client : Client) : Service := {
   countWorkflowExecutions := WorkflowClient.countWorkflowExecutions client
   query := WorkflowClient.query client
   updateWorkflowExecution := WorkflowClient.updateWorkflowExecution client
+  executeUpdateWithStart := WorkflowClient.executeUpdateWithStart client
   pollWorkflowExecutionUpdate :=
     WorkflowClient.pollWorkflowExecutionUpdate client
   getClosePage := WorkflowClient.getClosePage client

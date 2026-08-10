@@ -56,6 +56,16 @@ private structure Harness where
   queryResponse : IO.Ref QueryResponse
   historyResponse : IO.Ref HistoryResponse
 
+private structure UpdateWithStartCaptured where
+  calls : Array CallShape := #[]
+  requests : Array UpdateWithStartRequest := #[]
+  cancellations : Array Temporal.Cancellation := #[]
+
+private structure UpdateWithStartHarness where
+  captured : IO.Ref UpdateWithStartCaptured
+  result : IO.Ref
+    (Except Temporal.Transport.CallError UpdateWithStartResponse)
+
 private def Harness.client (h : Harness) : Client :=
   Client.ofTrustedInvoker {
     invoke := fun method encode decode deadline cancellation request => do
@@ -299,6 +309,50 @@ private def harness : IO Harness := do
     historyResponse
   }
 
+private def updateWithStartHarness
+    (result : Except Temporal.Transport.CallError UpdateWithStartResponse) :
+    IO UpdateWithStartHarness := do
+  let captured ← IO.mkRef ({} : UpdateWithStartCaptured)
+  let result ← IO.mkRef result
+  pure { captured, result }
+
+private def UpdateWithStartHarness.client
+    (h : UpdateWithStartHarness) : Client :=
+  Client.ofTrustedInvoker {
+    invoke := fun method encode decode deadline cancellation request => do
+      h.captured.modify fun state => {
+        state with calls := state.calls.push {
+          path := method.path
+          deadlineSeconds := deadline.map (·.seconds)
+          cancellation := cancellation.isSome
+        }
+      }
+      let encodedRequest ← match encode request with
+        | .ok bytes => pure bytes
+        | .error _ => return .error .requestEncoding
+      let decodedRequest ← match
+          _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.decode
+            encodedRequest with
+        | .ok request => pure request
+        | .error _ => return .error .requestEncoding
+      h.captured.modify fun state => {
+        state with
+          requests := state.requests.push decodedRequest
+          cancellations := match cancellation with
+            | some signal => state.cancellations.push signal
+            | none => state.cancellations
+      }
+      match ← h.result.get with
+      | .error error => pure (.error error)
+      | .ok response =>
+          match
+              _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationResponse.encode
+                response with
+          | .error _ => pure (.error .responseDecoding)
+          | .ok bytes =>
+              pure <| (decode bytes).mapError fun _ => .responseDecoding
+  }
+
 private def encodeStart (value : StartRequest) : IO ByteArray :=
   match
       _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encode
@@ -411,6 +465,36 @@ private def encodeCount (value : CountRequest) : IO ByteArray :=
         value with
   | .ok bytes => pure bytes
   | .error _ => fail "could not encode CountWorkflowExecutionsRequest"
+
+private def encodeUpdateWithStart
+    (value : UpdateWithStartRequest) : IO ByteArray :=
+  match
+      _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.encode
+        value with
+  | .ok bytes => pure bytes
+  | .error _ => fail "could not encode ExecuteMultiOperationRequest"
+
+private def encodeUpdateWithStartResponse
+    (value : UpdateWithStartResponse) : IO ByteArray :=
+  match
+      _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationResponse.encode
+        value with
+  | .ok bytes => pure bytes
+  | .error _ => fail "could not encode ExecuteMultiOperationResponse"
+
+private def encodeMultiOperationFailure
+    (value : MultiOperationFailure) : IO ByteArray :=
+  match
+      _root_.temporal.api.errordetails.v1.MultiOperationExecutionFailure.encode
+        value with
+  | .ok bytes => pure bytes
+  | .error _ => fail "could not encode MultiOperationExecutionFailure"
+
+private def encodeRichStatus
+    (value : _root_.google.rpc.Status) : IO ByteArray :=
+  match _root_.google.rpc.Status.encode value with
+  | .ok bytes => pure bytes
+  | .error _ => fail "could not encode google.rpc.Status"
 
 private def startRequest : StartRequest := {
   «namespace» := "default"
@@ -635,6 +719,143 @@ private def resultPayloads : Payloads := {
     data := "terminal-result".toUTF8
   }]
 }
+
+private def updateWithStartWorkflowId : String :=
+  "workflow-update-with-start"
+
+private def updateWithStartRunId : String :=
+  "run-update-with-start"
+
+private def updateWithStartUpdateId : String :=
+  "update-with-start-7"
+
+private def updateWithStartStartRequest : StartRequest := {
+  «namespace» := "default"
+  workflow_id := updateWithStartWorkflowId
+  workflow_type := some { name := exampleWorkflowType }
+  task_queue := some {
+    name := "client-instance"
+    kind := Temporal.Proto.taskQueueKindNormal
+  }
+  input := some { payloads := #[] }
+  identity := "client-instance"
+  request_id := "start-with-update-7"
+  workflow_id_reuse_policy := Temporal.Proto.workflowIdReuseAllowDuplicate
+  workflow_id_conflict_policy := Temporal.Proto.workflowIdConflictFail
+}
+
+private def updateWithStartUpdateRequest : UpdateRequest := {
+  «namespace» := "default"
+  workflow_execution := some {
+    workflow_id := updateWithStartWorkflowId
+  }
+  wait_policy := some {
+    lifecycle_stage := Temporal.Proto.updateLifecycleStageAccepted
+  }
+  request := some {
+    «meta» := some {
+      update_id := updateWithStartUpdateId
+      identity := "client-instance"
+    }
+    input := some {
+      name := "set-status"
+      args := some { payloads := #[] }
+    }
+    request_id := "update-request-7"
+  }
+}
+
+private def updateWithStartRequest : UpdateWithStartRequest := {
+  «namespace» := "default"
+  operations := #[
+    { operation := some (.start_workflow updateWithStartStartRequest) },
+    { operation := some (.update_workflow updateWithStartUpdateRequest) },
+  ]
+  resource_id := updateWithStartWorkflowId
+}
+
+private def updateWithStartStartResponse : StartResponse := {
+  run_id := updateWithStartRunId
+  first_execution_run_id := updateWithStartRunId
+  started := true
+  status := Temporal.Proto.workflowExecutionStatusRunning
+}
+
+private def updateWithStartUpdateResponse
+    (workflowId : String := updateWithStartWorkflowId)
+    (runId : String := updateWithStartRunId)
+    (updateId : String := updateWithStartUpdateId)
+    (stage := Temporal.Proto.updateLifecycleStageAccepted)
+    (outcome : Option _root_.temporal.api.update.v1.Outcome := none) :
+    UpdateResponse := {
+  update_ref := some {
+    workflow_execution := some {
+      workflow_id := workflowId
+      run_id := runId
+    }
+    update_id := updateId
+  }
+  stage
+  outcome
+}
+
+private def updateWithStartStartEnvelope :
+    _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationResponse.Response := {
+  response := some (.start_workflow updateWithStartStartResponse)
+}
+
+private def updateWithStartUpdateEnvelope
+    (response : UpdateResponse := updateWithStartUpdateResponse) :
+    _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationResponse.Response := {
+  response := some (.update_workflow response)
+}
+
+private def acceptedUpdateWithStartResponse : UpdateWithStartResponse := {
+  responses := #[
+    updateWithStartStartEnvelope,
+    updateWithStartUpdateEnvelope,
+  ]
+}
+
+private def completedUpdateWithStartResponse : UpdateWithStartResponse := {
+  responses := #[
+    updateWithStartStartEnvelope,
+    updateWithStartUpdateEnvelope (updateWithStartUpdateResponse
+      (stage := Temporal.Proto.updateLifecycleStageCompleted)
+      (outcome := some { value := some (.success resultPayloads) })),
+  ]
+}
+
+private def actualOperationFailure : MultiOperationStatus := {
+  code := 3
+  «message» := "invalid atomic Start request"
+}
+
+private def abortedOperationFailure : MultiOperationStatus := {
+  code := 10
+  «message» := "operation aborted"
+  details := #[{
+    type_url := WorkflowClient.multiOperationAbortedTypeUrl
+    value := ByteArray.mk #[]
+  }]
+}
+
+private def canonicalMultiOperationFailure : MultiOperationFailure := {
+  statuses := #[actualOperationFailure, abortedOperationFailure]
+}
+
+private def richMultiOperationFailure
+    (failure : MultiOperationFailure)
+    (code : Int32 := 3) : IO ByteArray := do
+  let payload ← encodeMultiOperationFailure failure
+  encodeRichStatus {
+    code
+    «message» := "atomic Start-plus-Update rejected"
+    details := #[{
+      type_url := WorkflowClient.multiOperationFailureTypeUrl
+      value := payload
+    }]
+  }
 
 private def completedEvent : HistoryEvent := {
   event_id := 23
@@ -1054,6 +1275,336 @@ private def testSignalWithStartErrors : IO Unit := do
       fail s!"default Signal-With-Start returned {repr error}"
   | .ok _ =>
       fail "default Signal-With-Start did not fail closed"
+
+private def testUpdateWithStartAcceptedAndCompleted : IO Unit := do
+  let h ← updateWithStartHarness (.ok acceptedUpdateWithStartResponse)
+  let cancellation ← Temporal.Cancellation.create
+  let accepted ← match ← WorkflowClient.executeUpdateWithStart
+      (UpdateWithStartHarness.client h) cancellation updateWithStartRequest with
+    | .ok outcome => pure outcome
+    | .error error =>
+        fail s!"accepted Update-With-Start failed: {repr error}"
+  expectEq accepted.start.workflowId updateWithStartWorkflowId
+    "Update-With-Start changed the started Workflow ID"
+  expectEq accepted.start.runId updateWithStartRunId
+    "Update-With-Start changed the started Run ID"
+  expectEq accepted.start.firstExecutionRunId updateWithStartRunId
+    "Update-With-Start lost the first Run ID"
+  expectEq accepted.start.disposition .freshlyStarted
+    "Update-With-Start changed the fresh Start disposition"
+  expectEq accepted.update.reference {
+    execution := {
+      workflowId := updateWithStartWorkflowId
+      runId := updateWithStartRunId
+    }
+    updateId := updateWithStartUpdateId
+  } "Update-With-Start changed the accepted Update reference"
+  expectEq accepted.update.stage .accepted
+    "Update-With-Start changed the accepted lifecycle stage"
+  expect accepted.update.outcome.isNone
+    "accepted Update-With-Start fabricated a terminal outcome"
+
+  h.result.set (.ok completedUpdateWithStartResponse)
+  let completed ← match ← WorkflowClient.executeUpdateWithStart
+      (UpdateWithStartHarness.client h) cancellation updateWithStartRequest with
+    | .ok outcome => pure outcome
+    | .error error =>
+        fail s!"completed Update-With-Start failed: {repr error}"
+  expectEq completed.update.stage .completed
+    "Update-With-Start changed the completed lifecycle stage"
+  match completed.update.outcome with
+  | some (.succeeded payloads) =>
+      expectEq payloads.payloads.size 1
+        "completed Update-With-Start changed the result payload count"
+      expect (payloads.payloads[0]!.data == "terminal-result".toUTF8)
+        "completed Update-With-Start changed the result payload"
+  | some (.failed _) =>
+      fail "successful completed Update-With-Start became a failure"
+  | none =>
+      fail "completed Update-With-Start omitted its outcome"
+
+  let captured ← h.captured.get
+  expectEq captured.calls #[
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/ExecuteMultiOperation"
+      deadlineSeconds := some 70
+      cancellation := true
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/ExecuteMultiOperation"
+      deadlineSeconds := some 70
+      cancellation := true
+    },
+  ] "Update-With-Start method, deadline, or cancellation policy changed"
+  expectEq captured.requests.size 2
+    "accepted and completed Update-With-Start did not each issue one request"
+  let expectedRequest ← encodeUpdateWithStart updateWithStartRequest
+  expect ((← encodeUpdateWithStart captured.requests[0]!) == expectedRequest)
+    "accepted Update-With-Start changed the canonical request"
+  expect ((← encodeUpdateWithStart captured.requests[1]!) == expectedRequest)
+    "completed Update-With-Start changed the canonical request"
+  expectEq captured.cancellations.size 2
+    "Update-With-Start transport observed the wrong cancellation count"
+  for observed in captured.cancellations do
+    expect (← Temporal.Cancellation.same observed cancellation)
+      "Update-With-Start transport received a different cancellation capability"
+
+private def testUpdateWithStartInvalidRequests : IO Unit := do
+  let startOperation := {
+    operation := some (.start_workflow updateWithStartStartRequest)
+  }
+  let updateOperation := {
+    operation := some (.update_workflow updateWithStartUpdateRequest)
+  }
+  let invalidRequests : Array UpdateWithStartRequest := #[
+    { updateWithStartRequest with operations := #[startOperation] },
+    { updateWithStartRequest with
+      operations := #[updateOperation, startOperation] },
+    { updateWithStartRequest with operations := #[{}, updateOperation] },
+    { updateWithStartRequest with resource_id := "different-workflow" },
+    { updateWithStartRequest with operations := #[
+      { operation := some (.start_workflow
+          { updateWithStartStartRequest with
+            workflow_start_delay := some { seconds := 1 } }) },
+      updateOperation,
+    ] },
+    { updateWithStartRequest with operations := #[
+      startOperation,
+      { operation := some (.update_workflow
+          { updateWithStartUpdateRequest with
+            workflow_execution := some {
+              workflow_id := updateWithStartWorkflowId
+              run_id := "preselected-run"
+            } }) },
+    ] },
+    { updateWithStartRequest with operations := #[
+      startOperation,
+      { operation := some (.update_workflow
+          { updateWithStartUpdateRequest with
+            wait_policy := some {
+              lifecycle_stage := Temporal.Proto.updateLifecycleStageAdmitted
+            } }) },
+    ] },
+  ]
+  let h ← updateWithStartHarness (.ok acceptedUpdateWithStartResponse)
+  for invalid in invalidRequests do
+    let cancellation ← Temporal.Cancellation.create
+    match ← WorkflowClient.executeUpdateWithStart
+        (UpdateWithStartHarness.client h) cancellation invalid with
+    | .error (.update .invalidRequest) => pure ()
+    | .error error =>
+        fail s!"invalid Update-With-Start returned {repr error}"
+    | .ok _ =>
+        fail "invalid Update-With-Start request was accepted"
+  let captured ← h.captured.get
+  expect captured.calls.isEmpty
+    "invalid Update-With-Start request reached the transport"
+  expect captured.requests.isEmpty
+    "invalid Update-With-Start request was encoded by the transport"
+
+private def expectInvalidUpdateWithStartResponse
+    (response : UpdateWithStartResponse) (detail : String) : IO Unit := do
+  let h ← updateWithStartHarness (.ok response)
+  let cancellation ← Temporal.Cancellation.create
+  match ← WorkflowClient.executeUpdateWithStart
+      (UpdateWithStartHarness.client h) cancellation updateWithStartRequest with
+  | .error (.responseValidation .invalidResponse observed) =>
+      expect ((← encodeUpdateWithStartResponse observed) ==
+        (← encodeUpdateWithStartResponse response))
+        "invalid Update-With-Start response evidence changed"
+  | .error error => fail s!"{detail}: {repr error}"
+  | .ok _ => fail detail
+  expectEq (← h.captured.get).calls.size 1
+    "invalid Update-With-Start response changed the RPC count"
+
+private def expectMismatchedUpdateWithStartResponse
+    (response : UpdateWithStartResponse) (detail : String) : IO Unit := do
+  let h ← updateWithStartHarness (.ok response)
+  let cancellation ← Temporal.Cancellation.create
+  match ← WorkflowClient.executeUpdateWithStart
+      (UpdateWithStartHarness.client h) cancellation updateWithStartRequest with
+  | .error (.responseValidation .referenceMismatch observed) =>
+      expect ((← encodeUpdateWithStartResponse observed) ==
+        (← encodeUpdateWithStartResponse response))
+        "mismatched Update-With-Start response evidence changed"
+  | .error error => fail s!"{detail}: {repr error}"
+  | .ok _ => fail detail
+  expectEq (← h.captured.get).calls.size 1
+    "mismatched Update-With-Start response changed the RPC count"
+
+private def testUpdateWithStartResponseShapeAndCorrelation : IO Unit := do
+  let invalidResponses : Array (String × UpdateWithStartResponse) := #[
+    ("empty Update-With-Start response was accepted", { responses := #[] }),
+    ("short Update-With-Start response was accepted", {
+      responses := #[updateWithStartStartEnvelope]
+    }),
+    ("long Update-With-Start response was accepted", {
+      responses := #[
+        updateWithStartStartEnvelope,
+        updateWithStartUpdateEnvelope,
+        updateWithStartUpdateEnvelope,
+      ]
+    }),
+    ("reordered Update-With-Start response was accepted", {
+      responses := #[
+        updateWithStartUpdateEnvelope,
+        updateWithStartStartEnvelope,
+      ]
+    }),
+  ]
+  for (detail, response) in invalidResponses do
+    expectInvalidUpdateWithStartResponse response detail
+
+  let mismatchedResponses : Array (String × UpdateWithStartResponse) := #[
+    ("Update-With-Start accepted a different Workflow ID", {
+      responses := #[
+        updateWithStartStartEnvelope,
+        updateWithStartUpdateEnvelope
+          (updateWithStartUpdateResponse (workflowId := "other-workflow")),
+      ]
+    }),
+    ("Update-With-Start accepted a different Run ID", {
+      responses := #[
+        updateWithStartStartEnvelope,
+        updateWithStartUpdateEnvelope
+          (updateWithStartUpdateResponse (runId := "other-run")),
+      ]
+    }),
+    ("Update-With-Start accepted a different Update ID", {
+      responses := #[
+        updateWithStartStartEnvelope,
+        updateWithStartUpdateEnvelope
+          (updateWithStartUpdateResponse (updateId := "other-update")),
+      ]
+    }),
+  ]
+  for (detail, response) in mismatchedResponses do
+    expectMismatchedUpdateWithStartResponse response detail
+
+private def expectCanonicalMultiOperationFailure
+    (failure : MultiOperationFailure)
+    (richCode : Int32)
+    (outerCode : Grpc.Code)
+    (detail : String) : IO Unit := do
+  let details ← richMultiOperationFailure failure richCode
+  let status := Grpc.Status.error outerCode
+    "atomic Start-plus-Update rejected"
+  let h ← updateWithStartHarness
+    (.error (.rpc status (some details)))
+  let cancellation ← Temporal.Cancellation.create
+  match ← WorkflowClient.executeUpdateWithStart
+      (UpdateWithStartHarness.client h) cancellation updateWithStartRequest with
+  | .error error@(.operationFailure observedStatus observedFailure) =>
+      expectEq observedStatus status
+        s!"{detail}: definitive failure lost its outer status"
+      expect ((← encodeMultiOperationFailure observedFailure) ==
+          (← encodeMultiOperationFailure failure))
+        s!"{detail}: definitive failure changed operation statuses"
+      expect (!error.mayHaveCommitted)
+        s!"{detail}: definitive rejection retained commit uncertainty"
+      expectEq error.peerStatus? (some status)
+        s!"{detail}: definitive rejection lost its peer status"
+  | .error error =>
+      fail s!"{detail}: returned {repr error}"
+  | .ok _ =>
+      fail s!"{detail}: failure was accepted"
+
+private def testCanonicalMultiOperationFailure : IO Unit := do
+  expectCanonicalMultiOperationFailure canonicalMultiOperationFailure 3
+    .invalidArgument "real Start failure followed by collateral abort"
+  expectCanonicalMultiOperationFailure {
+      statuses := #[abortedOperationFailure, {
+        code := 5
+        «message» := "Update target not found"
+      }]
+    } 5 .notFound "collateral abort followed by real Update failure"
+  expectCanonicalMultiOperationFailure {
+      statuses := #[actualOperationFailure, {
+        code := 6
+        «message» := "second operation also failed"
+      }]
+    } 3 .invalidArgument "two real operation failures"
+
+private def expectNonDefinitiveMultiOperationFailure
+    (details : ByteArray) (detail : String)
+    (outerCode : Grpc.Code := .invalidArgument) : IO Unit := do
+  let status := Grpc.Status.error outerCode
+    "ambiguous Start-plus-Update failure"
+  let h ← updateWithStartHarness
+    (.error (.rpc status (some details)))
+  let cancellation ← Temporal.Cancellation.create
+  match ← WorkflowClient.executeUpdateWithStart
+      (UpdateWithStartHarness.client h) cancellation updateWithStartRequest with
+  | .error error@(.update (.client (.transport
+      (.rpc observedStatus observedDetails)))) =>
+      expectEq observedStatus status
+        "non-definitive multi-operation failure changed its peer status"
+      expect (observedDetails == some details)
+        "non-definitive multi-operation failure changed rich status bytes"
+      expect error.mayHaveCommitted
+        "non-definitive multi-operation failure discarded commit uncertainty"
+  | .error error => fail s!"{detail}: {repr error}"
+  | .ok _ => fail detail
+
+private def testNonDefinitiveMultiOperationFailures : IO Unit := do
+  let malformedRichStatus := ByteArray.mk #[0x0a]
+  let malformedDetail ← encodeRichStatus {
+    code := 3
+    details := #[{
+      type_url := WorkflowClient.multiOperationFailureTypeUrl
+      value := ByteArray.mk #[0x0a]
+    }]
+  }
+  let partialFailure : MultiOperationFailure := {
+    statuses := #[actualOperationFailure, { code := 0 }]
+  }
+  let partialRichStatus ← richMultiOperationFailure partialFailure
+  let incompleteFailure : MultiOperationFailure := {
+    statuses := #[actualOperationFailure]
+  }
+  let incompleteRichStatus ← richMultiOperationFailure incompleteFailure
+  let mismatchedRichStatus ← richMultiOperationFailure
+    canonicalMultiOperationFailure (code := 5)
+  let bothAbortedRichStatus ← richMultiOperationFailure {
+    statuses := #[abortedOperationFailure, abortedOperationFailure]
+  } (code := 10)
+  let malformedAbortRichStatus ← richMultiOperationFailure {
+    statuses := #[actualOperationFailure, {
+      abortedOperationFailure with
+      details := #[{
+        type_url := WorkflowClient.multiOperationAbortedTypeUrl
+        value := ByteArray.mk #[0x08, 0x01]
+      }]
+    }]
+  }
+  let unknownOperationCodeRichStatus ← richMultiOperationFailure {
+    statuses := #[actualOperationFailure, {
+      code := 99
+      «message» := "unknown operation status"
+    }]
+  }
+  let cases : Array (String × ByteArray) := #[
+    ("malformed rich status became a definitive rejection",
+      malformedRichStatus),
+    ("malformed multi-operation detail became a definitive rejection",
+      malformedDetail),
+    ("partially successful operation statuses became a definitive rejection",
+      partialRichStatus),
+    ("incomplete operation statuses became a definitive rejection",
+      incompleteRichStatus),
+    ("mismatched rich status code became a definitive rejection",
+      mismatchedRichStatus),
+    ("malformed collateral-abort marker became a definitive rejection",
+      malformedAbortRichStatus),
+    ("unknown operation status code became a definitive rejection",
+      unknownOperationCodeRichStatus),
+  ]
+  for (detail, richStatus) in cases do
+    expectNonDefinitiveMultiOperationFailure richStatus detail
+  expectNonDefinitiveMultiOperationFailure bothAbortedRichStatus
+    "two collateral aborts became a definitive rejection" .aborted
 
 private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   let h ← harness
@@ -1901,6 +2452,11 @@ def run : IO Unit := do
   testCancellableStartFailureParity
   testSignalWithStartTransportAndResponse
   testSignalWithStartErrors
+  testUpdateWithStartAcceptedAndCompleted
+  testUpdateWithStartInvalidRequests
+  testUpdateWithStartResponseShapeAndCorrelation
+  testCanonicalMultiOperationFailure
+  testNonDefinitiveMultiOperationFailures
   testMethodsDeadlinesCancellationAndRequests
   testVisibilityMethodsPaginationAndCanonicalResponses
   testVisibilityValidationAndPeerErrors
