@@ -591,6 +591,10 @@ structure Scheduler (Program Result : Type) where
   retainedRoots : List FiberId
   retainedRootExits : List (RetainedFiberExit Result)
   retainedExits : List (RetainedFiberExit Result)
+  /-- Retained routine order selected for the current logical activation. -/
+  prioritizedRetainedRoots : List FiberId
+  /-- Prioritized fibers which yielded until their next FIFO turn. -/
+  yieldedFibers : List FiberId
   resolutions : List ResolutionRecord
   rootExit : Option (FiberExit Result)
 
@@ -638,6 +642,8 @@ def create
     retainedRoots := []
     retainedRootExits := []
     retainedExits := []
+    prioritizedRetainedRoots := []
+    yieldedFibers := []
     resolutions := []
     rootExit := none
   }
@@ -729,6 +735,55 @@ private def retainedOwner?
     Option FiberId :=
   (scheduler.retainedFibers.find? fun retained =>
     retained.fiberId == fiberId).map (fun retained => retained.rootId)
+
+/--
+Move runnable fibers belonging to selected retained handler lineages ahead of
+all other runnable work. Supplied retained roots define lineage priority;
+fibers within one lineage and all unmatched fibers retain their existing
+ready-queue order.
+-/
+def prioritizeRetainedRoots
+    (scheduler : Scheduler Program Result)
+    (retainedRootIds : List FiberId) : Scheduler Program Result :=
+  let initial : List (Fiber Program) × List (Fiber Program) :=
+    ([], scheduler.ready)
+  let (prioritized, remaining) := retainedRootIds.foldl
+    (fun (prioritized, remaining) rootId =>
+      let belongsToRoot := fun fiber : Fiber Program =>
+        retainedOwner? scheduler fiber.id == some rootId
+      (prioritized ++ remaining.filter belongsToRoot,
+        remaining.filter fun fiber => !belongsToRoot fiber))
+    initial
+  { scheduler with
+    ready := prioritized ++ remaining
+    prioritizedRetainedRoots := retainedRootIds
+    yieldedFibers := []
+  }
+
+/--
+Choose the next runnable fiber while keeping protocol-owned handler routines
+ahead of ordinary Workflow work. Retained roots are considered in admission
+order, and fibers inside one retained lineage retain ready-queue order.
+-/
+private def takeNextReady
+    (scheduler : Scheduler Program Result) :
+    Option (Fiber Program × List (Fiber Program)) :=
+  let rec takeRetained : List FiberId →
+      Option (Fiber Program × List (Fiber Program))
+    | [] => none
+    | rootId :: rest =>
+        match takeFirstWhere
+            (fun fiber : Fiber Program =>
+              retainedOwner? scheduler fiber.id == some rootId &&
+                !containsFiberId fiber.id scheduler.yieldedFibers)
+            scheduler.ready with
+        | some selected => some selected
+        | none => takeRetained rest
+  match takeRetained scheduler.prioritizedRetainedRoots with
+  | some selected => some selected
+  | none => match scheduler.ready with
+      | [] => none
+      | fiber :: remaining => some (fiber, remaining)
 
 private def removeRetainedFiber
     (fiberId : FiberId) (retained : List RetainedFiber) :
@@ -1224,6 +1279,8 @@ private def finishFiber
       retainedFibers := []
       retainedRoots := []
       retainedRootExits := []
+      prioritizedRetainedRoots := []
+      yieldedFibers := []
       resolutions := []
       rootExit := some exit
     }
@@ -1308,7 +1365,16 @@ private def applyStatefulStep
       }
       pure (scheduler, shared, actions)
   | .yieldNow next =>
-      pure (enqueue scheduler { fiber with program := next }, shared, actions)
+      let yieldedFibers := match retainedOwner? scheduler fiber.id with
+        | some rootId =>
+            if containsFiberId rootId scheduler.prioritizedRetainedRoots &&
+                !containsFiberId fiber.id scheduler.yieldedFibers then
+              scheduler.yieldedFibers ++ [fiber.id]
+            else
+              scheduler.yieldedFibers
+        | none => scheduler.yieldedFibers
+      pure (enqueue { scheduler with yieldedFibers }
+        { fiber with program := next }, shared, actions)
   | .modifyState transition =>
       let (shared, next) := transition shared
       pure (enqueue scheduler { fiber with program := next }, shared, actions)
@@ -1428,10 +1494,14 @@ private def runStatefulLoop
       else
         throw (.stepLimitExceeded limit)
   | fuel + 1, steps, scheduler, shared, actions =>
-      match scheduler.ready with
-      | [] => pure (settledStatefulResult scheduler shared actions steps)
-      | fiber :: remaining => do
-          let current := { scheduler with ready := remaining }
+      match takeNextReady scheduler with
+      | none => pure (settledStatefulResult scheduler shared actions steps)
+      | some (fiber, remaining) => do
+          let yieldedFibers :=
+            removeFiberId fiber.id scheduler.yieldedFibers
+          let current := {
+            scheduler with ready := remaining, yieldedFibers
+          }
           let instruction := driver fiber.id scheduler.workflowTime fiber.program
           let (next, shared, actions) ←
             applyStatefulStep current fiber instruction shared actions
@@ -1665,16 +1735,38 @@ private def ingestList
       let scheduler ← ingestOne scheduler job
       ingestList scheduler rest
 
-/-- One activation's time boundary and fibers quiesced by the prior turn. -/
+/--
+One activation's time boundary and the runnable lanes parked from the prior
+turn. Event jobs are ingested into the empty scheduler lanes, then `resume`
+restores prior work behind every event-driven wakeup.
+-/
 structure ActivationBoundary (Program Result : Type) where
   scheduler : Scheduler Program Result
+  priorReady : List (Fiber Program)
   priorQuiescent : List (Fiber Program)
 
 /--
-Begin ordered activation ingestion without waking prior explicit quiescence.
-The caller may process event jobs in phases, then append `priorQuiescent` once
-all jobs have been observed. Fibers which quiesce during those phases remain
-quiescent until the next activation.
+Close an activation-ingestion boundary. Fibers woken by activation jobs stay
+first, prior runnable work retains its FIFO order behind them, and fibers from
+the prior turn's explicit quiescence resume last. Fibers which quiesced while
+the boundary was open remain parked for the next activation.
+-/
+def ActivationBoundary.resume
+    (boundary : ActivationBoundary Program Result)
+    (scheduler : Scheduler Program Result) : Scheduler Program Result :=
+  if scheduler.rootExit.isSome then
+    scheduler
+  else
+    { scheduler with
+      ready := scheduler.ready ++ boundary.priorReady ++
+        boundary.priorQuiescent
+    }
+
+/--
+Begin ordered activation ingestion without running work retained from the
+prior turn. The caller may process event jobs in phases, then call
+`ActivationBoundary.resume` once all jobs have been observed. Fibers which
+quiesce during those phases remain quiescent until the next activation.
 -/
 def beginActivationAt
     (scheduler : Scheduler Program Result)
@@ -1689,8 +1781,12 @@ def beginActivationAt
     scheduler := {
       scheduler with
       workflowTime := some timestamp
+      ready := []
       quiescent := []
+      prioritizedRetainedRoots := []
+      yieldedFibers := []
     }
+    priorReady := scheduler.ready
     priorQuiescent := scheduler.quiescent
   }
 
@@ -1722,7 +1818,7 @@ def ingestAt
     Except Error (Scheduler Program Result) := do
   let boundary ← scheduler.beginActivationAt timestamp
   let scheduler ← boundary.scheduler.ingestActivationJobs jobs
-  pure (scheduler.resumePriorQuiescence boundary.priorQuiescent)
+  pure (boundary.resume scheduler)
 
 /-- Ingest the public activation boundary directly. -/
 def ingest

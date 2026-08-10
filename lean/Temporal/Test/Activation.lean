@@ -48,6 +48,16 @@ private def signalJob (source : Int64) (name : String) : Job := {
   variant := .signalWorkflow { name }
 }
 
+private def updateJob (source : Int64) (id : String) : Job := {
+  sourceEventId := some (eventId source)
+  variant := .updateWorkflow {
+    requestMessageId := s!"{id}/request"
+    protocolInstanceId := id
+    sequencingEventId := eventId source
+    request := {}
+  }
+}
+
 private def testDistinctIdentifiers : IO Unit := do
   let operation := OperationSeq.ofNat 7
   let history := eventId 7
@@ -115,6 +125,80 @@ private def testActivationPreservesEventOrder : IO Unit := do
     "activation append changed or dropped prior jobs"
   expect (appended.appendJobs? #[signalJob 5 "past"] |>.isNone)
     "append crossed the activation's History frontier"
+
+private def testStableCorePhaseClassification : IO Unit := do
+  let seq := OperationSeq.ofNat 7
+  let jobs : Array Job := #[
+    {
+      sourceEventId := some (eventId 1)
+      variant := .startWorkflow {
+        originalExecutionRunId := "run-1"
+        firstExecutionRunId := "run-1"
+        attempt := 1
+      }
+    },
+    {
+      sourceEventId := some (eventId 2)
+      variant := .cancelWorkflow { reason := "ordinary-first" }
+    },
+    signalJob 3 "message-first",
+    {
+      sourceEventId := some (eventId 4)
+      variant := .advanceWorkflowTime (timestamp 1_700_000_003)
+    },
+    updateJob 5 "message-second",
+    {
+      sourceEventId := some (eventId 6)
+      variant := .updateRandomSeed 0x0123456789abcdef
+    },
+    {
+      sourceEventId := some (eventId 7)
+      variant := .resolveTimer { seq, resolution := .fired }
+    },
+    {
+      sourceEventId := some (eventId 8)
+      variant := .resolveLocalActivity { seq, resolution := {} }
+    },
+    queryJob "query-1"
+  ]
+  let activation ← match WorkflowActivation.create? metadata jobs with
+    | some activation => pure activation
+    | none => fail "History-ordered phase fixture was rejected"
+  let groups := classifyJobsByPhase activation.jobs
+  expectEq (groups.map fun group => group.1) JobPhase.coreOrder
+    "phase classification changed canonical phase order"
+  expectEq (groups.map fun group => group.2.size)
+    #[1, 0, 1, 2, 2, 2, 1, 0]
+    "phase classification assigned a job to the wrong phase"
+  let ordered := jobsInCorePhaseOrder activation.jobs
+  expectEq (ordered.map (fun job => job.sourceEventId)) #[
+      some (eventId 1),
+      some (eventId 6),
+      some (eventId 3),
+      some (eventId 5),
+      some (eventId 2),
+      some (eventId 7),
+      some (eventId 4),
+      some (eventId 8),
+      none
+    ]
+    "stable phase ordering changed a phase or its source order"
+  expectEq (activation.jobs.map fun job => job.sourceEventId) #[
+      some (eventId 1),
+      some (eventId 2),
+      some (eventId 3),
+      some (eventId 4),
+      some (eventId 5),
+      some (eventId 6),
+      some (eventId 7),
+      some (eventId 8),
+      none
+    ]
+    "phase classification mutated the activation's History order"
+  expect (!jobsInEventOrder ordered)
+    "phase-ordered view unexpectedly passed History-order validation"
+  expect (WorkflowActivation.create? metadata ordered).isNone
+    "phase ordering bypassed activation History-order validation"
 
 private def testJobFamiliesRemainTyped : IO Unit := do
   let seq := OperationSeq.ofNat 3
@@ -217,6 +301,7 @@ def run : IO Unit := do
   testDistinctIdentifiers
   testWorkflowTimestampDomainAndOrder
   testActivationPreservesEventOrder
+  testStableCorePhaseClassification
   testJobFamiliesRemainTyped
   testCompletionCommandMapping
   IO.println "Temporal Workflow activation boundary tests passed"

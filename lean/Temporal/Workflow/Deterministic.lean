@@ -55,8 +55,8 @@ structure AsyncUpdateDefinition
 
 /--
 State-aware asynchronous Update admission. Validation and handler creation
-observe the settled application state by value; only the returned scheduler
-program can mutate the live state.
+observe the activation-application snapshot by value before newly runnable
+routines are driven; only the returned scheduler program can mutate live state.
 -/
 structure StatefulAsyncUpdateDefinition
     (Program Result Shared DefinitionError : Type) where
@@ -111,16 +111,18 @@ structure Definition (Program Result DefinitionError : Type) where
     (Scheduler.Scheduler Program Result → Activation.WorkflowQuery →
       Except DefinitionError Activation.QueryOutcome) := none
   /--
-  Synchronous Update handler over the settled deterministic snapshot. Every
-  invocation rejects or completes in the activation which delivered it.
+  Synchronous Update handler applied in stable Signal/Update job order before
+  newly runnable routines are driven. Every invocation rejects or completes in
+  the activation which delivered it.
   -/
   update : Option
     (Scheduler.Scheduler Program Result → Activation.WorkflowUpdate →
       Except DefinitionError UpdateHandlerResult) := none
   /--
-  Retained Update admission over the same settled snapshot as synchronous
-  handlers. When present, it takes precedence over `update`: rejection is
-  emitted immediately, while acceptance enqueues the returned program.
+  Retained Update admission over the same activation-application snapshot as
+  synchronous handlers. When present, it takes precedence over `update`:
+  rejection is emitted immediately, while acceptance enqueues the returned
+  program.
   -/
   asyncUpdate : Option
     (AsyncUpdateDefinition Program Result DefinitionError) := none
@@ -320,22 +322,24 @@ private def answerQueries
     Except (Error DefinitionError) (Array Activation.QueryResult) :=
   queries.mapM (answerQuery definition scheduler shared)
 
-private def responseSequence
-    (response : UpdateHandlerResult) : Array Activation.UpdateResponse :=
-  match response with
-  | .reject failure => #[.reject failure]
-  | .completeSuccess result => #[.accept, .completeSuccess result]
-  | .completeFailure failure => #[.accept, .completeFailure failure]
+private structure SynchronousUpdateAnswer (Shared : Type) where
+  shared : Shared
+  admission : Activation.UpdateResult
+  completion : Option Activation.UpdateResult := none
 
 private def answerUpdate
     (definition : StatefulDefinition Program Result Shared DefinitionError)
     (scheduler : Scheduler.Scheduler Program Result)
     (shared : Shared)
     (update : Activation.WorkflowUpdate) :
-    Shared × Array Activation.UpdateResult :=
+    SynchronousUpdateAnswer Shared :=
+  let updateName := update.request.input.map
+    (fun input : _root_.temporal.api.update.v1.Input => input.name)
+    |>.getD ""
   let (nextShared, response) := match definition.update with
     | none => (shared, UpdateHandlerResult.reject <|
-        Payloads.failureOf s!"No Workflow update handler is registered for '{update.request.input.map (·.name) |>.getD ""}'")
+        Payloads.failureOf
+          s!"No Workflow update handler is registered for '{updateName}'")
     | some handler =>
         match handler scheduler shared update with
         | .ok (candidate, response) =>
@@ -345,12 +349,21 @@ private def answerUpdate
                 (candidate, response)
         | .error error =>
             (shared, .reject (definition.updateFailure error))
-  (nextShared, (responseSequence response).map fun response => { update, response })
-
-private structure StagedUpdate (Program Result : Type) where
-  update : Activation.WorkflowUpdate
-  program : Program
-  complete : Result → Except Activation.Failure Activation.Payloads
+  match response with
+  | .reject failure => {
+      shared := nextShared
+      admission := { update, response := .reject failure }
+    }
+  | .completeSuccess result => {
+      shared := nextShared
+      admission := { update, response := .accept }
+      completion := some { update, response := .completeSuccess result }
+    }
+  | .completeFailure failure => {
+      shared := nextShared
+      admission := { update, response := .accept }
+      completion := some { update, response := .completeFailure failure }
+    }
 
 private def rejectedResult
     (update : Activation.WorkflowUpdate)
@@ -409,8 +422,8 @@ private structure ProcessingState (Program Result Shared : Type) where
   shared : Shared
   store : Store
   pending : List (PendingUpdate Result)
-  staged : List (StagedUpdate Program Result) := []
   results : Array Activation.UpdateResult := #[]
+  synchronousCompletions : Array Activation.UpdateResult := #[]
   outcome : Scheduler.Outcome Result := .blocked
 
 private def reserveUpdateAcceptance
@@ -467,12 +480,14 @@ private def stageAcceptedUpdate
     Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
   let result : Activation.UpdateResult := { update, response := .accept }
   let store ← reserveUpdateResultCommand state.store result
+  let (scheduler, fiberId) := state.scheduler.enqueueRetained accepted.program
   pure {
     state with
+    scheduler
     store
-    staged := state.staged ++ [{
+    pending := state.pending ++ [{
+      fiberId
       update
-      program := accepted.program
       complete := accepted.complete
     }]
     results := state.results.push result
@@ -516,10 +531,29 @@ private def addSynchronousUpdate
     (state : ProcessingState Program Result Shared)
     (update : Activation.WorkflowUpdate) :
     Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
-  let (shared, results) :=
-    answerUpdate definition state.scheduler state.shared update
-  let store ← reserveUpdateResultCommands state.store results
-  pure { state with shared, store, results := state.results ++ results }
+  let answer := answerUpdate definition state.scheduler state.shared update
+  let store ← reserveUpdateResultCommand state.store answer.admission
+  pure {
+    state with
+    shared := answer.shared
+    store
+    results := state.results.push answer.admission
+    synchronousCompletions := match answer.completion with
+      | some completion => state.synchronousCompletions.push completion
+      | none => state.synchronousCompletions
+  }
+
+private def publishSynchronousCompletions
+    (state : ProcessingState Program Result Shared) :
+    Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
+  let store ← reserveUpdateResultCommands state.store
+    state.synchronousCompletions
+  pure {
+    state with
+    store
+    results := state.results ++ state.synchronousCompletions
+    synchronousCompletions := #[]
+  }
 
 private def addUpdate
     (definition : StatefulDefinition Program Result Shared DefinitionError)
@@ -548,9 +582,8 @@ private def ingestOrderedJob
       | _ => pure state.store
     pure { state with scheduler, store }
 
-private def processOrderedJobs
-    (definition : StatefulDefinition Program Result Shared DefinitionError)
-    (driver : Scheduler.StatefulDriver Program Action.Action Result Shared) :
+private def processPhasedJobs
+    (definition : StatefulDefinition Program Result Shared DefinitionError) :
     List Activation.Job → ProcessingState Program Result Shared →
       Except (Error DefinitionError) (ProcessingState Program Result Shared)
   | [], state => pure state
@@ -558,29 +591,9 @@ private def processOrderedJobs
       let state ← match job.variant with
         | .startWorkflow _ | .updateRandomSeed _ | .queryWorkflow _ =>
             pure state
-        | .updateWorkflow update => do
-            let state ← settleProcessing definition driver state
-            addUpdate definition state update
+        | .updateWorkflow update => addUpdate definition state update
         | _ => ingestOrderedJob state job
-      processOrderedJobs definition driver rest state
-
-private def enqueueStagedUpdates
-    (state : ProcessingState Program Result Shared) :
-    ProcessingState Program Result Shared :=
-  if state.scheduler.rootExit.isSome then
-    { state with staged := [] }
-  else
-    let (scheduler, pending) := state.staged.foldl
-      (fun (current : Scheduler.Scheduler Program Result ×
-          List (PendingUpdate Result)) staged =>
-        let (scheduler, fiberId) := current.1.enqueueRetained staged.program
-        (scheduler, current.2 ++ [{
-          fiberId
-          update := staged.update
-          complete := staged.complete
-        }]))
-      (state.scheduler, state.pending)
-    { state with scheduler, pending, staged := [] }
+      processPhasedJobs definition rest state
 
 private def selectTerminal
     (definition : StatefulDefinition Program Result Shared DefinitionError)
@@ -658,25 +671,20 @@ private def activate
   let sideEffectStart := scheduler.nextSideEffectValue
   let expectedSideEffectEnd ← validateSideEffectSequences sideEffectStart
     activation.sideEffects.toList
-  let processed ← processOrderedJobs definition driver activation.jobs.toList {
+  let processed ← processPhasedJobs definition
+      (Activation.jobsInCorePhaseOrder activation.jobs).toList {
       scheduler
       shared
       store
       pending := state.pendingUpdates
     }
+  let processed ← publishSynchronousCompletions processed
   let processed := {
     processed with
-    scheduler := processed.scheduler.resumePriorQuiescence
-      boundary.priorQuiescent
+    scheduler := (boundary.resume processed.scheduler).prioritizeRetainedRoots
+      processed.scheduler.retainedRoots
   }
-  let beforeHandlers ← settleProcessing definition driver processed
-  let hadStaged := !beforeHandlers.staged.isEmpty &&
-    beforeHandlers.scheduler.rootExit.isNone
-  let withHandlers := enqueueStagedUpdates beforeHandlers
-  let settled ← if hadStaged then
-    settleProcessing definition driver withHandlers
-  else
-    pure withHandlers
+  let settled ← settleProcessing definition driver processed
   if activation.metadata.replaying then
     unless settled.scheduler.nextSideEffectValue == expectedSideEffectEnd do
       throw (.sideEffectLedgerConsumptionMismatch expectedSideEffectEnd
@@ -724,12 +732,14 @@ private def resumeLocal
   let driver := match definition.driverForActivation with
     | some select => select activation
     | none => definition.driver
-  let processed ← processOrderedJobs definition driver jobs.toList {
+  let processed ← processPhasedJobs definition
+      (Activation.jobsInCorePhaseOrder jobs).toList {
     scheduler
     shared
     store
     pending := state.pendingUpdates
   }
+  let processed ← publishSynchronousCompletions processed
   let settled ← settleProcessing definition driver processed
   let (store, terminalSelected) ← selectTerminal definition
     state.terminalSelected settled.store settled.outcome

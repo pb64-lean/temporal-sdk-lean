@@ -255,6 +255,12 @@ private def signalJob (identity : String) : Activation.Job := {
   variant := .signalWorkflow { name := "go", identity }
 }
 
+private def timerFiredJob
+    (operationSeq : Activation.OperationSeq) : Activation.Job := {
+  sourceEventId := none
+  variant := .resolveTimer { seq := operationSeq, resolution := .fired }
+}
+
 private def testFifoFibersAndJoin : IO Unit := do
   expect (isStatelessCompletion qualifiedStatelessConstructor)
     "legacy Step construction or exhaustive matching changed"
@@ -383,6 +389,179 @@ private def testSignalBuffering : IO Unit := do
   expect (result.actions == #["first", "second"])
     "signal buffering was not FIFO"
   expectCompleted result "signals" "buffered signal run"
+
+private def testActivationBoundaryParksInitialRoot : IO Unit := do
+  let root : Program :=
+    .emit "root" <| .signal "go" fun signal =>
+      .emit signal.identity (.complete "resumed")
+  let boundary ← getOk "initial activation boundary failed" <|
+    (Scheduler.create root : Scheduler Program String).beginActivationAt
+      (timestamp 11)
+  expect (boundary.scheduler.readyCount == 0 &&
+      boundary.scheduler.quiescent.isEmpty &&
+      boundary.priorReady.length == 1 &&
+      boundary.priorQuiescent.isEmpty)
+    "initial activation boundary did not park and clear both runnable lanes"
+
+  let beforeSignal ← runOk "parked initial root run failed"
+    boundary.scheduler
+  expect (beforeSignal.actions.isEmpty)
+    "initial root ran before activation signal ingestion completed"
+  match beforeSignal.outcome with
+  | .blocked => pure ()
+  | _ => fail "empty activation lanes did not remain blocked"
+
+  let withSignal ← getOk "parked initial signal ingestion failed" <|
+    beforeSignal.scheduler.ingestActivationJobs #[signalJob "signal"]
+  expect (withSignal.signalBufferCount == 1 && withSignal.readyCount == 0)
+    "signal was not observed while the initial root remained parked"
+  let completed ← runOk "parked initial root did not resume" <|
+    boundary.resume withSignal
+  expect (completed.actions == #["root", "signal"])
+    "initial root did not consume the signal observed at its boundary"
+  expectCompleted completed "resumed" "parked initial root"
+
+private def testActivationBoundaryLaneOrder : IO Unit := do
+  let root : Program := .signal "go" fun signal =>
+    .emit s!"signal:{signal.identity}" <|
+      .signal "never" fun _ => .complete "unexpected"
+  let waiting ← runOk "signal lane fixture did not block" <|
+    Scheduler.create root
+
+  let (withQuiescence, _) := waiting.scheduler.enqueueRetained <|
+    .quiesce (.emit "prior-quiescent" (.complete "quiescent"))
+  let quiescent ← runOk "prior quiescence fixture failed" withQuiescence
+  match quiescent.outcome with
+  | .quiescent => pure ()
+  | _ => fail "prior quiescence fixture did not quiesce"
+
+  let (withFirstReady, _) := quiescent.scheduler.enqueueRetained <|
+    .emit "prior-ready-1" (.complete "ready-1")
+  let (withPriorLanes, _) := withFirstReady.enqueueRetained <|
+    .emit "prior-ready-2" (.complete "ready-2")
+  let boundary ← getOk "multi-lane activation boundary failed" <|
+    withPriorLanes.beginActivationAt (timestamp 12)
+  expect (boundary.scheduler.readyCount == 0 &&
+      boundary.scheduler.quiescent.isEmpty &&
+      boundary.priorReady.length == 2 &&
+      boundary.priorQuiescent.length == 1)
+    "activation boundary did not retain both prior lanes"
+
+  let eventWoken ← getOk "boundary signal wake failed" <|
+    boundary.scheduler.ingestActivationJobs #[signalJob "wake"]
+  let resumed := boundary.resume eventWoken
+  let result ← runOk "boundary lane order run failed" resumed
+  expect (result.actions == #[
+      "signal:wake", "prior-ready-1", "prior-ready-2", "prior-quiescent"
+    ])
+    "boundary did not order event wake, prior-ready FIFO, then quiescence"
+
+private def testPreReadyRootFollowsTimerWake : IO Unit := do
+  let timerSeq := seq 32
+  let root : Program := .signal "go" fun signal =>
+    .emit s!"root:{signal.identity}" (.complete "root")
+  let timer : Program := .track .timer timerSeq <|
+    .timer timerSeq fun resolution =>
+      match resolution with
+      | .fired => .emit "timer" (.complete "timer")
+      | .canceled => .complete "unexpected-cancellation"
+  let (scheduler, _) :=
+    (Scheduler.create root : Scheduler Program String).enqueueRetained timer
+  let waiting ← runOk "timer ordering fixture did not block" scheduler
+  let preReady ← getOk "root pre-wake failed" <|
+    waiting.scheduler.ingestActivationJobs #[signalJob "pre-ready"]
+  expect (preReady.readyCount == 1)
+    "signal did not make the root ready before the next activation"
+
+  let boundary ← getOk "timer ordering boundary failed" <|
+    preReady.beginActivationAt (timestamp 13)
+  let timerWoken ← getOk "timer boundary wake failed" <|
+    boundary.scheduler.ingestActivationJobs #[timerFiredJob timerSeq]
+  let result ← runOk "timer wake ordering run failed" <|
+    boundary.resume timerWoken
+  expect (result.actions == #["timer", "root:pre-ready"])
+    "pre-ready root ran ahead of the activation's timer wake"
+  expectCompleted result "root" "timer wake before pre-ready root"
+
+private def testPriorRetainedHandlerLineageRunsFirst : IO Unit := do
+  let timerSeq := seq 33
+  let root : Program := .signal "never" fun _ => .complete "unexpected"
+  let olderHandler : Program := .track .timer timerSeq <|
+    .timer timerSeq fun resolution =>
+      match resolution with
+      | .fired => .emit "older" (.complete "older")
+      | .canceled => .complete "unexpected-cancellation"
+  let (scheduler, olderId) :=
+    (Scheduler.create root : Scheduler Program String).enqueueRetained
+      olderHandler
+  let waiting ← runOk "older retained handler did not wait" scheduler
+  expect (waiting.scheduler.retainedRoots == [olderId])
+    "older retained handler was not retained before the activation"
+  let priorRetainedRoots := waiting.scheduler.retainedRoots
+
+  let (withNewHandler, newId) := waiting.scheduler.enqueueRetained <|
+    .emit "newer" (.complete "newer")
+  expect (withNewHandler.retainedRoots == [olderId, newId] &&
+      withNewHandler.readyCount == 1)
+    "new retained handler was not ready ahead of the timer resolution"
+  let timerWoken ← getOk "older retained timer wake failed" <|
+    withNewHandler.ingestActivationJobs #[timerFiredJob timerSeq]
+
+  let unprioritized ← runOk "unprioritized retained fixture failed"
+    timerWoken
+  expect (unprioritized.actions == #["newer", "older"])
+    "retained priority fixture did not place the new handler first initially"
+
+  let prioritized ← runOk "prior retained lineage run failed" <|
+    timerWoken.prioritizeRetainedRoots priorRetainedRoots
+  expect (prioritized.actions == #["older", "newer"])
+    "older retained handler did not run before the newly ready handler"
+
+private def testPrioritizedHandlerCanYield : IO Unit := do
+  let ordinary : Program := .spawn
+    (.quiesce <| .emit "child" <|
+      .signal "never-child" fun _ => .complete "unexpected-child")
+    (fun _ => .quiesce <| .emit "root" <|
+      .signal "never-root" fun _ => .complete "unexpected-root")
+  let parked ← runOk "yield competitors did not park" <|
+    (Scheduler.create ordinary : Scheduler Program String)
+  match parked.outcome with
+  | .quiescent => pure ()
+  | _ => fail "yield competitors did not reach quiescence"
+  let boundary ← getOk "yield competitor boundary failed" <|
+    parked.scheduler.beginActivationAt (timestamp 14)
+  let handler : Program :=
+    .emit "handler-1" <|
+      .yieldNow (.emit "handler-2" (.complete "handler"))
+  let (scheduler, handlerId) :=
+    boundary.scheduler.enqueueRetained handler
+  let result ← runOk "prioritized handler yield failed" <|
+    (boundary.resume scheduler).prioritizeRetainedRoots [handlerId]
+  expect (result.actions == #["handler-1", "child", "root", "handler-2"])
+    "explicit yield did not move the handler behind every ready competitor"
+  match result.outcome with
+  | .blocked => pure ()
+  | _ => fail "yield fixture did not leave the ordinary root blocked"
+
+private def testPrioritizedHandlerChildCanYield : IO Unit := do
+  let ordinary : Program :=
+    .emit "ordinary" <| .signal "never-root" fun _ => .complete "unexpected"
+  let child : Program :=
+    .yieldNow (.emit "child-after-yield" (.complete "child"))
+  let handler : Program := .spawn child fun _ =>
+    .emit "handler-parent" <|
+      .signal "never-handler" fun _ => .complete "unexpected-handler"
+  let (scheduler, handlerId) :=
+    (Scheduler.create ordinary : Scheduler Program String).enqueueRetained
+      handler
+  let result ← runOk "prioritized child yield failed" <|
+    scheduler.prioritizeRetainedRoots [handlerId]
+  expect (result.actions == #[
+      "handler-parent", "ordinary", "child-after-yield"
+    ]) "a retained sibling restored priority before the yielding child"
+  match result.outcome with
+  | .blocked => pure ()
+  | _ => fail "retained child yield fixture did not remain blocked"
 
 private def testGlobalOperationAllocation : IO Unit := do
   let root : Program :=
@@ -1354,6 +1533,12 @@ def run : IO Unit := do
   testAtomicFifoState
   testStateAcrossBlockedRun
   testSignalBuffering
+  testActivationBoundaryParksInitialRoot
+  testActivationBoundaryLaneOrder
+  testPreReadyRootFollowsTimerWake
+  testPriorRetainedHandlerLineageRunsFirst
+  testPrioritizedHandlerCanYield
+  testPrioritizedHandlerChildCanYield
   testGlobalOperationAllocation
   testExactOperationRouting
   testChildPhasesShareSequence

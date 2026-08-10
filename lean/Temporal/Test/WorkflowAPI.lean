@@ -825,11 +825,17 @@ private def asynchronousUpdateRegistration : Registered Unit Unit := {
     else
       throw "unsupported query"
   asyncUpdate := some {
-    validate := fun _ update => do
+    validate := fun scheduler update => do
       let some input := update.request.input
         | throw "Workflow update input is missing"
       if input.name == "reject" then
         pure (.reject (Payloads.failureOf "Update validator rejected request"))
+      else if input.name == "phase-check" then
+        if scheduler.resolutions.isEmpty then
+          pure .accept
+        else
+          pure (.reject <| Payloads.failureOf
+            "ordinary resolution was applied before Update validation")
       else if input.name == "fail" || input.name == "set-status" then
         pure .accept
       else
@@ -845,6 +851,8 @@ private def asynchronousUpdateRegistration : Registered Unit Unit := {
           unless resolution == .fired do
             Workflow.failMessage "Update Timer did not fire"
           pure "updated:ready")
+      else if input.name == "phase-check" then
+        pure (pure (stringCodec.encode "phase-ordered"))
       else if input.name == "reject" then
         -- Accepted replay skips the current validator and reconstructs the
         -- handler directly.
@@ -890,9 +898,9 @@ private def followupUpdateActivation : IO Activation.WorkflowActivation := do
     | fail "ordered follow-up Update activation was rejected"
   pure activation
 
-private def completionBeforeAdmissionActivation :
+private def timerFirstSourceUpdateActivation :
     IO Activation.WorkflowActivation := do
-  let template ← updateActivation "fail"
+  let template ← updateActivation "phase-check"
   let some templateJob := template.jobs[1]?
     | fail "later Update template job was missing"
   let .updateWorkflow templateUpdate := templateJob.variant
@@ -962,7 +970,7 @@ private def expectRootTerminalAbandonsUpdate
     | .error error => fail s!"{label} failed: {repr error}"
   expect (turn.updateResults.size == 1 && turn.state.terminalSelected &&
       turn.state.pendingUpdates.isEmpty &&
-      Machine.Store.commandPlanSize turn.store == 2)
+      Machine.Store.commandPlanSize turn.store == 3)
     s!"{label} was deferred or lost Update acceptance"
   let some acceptance := turn.updateResults[0]?
     | fail s!"{label} omitted Update acceptance"
@@ -988,7 +996,12 @@ private def expectRootTerminalAbandonsUpdate
   let finalized ← match Machine.Store.finalizeCommands protocolStore with
     | .ok finalized => pure finalized
     | .error error => fail s!"{label} terminal finalization failed: {repr error}"
-  let some terminal := finalized.commands[1]?
+  let some handlerCommand := finalized.commands[1]?
+    | fail s!"{label} omitted accepted Update handler work"
+  match handlerCommand with
+  | .startTimer _ => pure ()
+  | _ => fail s!"{label} did not run the accepted Update before main"
+  let some terminal := finalized.commands[2]?
     | fail s!"{label} omitted its terminal command"
   match kind, terminal with
   | .complete, .completeWorkflow _
@@ -1132,7 +1145,7 @@ private def testAsynchronousWorkflowUpdate : IO Unit := do
   | _, _, _ =>
       fail "multiple Updates crossed or collapsed their lifecycle transitions"
 
-private def testUpdateCompletionBeforeLaterAcceptance : IO Unit := do
+private def testUpdateAdmissionBeforeHandlerCompletions : IO Unit := do
   let admitted ← activateAsyncUpdate "set-status"
   let some acceptance := admitted.updateResults[0]?
     | fail "earlier Update omitted acceptance"
@@ -1152,19 +1165,22 @@ private def testUpdateCompletionBeforeLaterAcceptance : IO Unit := do
     | .ok finalized => pure finalized
     | .error error => fail s!"earlier Update finalization failed: {repr error}"
 
-  let activation ← completionBeforeAdmissionActivation
+  let activation ← timerFirstSourceUpdateActivation
   let frontend := asynchronousUpdateRegistration.frontend
   let turn ← match frontend.activate admitted.state first.store activation with
     | .ok turn => pure turn
     | .error error =>
-        fail s!"completion-before-admission activation failed: {repr error}"
-  let some earlierCompletion := turn.updateResults[0]?
-    | fail "earlier Update completion was missing"
-  let some laterAcceptance := turn.updateResults[1]?
+        fail s!"phase-interleaved Update activation failed: {repr error}"
+  let some laterAcceptance := turn.updateResults[0]?
     | fail "later Update acceptance was missing"
-  match earlierCompletion.response, laterAcceptance.response with
-  | .completeSuccess _, .accept => pure ()
-  | _, _ => fail "cross-Update lifecycle result order changed"
+  let some earlierCompletion := turn.updateResults[1]?
+    | fail "earlier Update completion was missing"
+  let some laterCompletion := turn.updateResults[2]?
+    | fail "later Update completion was missing"
+  match laterAcceptance.response, earlierCompletion.response,
+      laterCompletion.response with
+  | .accept, .completeSuccess _, .completeSuccess _ => pure ()
+  | _, _, _ => fail "cross-Update lifecycle result order changed"
 
   let (_, encoded) ← match UpdateBoundary.advance updateState
       { updates := #[laterAcceptance.update] } turn.updateResults with
@@ -1181,10 +1197,11 @@ private def testUpdateCompletionBeforeLaterAcceptance : IO Unit := do
     | .error error =>
         fail s!"cross-Update command finalization failed: {repr error}"
   expect (finalized.commands.filterMap updateCommandKind? == #[
-      .completed "update-1", .accepted "update-2"
-    ]) "later acceptance crossed an earlier retained Update completion"
+      .accepted "update-2", .completed "update-1", .completed "update-2"
+    ]) "phase application or retained handler priority changed Update order"
   expect (finalized.messages.map (·.id) == #[
-      "request-message-1/complete", "request-message-2/accept"
+      "request-message-2/accept", "request-message-1/complete",
+      "request-message-2/complete"
     ]) "cross-Update messages changed causal result order"
 
 private def updateAdmittedEvent (eventId : Int64) : Event := {
@@ -1215,20 +1232,20 @@ private def testAsynchronousUpdateEngineReplay : IO Unit := do
   let admitted ← getOk "Engine async Update admission failed" <|
     Engine.run "payments" asynchronousUpdateRegistration.frontend
       (task admittedHistory 4)
-  expect (admitted.completion.intents.map Replay.kindOfIntent == #[
-      .recordMarker, .protocolMessage, .startTimer
-    ])
-    "Update acceptance did not separate pre-admission work from handler work"
+  let admittedKinds := admitted.completion.intents.map Replay.kindOfIntent
+  expect (admittedKinds == #[
+      .protocolMessage, .startTimer, .recordMarker
+    ]) s!"Update acceptance, handler work, and main work changed priority: {repr admittedKinds}"
   expect (admitted.completion.messages.map (·.id) ==
       #["update-1/request/accept"])
     "Engine async Update admission emitted the wrong protocol message"
 
   let completionHistory := admittedHistory ++ #[
     workflowTaskCompleted 5 3 4,
-    markerRecorded 6 5 "before-update",
-    updateAcceptedEvent 7 2,
-    timerStarted 8 5,
-    timerFired 9 8,
+    updateAcceptedEvent 6 2,
+    timerStarted 7 5,
+    markerRecorded 8 5 "before-update",
+    timerFired 9 7,
     workflowTaskScheduled 10,
     workflowTaskStarted 11 10 1_700_000_124
   ]
@@ -1239,7 +1256,7 @@ private def testAsynchronousUpdateEngineReplay : IO Unit := do
     Engine.run "payments" asynchronousUpdateRegistration.frontend currentTask
   expect (completed.matchedCommands.map (·.eventId) == #[6, 7, 8] &&
       completed.matchedCommands.map (·.kind) == #[
-        .recordMarker, .protocolMessage, .startTimer
+        .protocolMessage, .startTimer, .recordMarker
       ])
     "Engine replay changed async Update admission command ordering"
   expect (completed.completion.intents.map Replay.kindOfIntent == #[
@@ -1511,12 +1528,12 @@ private def testStatefulSignalUpdateAndQuery : IO Unit := do
   let some signalFirstState := signalFirst.state.shared
     | fail "Signal-first stateful activation lost application state"
   expect (signalFirstState.value == 17 &&
-      signalFirstState.trace == ["initial:seed", "child-1", "child-2",
-        "signal:sender", "update"])
+      signalFirstState.trace == ["initial:seed", "update", "child-1",
+        "child-2", "signal:sender"])
     "Signal-first execution lost initial, child, Signal, or Update state"
   expect ((← completedUpdateValue signalFirst "Signal-first stateful Update") ==
-      "observed:16")
-    "Signal-first Update did not observe the earlier Signal mutation"
+      "observed:4")
+    "Signal-first Update did not run before the initial main routine"
   expect ((← decodedQuery signalFirst "Signal-first stateful query") == "17")
     "stateful query did not read the committed Update state"
 
@@ -1530,8 +1547,8 @@ private def testStatefulSignalUpdateAndQuery : IO Unit := do
   expect (updateFirstState.value == 17)
     "Update-first execution lost a deterministic state transition"
   expect ((← completedUpdateValue updateFirst "Update-first stateful Update") ==
-      "observed:6")
-    "Update-first handler observed a later Signal mutation"
+      "observed:4")
+    "Update-first handler did not run before the initial main routine"
   expect ((← decodedQuery updateFirst "Update-first stateful query") == "17")
     "stateful query changed final state across equivalent job orders"
 
@@ -4636,7 +4653,7 @@ def runTests : IO Unit := do
   testDeterministicRandomLanguageAPI
   testSynchronousWorkflowUpdate
   testAsynchronousWorkflowUpdate
-  testUpdateCompletionBeforeLaterAcceptance
+  testUpdateAdmissionBeforeHandlerCompletions
   testAsyncUpdateDoesNotDeferRootTerminal
   testAsynchronousUpdateEngineReplay
   testUpdateSignalEventOrdering

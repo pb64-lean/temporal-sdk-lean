@@ -288,6 +288,60 @@ inductive JobVariant where
   | resolveNexus (resolution : ResolveNexus)
 
 /--
+Canonical language-facing activation phases. Patch notifications are carried
+by `WorkflowActivation.patches`, while eviction is owned by the Worker cache,
+so no current `JobVariant` maps to those two phases. Keeping both in the phase
+vocabulary makes the complete ordering explicit at the frontend boundary.
+-/
+inductive JobPhase where
+  | initialization
+  | patch
+  | randomSeed
+  | signalOrUpdate
+  | ordinary
+  | localActivity
+  | query
+  | eviction
+deriving BEq, DecidableEq, Repr
+
+namespace JobPhase
+
+/-- The stable activation phase order used by Temporal language runtimes. -/
+def coreOrder : Array JobPhase := #[
+  .initialization,
+  .patch,
+  .randomSeed,
+  .signalOrUpdate,
+  .ordinary,
+  .localActivity,
+  .query,
+  .eviction
+]
+
+end JobPhase
+
+namespace JobVariant
+
+/-- Classify one represented job without consulting replay or mutable state. -/
+def phase : JobVariant → JobPhase
+  | .startWorkflow _ => .initialization
+  | .updateRandomSeed _ => .randomSeed
+  | .signalWorkflow _ | .updateWorkflow _ => .signalOrUpdate
+  | .advanceWorkflowTime _ | .resolveLocalActivity _ => .localActivity
+  | .queryWorkflow _ => .query
+  | .cancelWorkflow _
+  | .resolveActivity _
+  | .resolveTimer _
+  | .resolveChildStart _
+  | .resolveChild _
+  | .resolveExternalSignal _
+  | .resolveExternalCancellation _
+  | .resolveNexusStart _
+  | .resolveNexus _ => .ordinary
+
+end JobVariant
+
+/--
 One frontend job. `sourceEventId = none` is reserved for ancillary work such
 as Queries and machine resolutions that happen locally without a History
 Event.  The activation constructor verifies that all present IDs remain in
@@ -296,6 +350,27 @@ nondecreasing history order; it never reorders jobs.
 structure Job where
   sourceEventId : Option EventId
   variant : JobVariant
+
+def Job.phase (job : Job) : JobPhase :=
+  job.variant.phase
+
+/--
+Classify jobs into canonical phase order. `Array.filter` retains the input
+order inside every phase; the empty patch and eviction groups reserve their
+out-of-band positions. This helper does not validate or mutate History order.
+-/
+def classifyJobsByPhase
+    (jobs : Array Job) : Array (JobPhase × Array Job) :=
+  JobPhase.coreOrder.map fun phase =>
+    (phase, jobs.filter fun job => job.phase == phase)
+
+/--
+Return a stable phase-ordered view of jobs. Activation construction continues
+to retain and validate the original History-ordered array independently.
+-/
+def jobsInCorePhaseOrder (jobs : Array Job) : Array Job :=
+  (classifyJobsByPhase jobs).foldl
+    (fun ordered group => ordered ++ group.2) #[]
 
 /-!
 ## Activation metadata and ordering invariant

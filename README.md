@@ -114,9 +114,15 @@ fails closed if it cannot cover every advised group.
 
 The Worker's current full-history path validates and chunks complete histories,
 constructs typed activations, runs a deterministic Lean Workflow scheduler, and
-checks ordered command replay.  Its opaque retained sessions can advance the
-same typed state through validated incremental History, including failed
-physical attempts and replay catch-up,
+checks ordered command replay. Activation jobs are applied in the canonical
+stable phases—initialization, patches, random-seed changes, Signals and Updates,
+ordinary resolutions, then Local Activity resolutions—before runnable code is
+driven; Queries are answered only from the settled snapshot. Existing accepted
+Update routines retain admission priority, new Update routines run before
+ordinary Workflow fibers, and main Workflow code cannot run ahead of its first
+activation. Its opaque retained sessions can
+advance the same typed state through validated incremental History, including
+failed physical attempts and replay catch-up,
 without rerunning a cached activation. The Worker can opt into canonical
 sticky queue polling with a bounded, per-run LRU session cache. Candidate
 sessions publish only after Temporal accepts the corresponding completion;
@@ -286,7 +292,9 @@ For typed application state, define a `StatefulRegistered Input State Result`.
 Its `workflow` callback returns the input-derived initial state beside a
 `StatefulWorkflow State Result`. Workflow code reads or atomically changes the
 live value through `WorkflowState.get`, `set`, `modify`, and `modifyGet`;
-state-aware Query and Update callbacks receive the settled typed snapshot.
+state-aware Query callbacks receive the settled typed snapshot, while Update
+callbacks receive the stable activation-admission snapshot before runnable
+routines are driven.
 Install the definition with `WorkflowEngine.Registry.registerStateful?`.
 Ordinary `Registered` definitions remain the stateless `Unit` specialization.
 

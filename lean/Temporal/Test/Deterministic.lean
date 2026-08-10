@@ -531,8 +531,8 @@ private def testStatefulInitializationUpdatesAndQueries : IO Unit := do
     turn.updateResults.map (·.response)
   match responses[0]?, responses[1]?, responses[2]? with
   | some Activation.UpdateResponse.accept,
-      some (Activation.UpdateResponse.completeSuccess _),
-      some (Activation.UpdateResponse.reject failure) =>
+      some (Activation.UpdateResponse.reject failure),
+      some (Activation.UpdateResponse.completeSuccess _) =>
       expect (failure.«message» == "rejected")
         "stateful Update rejection lost its failure"
   | _, _, _ => fail "stateful synchronous Update responses changed order"
