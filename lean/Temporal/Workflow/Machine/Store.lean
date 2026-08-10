@@ -40,6 +40,12 @@ inductive OperationKind where
   | externalCancel
 deriving BEq, DecidableEq, Repr
 
+/-- The operation that receives an External cancellation-request resolution. -/
+inductive CancelResolutionOwner where
+  | workflow
+  | child (seq : Activation.OperationSeq)
+deriving BEq, DecidableEq, Repr
+
 /-- A globally ordered command-plan entry. -/
 inductive PlannedCommand where
   | activityStart (seq : Activation.OperationSeq)
@@ -88,8 +94,7 @@ structure SignalEntry where
 structure CancelEntry where
   machine : External.CancelRequest.Machine
   commandId : String
-  /-- False for the internal cancellation operation owned by a Child machine. -/
-  deliverResolution : Bool := true
+  resolutionOwner : CancelResolutionOwner := .workflow
 
 structure Store where
   private mk ::
@@ -150,6 +155,11 @@ inductive Error where
   | missingOperation (kind : OperationKind) (seq : Activation.OperationSeq)
   | planStateMismatch (kind : OperationKind) (seq : Activation.OperationSeq)
   | unexpectedComponentCommand (kind : OperationKind)
+  | unexpectedComponentJobs (kind : OperationKind) (count : Nat)
+  | unexpectedComponentJob (kind : OperationKind)
+  | componentJobSequenceMismatch
+      (kind : OperationKind)
+      (expected actual : Activation.OperationSeq)
   | notTerminalIntent
   | notImmediateIntent
   | terminalAlreadyFinalized
@@ -658,14 +668,16 @@ private def createTimerUnbound
 /-- Allocate a Child Workflow and reserve its start position. -/
 private def createChildUnbound
     (store : Store) (attributes : Command.StartChildWorkflowAttributes)
-    (cancellationScope : CancellationScope := .inherit) :
+    (cancellationScope : CancellationScope := .inherit)
+    (cancellationType : Child.CancellationType :=
+      .WAIT_CANCELLATION_COMPLETED) :
     Except Error Allocation := do
   if store.children.any (fun entry =>
       entry.workflowId == attributes.workflow_id) then
     throw (.duplicateStableId .child attributes.workflow_id)
   let (store, seq) := allocate store
   let attributes := normalizeChildAttributes seq attributes
-  let machine ← match Child.create seq attributes with
+  let machine ← match Child.create seq attributes cancellationType with
     | .ok machine => pure machine
     | .error error => throw (.child error)
   pure {
@@ -712,7 +724,7 @@ private def addExternalCancelAt
     (store : Store)
     (seq : Activation.OperationSeq)
     (attributes : Command.RequestCancelExternalWorkflowAttributes)
-    (deliverResolution : Bool) : Except Error Store := do
+    (resolutionOwner : CancelResolutionOwner) : Except Error Store := do
   let attributes := normalizeCancelAttributes seq attributes
   if store.externalCancels.any (fun entry =>
       entry.commandId == attributes.control) then
@@ -725,7 +737,7 @@ private def addExternalCancelAt
     externalCancels := store.externalCancels.push {
       machine := machine
       commandId := attributes.control
-      deliverResolution := deliverResolution
+      resolutionOwner := resolutionOwner
     }
     commandPlan := store.commandPlan.push (.externalCancel seq)
   }
@@ -733,9 +745,9 @@ private def addExternalCancelAt
 private def addExternalCancel
     (store : Store)
     (attributes : Command.RequestCancelExternalWorkflowAttributes)
-    (deliverResolution : Bool) : Except Error Allocation := do
+    (resolutionOwner : CancelResolutionOwner) : Except Error Allocation := do
   let (store, seq) := allocate store
-  let store ← addExternalCancelAt store seq attributes deliverResolution
+  let store ← addExternalCancelAt store seq attributes resolutionOwner
   pure { store, seq }
 
 /-- Allocate a user-visible external cancellation request. -/
@@ -743,7 +755,7 @@ def createExternalCancel
     (store : Store)
     (attributes : Command.RequestCancelExternalWorkflowAttributes) :
     Except Error Allocation :=
-  addExternalCancel store attributes true
+  addExternalCancel store attributes .workflow
 
 private def absorbActivityStep
     (store : Store) (index : Nat) (entry : ActivityEntry)
@@ -785,17 +797,6 @@ private def absorbSignalStep
   }
   enqueueJobs store step.jobs
 
-private def absorbCancelStep
-    (store : Store) (index : Nat) (entry : CancelEntry)
-    (step : External.CancelRequest.Step) : Store :=
-  let store := { store with
-    externalCancels := store.externalCancels.set! index {
-      entry with machine := step.machine
-    }
-    commandPlan := appendReady store.commandPlan step.commands
-  }
-  if entry.deliverResolution then enqueueJobs store step.jobs else store
-
 /-- Request cancellation of one retained Activity. -/
 def cancelActivity
     (store : Store) (seq : Activation.OperationSeq)
@@ -827,13 +828,14 @@ private def addChildCancellationCommands
   commands.foldlM (fun store command =>
     match command with
     | .requestCancelExternalWorkflow attributes =>
-        addExternalCancelAt store childSeq attributes false
+        addExternalCancelAt store childSeq attributes (.child childSeq)
     | _ => throw (.unexpectedComponentCommand .child)) store
 
 /--
 Request cancellation of a Child Workflow.  Its child-only external
-cancellation command is represented by an internal, result-suppressed
-External CancelRequest machine so the intermediate events remain routable.
+cancellation command is represented by an internally routed External
+CancelRequest machine so acknowledgment and failure events remain under exact
+History custody without exposing a separate public operation.
 -/
 def cancelChild
     (store : Store) (seq : Activation.OperationSeq)
@@ -985,10 +987,12 @@ def createTimer
 /-- Allocate a Child Workflow and bind it to the selected cancellation scope. -/
 def createChild
     (store : Store) (attributes : Command.StartChildWorkflowAttributes)
-    (cancellationScope : CancellationScope := .inherit) :
+    (cancellationScope : CancellationScope := .inherit)
+    (cancellationType : Child.CancellationType :=
+      .WAIT_CANCELLATION_COMPLETED) :
     Except Error Allocation :=
   bindRootCancellation cancellationScope <|
-    createChildUnbound store attributes cancellationScope
+    createChildUnbound store attributes cancellationScope cancellationType
 
 /-- Allocate an external Signal and bind it to the selected cancellation scope. -/
 def createExternalSignal
@@ -1724,14 +1728,40 @@ private def routeExternalSignal
 
 private def absorbCancelEvent
     (store : Store) (index : Nat) (entry : CancelEntry)
-    (step : External.CancelRequest.Step) : Store :=
+    (step : External.CancelRequest.Step) : Except Error Store := do
   let store := { store with
     externalCancels := store.externalCancels.set! index {
       entry with machine := step.machine
     }
     commandPlan := appendReady store.commandPlan step.commands
   }
-  if entry.deliverResolution then enqueueJobs store step.jobs else store
+  match entry.resolutionOwner with
+  | .workflow => pure (enqueueJobs store step.jobs)
+  | .child childSeq =>
+      if step.jobs.isEmpty then
+        if step.machine.state == .initiated then
+          pure store
+        else
+          throw (.unexpectedComponentJobs .child 0)
+      else
+        unless step.jobs.size == 1 do
+          throw (.unexpectedComponentJobs .child step.jobs.size)
+        let some job := step.jobs[0]?
+          | throw (.unexpectedComponentJobs .child step.jobs.size)
+        let resolution ← match job.variant with
+          | .resolveExternalCancellation resolution => pure resolution
+          | _ => throw (.unexpectedComponentJob .child)
+        unless resolution.seq == childSeq do
+          throw (.componentJobSequenceMismatch .child childSeq resolution.seq)
+        let some childIndex := childIndexBySeq? store childSeq
+          | throw (.missingOperation .child childSeq)
+        let some childEntry := store.children[childIndex]?
+          | throw (.missingOperation .child childSeq)
+        let childStep ← match Child.applyCancellationRequestResolution
+            childEntry.machine job.sourceEventId resolution.resolution with
+          | .ok childStep => pure childStep
+          | .error error => throw (.child error)
+        pure (absorbChildEvent store childIndex childEntry childStep)
 
 private def routeExternalCancel
     (store : Store) (event : Event) : Except Error Store := do
@@ -1761,7 +1791,7 @@ private def routeExternalCancel
   let step ← match External.CancelRequest.applyEvent entry.machine event with
     | .ok step => pure step
     | .error error => throw (.external error)
-  pure (absorbCancelEvent store index entry step)
+  absorbCancelEvent store index entry step
 
 private def routeTerminal (store : Store) (event : Event) : Except Error Store := do
   let workflowTaskCompletedEventId ← match store.terminal with

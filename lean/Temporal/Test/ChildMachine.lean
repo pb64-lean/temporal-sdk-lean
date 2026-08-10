@@ -157,22 +157,41 @@ private def terminalKinds : Array TerminalKind := #[
   .completed, .failed, .timedOut, .canceled, .terminated
 ]
 
-private def fresh : IO Machine :=
-  getOk "valid child creation failed" (create (.ofNat 12) startAttributes)
+private def cancellationPolicies : Array (String × CancellationType) := #[
+  ("abandon", .ABANDON),
+  ("try cancel", .TRY_CANCEL),
+  ("wait completed", .WAIT_CANCELLATION_COMPLETED),
+  ("wait requested", .WAIT_CANCELLATION_REQUESTED)
+]
 
-private def pending : IO Machine := do
-  let machine ← fresh
+private def eventId (value : Int64) : Activation.EventId :=
+  (Activation.EventId.ofInt64? value).getD default
+
+private def fresh
+    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
+    IO Machine :=
+  getOk "valid child creation failed"
+    (create (.ofNat 12) startAttributes cancellationType)
+
+private def pending
+    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
+    IO Machine := do
+  let machine ← fresh cancellationType
   let transition ← getOk "preparing child start failed" (prepareStart machine)
   pure transition.machine
 
-private def initiated : IO Machine := do
-  let machine ← pending
+private def initiated
+    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
+    IO Machine := do
+  let machine ← pending cancellationType
   let transition ← getOk "applying child initiation failed"
     (applyEvent machine initiatedEvent)
   pure transition.machine
 
-private def started : IO Machine := do
-  let machine ← initiated
+private def started
+    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
+    IO Machine := do
+  let machine ← initiated cancellationType
   let transition ← getOk "applying child start failed"
     (applyEvent machine startedEvent)
   pure transition.machine
@@ -200,10 +219,11 @@ private def checkStartJob
 private def checkFailureIdentity
     (failure : Activation.Failure) (detail : String)
     (expectedStartedEventId : Int64 := 6)
-    (expectedRunId : String := "child-run") : IO Unit := do
+    (expectedRunId : String := "child-run")
+    (expectedInitiatedEventId : Int64 := 5) : IO Unit := do
   let some (.child_workflow_execution_failure_info info) := failure.failure_info
     | fail s!"{detail}: missing child failure identity"
-  expect (info.initiated_event_id == 5 &&
+  expect (info.initiated_event_id == expectedInitiatedEventId &&
       info.started_event_id == expectedStartedEventId)
     s!"{detail}: child failure lost event references"
   let some execution := info.workflow_execution
@@ -211,6 +231,29 @@ private def checkFailureIdentity
   expect (execution.workflow_id == "child-1" &&
       execution.run_id == expectedRunId)
     s!"{detail}: child failure used the wrong execution"
+
+private def firstDetailData
+    (details : Option Payloads) : Option ByteArray :=
+  details.bind fun payloads => payloads.payloads[0]?.map (·.data)
+
+private def checkCanceledFailure
+    (failure : Activation.Failure) (detail : String)
+    (expectedStartedEventId : Int64 := 6)
+    (expectedRunId : String := "child-run")
+    (expectedInitiatedEventId : Int64 := 5)
+    (expectedDetail : Option ByteArray := none) : IO Unit := do
+  checkFailureIdentity failure detail expectedStartedEventId expectedRunId
+    expectedInitiatedEventId
+  let some (.child_workflow_execution_failure_info info) := failure.failure_info
+    | fail s!"{detail}: missing outer Child failure"
+  expect (info.retry_state == .RETRY_STATE_NON_RETRYABLE_FAILURE)
+    s!"{detail}: synthetic cancellation used the wrong retry state"
+  let some cause := failure.cause
+    | fail s!"{detail}: missing nested cancellation cause"
+  let some (.canceled_failure_info canceled) := cause.failure_info
+    | fail s!"{detail}: missing canceled_failure_info"
+  expect (firstDetailData canceled.details == expectedDetail)
+    s!"{detail}: cancellation details changed"
 
 private def checkResultJob
     (job : Activation.Job) (kind : TerminalKind)
@@ -240,14 +283,35 @@ private def checkResultJob
       | _, _ => fail s!"{repr kind}: wrong child-result family"
   | _ => fail s!"{repr kind}: wrong activation job variant"
 
+private def checkCanceledResultJob
+    (job : Activation.Job) (sourceEventId : Option Int64)
+    (expectedStartedEventId : Int64 := 6)
+    (expectedRunId : String := "child-run")
+    (expectedDetail : Option ByteArray := none) : IO Unit := do
+  checkResultJob job .canceled sourceEventId expectedStartedEventId expectedRunId
+  match job.variant with
+  | .resolveChild resolution =>
+      match resolution.resolution with
+      | .canceled failure =>
+          checkCanceledFailure failure "canceled Child result"
+            expectedStartedEventId expectedRunId 5 expectedDetail
+      | _ => fail "canceled Child result used the wrong resolution"
+  | _ => fail "canceled Child result used the wrong job family"
+
 private def testStartLifecycle : IO Unit := do
   expectError
     (create (.ofNat 12) (startAttributes (workflowId := " ")))
     (.invalidCommand (.invalidIdentity .workflowId " "))
     "unsafe child Workflow ID"
+  expectError
+    (create (.ofNat 12) startAttributes (.«Unknown.Value» 99))
+    (.invalidCancellationType 99)
+    "unknown Child cancellation policy"
 
   let machine ← fresh
-  expect (machine.state == .created) "child did not begin in created"
+  expect (machine.state == .created &&
+      machine.cancellationType == .WAIT_CANCELLATION_COMPLETED)
+    "child did not begin with the language cancellation default"
   let prepared ← getOk "valid child start command failed"
     (prepareStart machine)
   expect (prepared.machine.state == .startCommandPending)
@@ -404,77 +468,221 @@ private def testMalformedVersusNondeterministic : IO Unit := do
     "child completion omitted attributes"
 
 private def testCancellationAndRaces : IO Unit := do
-  let startPending ← pending
-  let localCancel ← getOk "cancel before initiation failed"
-    (cancel startPending "not needed")
-  expect (localCancel.machine.state == .canceledBeforeStart &&
-      isEventTerminal localCancel.machine)
-    "pre-initiation cancellation did not become terminal"
-  expect localCancel.elidePendingStart
-    "pre-initiation cancellation did not elide the start command"
-  expect localCancel.commands.isEmpty
-    "pre-initiation cancellation emitted a service command"
-  match localCancel.jobs[0]? with
-  | some job => checkStartJob job "canceled" none
-  | none => fail "pre-initiation cancellation emitted no start resolution"
+  for (label, policy) in cancellationPolicies do
+    let startPending ← pending policy
+    let localCancel ← getOk s!"{label} cancel before initiation failed"
+      (cancel startPending "not needed")
+    expect (localCancel.machine.state == .canceledBeforeStart &&
+        isEventTerminal localCancel.machine)
+      s!"{label}: pre-initiation cancellation did not become terminal"
+    expect (localCancel.elidePendingStart && localCancel.commands.isEmpty &&
+        localCancel.jobs.size == 1)
+      s!"{label}: pre-initiation cancellation effects changed"
+    match localCancel.jobs[0]? with
+    | some job =>
+        checkStartJob job "canceled" none
+        match job.variant with
+        | .resolveChildStart resolution =>
+            match resolution.resolution with
+            | .canceled failure =>
+                checkCanceledFailure failure "pre-initiation cancellation"
+                  0 "" 0
+            | _ => fail s!"{label}: pre-initiation result was not canceled"
+        | _ => fail s!"{label}: pre-initiation result used the wrong job"
+    | none => fail s!"{label}: pre-initiation cancellation emitted no start resolution"
+    let repeated ← getOk s!"{label} repeated local cancel failed"
+      (cancel localCancel.machine "again")
+    expect (repeated.commands.isEmpty && repeated.jobs.isEmpty)
+      s!"{label}: repeated pre-initiation cancellation was not idempotent"
 
-  let initiatedMachine ← initiated
-  let canceledInitiated ← getOk "cancel after initiation failed"
-    (cancel initiatedMachine "parent canceled")
-  expect (canceledInitiated.machine.state == .initiated &&
-      canceledInitiated.machine.cancellationRequested)
-    "post-initiation cancellation discarded event-consumption state"
-  expect (canceledInitiated.commands.size == 1 &&
-      canceledInitiated.jobs.size == 2)
-    "post-initiation cancellation effects changed"
-  match (canceledInitiated.commands[0]? : Option Command.Intent) with
-  | some (.requestCancelExternalWorkflow attributes) =>
-      expect (attributes.«namespace» == "payments" &&
-          attributes.workflow_id == "child-1" && attributes.run_id.isEmpty &&
-          attributes.child_workflow_only &&
-          attributes.reason == "parent canceled")
-        "post-initiation cancellation used the wrong child identity"
-  | _ => fail "post-initiation cancellation emitted the wrong command"
-  match canceledInitiated.jobs[0]? with
-  | some job => checkStartJob job "canceled" none
-  | none => fail "post-initiation cancellation did not settle child start"
-  match canceledInitiated.jobs[1]? with
-  | some job => checkResultJob job .canceled none 0 ""
-  | none => fail "post-initiation cancellation emitted no result resolution"
+  let firstDetails : Option Payloads := some {
+    payloads := #[{ data := "first".toUTF8 }]
+  }
+  let replacementDetails : Option Payloads := some {
+    payloads := #[{ data := "replacement".toUTF8 }, {}]
+  }
+  for (label, policy) in cancellationPolicies do
+    let initiatedMachine ← initiated policy
+    let canceledInitiated ← getOk s!"{label} cancel after initiation failed"
+      (cancel initiatedMachine "parent canceled" firstDetails)
+    let sendsRequest := policy != .ABANDON
+    let resolvesImmediately := policy == .ABANDON || policy == .TRY_CANCEL
+    expect (canceledInitiated.machine.state == .initiated &&
+        canceledInitiated.machine.cancellationRequested &&
+        !canceledInitiated.machine.startResolutionSettled &&
+        canceledInitiated.commands.size == (if sendsRequest then 1 else 0) &&
+        canceledInitiated.jobs.size == (if resolvesImmediately then 1 else 0))
+      s!"{label}: post-initiation cancellation used the wrong policy effects"
+    if sendsRequest then
+      match (canceledInitiated.commands[0]? : Option Command.Intent) with
+      | some (.requestCancelExternalWorkflow attributes) =>
+          expect (attributes.«namespace» == "payments" &&
+              attributes.workflow_id == "child-1" &&
+              attributes.run_id.isEmpty && attributes.child_workflow_only &&
+              attributes.reason == "parent canceled")
+            s!"{label}: cancellation used the wrong Child identity"
+      | _ => fail s!"{label}: cancellation emitted the wrong command"
+    if resolvesImmediately then
+      match canceledInitiated.jobs[0]? with
+      | some job =>
+          checkCanceledResultJob job none 0 "" (some "first".toUTF8)
+      | none => fail s!"{label}: immediate cancellation omitted its result"
+    let repeated ← getOk s!"{label} repeated initiated cancel failed"
+      (cancel canceledInitiated.machine "replacement" replacementDetails)
+    expect (repeated.commands.isEmpty && repeated.jobs.isEmpty &&
+        repeated.machine.cancellationDetails.map (·.payloads.size) == some 1)
+      s!"{label}: repeated cancellation replaced the first request"
+    let racedStart ← getOk s!"{label} child start after cancellation failed"
+      (applyEvent repeated.machine startedEvent)
+    expect (racedStart.machine.state == .started && racedStart.jobs.size == 1)
+      s!"{label}: real Child start did not settle the start waiter"
+    match racedStart.jobs[0]? with
+    | some job => checkStartJob job "started" (some 6)
+    | none => fail s!"{label}: racing Child start emitted no resolution"
+    let racedCompletion ← getOk s!"{label} completion race failed"
+      (applyEvent racedStart.machine (terminalEvent .completed))
+    expect (racedCompletion.machine.state == .closed .completed &&
+        racedCompletion.jobs.size == (if resolvesImmediately then 0 else 1))
+      s!"{label}: terminal race did not honor the cancellation policy"
+    if !resolvesImmediately then
+      match racedCompletion.jobs[0]? with
+      | some job => checkResultJob job .completed
+      | none => fail s!"{label}: waiting policy omitted the actual result"
 
-  let racedStart ← getOk "child start after cancellation failed"
-    (applyEvent canceledInitiated.machine startedEvent)
-  expect (racedStart.machine.state == .started && racedStart.jobs.isEmpty)
-    "racing child start repeated or lost cancellation resolution"
-  let racedCompletion ← getOk "child completion after cancellation failed"
-    (applyEvent racedStart.machine (terminalEvent .completed))
-  expect (racedCompletion.machine.state == .closed .completed &&
-      racedCompletion.jobs.isEmpty)
-    "racing completion was not consumed exactly once"
+  for (label, policy) in cancellationPolicies do
+    let startedMachine ← started policy
+    let canceledStarted ← getOk s!"{label} cancel after Child start failed"
+      (cancel startedMachine "stop child")
+    let sendsRequest := policy != .ABANDON
+    let resolvesImmediately := policy == .ABANDON || policy == .TRY_CANCEL
+    expect (canceledStarted.commands.size == (if sendsRequest then 1 else 0) &&
+        canceledStarted.jobs.size == (if resolvesImmediately then 1 else 0))
+      s!"{label}: started cancellation used the wrong policy effects"
+    if sendsRequest then
+      match (canceledStarted.commands[0]? : Option Command.Intent) with
+      | some (.requestCancelExternalWorkflow attributes) =>
+          expect (attributes.run_id == "child-run" &&
+              attributes.child_workflow_only)
+            s!"{label}: started cancellation lost its run identity"
+      | _ => fail s!"{label}: started cancellation emitted the wrong command"
+    if resolvesImmediately then
+      match canceledStarted.jobs[0]? with
+      | some job => checkCanceledResultJob job none
+      | none => fail s!"{label}: started immediate cancellation omitted its result"
 
-  let initiatedAgain ← initiated
-  let cancellation ← getOk "second initiated cancellation failed"
+  let requestedMachine ← initiated .WAIT_CANCELLATION_REQUESTED
+  let requested ← getOk "wait-requested cancellation failed"
+    (cancel requestedMachine "parent canceled" firstDetails)
+  let acknowledged ← getOk "wait-requested acknowledgment failed"
+    (applyCancellationRequestResolution requested.machine (some (eventId 8))
+      .succeeded)
+  expect (acknowledged.machine.resultResolutionSettled &&
+      acknowledged.jobs.size == 1)
+    "wait-requested did not resolve on the positive acknowledgment"
+  match acknowledged.jobs[0]? with
+  | some job =>
+      checkCanceledResultJob job (some 8) 0 "" (some "first".toUTF8)
+  | none => fail "wait-requested acknowledgment omitted its result"
+  let duplicateAck ← getOk "duplicate wait-requested acknowledgment failed"
+    (applyCancellationRequestResolution acknowledged.machine (some (eventId 8))
+      .succeeded)
+  expect duplicateAck.jobs.isEmpty
+    "wait-requested acknowledgment resolved the Child twice"
+  let startedAfterAck ← getOk "Child start after acknowledgment failed"
+    (applyEvent duplicateAck.machine (startedEvent (eventId := 9)))
+  let terminalAfterAck ← getOk "Child terminal after acknowledgment failed"
+    (applyEvent startedAfterAck.machine
+      (terminalEvent .completed (eventId := 10) (startedEventId := 9)))
+  expect (startedAfterAck.jobs.size == 1 && terminalAfterAck.jobs.isEmpty)
+    "acknowledgment-first race lost start custody or resolved twice"
+  match startedAfterAck.jobs[0]? with
+  | some job => checkStartJob job "started" (some 9)
+  | none => fail "acknowledgment-first race omitted the real Child start"
+
+  let terminalWinnerMachine ← initiated .WAIT_CANCELLATION_REQUESTED
+  let terminalWinner ← getOk "terminal-winner cancellation failed"
+    (cancel terminalWinnerMachine "parent canceled")
+  let terminalWinnerStarted ← getOk "terminal-winner start failed"
+    (applyEvent terminalWinner.machine startedEvent)
+  let terminalWon ← getOk "terminal-winner completion failed"
+    (applyEvent terminalWinnerStarted.machine (terminalEvent .completed))
+  let lateAck ← getOk "late cancellation acknowledgment failed"
+    (applyCancellationRequestResolution terminalWon.machine (some (eventId 8))
+      .succeeded)
+  expect (terminalWon.jobs.size == 1 && lateAck.jobs.isEmpty)
+    "terminal-first wait-requested race resolved twice"
+  match terminalWon.jobs[0]? with
+  | some job => checkResultJob job .completed
+  | none => fail "terminal-first race omitted the actual result"
+
+  let failedRequestMachine ← initiated .WAIT_CANCELLATION_REQUESTED
+  let failedRequestCancel ← getOk "failed-request cancellation failed"
+    (cancel failedRequestMachine "parent canceled")
+  let failedRequest ← getOk "failed cancellation request was rejected"
+    (applyCancellationRequestResolution failedRequestCancel.machine
+      (some (eventId 8)) (.failed { «message» := "request failed" }))
+  expect (!failedRequest.machine.resultResolutionSettled &&
+      failedRequest.jobs.isEmpty)
+    "failed cancellation request incorrectly acknowledged delivery"
+  let failedRequestStarted ← getOk "start after failed request failed"
+    (applyEvent failedRequest.machine (startedEvent (eventId := 9)))
+  let resultAfterFailure ← getOk "terminal after failed request failed"
+    (applyEvent failedRequestStarted.machine
+      (terminalEvent .completed (eventId := 10) (startedEventId := 9)))
+  expect (resultAfterFailure.jobs.size == 1)
+    "failed cancellation request suppressed the actual Child result"
+  match resultAfterFailure.jobs[0]? with
+  | some job => checkResultJob job .completed (some 10) 9
+  | none => fail "failed cancellation request omitted the actual result"
+
+  let waitCompletedMachine ← initiated .WAIT_CANCELLATION_COMPLETED
+  let waitCompletedCancel ← getOk "wait-completed cancellation failed"
+    (cancel waitCompletedMachine "parent canceled")
+  let waitCompletedAck ← getOk "wait-completed acknowledgment failed"
+    (applyCancellationRequestResolution waitCompletedCancel.machine
+      (some (eventId 8)) .succeeded)
+  expect (!waitCompletedAck.machine.resultResolutionSettled &&
+      waitCompletedAck.jobs.isEmpty)
+    "wait-completed resolved on request acknowledgment"
+  let waitCompletedStarted ← getOk "wait-completed start after ack failed"
+    (applyEvent waitCompletedAck.machine (startedEvent (eventId := 9)))
+  let waitCompletedTerminal ← getOk "wait-completed terminal failed"
+    (applyEvent waitCompletedStarted.machine
+      (terminalEvent .canceled (eventId := 10) (startedEventId := 9)))
+  match waitCompletedTerminal.jobs[0]? with
+  | some job =>
+      checkCanceledResultJob job (some 10) 9 "child-run"
+        (some "cancel-details".toUTF8)
+  | none => fail "wait-completed omitted its recorded cancellation"
+
+  let startedRequestedMachine ← started .WAIT_CANCELLATION_REQUESTED
+  let startedRequested ← getOk "started wait-requested cancellation failed"
+    (cancel startedRequestedMachine "parent canceled" firstDetails)
+  let startedAcknowledged ← getOk "started wait-requested ack failed"
+    (applyCancellationRequestResolution startedRequested.machine
+      (some (eventId 8)) .succeeded)
+  match startedAcknowledged.jobs[0]? with
+  | some job =>
+      checkCanceledResultJob job (some 8) 6 "child-run"
+        (some "first".toUTF8)
+  | none => fail "started wait-requested acknowledgment omitted its result"
+
+  let initiatedAgain ← initiated .TRY_CANCEL
+  let cancellation ← getOk "initiated try-cancel failed"
     (cancel initiatedAgain "parent canceled")
+  let tryAck ← getOk "TRY_CANCEL acknowledgment failed"
+    (applyCancellationRequestResolution cancellation.machine
+      (some (eventId 8)) .succeeded)
+  expect tryAck.jobs.isEmpty
+    "TRY_CANCEL acknowledgment repeated its immediate result"
   let racedFailure ← getOk "start failure after cancellation failed"
-    (applyEvent cancellation.machine startFailedEvent)
+    (applyEvent tryAck.machine startFailedEvent)
   expect (racedFailure.machine.state == .startFailed &&
-      racedFailure.jobs.isEmpty)
-    "racing start failure repeated a settled resolution"
-
-  let startedMachine ← started
-  let canceledStarted ← getOk "cancel after child start failed"
-    (cancel startedMachine "stop child")
-  match (canceledStarted.commands[0]? : Option Command.Intent) with
-  | some (.requestCancelExternalWorkflow attributes) =>
-      expect (attributes.run_id == "child-run" &&
-          attributes.child_workflow_only)
-        "started-child cancellation lost its run identity"
-  | _ => fail "started-child cancellation emitted the wrong command"
-  let recordedCancel ← getOk "recorded child cancellation failed"
-    (applyEvent canceledStarted.machine (terminalEvent .canceled))
-  expect (recordedCancel.machine.state == .closed .canceled &&
-      recordedCancel.jobs.isEmpty)
-    "recorded cancellation repeated the local resolution"
+      racedFailure.jobs.size == 1)
+    "real start failure did not settle the start waiter after cancellation"
+  match racedFailure.jobs[0]? with
+  | some job => checkStartJob job "failed" (some 6)
+  | none => fail "start failure after cancellation emitted no resolution"
 
   let completionWinner ← started
   let completed ← getOk "completion-first race failed"

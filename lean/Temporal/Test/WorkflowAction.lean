@@ -80,7 +80,7 @@ private def testOrderedInterpretationAndElision : IO Unit := do
     Machine.Store.empty #[
       .createActivity (seq 1) .tryCancel activity,
       .createTimer (seq 2) timer,
-      .createChild (seq 3) child,
+      .createChild (seq 3) child .detached .TRY_CANCEL,
       .createExternalSignal (seq 4) signal,
       .createExternalCancellation (seq 5) cancellation,
       .cancelTimer (seq 2),
@@ -93,6 +93,12 @@ private def testOrderedInterpretationAndElision : IO Unit := do
   expect (finalized.commands.map kind == #[
       .activity, .child, .signal, .cancellation, .marker, .terminal
     ]) "action interpretation changed FIFO order or failed Timer elision"
+  match finalized.store.children[0]? with
+  | some entry =>
+      expect (entry.machine.cancellationType == .TRY_CANCEL &&
+          entry.cancellationScope == .detached)
+        "Child action lost its cancellation policy or scope"
+  | none => fail "Child action was not retained"
   let drained := Machine.Store.drainJobs finalized.store
   expect (drained.jobs.size == 1)
     "same-turn Timer cancellation did not retain its local resolution"

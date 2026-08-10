@@ -731,18 +731,28 @@ end LocalActivity
 
 namespace Child
 
+abbrev CancellationType := Machine.Child.CancellationType
+
 structure Handle where
   private mk ::
   seq : Activation.OperationSeq
 deriving BEq, Repr
 
+/--
+Start one Child Workflow. The language default waits for the Child to finish
+after cancellation. Set the trailing named `cancellationType` argument to
+`TRY_CANCEL`, `ABANDON`, or `WAIT_CANCELLATION_REQUESTED` for the other
+generated SDK Core policies.
+-/
 def start
     (attributes : Command.StartChildWorkflowAttributes)
-    (cancellationScope : CancellationScope := .inherit) :
+    (cancellationScope : CancellationScope := .inherit)
+    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
     StatefulWorkflow Shared Handle :=
   ⟨fun next =>
     .allocateOperation .child fun seq =>
-      .emit (.createChild seq attributes cancellationScope) (next ⟨seq⟩)⟩
+      .emit (.createChild seq attributes cancellationScope cancellationType)
+        (next ⟨seq⟩)⟩
 
 def cancel
     (handle : Handle)

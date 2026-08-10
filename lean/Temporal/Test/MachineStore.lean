@@ -232,6 +232,25 @@ private def cancelRequested
   })
 }
 
+private def cancelFailed
+    (eventId initiatedEventId workflowTaskCompletedEventId : Int64)
+    (control workflowId runId : String) : Event := {
+  event eventId Temporal.Proto.eventRequestCancelExternalWorkflowExecutionFailed with
+  attributes := some
+    (.request_cancel_external_workflow_execution_failed_event_attributes {
+    cause :=
+      .CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+    «namespace» := "payments"
+    workflow_execution := some {
+      workflow_id := workflowId
+      run_id := runId
+    }
+    initiated_event_id := initiatedEventId
+    control := control
+  })
+}
+
 private def workflowCompleted
     (eventId workflowTaskCompletedEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowExecutionCompleted with
@@ -707,8 +726,15 @@ private def testChildAndExternalRouting : IO Unit := do
     (.child (.nondeterminism (.namespaceMismatch 1 "payments" "other")))
     "Child initiation accepted namespace drift"
 
-private def testChildCancellationAuxiliary : IO Unit := do
-  let child ← getOk "Child allocation failed" (createChild empty childAttributes)
+private structure ChildCancellationFixture where
+  store : Store
+  seq : Activation.OperationSeq
+  command : Command.RequestCancelExternalWorkflowAttributes
+
+private def childCancellationFixture
+    (policy : Machine.Child.CancellationType) : IO ChildCancellationFixture := do
+  let child ← getOk "Child allocation failed"
+    (createChild empty childAttributes (cancellationType := policy))
   let first ← getOk "Child start finalization failed"
     (finalizeCommands child.store)
   let childId ← childControl first.commands
@@ -720,35 +746,49 @@ private def testChildCancellationAuxiliary : IO Unit := do
     (finalizeCommands canceled)
   expect (second.commands.map commandKind == #[.cancelExternal])
     "Child cancellation did not materialize through External.CancelRequest"
-  let cancel ← cancelCommand second.commands
-  expect (cancel.workflow_id == "child-1" && cancel.run_id.isEmpty &&
-      cancel.child_workflow_only && !cancel.control.isEmpty)
+  let command ← cancelCommand second.commands
+  expect (command.workflow_id == "child-1" && command.run_id.isEmpty &&
+      command.child_workflow_only && !command.control.isEmpty)
     "Child cancellation auxiliary changed target identity"
-  let localDrain := drainJobs second.store
-  expect (localDrain.jobs.size == 2 &&
-      sourceIds localDrain.jobs == #[none, none])
-    "pre-start Child cancellation did not settle both awaits"
+  pure { store := second.store, seq := child.seq, command }
+
+private def testChildCancellationAuxiliary : IO Unit := do
+  let tryCancel ← childCancellationFixture .TRY_CANCEL
+  let localDrain := drainJobs tryCancel.store
+  expect (localDrain.jobs.size == 1 &&
+      sourceIds localDrain.jobs == #[none])
+    "TRY_CANCEL did not publish exactly one immediate Child result"
+  match localDrain.jobs[0]? with
+  | some job =>
+      match job.variant with
+      | .resolveChild resolution =>
+          expect (resolution.seq == tryCancel.seq)
+            "TRY_CANCEL resolved the wrong Child operation"
+      | _ => fail "TRY_CANCEL exposed a non-Child resolution"
+  | none => fail "TRY_CANCEL omitted its immediate result"
   let nextTimer ← getOk "post-cancellation Timer allocation failed"
     (createTimer localDrain.store (timerAttributes "timer-after-child-cancel"))
-  expect (nextTimer.seq.value == child.seq.value + 1)
+  expect (nextTimer.seq.value == tryCancel.seq.value + 1)
     "internal Child cancellation consumed a public operation sequence"
-  match localDrain.jobs[0]?, localDrain.jobs[1]? with
-  | some first, some second =>
-      match first.variant, second.variant with
-      | .resolveChildStart _, .resolveChild _ => pure ()
-      | _, _ => fail "Child cancellation local jobs used wrong order"
-  | _, _ => fail "Child cancellation omitted a local resolution"
-
   let raced ← getOk "Child cancellation race History failed"
     (applyEvents localDrain.store #[
       childStarted 11 10,
-      cancelInitiated 12 cancel.control "child-1" "child-run" 9,
+      cancelInitiated 12 tryCancel.command.control "child-1" "child-run" 9,
       cancelRequested 13 12 "child-1" "child-run",
       childCompleted 14 10 11
     ])
   let afterRace := drainJobs raced
-  expect afterRace.jobs.isEmpty
-    "Child cancellation auxiliary or racing terminal resolved twice"
+  expect (afterRace.jobs.size == 1 &&
+      sourceIds afterRace.jobs == #[some 11])
+    "TRY_CANCEL did not retain the real Child-start resolution"
+  match afterRace.jobs[0]? with
+  | some job =>
+      match job.variant with
+      | .resolveChildStart resolution =>
+          expect (resolution.seq == tryCancel.seq)
+            "TRY_CANCEL Child-start event resolved the wrong operation"
+      | _ => fail "TRY_CANCEL racing history exposed the wrong job"
+  | none => fail "TRY_CANCEL racing Child start emitted no resolution"
   match afterRace.store.children[0]? with
   | some entry =>
       expect (entry.machine.state == .closed .completed)
@@ -756,9 +796,115 @@ private def testChildCancellationAuxiliary : IO Unit := do
   | none => fail "Child machine was discarded during cancellation race"
   match afterRace.store.externalCancels[0]? with
   | some entry =>
-      expect (!entry.deliverResolution && entry.machine.state == .requested)
-        "internal External.CancelRequest was not retained and suppressed"
+      expect (entry.resolutionOwner == .child tryCancel.seq &&
+          entry.machine.state == .requested)
+        "internal External.CancelRequest lost explicit Child ownership"
   | none => fail "Child cancellation auxiliary was not retained"
+
+  let waitRequested ← childCancellationFixture .WAIT_CANCELLATION_REQUESTED
+  let beforeAck := drainJobs waitRequested.store
+  expect beforeAck.jobs.isEmpty
+    "WAIT_CANCELLATION_REQUESTED resolved before acknowledgment"
+  let acknowledged ← getOk "Child cancellation acknowledgment routing failed"
+    (applyEvents beforeAck.store #[
+      childStarted 11 10,
+      cancelInitiated 12 waitRequested.command.control
+        "child-1" "child-run" 9,
+      cancelRequested 13 12 "child-1" "child-run"
+    ])
+  let acknowledgedDrain := drainJobs acknowledged
+  expect (sourceIds acknowledgedDrain.jobs == #[some 11, some 13])
+    "WAIT_CANCELLATION_REQUESTED changed start/acknowledgment order"
+  match acknowledgedDrain.jobs[0]?, acknowledgedDrain.jobs[1]? with
+  | some first, some second =>
+      match first.variant, second.variant with
+      | .resolveChildStart start, .resolveChild result =>
+          expect (start.seq == waitRequested.seq &&
+              result.seq == waitRequested.seq)
+            "WAIT_CANCELLATION_REQUESTED resolved the wrong Child"
+      | _, _ =>
+          fail "WAIT_CANCELLATION_REQUESTED exposed an external-cancel job"
+  | _, _ => fail "WAIT_CANCELLATION_REQUESTED omitted a Child resolution"
+  let afterAckTerminal ← getOk "acknowledgment-first Child terminal failed"
+    (applyEvents acknowledgedDrain.store #[childCompleted 14 10 11])
+  expect (drainJobs afterAckTerminal).jobs.isEmpty
+    "acknowledgment-first race resolved the Child twice"
+
+  let terminalFirst ← childCancellationFixture .WAIT_CANCELLATION_REQUESTED
+  let terminalFirstRouted ← getOk "terminal-first Child race failed"
+    (applyEvents terminalFirst.store #[
+      childStarted 11 10,
+      childCompleted 12 10 11,
+      cancelInitiated 13 terminalFirst.command.control
+        "child-1" "child-run" 9,
+      cancelRequested 14 13 "child-1" "child-run"
+    ])
+  let terminalFirstDrain := drainJobs terminalFirstRouted
+  expect (sourceIds terminalFirstDrain.jobs == #[some 11, some 12])
+    "terminal-first acknowledgment race resolved twice"
+
+  let failedRequest ← childCancellationFixture .WAIT_CANCELLATION_REQUESTED
+  let failedRouted ← getOk "failed Child cancellation request routing failed"
+    (applyEvents failedRequest.store #[
+      childStarted 11 10,
+      cancelInitiated 12 failedRequest.command.control
+        "child-1" "child-run" 9,
+      cancelFailed 13 12 9 failedRequest.command.control
+        "child-1" "child-run",
+      childCompleted 14 10 11
+    ])
+  let failedDrain := drainJobs failedRouted
+  expect (sourceIds failedDrain.jobs == #[some 11, some 14])
+    "failed cancellation request suppressed or replaced the Child result"
+  match failedDrain.store.externalCancels[0]? with
+  | some entry =>
+      expect (entry.resolutionOwner == .child failedRequest.seq &&
+          entry.machine.state == .failed)
+        "failed Child cancellation auxiliary lost retained ownership"
+  | none => fail "failed Child cancellation auxiliary was discarded"
+
+  let waitCompleted ← childCancellationFixture .WAIT_CANCELLATION_COMPLETED
+  let waitCompletedAck ← getOk "WAIT_CANCELLATION_COMPLETED routing failed"
+    (applyEvents waitCompleted.store #[
+      childStarted 11 10,
+      cancelInitiated 12 waitCompleted.command.control
+        "child-1" "child-run" 9,
+      cancelRequested 13 12 "child-1" "child-run"
+    ])
+  let waitCompletedDrain := drainJobs waitCompletedAck
+  expect (sourceIds waitCompletedDrain.jobs == #[some 11])
+    "WAIT_CANCELLATION_COMPLETED resolved on request acknowledgment"
+  let waitCompletedTerminal ← getOk "wait-completed terminal routing failed"
+    (applyEvents waitCompletedDrain.store #[childCompleted 14 10 11])
+  expect (sourceIds (drainJobs waitCompletedTerminal).jobs == #[some 14])
+    "WAIT_CANCELLATION_COMPLETED omitted the actual Child result"
+
+  let abandoned ← getOk "ABANDON Child allocation failed"
+    (createChild empty childAttributes (cancellationType := .ABANDON))
+  let abandonedFirst ← getOk "ABANDON Child start finalization failed"
+    (finalizeCommands abandoned.store)
+  let abandonedControl ← childControl abandonedFirst.commands
+  let abandonedInitiated ← getOk "ABANDON Child initiation failed"
+    (applyEvents abandonedFirst.store #[childInitiated 10 abandonedControl 9])
+  let abandonedCanceled ← getOk "ABANDON Child cancellation failed"
+    (cancelChild abandonedInitiated abandoned.seq "leave running")
+  let abandonedFinal ← getOk "ABANDON Child finalization failed"
+    (finalizeCommands abandonedCanceled)
+  expect (abandonedFinal.commands.isEmpty &&
+      abandonedFinal.store.externalCancels.isEmpty)
+    "ABANDON emitted or retained an external cancellation request"
+  let abandonedDrain := drainJobs abandonedFinal.store
+  expect (abandonedDrain.jobs.size == 1 &&
+      sourceIds abandonedDrain.jobs == #[none])
+    "ABANDON did not publish one immediate Child result"
+  let abandonedHistory ← getOk "ABANDON late Child history failed"
+    (applyEvents abandonedDrain.store #[
+      childStarted 11 10,
+      childCompleted 12 10 11
+    ])
+  let abandonedHistoryDrain := drainJobs abandonedHistory
+  expect (sourceIds abandonedHistoryDrain.jobs == #[some 11])
+    "ABANDON lost the real start or repeated its Child result"
 
 private def testTerminalOrderAndCorrelation : IO Unit := do
   let timer ← getOk "Timer allocation failed" (createTimer empty timerAttributes)

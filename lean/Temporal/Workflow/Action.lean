@@ -42,6 +42,8 @@ inductive Action where
       (seq : OperationSeq)
       (attributes : Command.StartChildWorkflowAttributes)
       (cancellationScope : CancellationScope := .inherit)
+      (cancellationType : Machine.Child.CancellationType :=
+        .WAIT_CANCELLATION_COMPLETED)
   | cancelChild
       (seq : OperationSeq) (reason : String := "")
       (details : Option Activation.Payloads := none)
@@ -92,9 +94,10 @@ def apply (store : Store) : Action → Except Error Store
       acceptAllocation .timer seq
         (Machine.Store.createTimer store attributes cancellationScope)
   | .cancelTimer seq => fromStore (Machine.Store.cancelTimer store seq)
-  | .createChild seq attributes cancellationScope =>
+  | .createChild seq attributes cancellationScope cancellationType =>
       acceptAllocation .child seq
-        (Machine.Store.createChild store attributes cancellationScope)
+        (Machine.Store.createChild store attributes cancellationScope
+          cancellationType)
   | .cancelChild seq reason details =>
       fromStore (Machine.Store.cancelChild store seq reason details)
   | .createExternalSignal seq attributes cancellationScope =>

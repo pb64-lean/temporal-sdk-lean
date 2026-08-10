@@ -123,6 +123,15 @@ canceled in global operation order. These operations accept an explicit
 `CancellationScope.detached` when they must remain live; user-created external
 cancellation requests are never retracted by root cancellation. Sticky session
 advancement and full replay produce byte-identical cancellation commands.
+Child Workflow cancellation uses the generated SDK Core policy type.
+`WAIT_CANCELLATION_COMPLETED` is the explicit language default and waits for
+the actual Child terminal event; `WAIT_CANCELLATION_REQUESTED` resolves when
+the server records that the child-only cancellation request was received;
+`TRY_CANCEL` sends that request and resolves immediately; and `ABANDON`
+resolves immediately without sending it. After durable initiation, only the
+recorded Child-start or start-failed event settles the start handle. Child-owned
+external cancellation acknowledgments remain internal and never appear as a
+second user-visible external-cancellation operation.
 The layer also provides generic marker/Search Attribute/Memo commands,
 replay-safe side effects, and durable `patched`/`deprecatePatch` code-evolution
 decisions with current and legacy Temporal marker compatibility. A live

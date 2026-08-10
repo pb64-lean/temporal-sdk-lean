@@ -666,6 +666,12 @@ private def findResolutionFor
     (fun record => record.seq == seq && record.kind.operation == kind)
     scheduler.resolutions
 
+private def compatibleOperationKinds
+    (left right : OperationKind) : Bool :=
+  left == right ||
+    (left == .childStart && right == .childResult) ||
+    (left == .childResult && right == .childStart)
+
 private def findIncompatibleResolution
     (scheduler : Scheduler Program Result)
     (seq : OperationSeq) (requested : OperationKind) :
@@ -673,13 +679,24 @@ private def findIncompatibleResolution
   findWhere
     (fun record =>
       record.seq == seq &&
-        !(record.kind.operation == .childStart && requested == .childResult))
+        !compatibleOperationKinds record.kind.operation requested)
     scheduler.resolutions
 
-private def findOperationWaiter
-    (scheduler : Scheduler Program Result) (seq : OperationSeq) :
+private def findOperationWaiterFor
+    (scheduler : Scheduler Program Result)
+    (seq : OperationSeq) (kind : OperationKind) :
     Option (OperationWaiter Program) :=
-  findWhere (fun waiter => waiter.seq == seq) scheduler.operationWaiters
+  findWhere (fun waiter => waiter.seq == seq && waiter.kind == kind)
+    scheduler.operationWaiters
+
+private def findIncompatibleOperationWaiter
+    (scheduler : Scheduler Program Result)
+    (seq : OperationSeq) (requested : OperationKind) :
+    Option (OperationWaiter Program) :=
+  findWhere
+    (fun waiter => waiter.seq == seq &&
+      !compatibleOperationKinds waiter.kind requested)
+    scheduler.operationWaiters
 
 private def findKnownOperation
     (scheduler : Scheduler Program Result)
@@ -696,8 +713,7 @@ private def findIncompatibleKnownOperation
   findWhere
     (fun registration =>
       registration.seq == seq && registration.kind != requested &&
-        !((registration.kind == .childStart && requested == .childResult) ||
-          (registration.kind == .childResult && requested == .childStart)))
+        !compatibleOperationKinds registration.kind requested)
     scheduler.knownOperations
 
 private def removeKnownOperation
@@ -726,12 +742,12 @@ private def trackOperation
   | some registration =>
       throw (.conflictingWaitRegistration seq registration.kind kind)
   | none => pure ()
-  match findOperationWaiter scheduler seq with
+  match findOperationWaiterFor scheduler seq kind with
+  | some _ => throw (.duplicateWaitRegistration (.operation kind seq))
+  | none => pure ()
+  match findIncompatibleOperationWaiter scheduler seq kind with
   | some waiter =>
-      if waiter.kind == kind then
-        throw (.duplicateWaitRegistration (.operation kind seq))
-      else
-        throw (.conflictingWaitRegistration seq waiter.kind kind)
+      throw (.conflictingWaitRegistration seq waiter.kind kind)
   | none => pure {
       scheduler with
       knownOperations := scheduler.knownOperations ++ [{ seq, kind }]
@@ -758,12 +774,12 @@ private def registerOperation
     (kind : OperationKind)
     (resume : OperationResolution → Option Program) :
     Except Error (Scheduler Program Result) := do
-  match findOperationWaiter scheduler seq with
+  match findOperationWaiterFor scheduler seq kind with
+  | some _ => throw (.duplicateWaitRegistration (.operation kind seq))
+  | none => pure ()
+  match findIncompatibleOperationWaiter scheduler seq kind with
   | some waiter =>
-      if waiter.kind == kind then
-        throw (.duplicateWaitRegistration (.operation kind seq))
-      else
-        throw (.conflictingWaitRegistration seq waiter.kind kind)
+      throw (.conflictingWaitRegistration seq waiter.kind kind)
   | none => pure ()
   match takeFirstWhere
       (fun resolution : OperationResolution =>
@@ -825,7 +841,8 @@ private def resolveOperation
       throw (.conflictingResolution seq previous.kind resolutionKind)
   | none => pure ()
   match takeFirstWhere
-      (fun waiter : OperationWaiter Program => waiter.seq == seq)
+      (fun waiter : OperationWaiter Program =>
+        waiter.seq == seq && waiter.kind == resolutionKind.operation)
       scheduler.operationWaiters with
   | none =>
       match findKnownOperation scheduler seq resolutionKind.operation with
@@ -841,25 +858,21 @@ private def resolveOperation
           }]
         }
   | some (waiter, remaining) =>
-      if waiter.kind != resolutionKind.operation then
-        throw (.resolutionWaitMismatch
-          seq waiter.kind resolutionKind.operation)
-      else
-        match waiter.resume resolution with
-        | none =>
-            throw (.resolutionWaitMismatch
-              seq waiter.kind resolutionKind.operation)
-        | some program =>
-            pure <| enqueue {
-              scheduler with
-              operationWaiters := remaining
-              knownOperations := removeKnownOperation scheduler seq
-                resolutionKind.operation
-              resolutions := scheduler.resolutions ++ [{
-                seq
-                kind := resolutionKind
-              }]
-            } { id := waiter.fiberId, program }
+      match waiter.resume resolution with
+      | none =>
+          throw (.resolutionWaitMismatch
+            seq waiter.kind resolutionKind.operation)
+      | some program =>
+          pure <| enqueue {
+            scheduler with
+            operationWaiters := remaining
+            knownOperations := removeKnownOperation scheduler seq
+              resolutionKind.operation
+            resolutions := scheduler.resolutions ++ [{
+              seq
+              kind := resolutionKind
+            }]
+          } { id := waiter.fiberId, program }
 
 private def registerSignal
     (scheduler : Scheduler Program Result)

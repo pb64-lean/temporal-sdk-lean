@@ -394,6 +394,88 @@ private def testAllocatedChildCanAwaitBothPhases : IO Unit := do
     "allocated Child phases resumed out of order"
   expectCompleted completed "allocated-child" "allocated Child phase run"
 
+private def testChildResultCanPrecedeStart : IO Unit := do
+  let root : Program :=
+    .allocate .child fun childSeq =>
+      .childStart childSeq fun startResult =>
+        match startResult with
+        | .started runId =>
+            .emit s!"started-{runId}" <| .childResult childSeq fun result =>
+              match result with
+              | .canceled _ => .complete "result-before-start"
+              | _ => .complete "wrong-child-result"
+        | _ => .complete "wrong-child-start"
+  let waiting ← runOk "result-before-start Child did not register"
+    (Scheduler.create root)
+  let some childRegistration := waiting.scheduler.knownOperations.head?
+    | fail "result-before-start Child lost its operation registration"
+  let childSeq := childRegistration.seq
+  let resultFirst ← getOk "Child result conflicted with the start waiter" <|
+    waiting.scheduler.ingestAt (timestamp 42) #[{
+      sourceEventId := none
+      variant := .resolveChild {
+        seq := childSeq
+        resolution := .canceled { «message» := "canceled" }
+      }
+    }]
+  expect (resultFirst.pendingResolutions.length == 1 &&
+      resultFirst.operationWaiters.length == 1)
+    "result-before-start was not buffered beside its start waiter"
+  let startedLater ← getOk "Child start after buffered result failed" <|
+    resultFirst.ingestAt (timestamp 43) #[{
+      sourceEventId := none
+      variant := .resolveChildStart {
+        seq := childSeq
+        resolution := .started "late-run"
+      }
+    }]
+  let completed ← runOk "buffered Child result did not resume after start"
+    startedLater
+  expect (completed.actions == #["started-late-run"])
+    "result-before-start resumed the wrong Child phase"
+  expectCompleted completed "result-before-start" "result-before-start Child"
+
+  let concurrent : Program :=
+    .allocate .child fun operationSeq =>
+      .spawn
+        (.childStart operationSeq fun resolution =>
+          match resolution with
+          | .started _ => .complete "start-observed"
+          | _ => .complete "wrong-start")
+        fun startFiber =>
+          .childResult operationSeq fun resolution =>
+            match resolution with
+            | .canceled _ =>
+                .join startFiber fun _ => .complete "concurrent-child-phases"
+            | _ => .complete "wrong-result"
+  let concurrentWaiting ← runOk "compatible Child waiters conflicted"
+    (Scheduler.create concurrent)
+  expect (concurrentWaiting.scheduler.operationWaiters.length == 2)
+    "Child start and result waiters did not coexist"
+  let some registration := concurrentWaiting.scheduler.knownOperations.head?
+    | fail "concurrent Child lost its operation registration"
+  let concurrentResolved ← getOk "reverse Child resolutions conflicted" <|
+    concurrentWaiting.scheduler.ingestAt (timestamp 44) #[
+      {
+        sourceEventId := none
+        variant := .resolveChild {
+          seq := registration.seq
+          resolution := .canceled { «message» := "canceled" }
+        }
+      },
+      {
+        sourceEventId := none
+        variant := .resolveChildStart {
+          seq := registration.seq
+          resolution := .started "concurrent-run"
+        }
+      }
+    ]
+  let concurrentCompleted ← runOk "reverse Child resolutions did not finish"
+    concurrentResolved
+  expectCompleted concurrentCompleted "concurrent-child-phases"
+    "concurrent Child phases"
+
 private def testResolutionBeforeAwait : IO Unit := do
   let activitySeq := seq 31
   let root : Program := .track .activity activitySeq <| .quiesce <|
@@ -631,6 +713,7 @@ def run : IO Unit := do
   testExactOperationRouting
   testChildPhasesShareSequence
   testAllocatedChildCanAwaitBothPhases
+  testChildResultCanPrecedeStart
   testResolutionBeforeAwait
   testQuiescenceAndCancellation
   testRootClosureAbandonsRetainedFiber

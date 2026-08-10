@@ -137,14 +137,81 @@ private def timerFired (eventId startedEventId : Int64) : Event := {
 
 private def childInitiated
     (eventId workflowTaskCompletedEventId : Int64)
-    (control : String) : Event := {
+    (control : String) (workflowId : String := "child-1") : Event := {
   event eventId Temporal.Proto.eventStartChildWorkflowExecutionInitiated with
   attributes := some (.start_child_workflow_execution_initiated_event_attributes {
     «namespace» := "payments"
-    workflow_id := "child-1"
+    workflow_id := workflowId
     workflow_type := some { name := "ChildWorkflow" }
     control
     workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
+private def childStarted
+    (eventId initiatedEventId : Int64)
+    (workflowId : String := "child-1")
+    (runId : String := "child-run") : Event := {
+  event eventId Temporal.Proto.eventChildWorkflowExecutionStarted with
+  attributes := some (.child_workflow_execution_started_event_attributes {
+    «namespace» := "payments"
+    initiated_event_id := initiatedEventId
+    workflow_execution := some {
+      workflow_id := workflowId
+      run_id := runId
+    }
+    workflow_type := some { name := "ChildWorkflow" }
+  })
+}
+
+private def childCompleted
+    (eventId initiatedEventId startedEventId : Int64)
+    (workflowId : String := "child-1")
+    (runId : String := "child-run") : Event := {
+  event eventId Temporal.Proto.eventChildWorkflowExecutionCompleted with
+  attributes := some (.child_workflow_execution_completed_event_attributes {
+    result := some { payloads := #[] }
+    «namespace» := "payments"
+    workflow_execution := some {
+      workflow_id := workflowId
+      run_id := runId
+    }
+    workflow_type := some { name := "ChildWorkflow" }
+    initiated_event_id := initiatedEventId
+    started_event_id := startedEventId
+  })
+}
+
+private def childCancelInitiated
+    (eventId workflowTaskCompletedEventId : Int64)
+    (control workflowId runId : String) : Event := {
+  event eventId
+    Temporal.Proto.eventRequestCancelExternalWorkflowExecutionInitiated with
+  attributes := some
+    (.request_cancel_external_workflow_execution_initiated_event_attributes {
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+    «namespace» := "payments"
+    workflow_execution := some {
+      workflow_id := workflowId
+      run_id := runId
+    }
+    control
+    child_workflow_only := true
+  })
+}
+
+private def childCancelRequested
+    (eventId initiatedEventId : Int64)
+    (workflowId runId : String) : Event := {
+  event eventId Temporal.Proto.eventExternalWorkflowExecutionCancelRequested with
+  attributes := some
+    (.external_workflow_execution_cancel_requested_event_attributes {
+    initiated_event_id := initiatedEventId
+    «namespace» := "payments"
+    workflow_execution := some {
+      workflow_id := workflowId
+      run_id := runId
+    }
   })
 }
 
@@ -1927,6 +1994,11 @@ private def requireChildCanceled :
   | .canceled _ => pure ()
   | _ => Workflow.failMessage "Child result cancellation did not resolve"
 
+private def requireChildCompleted :
+    Activation.ChildResolution → Workflow Unit
+  | .completed _ => pure ()
+  | _ => Workflow.failMessage "Child terminal completion did not resolve"
+
 private def requireExternalCanceled :
     Activation.ExternalResolution → Workflow Unit
   | .canceled _ => pure ()
@@ -2217,50 +2289,191 @@ private def testTypedOperationWaits : IO Unit := do
       | .error error => fail s!"local Workflow result was invalid: {repr error}"
   | _ => fail "local operation Workflow did not complete successfully"
 
-private def childResultWorkflow (_ : Unit) : Workflow String := do
-  let child ← Child.start childAttributes
+private def childPolicyWorkflow (_ : Unit) : Workflow String := do
+  let waitCompleted ← Child.start {
+    childAttributes with workflow_id := "child-wait-completed"
+  }
+  let tryCancel ← Child.start {
+    childAttributes with workflow_id := "child-try"
+  } (cancellationType := .TRY_CANCEL)
+  let abandon ← Child.start {
+    childAttributes with workflow_id := "child-abandon"
+  } (cancellationType := .ABANDON)
+  let waitRequested ← Child.start {
+    childAttributes with workflow_id := "child-wait-requested"
+  } (cancellationType := .WAIT_CANCELLATION_REQUESTED)
   Workflow.quiesce
-  Child.cancel child "parent canceled"
-  requireChildStartCanceled (← Child.awaitStarted child)
-  requireChildCanceled (← Child.awaitResult child)
-  pure "child canceled"
+  Child.cancel waitCompleted "wait for completion"
+  Child.cancel tryCancel "try cancellation"
+  Child.cancel abandon "abandon child"
+  Child.cancel waitRequested "wait for acknowledgment"
+  requireChildCanceled (← Child.awaitResult tryCancel)
+  requireChildCanceled (← Child.awaitResult abandon)
+  Workflow.recordMarker markerAttributes
+  Workflow.quiesce
+  requireChildCanceled (← Child.awaitResult waitRequested)
+  requireChildCompleted (← Child.awaitResult waitCompleted)
+  pure "child policies complete"
 
-private def childResultRegistration : Registered Unit String := {
+private def childPolicyRegistration : Registered Unit String := {
   inputCodec := unitCodec
   resultCodec := stringCodec
-  workflow := childResultWorkflow
+  workflow := childPolicyWorkflow
 }
 
-private def childResultTask : Engine.WorkflowTask :=
-  let current := task #[
-    workflowStarted,
-    workflowTaskScheduled 2,
-    workflowTaskStarted 3 2 1_700_000_000 7,
+private def childPolicyInitialHistory : Array Event := #[
+  workflowStarted,
+  workflowTaskScheduled 2,
+  workflowTaskStarted 3 2 1_700_000_000 7
+]
+
+private def childPolicyStartDelta : Array Event := #[
     workflowTaskCompleted 4 2 3,
-    childInitiated 5 4 "temporal-lean-child-1",
-    workflowTaskScheduled 6,
-    workflowTaskStarted 7 6 1_700_000_100 8
-  ] 7
+    childInitiated 5 4 "temporal-lean-child-1" "child-wait-completed",
+    childInitiated 6 4 "temporal-lean-child-2" "child-try",
+    childInitiated 7 4 "temporal-lean-child-3" "child-abandon",
+    childInitiated 8 4 "temporal-lean-child-4" "child-wait-requested",
+    childStarted 9 5 "child-wait-completed" "wait-run",
+    childStarted 10 8 "child-wait-requested" "requested-run",
+    workflowTaskScheduled 11,
+    workflowTaskStarted 12 11 1_700_000_100 8
+]
+
+private def childPolicyResolutionDelta : Array Event := #[
+  workflowTaskCompleted 13 11 12,
+  childCancelInitiated 14 13 "temporal-lean-cancel-1"
+    "child-wait-completed" "wait-run",
+  childCancelInitiated 15 13 "temporal-lean-cancel-2"
+    "child-try" "try-run",
+  childCancelInitiated 16 13 "temporal-lean-cancel-4"
+    "child-wait-requested" "requested-run",
+  markerRecorded 17 13 "checkpoint",
+  childCancelRequested 18 16 "child-wait-requested" "requested-run",
+  childCompleted 19 5 9 "child-wait-completed" "wait-run",
+  workflowTaskScheduled 20,
+  workflowTaskStarted 21 20 1_700_000_200 9
+]
+
+private def childPolicyInitialTask : Engine.WorkflowTask :=
+  task childPolicyInitialHistory 3
+
+private def childPolicyStartDeltaTask : Engine.WorkflowTask :=
+  let current := task childPolicyStartDelta 12
   { current with previous_started_event_id := 3 }
 
-private def testChildStartAndResultWaits : IO Unit := do
-  let result ← getOk "Child start/result public waits failed" <|
-    Engine.run "payments" childResultRegistration.frontend childResultTask
-  expect (result.completion.intents.map commandKind == #[
-      .cancellation, .terminal
-    ]) "post-initiation Child cancellation changed command ordering"
-  let some terminal := result.completion.intents[1]?
-    | fail "Child result wait omitted root completion"
-  match terminal with
-  | .completeWorkflow attributes =>
-      let some payloads := attributes.result
-        | fail "Child result wait omitted its codec-backed result"
-      match stringCodec.decode payloads with
-      | .ok value =>
-          expect (value == "child canceled")
-            "Child result wait resumed with the wrong value"
-      | .error error => fail s!"Child result payload was invalid: {repr error}"
-  | _ => fail "Child result wait selected the wrong terminal family"
+private def childPolicyResolutionDeltaTask : Engine.WorkflowTask :=
+  let current := task childPolicyResolutionDelta 21
+  { current with previous_started_event_id := 12 }
+
+private def childPolicyStartFullTask : Engine.WorkflowTask :=
+  let current := task
+    (childPolicyInitialHistory ++ childPolicyStartDelta) 12
+  { current with previous_started_event_id := 3 }
+
+private def childPolicyResolutionFullTask : Engine.WorkflowTask :=
+  let current := task
+    (childPolicyInitialHistory ++ childPolicyStartDelta ++
+      childPolicyResolutionDelta) 21
+  { current with previous_started_event_id := 12 }
+
+private def encodedCommands
+    (detail : String) (commands : Array Engine.WireCommand) :
+    IO (Array ByteArray) :=
+  commands.mapM (encodeWireCommand detail)
+
+private def childPolicies
+    (store : Machine.Store.Store) : Array Child.CancellationType :=
+  store.children.map (·.machine.cancellationType)
+
+private def testChildCancellationPolicies : IO Unit := do
+  let started ← getOk "Child policy session start failed" <|
+    Registered.startSession childPolicyRegistration "payments"
+      childPolicyInitialTask
+  expect (started.completion.intents.map commandKind == #[
+      .child, .child, .child, .child
+    ]) "Child policy session did not schedule all children in API order"
+  let expectedPolicies : Array Child.CancellationType := #[
+    .WAIT_CANCELLATION_COMPLETED,
+    .TRY_CANCEL,
+    .ABANDON,
+    .WAIT_CANCELLATION_REQUESTED
+  ]
+  expect (childPolicies started.finalStore == expectedPolicies)
+    "Child.start did not retain its generated policies or language default"
+
+  let stickyCancellation ← getOk "Child policy cancellation advance failed" <|
+    Registered.advanceSession "payments" started.session
+      childPolicyStartDeltaTask
+  let replayedCancellation ← getOk "Child policy cancellation replay failed" <|
+    Engine.run "payments" childPolicyRegistration.frontend
+      childPolicyStartFullTask
+  let expectedCancellationKinds := #[
+    .cancellation, .cancellation, .cancellation, .marker
+  ]
+  expect (stickyCancellation.completion.intents.map commandKind ==
+      expectedCancellationKinds &&
+      replayedCancellation.completion.intents.map commandKind ==
+        expectedCancellationKinds)
+    "Child policy cancellation commands changed across replay"
+  let cancellationAttributes :=
+    stickyCancellation.completion.intents.filterMap fun
+      | .requestCancelExternalWorkflow attributes => some attributes
+      | _ => none
+  expect (cancellationAttributes.map (·.workflow_id) == #[
+      "child-wait-completed", "child-try", "child-wait-requested"
+    ] && cancellationAttributes.map (·.control) == #[
+      "temporal-lean-cancel-1", "temporal-lean-cancel-2",
+      "temporal-lean-cancel-4"
+    ] && cancellationAttributes.all (·.child_workflow_only))
+    "Child policy cancellation targeted the wrong children or included ABANDON"
+  expect (stickyCancellation.finalStore.children.map
+      (·.machine.resultResolutionSettled) == #[false, true, true, false])
+    "Child policies settled at the wrong cancellation boundary"
+  expect (childPolicies stickyCancellation.finalStore == expectedPolicies &&
+      childPolicies replayedCancellation.finalStore == expectedPolicies)
+    "sticky and full replay retained different Child policies"
+  let stickyCancellationBytes ← encodedCommands
+    "sticky Child cancellation command did not encode"
+    stickyCancellation.completion.commands
+  let replayedCancellationBytes ← encodedCommands
+    "replayed Child cancellation command did not encode"
+    replayedCancellation.completion.commands
+  expect (stickyCancellationBytes == replayedCancellationBytes &&
+      stickyCancellation.completion.forceCreateNewWorkflowTask ==
+        replayedCancellation.completion.forceCreateNewWorkflowTask)
+    "sticky Child cancellation was not byte-identical to full replay"
+
+  let stickyResolution ← getOk "Child policy resolution advance failed" <|
+    Registered.advanceSession "payments" stickyCancellation.session
+      childPolicyResolutionDeltaTask
+  let replayedResolution ← getOk "Child policy resolution replay failed" <|
+    Engine.run "payments" childPolicyRegistration.frontend
+      childPolicyResolutionFullTask
+  expect (stickyResolution.completion.intents.map commandKind == #[.terminal] &&
+      replayedResolution.completion.intents.map commandKind == #[.terminal])
+    "Child acknowledgment/terminal winners did not complete the Workflow"
+  expect ((← terminalString stickyResolution.completion.intents
+      "sticky Child policy result") == "child policies complete" &&
+    (← terminalString replayedResolution.completion.intents
+      "replayed Child policy result") == "child policies complete")
+    "Child policy result changed across replay"
+  let stickyResolutionBytes ← encodedCommands
+    "sticky Child terminal command did not encode"
+    stickyResolution.completion.commands
+  let replayedResolutionBytes ← encodedCommands
+    "replayed Child terminal command did not encode"
+    replayedResolution.completion.commands
+  expect (stickyResolutionBytes == replayedResolutionBytes)
+    "Child policy terminal was not byte-identical to full replay"
+  match stickyResolution.finalStore.children[0]?,
+      stickyResolution.finalStore.children[3]? with
+  | some waitCompleted, some waitRequested =>
+      expect (waitCompleted.machine.state == .closed .completed &&
+          waitCompleted.machine.resultResolutionSettled &&
+          waitRequested.machine.state == .started &&
+          waitRequested.machine.resultResolutionSettled)
+        "Child terminal and acknowledgment resolved the wrong policy machines"
+  | _, _ => fail "Child policy machines were not retained"
 
 private def failingWorkflow (_ : Unit) : Workflow String :=
   Workflow.failMessage "explicit workflow failure"
@@ -2551,7 +2764,7 @@ def runTests : IO Unit := do
   testRetainedRootCancellationMatchesReplay
   testLocalActivityBackoffCancellationScope
   testTypedOperationWaits
-  testChildStartAndResultWaits
+  testChildCancellationPolicies
   testExplicitFailureAndDecodeFailure
   testRootTerminalOperations
   testTypedFibers

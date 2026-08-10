@@ -1,3 +1,4 @@
+import Coresdk.ChildWorkflow.child_workflow
 import Temporal.Workflow.Activation
 import Temporal.Workflow.Command
 
@@ -9,10 +10,12 @@ command through the final child event.  Durable event references are checked
 before state changes, while Workflow ID and type disagreements are reported as
 replay nondeterminism.
 
-Cancellation before initiation removes the buffered start.  Once initiation
-is durable, cancellation emits a child-only external cancellation command and
-resolves locally.  The lifecycle state is retained so a racing start or final
-event is still validated and consumed without delivering a second resolution.
+Cancellation before initiation removes the buffered start. Once initiation is
+durable, the generated SDK Core cancellation policy determines whether the
+child is abandoned, resolved immediately after requesting cancellation, held
+until the request is acknowledged, or held until the child closes. Lifecycle
+state remains retained so racing start and terminal events are validated and
+consumed without delivering a second resolution.
 -/
 
 namespace Temporal.Workflow.Machine.Child
@@ -22,6 +25,8 @@ open Temporal.Workflow
 abbrev Event := _root_.temporal.api.history.v1.HistoryEvent
 abbrev Failure := Activation.Failure
 abbrev Payloads := Activation.Payloads
+abbrev CancellationType :=
+  _root_.coresdk.child_workflow.ChildWorkflowCancellationType
 abbrev RetryState := _root_.temporal.api.enums.v1.RetryState
 abbrev StartAttributes := Command.StartChildWorkflowAttributes
 abbrev InitiatedAttributes :=
@@ -116,6 +121,7 @@ deriving BEq, DecidableEq, Repr
 
 inductive Error where
   | invalidCommand (error : Command.Error)
+  | invalidCancellationType (value : Int32)
   | malformedEvent
       (eventId : Int64) (kind : EventKind) (field : RequiredField)
   | malformedReference (reference : MalformedReference)
@@ -138,7 +144,9 @@ structure Machine where
   startedEventId : Option Activation.EventId := none
   originatingWorkflowTaskCompletedEventId : Option Activation.EventId := none
   runId : String := ""
+  cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED
   cancellationRequested : Bool := false
+  cancellationDetails : Option Payloads := none
   startResolutionSettled : Bool := false
   resultResolutionSettled : Bool := false
 
@@ -273,9 +281,9 @@ private def canceledCause (details : Option Payloads) : Failure := {
 }
 
 private def canceledFailure
-    (machine : Machine) (details : Option Payloads) : Failure :=
-  childFailure machine "Child Workflow execution canceled"
-    .RETRY_STATE_UNSPECIFIED
+    (machine : Machine) (details : Option Payloads)
+    (detail : String := "Child Workflow execution canceled") : Failure :=
+  childFailure machine detail .RETRY_STATE_NON_RETRYABLE_FAILURE
     (some (canceledCause details))
 
 private def childStartJob
@@ -299,11 +307,14 @@ private def childResultJob
 }
 
 def create
-    (seq : Activation.OperationSeq) (attributes : StartAttributes) :
+    (seq : Activation.OperationSeq) (attributes : StartAttributes)
+    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
     Except Error Machine := do
   match Command.validate (.startChildWorkflow attributes) with
   | .ok () => pure ()
   | .error error => throw (.invalidCommand error)
+  unless cancellationType.isKnown do
+    throw (.invalidCancellationType cancellationType.toInt32)
   let workflowType := attributes.workflow_type.map (·.name) |>.getD ""
   pure {
     seq := seq
@@ -311,6 +322,7 @@ def create
     temporalNamespace := attributes.«namespace»
     workflowId := attributes.workflow_id
     workflowType := workflowType
+    cancellationType := cancellationType
   }
 
 def isEventTerminal (machine : Machine) : Bool :=
@@ -327,21 +339,17 @@ def prepareStart (machine : Machine) : Except Error Transition := do
     commands := #[.startChildWorkflow machine.startAttributes]
   }
 
-/--
-Cancel locally before initiation, or request child-only external cancellation
-after initiation.  Post-initiation cancellation settles the result once but
-keeps the durable phase open for racing events.
--/
+/-- Apply the generated SDK Core cancellation policy without closing History custody. -/
 def cancel
     (machine : Machine) (reason : String := "")
-    (details : Option Payloads := none) : Except Error Transition :=
+    (details : Option Payloads := none) : Except Error Transition := do
+  unless machine.cancellationType.isKnown do
+    throw (.invalidCancellationType machine.cancellationType.toInt32)
   match machine.state with
   | .created | .startCommandPending =>
       let wasPending := machine.state == .startCommandPending
-      let failure : Failure := {
-        «message» := "Child Workflow canceled before initiation"
-        failure_info := some (.canceled_failure_info { details := details })
-      }
+      let failure := canceledFailure machine details
+        s!"Child Workflow execution canceled before initiation: {reason}"
       pure {
         machine := {
           machine with
@@ -356,31 +364,58 @@ def cancel
         pure { machine := machine }
       else
         let failure := canceledFailure machine details
-        let startJobs :=
-          if machine.state == .initiated &&
-              !machine.startResolutionSettled then
-            #[childStartJob machine none (.canceled failure)]
-          else
-            #[]
+        let sendsRequest := machine.cancellationType != .ABANDON
+        let resolvesImmediately :=
+          machine.cancellationType == .ABANDON ||
+            machine.cancellationType == .TRY_CANCEL
         pure {
           machine := {
             machine with
             cancellationRequested := true
-            startResolutionSettled := true
-            resultResolutionSettled := true
+            cancellationDetails := details
+            resultResolutionSettled := resolvesImmediately
           }
-          commands := #[.requestCancelExternalWorkflow {
-            «namespace» := machine.temporalNamespace
-            workflow_id := machine.workflowId
-            run_id := machine.runId
-            child_workflow_only := true
-            reason := reason
-          }]
-          jobs := startJobs ++
+          commands := if sendsRequest then
+            #[.requestCancelExternalWorkflow {
+              «namespace» := machine.temporalNamespace
+              workflow_id := machine.workflowId
+              run_id := machine.runId
+              child_workflow_only := true
+              reason := reason
+            }]
+          else
+            #[]
+          jobs := if resolvesImmediately then
             #[childResultJob machine none (.canceled failure)]
+          else
+            #[]
         }
   | .startFailed | .canceledBeforeStart | .closed _ =>
       pure { machine := machine }
+
+/--
+Consume the terminal resolution of the Child-owned external cancellation
+request. Only `WAIT_CANCELLATION_REQUESTED` resolves on the positive
+acknowledgment; a failed request leaves the actual Child terminal event in
+control of the result.
+-/
+def applyCancellationRequestResolution
+    (machine : Machine) (sourceEventId : Option Activation.EventId)
+    (resolution : Activation.ExternalResolution) : Except Error Transition := do
+  unless machine.cancellationType.isKnown do
+    throw (.invalidCancellationType machine.cancellationType.toInt32)
+  if !machine.cancellationRequested || machine.resultResolutionSettled then
+    pure { machine := machine }
+  else
+    match machine.state, machine.cancellationType, resolution with
+    | .initiated, .WAIT_CANCELLATION_REQUESTED, .succeeded
+    | .started, .WAIT_CANCELLATION_REQUESTED, .succeeded =>
+        let failure := canceledFailure machine machine.cancellationDetails
+        pure {
+          machine := { machine with resultResolutionSettled := true }
+          jobs := #[childResultJob machine sourceEventId (.canceled failure)]
+        }
+    | _, _, _ => pure { machine := machine }
 
 private def requireInitiatedState
     (machine : Machine) (event : Event) (kind : EventKind) :
