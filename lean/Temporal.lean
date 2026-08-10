@@ -74,6 +74,8 @@ replay foundation. The Worker supports bounded sticky execution with
 incremental replay and full-history cache-miss recovery, plus capacity-reserved
 same-queue eager Activity execution with exact response correlation and
 capability-gated, exact-size Workflow Task completion pagination.
+Modern Worker Deployment options propagate across polls and task settlements,
+with worker defaults and per-Workflow pinned or auto-upgrade behavior.
 Server Activities share one typed name/input/output contract between Workflow
 invocation and Worker registration, with canonical result-failure envelopes.
 The Local Activity foundation provides Core-compatible durable markers, shared

@@ -120,6 +120,17 @@ honor the deprecated unversioned response as a fallback. Routing updates are
 applied atomically with long-poll ownership, and the configured poller count
 fails closed if it cannot cover every advised group.
 
+Workers can also opt into modern Worker Deployment routing with
+`Temporal.Worker.Runtime.WorkerDeploymentConfig`. Its canonical generated
+`WorkerDeploymentOptions` are propagated unchanged on every applicable poll
+and Workflow or Activity task settlement, including all completion pages.
+Versioned workers may choose a default `PINNED` or `AUTO_UPGRADE` Workflow
+behavior and override it per `Registered`, `StatefulRegistered`, or custom
+frontend registration; omitting the default requires every Workflow type to
+choose one. Unversioned mode keeps Workflow behavior unspecified. Invalid or
+unknown combinations fail closed, while deprecated Build-ID capability,
+version-stamp, and deployment fields remain unset.
+
 The Worker's current full-history path validates and chunks complete histories,
 constructs typed activations, runs a deterministic Lean Workflow scheduler, and
 checks ordered command replay. Activation jobs are applied in the canonical

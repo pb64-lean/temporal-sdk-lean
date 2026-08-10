@@ -43,6 +43,10 @@ abbrev Payloads := _root_.temporal.api.common.v1.Payloads
 abbrev Failure := _root_.temporal.api.failure.v1.Failure
 abbrev WorkflowExecution :=
   _root_.temporal.api.common.v1.WorkflowExecution
+abbrev WorkerDeploymentOptions :=
+  _root_.temporal.api.deployment.v1.WorkerDeploymentOptions
+abbrev WorkflowVersioningBehavior :=
+  _root_.temporal.api.enums.v1.VersioningBehavior
 private abbrev PollerGroupRouter :=
   Temporal.Worker.PollerGroups.Router
 private abbrev PollerGroupReservation :=
@@ -118,6 +122,9 @@ structure WorkflowReply where
     Option _root_.temporal.api.query.v1.WorkflowQueryResult := none
   /-- Request an immediate follow-up task, used by long local operations. -/
   forceCreateNewWorkflowTask : Bool := false
+  /-- Per-Workflow-type routing behavior for a versioned Worker Deployment. -/
+  versioningBehavior : WorkflowVersioningBehavior :=
+    .VERSIONING_BEHAVIOR_UNSPECIFIED
 
 /--
 The two failure forms accepted at the live workflow-handler seam. String
@@ -871,6 +878,23 @@ structure StickyConfig where
   /-- Number of the existing Workflow poller budget assigned to sticky work. -/
   pollerCount : Nat := 1
 
+/--
+Worker Deployment routing policy. The generated API message is sent unchanged
+on every applicable poll and task settlement. A Workflow reply can override the
+default behavior, allowing pinned and auto-upgrade Workflow types on one worker.
+
+`VERSIONED` requires a safe nonblank deployment name and build ID. Its default
+may be `UNSPECIFIED` only when each Workflow registration or low-level reply
+selects `PINNED` or `AUTO_UPGRADE`. `UNVERSIONED` permits omitted identifiers
+but requires an `UNSPECIFIED` default and Workflow reply behavior.
+-/
+structure WorkerDeploymentConfig where
+  /-- Canonical options propagated without constructing deprecated aliases. -/
+  options : WorkerDeploymentOptions
+  /-- Fallback used when a Workflow type leaves its behavior unspecified. -/
+  defaultVersioningBehavior : WorkflowVersioningBehavior :=
+    .VERSIONING_BEHAVIOR_UNSPECIFIED
+
 private inductive WorkflowPollKind where
   | normal
   | sticky (config : StickyConfig)
@@ -918,6 +942,8 @@ structure Runtime where
   temporalNamespace : String
   taskQueue : String
   identity : String
+  /-- Modern Worker Deployment identity and default Workflow routing policy. -/
+  deployment : Option WorkerDeploymentConfig := none
   handlers : Handlers
   effects : Effects := {}
   maxConcurrentActivities : Nat := 512
@@ -988,7 +1014,8 @@ def Runtime.ofConnection
       Temporal.Worker.Liveness.maximumHeartbeatThrottleMilliseconds)
     (localActivityTimeoutBufferMilliseconds : Nat :=
       Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds)
-    (maxEagerActivityReservationsPerWorkflowTask : Nat := 3) : Runtime := {
+    (maxEagerActivityReservationsPerWorkflowTask : Nat := 3)
+    (deployment : Option WorkerDeploymentConfig := none) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -996,6 +1023,7 @@ def Runtime.ofConnection
   temporalNamespace := connection.temporalNamespace
   taskQueue := connection.taskQueue
   identity := connection.identity
+  deployment
   handlers
   effects
   maxConcurrentActivities
@@ -1032,7 +1060,8 @@ def Runtime.createForTest
     (workflowTaskCompletionPaginationSupported : Bool := false)
     (workflowTaskCompletionSizeLimitError : Nat := 0)
     (workflowTaskCompletionMaximumRequestBytes : Nat :=
-      Temporal.Transport.defaultMaxMessageBytes) : Runtime := {
+      Temporal.Transport.defaultMaxMessageBytes)
+    (deployment : Option WorkerDeploymentConfig := none) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -1043,6 +1072,7 @@ def Runtime.createForTest
   temporalNamespace
   taskQueue
   identity
+  deployment
   handlers
   effects
   maxConcurrentActivities
@@ -1055,6 +1085,51 @@ def Runtime.createForTest
   localActivityTimeoutBufferMilliseconds
   sticky
 }
+
+private def safeOptionalDeploymentIdentifier (value : String) : Bool :=
+  value.isEmpty || Temporal.Identifiers.isSafeNonBlank value
+
+private def validWorkerDeploymentConfig
+    (config : WorkerDeploymentConfig) : Bool :=
+  let options := config.options
+  let mode := options.worker_versioning_mode
+  let defaultBehavior := config.defaultVersioningBehavior
+  mode.isKnown && defaultBehavior.isKnown &&
+    if mode == .WORKER_VERSIONING_MODE_VERSIONED then
+      Temporal.Identifiers.isSafeNonBlank options.deployment_name &&
+        Temporal.Identifiers.isSafeNonBlank options.build_id &&
+        (defaultBehavior == .VERSIONING_BEHAVIOR_UNSPECIFIED ||
+          defaultBehavior == .VERSIONING_BEHAVIOR_PINNED ||
+          defaultBehavior == .VERSIONING_BEHAVIOR_AUTO_UPGRADE)
+    else if mode == .WORKER_VERSIONING_MODE_UNVERSIONED then
+      safeOptionalDeploymentIdentifier options.deployment_name &&
+        safeOptionalDeploymentIdentifier options.build_id &&
+        defaultBehavior == .VERSIONING_BEHAVIOR_UNSPECIFIED
+    else
+      false
+
+private def effectiveWorkflowVersioningBehavior
+    (runtime : Runtime) (reply : WorkflowReply) :
+    WorkflowVersioningBehavior :=
+  if reply.versioningBehavior != .VERSIONING_BEHAVIOR_UNSPECIFIED then
+    reply.versioningBehavior
+  else
+    runtime.deployment.map (·.defaultVersioningBehavior) |>.getD
+      .VERSIONING_BEHAVIOR_UNSPECIFIED
+
+private def validWorkflowVersioningBehavior
+    (runtime : Runtime) (reply : WorkflowReply) : Bool :=
+  let behavior := effectiveWorkflowVersioningBehavior runtime reply
+  reply.versioningBehavior.isKnown && behavior.isKnown &&
+    match runtime.deployment with
+    | none => behavior == .VERSIONING_BEHAVIOR_UNSPECIFIED
+    | some deployment =>
+        if deployment.options.worker_versioning_mode ==
+            .WORKER_VERSIONING_MODE_VERSIONED then
+          behavior == .VERSIONING_BEHAVIOR_PINNED ||
+            behavior == .VERSIONING_BEHAVIOR_AUTO_UPGRADE
+        else
+          behavior == .VERSIONING_BEHAVIOR_UNSPECIFIED
 
 private def normalWorkflowPollerCount (runtime : Runtime) : Nat :=
   match runtime.sticky with
@@ -1938,6 +2013,7 @@ private def workflowPollRequest
   poller_group_id := pollerGroupId
   identity := runtime.identity
   worker_instance_key := runtime.identity
+  deployment_options := runtime.deployment.map (·.options)
 }
 
 private def activityPollRequest
@@ -1951,6 +2027,7 @@ private def activityPollRequest
   poller_group_id := pollerGroupId
   identity := runtime.identity
   worker_instance_key := runtime.identity
+  deployment_options := runtime.deployment.map (·.options)
 }
 
 private def safeProtocolIdentity (value : String) : Bool :=
@@ -2532,6 +2609,7 @@ private def failWorkflowLease
       identity := runtime.identity
       «namespace» := runtime.temporalNamespace
       resource_id := resourceId
+      deployment_options := runtime.deployment.map (·.options)
     }
 
 private def failGenericWorkflowLease
@@ -2848,6 +2926,8 @@ private def completeWorkflowLease
     sdk_metadata := some
       (Temporal.Worker.Capabilities.workflowTaskCompletedMetadataWithCoreFlags
         reply.coreUsedFlags)
+    versioning_behavior := effectiveWorkflowVersioningBehavior runtime reply
+    deployment_options := runtime.deployment.map (·.options)
   }
   let pages ← match Temporal.Worker.WorkflowTaskCompletion.plan
       runtime.workflowTaskCompletionPaginationSupported
@@ -2896,6 +2976,7 @@ private def settleActivity
           identity := runtime.identity
           «namespace» := runtime.temporalNamespace
           resource_id := resourceId
+          deployment_options := runtime.deployment.map (·.options)
         }
   | .failed failure =>
       replyWithRetry runtime .activityResponse
@@ -2907,6 +2988,7 @@ private def settleActivity
           identity := runtime.identity
           «namespace» := runtime.temporalNamespace
           resource_id := resourceId
+          deployment_options := runtime.deployment.map (·.options)
         }
   | .canceled details =>
       replyWithRetry runtime .activityResponse
@@ -2917,6 +2999,7 @@ private def settleActivity
           identity := runtime.identity
           «namespace» := runtime.temporalNamespace
           resource_id := resourceId
+          deployment_options := runtime.deployment.map (·.options)
         }
 
 /--
@@ -3926,6 +4009,16 @@ private partial def workflowLoop
             pure (.error (.localFailure .workflowHandler
               "validated legacy query reply omitted its result"))
       else
+        if !validWorkflowVersioningBehavior runtime reply then
+          let detail :=
+            "workflow handler emitted a Worker Deployment versioning behavior incompatible with this worker"
+          match ← rollbackPrepared runtime prepared with
+          | .error cleanup => return .error cleanup
+          | .ok () => pure ()
+          match ← failTaskLease runtime task resourceId detail with
+          | .ok () =>
+              return ← workflowLoop runtime signals activities readiness .clear
+          | .error cleanup => return .error cleanup
         if !validQueryResults task reply then
           let detail :=
             "workflow handler did not return exactly one valid result for each delivered keyed query"
@@ -4434,6 +4527,13 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       | none => true
       | some sticky =>
           sticky.maxCachedWorkflows < runtime.maxConcurrentWorkflowTasks
+  let invalidDeployment :=
+    match runtime.deployment with
+    | none => false
+    | some deployment => !validWorkerDeploymentConfig deployment
+  if invalidDeployment then
+    return .error (.localFailure .configuration
+      "Temporal Worker Deployment settings are invalid")
   if invalidAdmission ||
       invalidSticky ||
       invalidRequiredRetention ||

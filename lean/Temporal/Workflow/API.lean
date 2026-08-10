@@ -1902,6 +1902,10 @@ structure StatefulWorkflowStart (Shared Result : Type) where
   state : Shared
   workflow : StatefulWorkflow Shared Result
 
+/-- Routing behavior selected when this Workflow type runs on a versioned worker. -/
+abbrev VersioningBehavior :=
+  _root_.temporal.api.enums.v1.VersioningBehavior
+
 /-!
 A codec-backed stateful Workflow registration. The application state is a
 typed replay value, never an `IO.Ref`; every mutation crosses the deterministic
@@ -1917,6 +1921,9 @@ structure StatefulRegistered (Input Shared Result : Type) where
   sideEffectProvider : SideEffect.Provider := SideEffect.Provider.pure
   schedulerConfig : Scheduler.Config := {}
   maxLocalTurns : Nat := 100
+  /-- Override the worker's default Worker Deployment behavior for this type. -/
+  versioningBehavior : VersioningBehavior :=
+    .VERSIONING_BEHAVIOR_UNSPECIFIED
 
 /-!
 A codec-backed workflow registration. The input codec decodes the workflow-start
@@ -1933,6 +1940,9 @@ structure Registered (Input Result : Type) where
   sideEffectProvider : SideEffect.Provider := SideEffect.Provider.pure
   schedulerConfig : Scheduler.Config := {}
   maxLocalTurns : Nat := 100
+  /-- Override the worker's default Worker Deployment behavior for this type. -/
+  versioningBehavior : VersioningBehavior :=
+    .VERSIONING_BEHAVIOR_UNSPECIFIED
 
 namespace Registered
 

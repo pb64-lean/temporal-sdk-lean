@@ -25,6 +25,9 @@ structure Config (State FrontendError : Type) where
   frontend : Temporal.Workflow.Engine.Frontend State FrontendError
   /-- Worker-owned execution for live Local Activity suspensions. -/
   localActivities : Option Temporal.Worker.LocalActivity.BatchExecutor := none
+  /-- Per-type Worker Deployment routing behavior. -/
+  versioningBehavior : Temporal.Workflow.VersioningBehavior :=
+    .VERSIONING_BEHAVIOR_UNSPECIFIED
 
 private def maximumWorkflowTaskTimeoutSeconds : Int64 :=
   315_576_000_000
@@ -67,6 +70,7 @@ private def classify [Repr FrontendError]
         s!"Workflow Engine failure conversion failed: {repr conversionError}"
 
 private def workflowReply
+    (config : Config State FrontendError)
     (result : Temporal.Workflow.Engine.Result State) : WorkflowReply := {
   commands := result.completion.commands
   messages := result.completion.messages
@@ -75,6 +79,7 @@ private def workflowReply
   legacyQueryResult := result.completion.legacyQueryResult
   forceCreateNewWorkflowTask :=
     result.completion.forceCreateNewWorkflowTask
+  versioningBehavior := config.versioningBehavior
 }
 
 private def localActivityFailure
@@ -362,7 +367,7 @@ private def advanceRetained [Repr FrontendError]
   match result with
   | .error error => pure (.error error)
   | .ok result => pure (.ok {
-      reply := workflowReply result.toResult
+      reply := workflowReply config result.toResult
       publish := session.set result.session
     })
 
@@ -383,7 +388,7 @@ private def retainedWorkflow [Repr FrontendError]
     match Temporal.Workflow.Engine.querySession config.temporalNamespace
         current task with
     | .error error => pure (.error (.taskFailure (classify error)))
-    | .ok result => pure (.ok (workflowReply result))
+    | .ok result => pure (.ok (workflowReply config result))
   dispose := owner.dispose
 }
 
@@ -404,7 +409,7 @@ private def startRetainedWorkflow [Repr FrontendError]
   | .ok result => do
       let session ← IO.mkRef result.session
       pure (.ok {
-        reply := workflowReply result.toResult
+        reply := workflowReply config result.toResult
         retained := retainedWorkflow config session owner workflowTaskTimeout
       })
 
@@ -414,12 +419,12 @@ def handler [Repr FrontendError]
   handle := fun task => withFreshShutdown fun shutdown => do
     match ← runWorkflow config none shutdown task with
     | .error error => pure (.error error)
-    | .ok result => pure (.ok (workflowReply result))
+    | .ok result => pure (.ok (workflowReply config result))
   handleWithContext? := some fun context => do
     match ← runWorkflow config context.localActivityAdmission
         context.shutdown context.task with
     | .error error => pure (.error error)
-    | .ok result => pure (.ok (workflowReply result))
+    | .ok result => pure (.ok (workflowReply config result))
   startRetained? := some fun task => withFreshShutdown fun shutdown => do
     startRetainedWorkflow config none shutdown 0 task
   startRetainedWithContext? := some fun context =>
@@ -505,13 +510,19 @@ namespace before crossing the type-erasure boundary.
 def registerFrontend? [Repr FrontendError]
     (registry : Registry)
     (workflowType : String)
-    (frontend : Temporal.Workflow.Engine.Frontend State FrontendError) :
+    (frontend : Temporal.Workflow.Engine.Frontend State FrontendError)
+    (versioningBehavior : Temporal.Workflow.VersioningBehavior :=
+      .VERSIONING_BEHAVIOR_UNSPECIFIED) :
     Option Registry :=
-  registry.registerOpaqueHandler? workflowType <| handler {
-    temporalNamespace := registry.temporalNamespace
-    frontend
-    localActivities := registry.localActivities
-  }
+  if !versioningBehavior.isKnown then
+    none
+  else
+    registry.registerOpaqueHandler? workflowType <| handler {
+      temporalNamespace := registry.temporalNamespace
+      frontend
+      localActivities := registry.localActivities
+      versioningBehavior
+    }
 
 /--
 Register one codec-backed Workflow definition.  Its distinct input, result,
@@ -523,6 +534,7 @@ def register?
     (workflowType : String)
     (registered : Temporal.Workflow.Registered Input Result) : Option Registry :=
   registry.registerFrontend? workflowType registered.frontend
+    registered.versioningBehavior
 
 /--
 Register a Workflow implementation under its shared definition. The definition
@@ -539,6 +551,7 @@ def registerDefinition?
     resultCodec := definition.resultCodec
   }
   registry.registerFrontend? definition.name registered.frontend
+    registered.versioningBehavior
 
 /--
 Register one codec-backed Workflow with typed deterministic application state.
@@ -551,6 +564,7 @@ def registerStateful?
     (registered : Temporal.Workflow.StatefulRegistered Input Shared Result) :
     Option Registry :=
   registry.registerFrontend? workflowType registered.frontend
+    registered.versioningBehavior
 
 /--
 Register a typed-state Workflow implementation under its shared definition.
@@ -568,6 +582,7 @@ def registerStatefulDefinition?
     resultCodec := definition.resultCodec
   }
   registry.registerFrontend? definition.name registered.frontend
+    registered.versioningBehavior
 
 private def invalidWorkflowType :
     Temporal.Worker.Runtime.WorkflowHandlerError :=

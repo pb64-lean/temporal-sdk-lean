@@ -2133,6 +2133,53 @@ private def testStatefulWorkflowRegistry : IO Unit := do
       | .error error =>
           fail s!"stateful Workflow result did not use its codec: {repr error}"
 
+private def testWorkflowRegistryVersioningBehavior : IO Unit := do
+  let pinned : Registered Unit String := {
+    alphaRegistration with
+    versioningBehavior := .VERSIONING_BEHAVIOR_PINNED
+  }
+  let autoUpgrade : StatefulRegistered String Nat String := {
+    statefulRegistration with
+    versioningBehavior := .VERSIONING_BEHAVIOR_AUTO_UPGRADE
+  }
+  let some empty := Temporal.Worker.WorkflowEngine.Registry.create? "default"
+    | fail "a safe versioning-behavior registry namespace was rejected"
+  unless (empty.registerFrontend? "UnknownBehaviorWorkflow" frontend
+      (.«Unknown.Value» 99)).isNone do
+    fail "custom Workflow frontend accepted an unknown versioning behavior"
+  let some withPinned := empty.register? "PinnedWorkflow" pinned
+    | fail "pinned Workflow registration was rejected"
+  let some withAutoUpgrade := withPinned.registerStateful?
+      "AutoUpgradeWorkflow" autoUpgrade
+    | fail "auto-upgrade stateful Workflow registration was rejected"
+  let some registry := withAutoUpgrade.registerFrontend?
+      "CustomPinnedWorkflow" frontend .VERSIONING_BEHAVIOR_PINNED
+    | fail "custom pinned Workflow frontend registration was rejected"
+  let some assembled :=
+      registry.workflowOnlyHandlersForNamespace? "default"
+    | fail "versioning-behavior registry did not assemble"
+
+  match ← assembled.workflow (registeredTask "PinnedWorkflow") with
+  | .ok reply =>
+      unless reply.versioningBehavior == .VERSIONING_BEHAVIOR_PINNED do
+        fail "Registered Workflow lost its pinned versioning behavior"
+  | .error _ => fail "pinned Registered Workflow dispatch failed"
+
+  match ← assembled.workflow
+      (registeredTask "AutoUpgradeWorkflow"
+        (some (stringCodec.encode "typed"))) with
+  | .ok reply =>
+      unless reply.versioningBehavior ==
+          .VERSIONING_BEHAVIOR_AUTO_UPGRADE do
+        fail "StatefulRegistered Workflow lost its auto-upgrade behavior"
+  | .error _ => fail "auto-upgrade StatefulRegistered Workflow dispatch failed"
+
+  match ← assembled.workflow (registeredTask "CustomPinnedWorkflow") with
+  | .ok reply =>
+      unless reply.versioningBehavior == .VERSIONING_BEHAVIOR_PINNED do
+        fail "custom Workflow frontend lost its pinned versioning behavior"
+  | .error _ => fail "custom pinned Workflow frontend dispatch failed"
+
 private def countingHandler
     (calls : IO.Ref Nat) : Temporal.Worker.Runtime.WorkflowTaskHandler := {
   handle := fun _ => do
@@ -2219,6 +2266,7 @@ def run : IO Unit := do
   testTypedWorkflowRegistry
   testSharedWorkflowDefinitionRegistry
   testStatefulWorkflowRegistry
+  testWorkflowRegistryVersioningBehavior
   testWorkflowRegistryExactInvocation
   IO.println "Temporal live Workflow Engine adapter tests passed"
 
