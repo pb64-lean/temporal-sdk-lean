@@ -116,6 +116,8 @@ private def testTransactionalStickyAdvance : IO Unit := do
   let queryCalls ← IO.mkRef (0 : Nat)
   let observedShutdown ← IO.mkRef
     (none : Option Temporal.Cancellation)
+  let observedAdmission ← IO.mkRef
+    (none : Option Temporal.Worker.LocalActivityAdmission.Admission)
   let normalCalls ← IO.mkRef (0 : Nat)
   let stickyCalls ← IO.mkRef (0 : Nat)
   let completions ← IO.mkRef (#[] : Array CompletionRequest)
@@ -145,6 +147,13 @@ private def testTransactionalStickyAdvance : IO Unit := do
         | fail "retained start did not record its shutdown signal"
       expect (← Temporal.Cancellation.same startShutdown context.shutdown)
         "retained start and advance received different shutdown signals"
+      let some startAdmission ← observedAdmission.get
+        | fail "retained start did not record Local Activity admission"
+      let some advanceAdmission := context.localActivityAdmission
+        | fail "retained advance omitted Local Activity admission"
+      expect (← Temporal.Worker.LocalActivityAdmission.Admission.same
+        startAdmission advanceAdmission)
+        "normal and sticky Workflow pollers received different Local Activity admission"
       expect (context.task.task_token == delta.task_token)
         "sticky advance changed the task token"
       expectEq (← generation.get) 1
@@ -176,6 +185,11 @@ private def testTransactionalStickyAdvance : IO Unit := do
       expect (!(← context.shutdown.isCancelled))
         "retained start received an already-canceled shutdown signal"
       observedShutdown.set (some context.shutdown)
+      let some admission := context.localActivityAdmission
+        | fail "retained start omitted Local Activity admission"
+      expectEq admission.capacity 100
+        "retained start changed default Local Activity capacity"
+      observedAdmission.set (some admission)
       expect (context.task.task_token == initial.task_token)
         "retained start changed the normal task token"
       pure (.ok {
@@ -311,6 +325,13 @@ private def testTransactionalStickyAdvance : IO Unit := do
     | fail "contextual retained execution lost its shutdown signal"
   expect (← shutdown.isCancelled)
     "worker close did not cancel the retained Workflow context"
+  let some admission ← observedAdmission.get
+    | fail "retained execution lost its Local Activity admission"
+  let admissionSnapshot ← admission.snapshot
+  expect (admissionSnapshot.valid && admissionSnapshot.closing &&
+      admissionSnapshot.activeLeaseIds.isEmpty &&
+      admissionSnapshot.waiterTickets.isEmpty)
+    "worker close did not close and drain Local Activity admission"
 
 private def testCacheMissFetchesFullHistoryAndHonorsServerReset : IO Unit := do
   let partialTask := workflowTask #[0x11, 0x00, 0x12] #[2] 1 2

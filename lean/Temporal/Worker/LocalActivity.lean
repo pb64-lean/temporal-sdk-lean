@@ -5,6 +5,7 @@ import Std.Time.DateTime.Timestamp
 import Temporal.Cancellation
 import Temporal.Identifiers
 import Temporal.Payloads
+import Temporal.Worker.LocalActivityAdmission
 import Temporal.Workflow.Activation
 import Temporal.Workflow.LocalActivity
 
@@ -19,10 +20,13 @@ Task batch may own several such executions concurrently.
 
 Execution is currently synchronous with the Workflow Task. Short retries may
 run locally, while a longer retry is returned as a durable backoff for the
-Workflow layer. There is no Local Activity queue or long-Workflow-Task
-heartbeat owner here. Handlers must cooperate with the
-supplied cancellation token: Lean tasks cannot safely preempt arbitrary code,
-and timeout or shutdown ownership waits for the exact body task to exit.
+Workflow layer. The Runtime supplies one FIFO admission owner shared by normal
+and sticky Workflow pollers; its permit is held only by a physical attempt, so
+queueing counts toward Schedule-to-Start and retry backoff releases capacity.
+There is not yet a long-Workflow-Task heartbeat owner. Handlers must cooperate
+with the supplied cancellation token: Lean tasks cannot safely preempt
+arbitrary code, and timeout or shutdown ownership waits for the exact body
+task to exit.
 The executor clock is millisecond-granular; positive sub-millisecond protobuf
 durations round upward so a deadline is never observed prematurely.
 -/
@@ -163,7 +167,7 @@ structure Effects where
   matching SDK Core. Context-free executor use leaves this absent.
   -/
   completionTime : IO (Option Timestamp) := pure none
-  /-- A deterministic admission hook; production starts immediately. -/
+  /-- A deterministic post-permit start hook used by executor tests. -/
   beforeStart : UInt32 → IO Unit := fun _ => pure ()
 
 /-- Executor control and machinery failures which must not become markers. -/
@@ -331,6 +335,20 @@ private def wallNow (effects : Effects) : IO (Except Error Timestamp) :=
   catch _ =>
     pure (.error .clockFailure)
 
+private structure ExecutionOrigin where
+  wallTime : Timestamp
+  scheduledAt : Nat
+
+private def captureExecutionOrigin
+    (effects : Effects) : IO (Except Error ExecutionOrigin) := do
+  let wallTime ← match ← wallNow effects with
+    | .ok value => pure value
+    | .error error => return .error error
+  let scheduledAt ← match ← now effects with
+    | .ok value => pure value
+    | .error error => return .error error
+  pure (.ok { wallTime, scheduledAt })
+
 private def sleep
     (effects : Effects) (milliseconds : Nat) : IO (Except Error Unit) :=
   try
@@ -410,6 +428,49 @@ private inductive WaitResult where
   | body (result : AttemptResult) (runtimeMilliseconds : Nat)
   | timedOut (timeoutType : TimeoutType) (runtimeMilliseconds : Nat)
   | canceled
+
+private inductive AttemptDispatch where
+  | completed (completion : Completion)
+  | waited (result : WaitResult)
+
+private def admissionError
+    (error : Temporal.Worker.LocalActivityAdmission.Error) : Error :=
+  match error with
+  | .closed | .cancelled => .shutdown
+  | _ => .admissionFailure
+
+private def acquireAttemptLease
+    (admission :
+      Option Temporal.Worker.LocalActivityAdmission.Admission)
+    (shutdown : Temporal.Cancellation)
+    (batchAbort : Option Temporal.Cancellation) :
+    IO (Except Error
+      (Option Temporal.Worker.LocalActivityAdmission.Lease)) := do
+  let some admission := admission | return .ok none
+  match ← admission.acquire shutdown batchAbort with
+  | .ok lease => pure (.ok (some lease))
+  | .error error => pure (.error (admissionError error))
+
+/-- Run one admitted attempt and release its exact lease on every exit path. -/
+private def withAttemptLease
+    (lease : Option Temporal.Worker.LocalActivityAdmission.Lease)
+    (action : IO (Except Error α)) : IO (Except Error α) := do
+  let some lease := lease | return ← action
+  let releaseFailed ← IO.mkRef false
+  let result ←
+    try
+      action
+    finally
+      try
+        match ← lease.release with
+        | .ok () => pure ()
+        | .error _ => releaseFailed.set true
+      catch _ =>
+        releaseFailed.set true
+  if ← releaseFailed.get then
+    pure (.error .admissionFailure)
+  else
+    pure result
 
 private def joinBody
     (task : Task (Except IO.Error AttemptResult)) : IO AttemptResult := do
@@ -598,6 +659,8 @@ mutual
 
 private partial def executeAttempts
     (entry : Entry)
+    (admission :
+      Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (batchAbort : Option Temporal.Cancellation)
     (request : Request)
@@ -610,52 +673,64 @@ private partial def executeAttempts
     (executed : Nat) : IO (Except Error Completion) := do
   if ← cancellationRequested shutdown batchAbort then
     return .error .shutdown
-  let attemptScheduledAt ← match ← now effects with
-    | .ok value => pure value
+  let attemptScheduledAt := scheduledAt
+  let lease ← match ← acquireAttemptLease admission shutdown batchAbort with
+    | .ok lease => pure lease
     | .error error => return .error error
-  try
-    effects.beforeStart attempt
-  catch _ =>
-    return .error .admissionFailure
-  let admissionTime ← match ← now effects with
-    | .ok value => pure value
+  let dispatch ← match ← withAttemptLease lease do
+      try
+        effects.beforeStart attempt
+      catch _ =>
+        return .error .admissionFailure
+      let admissionTime ← match ← now effects with
+        | .ok value => pure value
+        | .error error => return .error error
+      if admissionTime < scheduledAt || admissionTime < attemptScheduledAt then
+        return .error .clockFailure
+      if ← cancellationRequested shutdown batchAbort then
+        return .error .shutdown
+      match validated.timeouts.scheduleToClose with
+      | some duration =>
+          if (remaining? scheduledAt duration admissionTime).isNone then
+            return (← complete (completionEffectsAt effects workflowTime 0)
+              request attempt
+              (failedResult
+                (timeoutFailure .TIMEOUT_TYPE_SCHEDULE_TO_CLOSE))).map
+                  AttemptDispatch.completed
+      | none => pure ()
+      match validated.timeouts.scheduleToStart with
+      | some duration =>
+          if elapsed attemptScheduledAt admissionTime > duration then
+            return (← complete (completionEffectsAt effects workflowTime
+              (elapsed attemptScheduledAt admissionTime)) request attempt
+              (failedResult
+                (timeoutFailure .TIMEOUT_TYPE_SCHEDULE_TO_START))).map
+                  AttemptDispatch.completed
+      | none => pure ()
+      let contextRequest := { request with attempt }
+      let context : Context := { request := contextRequest, attempt }
+      let allocated : Except IO.Error
+          (Temporal.Cancellation × Task (Except IO.Error AttemptResult)) ← try
+        let cancellation ← Temporal.Cancellation.create
+        let task ← IO.asTask
+          (entry.run context cancellation request.arguments)
+            Task.Priority.dedicated
+        pure (Except.ok (cancellation, task))
+      catch error =>
+        pure (Except.error error)
+      let (cancellation, task) ← match allocated with
+        | Except.ok owned => pure owned
+        | Except.error _ => return .error .spawnFailure
+      match ← waitForBody effects shutdown batchAbort cancellation task
+          scheduledAt admissionTime validated.timeouts
+          config.pollIntervalMilliseconds with
+      | .ok result => pure (.ok (.waited result))
+      | .error error => pure (.error error) with
+    | .ok dispatch => pure dispatch
     | .error error => return .error error
-  if admissionTime < scheduledAt || admissionTime < attemptScheduledAt then
-    return .error .clockFailure
-  if ← cancellationRequested shutdown batchAbort then
-    return .error .shutdown
-  match validated.timeouts.scheduleToClose with
-  | some duration =>
-      if (remaining? scheduledAt duration admissionTime).isNone then
-        return ← complete (completionEffectsAt effects workflowTime 0)
-          request attempt
-          (failedResult (timeoutFailure .TIMEOUT_TYPE_SCHEDULE_TO_CLOSE))
-  | none => pure ()
-  match validated.timeouts.scheduleToStart with
-  | some duration =>
-      if elapsed attemptScheduledAt admissionTime > duration then
-        return ← complete (completionEffectsAt effects workflowTime
-          (elapsed attemptScheduledAt admissionTime)) request attempt
-          (failedResult (timeoutFailure .TIMEOUT_TYPE_SCHEDULE_TO_START))
-  | none => pure ()
-  let contextRequest := { request with attempt }
-  let context : Context := { request := contextRequest, attempt }
-  let allocated : Except IO.Error
-      (Temporal.Cancellation × Task (Except IO.Error AttemptResult)) ← try
-    let cancellation ← Temporal.Cancellation.create
-    let task ← IO.asTask
-      (entry.run context cancellation request.arguments) Task.Priority.dedicated
-    pure (Except.ok (cancellation, task))
-  catch error =>
-    pure (Except.error error)
-  let (cancellation, task) ← match allocated with
-    | Except.ok owned => pure owned
-    | Except.error _ => return .error .spawnFailure
-  let waitResult ← waitForBody effects shutdown batchAbort cancellation task
-    scheduledAt admissionTime validated.timeouts config.pollIntervalMilliseconds
-  let result ← match waitResult with
-    | .ok value => pure value
-    | .error error => return .error error
+  let result ← match dispatch with
+  | .completed completion => return .ok completion
+  | .waited result => pure result
   if ← cancellationRequested shutdown batchAbort then
     return .error .shutdown
   match result with
@@ -673,7 +748,7 @@ private partial def executeAttempts
       if policyAttemptsExhausted validated.retry attempt then
         complete attemptEffects request attempt (failedResult failure)
       else
-        retryOrBackoff entry shutdown batchAbort request validated config effects
+        retryOrBackoff entry admission shutdown batchAbort request validated config effects
           workflowTime attemptEffects scheduledAt attempt executed failure
           (executed >= config.maxAttempts)
   | .body (.succeeded result) runtime =>
@@ -686,12 +761,14 @@ private partial def executeAttempts
           policyAttemptsExhausted validated.retry attempt then
         terminalFailure attemptEffects request attempt failure
       else
-        retryOrBackoff entry shutdown batchAbort request validated config effects
+        retryOrBackoff entry admission shutdown batchAbort request validated config effects
           workflowTime attemptEffects scheduledAt attempt executed failure
           (executed >= config.maxAttempts)
 
 private partial def retryOrBackoff
     (entry : Entry)
+    (admission :
+      Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (batchAbort : Option Temporal.Cancellation)
     (request : Request)
@@ -734,8 +811,8 @@ private partial def retryOrBackoff
       complete (completionEffectsAt effects workflowTime 0) request attempt
         (failedResult (timeoutFailure .TIMEOUT_TYPE_SCHEDULE_TO_CLOSE))
   | .ok .elapsed =>
-      executeAttempts entry shutdown batchAbort request validated config effects
-        workflowTime scheduledAt (attempt + 1) executed
+      executeAttempts entry admission shutdown batchAbort request validated config
+        effects workflowTime scheduledAt (attempt + 1) executed
 
 end
 
@@ -748,20 +825,27 @@ activity result marker.
 -/
 private def executeWithWorkflowTime
     (registry : Registry)
+    (admission :
+      Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (batchAbort : Option Temporal.Cancellation)
     (request : Request)
     (config : Config)
     (effects : Effects)
-    (workflowTime : Option Temporal.Workflow.Activation.WorkflowTimestamp) :
+    (workflowTime : Option Temporal.Workflow.Activation.WorkflowTimestamp)
+    (origin : Option ExecutionOrigin := none) :
     IO (Except Error Completion) := do
   if ← cancellationRequested shutdown batchAbort then
     return .error .shutdown
   if let some error := configError? config then
     return .error error
-  let wallTime ← match ← wallNow effects with
-    | .ok value => pure value
-    | .error error => return .error error
+  let origin ← match origin with
+    | some origin => pure origin
+    | none =>
+        match ← captureExecutionOrigin effects with
+        | .ok origin => pure origin
+        | .error error => return .error error
+  let wallTime := origin.wallTime
   let attempt := if request.attempt == 0 then 1 else request.attempt
   let originalScheduleTime := match request.original_schedule_time with
     | some value => some value
@@ -793,11 +877,9 @@ private def executeWithWorkflowTime
         request attempt
         (failedResult (applicationFailure "LocalActivityNotRegistered"
           ("No Local Activity is registered as " ++ request.activity_type)))
-  let scheduledAt ← match ← now effects with
-    | .ok value => pure value
-    | .error error => return .error error
-  executeAttempts entry shutdown batchAbort request validated config effects
-    workflowTime scheduledAt attempt 0
+  let scheduledAt := origin.scheduledAt
+  executeAttempts entry admission shutdown batchAbort request validated config
+    effects workflowTime scheduledAt attempt 0
 
 def execute
     (registry : Registry)
@@ -805,7 +887,7 @@ def execute
     (request : Request)
     (config : Config := {})
     (effects : Effects := {}) : IO (Except Error Completion) :=
-  executeWithWorkflowTime registry shutdown none request config effects none
+  executeWithWorkflowTime registry none shutdown none request config effects none
 
 /-!
 ## Concurrent Workflow Task batches
@@ -820,6 +902,12 @@ private inductive BatchOutcome where
   | completed (completion : Completion)
   | failed (error : Error)
 
+private structure OwnedBatchTask where
+  gate : IO.Promise (Option Unit)
+  settled : Temporal.Cancellation
+  task : Task (Except IO.Error Unit)
+  settlementTask : Task Unit
+
 /--
 Worker-owned execution for one complete Local Activity suspension. Capturing
 the typed registry here keeps Workflow registration type-erased without
@@ -828,7 +916,8 @@ weakening Local Activity payload validation.
 structure BatchExecutor where
   private mk ::
   private runBatch :
-    Temporal.Cancellation →
+    Option Temporal.Worker.LocalActivityAdmission.Admission →
+      Temporal.Cancellation →
       Temporal.Workflow.Activation.WorkflowTimestamp →
       Array Request → IO (Except Error (Array Completion))
 
@@ -838,65 +927,109 @@ private def checkOwnerCancellation : IO Unit := do
   if ← IO.checkCanceled then
     throw (IO.userError "Local Activity batch owner was cancelled")
 
-private def waitOwnedTask
-    (task : Task (Except IO.Error Unit)) : IO (Except IO.Error Unit) := do
-  while !(← IO.hasFinished task) do
-    checkOwnerCancellation
-    IO.sleep 0
-  pure task.get
+private def ownerCancellationPollMilliseconds : Nat := 25
+
+/-- Block without occupying a scheduler worker while retaining `IO.cancel`. -/
+private partial def waitOwnedTask
+    (owned : OwnedBatchTask) : IO (Except IO.Error Unit) := do
+  checkOwnerCancellation
+  if ← IO.hasFinished owned.task then
+    return owned.task.get
+  let poll ← (Std.Async.Sleep.mk (Std.Time.Millisecond.Offset.ofNat
+    ownerCancellationPollMilliseconds)).block
+  discard <| (Std.Async.Selectable.one #[
+    Std.Async.Selectable.case owned.settled.selector fun _ => pure (),
+    Std.Async.Selectable.case poll.selector fun _ => pure ()
+  ]).block
+  waitOwnedTask owned
+
+private def executeBatchRequest
+    (registry : Registry)
+    (admission :
+      Option Temporal.Worker.LocalActivityAdmission.Admission)
+    (config : Config)
+    (effects : Effects)
+    (shutdown : Temporal.Cancellation)
+    (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
+    (origin : ExecutionOrigin)
+    (request : Request)
+    (outcomes : Std.Mutex (Array BatchOutcome))
+    (batchAbort : Temporal.Cancellation) : IO Unit := do
+  let result : Except Error Completion ← try
+    executeWithWorkflowTime registry admission shutdown (some batchAbort) request
+      config effects (some workflowTime) (some origin)
+  catch _ =>
+    pure (.error .batchTaskFailure)
+  let outcome := match result with
+    | .ok completion => BatchOutcome.completed completion
+    | .error error => BatchOutcome.failed error
+  outcomes.atomically do
+    modify (·.push outcome)
+  match result with
+  | .error _ => batchAbort.cancel
+  | .ok _ => pure ()
 
 private def executeOwnedBatch
     (registry : Registry)
     (config : Config)
     (effects : Effects)
+    (admission :
+      Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (requests : Array Request) : IO (Except Error (Array Completion)) := do
   if requests.isEmpty then
     return Except.ok #[]
+  if ← cancellationRequested shutdown none then
+    return .error .shutdown
+  if let some error := configError? config then
+    return .error error
+  let origin ← match ← captureExecutionOrigin effects with
+    | .ok origin => pure origin
+    | .error error => return .error error
   let batchAbort ← Temporal.Cancellation.create
   let outcomes ← Std.Mutex.new (#[] : Array BatchOutcome)
-  let tasks ← IO.mkRef (#[] : Array
-    (IO.Promise (Option Unit) × Task (Except IO.Error Unit)))
+  let tasks ← IO.mkRef (#[] : Array OwnedBatchTask)
   let mut allocationFailure := false
   try
     for request in requests do
       if !allocationFailure then
         checkOwnerCancellation
         let allocated : Except IO.Error
-            (IO.Promise (Option Unit) × Task (Except IO.Error Unit)) ← try
+            OwnedBatchTask ← try
           let gate : IO.Promise (Option Unit) ← IO.Promise.new
+          let settled ← Temporal.Cancellation.create
           let gateResult := gate.result?
-          let task ← IO.asTask (do
+          let action : IO Unit := do
             let some (some ()) ← IO.wait gateResult
               | return ()
-            let result : Except Error Completion ← try
-              executeWithWorkflowTime registry shutdown (some batchAbort) request
-                config effects (some workflowTime)
+            try
+              executeBatchRequest registry admission config effects shutdown
+                workflowTime origin request outcomes batchAbort
             catch _ =>
-              pure (.error .batchTaskFailure)
-            let outcome := match result with
-              | .ok completion => BatchOutcome.completed completion
-              | .error error => BatchOutcome.failed error
-            outcomes.atomically do
-              modify (·.push outcome)
-            match result with
-            | .error _ => batchAbort.cancel
-            | .ok _ => pure ()
-          ) Task.Priority.dedicated
-          pure (Except.ok (gate, task))
+              outcomes.atomically do
+                modify (·.push (.failed .batchTaskFailure))
+              batchAbort.cancel
+          let task ← IO.asTask action Task.Priority.default
+          -- Publish only from a continuation of the terminal task state. A
+          -- signal in `action`'s finalizer would become sticky just before the
+          -- task itself settles and could starve that last scheduler step.
+          let settlementTask ← BaseIO.mapTask
+            (prio := Task.Priority.default) (sync := false)
+            (fun _ => settled.cancel) task
+          pure (Except.ok { gate, settled, task, settlementTask })
         catch error =>
           pure (Except.error error)
         match allocated with
         | .ok owned =>
             tasks.modify (·.push owned)
-            owned.1.resolve (some ())
+            owned.gate.resolve (some ())
         | .error _ =>
             allocationFailure := true
             batchAbort.cancel
     let mut taskFailure := false
     for owned in ← tasks.get do
-      match ← waitOwnedTask owned.2 with
+      match ← waitOwnedTask owned with
       | .ok () => pure ()
       | .error _ => taskFailure := true
     if allocationFailure then
@@ -920,9 +1053,10 @@ private def executeOwnedBatch
     batchAbort.cancel
     let ownedTasks ← tasks.get
     for owned in ownedTasks do
-      owned.1.resolve (some ())
+      owned.gate.resolve (some ())
     for owned in ownedTasks do
-      discard <| IO.wait owned.2
+      discard <| IO.wait owned.task
+      discard <| IO.wait owned.settlementTask
 
 /-- Build a concurrent batch owner over one typed Local Activity registry. -/
 def ofRegistry
@@ -937,7 +1071,19 @@ def execute
     (shutdown : Temporal.Cancellation)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (requests : Array Request) : IO (Except Error (Array Completion)) :=
-  executor.runBatch shutdown workflowTime requests
+  executor.runBatch none shutdown workflowTime requests
+
+/--
+Execute one suspension through the Worker-lifetime Local Activity attempt
+admission shared by every normal and sticky Workflow poller.
+-/
+def executeWithAdmission
+    (executor : BatchExecutor)
+    (admission : Temporal.Worker.LocalActivityAdmission.Admission)
+    (shutdown : Temporal.Cancellation)
+    (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
+    (requests : Array Request) : IO (Except Error (Array Completion)) :=
+  executor.runBatch (some admission) shutdown workflowTime requests
 
 end BatchExecutor
 

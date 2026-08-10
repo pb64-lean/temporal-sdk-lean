@@ -103,6 +103,14 @@ Sticky mode requires registry-backed typed Workflow Engine handlers; opaque
 handlers retain the non-sticky full-replay path and are rejected by sticky
 startup validation.
 
+Typed Local Activities are installed through a
+`Temporal.Worker.LocalActivity.Registry` and its `BatchExecutor`, then attached
+to the Workflow Engine registry. `maxConcurrentLocalActivities` on
+`Runtime.ofConnection` bounds physical Local Activity attempts across every
+normal and sticky Workflow poller (default 100). Waiting for that Worker-wide
+permit counts toward Schedule-to-Start; local retry backoff releases the permit
+before a later attempt reacquires it.
+
 Set `maxConcurrentActivityPollers` on `Runtime.ofConnection` to own more than
 one Activity long poll. It must be positive and no greater than
 `maxConcurrentActivities`; enough pollers must be configured to cover every

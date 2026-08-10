@@ -329,9 +329,26 @@ private def testDrivenLocalActivityAdaptation : IO Unit := do
     frontend := localActivityRegistration.frontend
     localActivities := some executor
   }
-  let reply ← match ← installed.handle currentTask with
+  let admission ← match ←
+      Temporal.Worker.LocalActivityAdmission.Admission.create 1 with
+    | .ok admission => pure admission
+    | .error error => fail s!"Local Activity admission failed: {repr error}"
+  let shutdown ← Temporal.Cancellation.create
+  let some handle := installed.handleWithContext?
+    | fail "Workflow Engine omitted its Runtime context callback"
+  let reply ← match ← handle {
+      task := currentTask
+      shutdown
+      localActivityAdmission := some admission
+    } with
     | .ok reply => pure reply
     | .error _ => fail "driven Local Activity failed"
+  match ← admission.close with
+  | .ok () => pure ()
+  | .error error => fail s!"Local Activity admission close failed: {repr error}"
+  match ← admission.awaitDrained with
+  | .ok () => pure ()
+  | .error error => fail s!"Local Activity admission drain failed: {repr error}"
   unless (← calls.get) == 1 && reply.commands.size == 1 &&
       reply.coreUsedFlags == #[1] && reply.forceCreateNewWorkflowTask do
     fail "Worker adapter changed Local Activity execution or completion metadata"

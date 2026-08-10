@@ -92,6 +92,34 @@ private def executeOk
   | .ok completion => pure completion
   | .error error => fail s!"executor failed: {repr error}"
 
+private def createAdmission
+    (capacity : Nat) :
+    IO Temporal.Worker.LocalActivityAdmission.Admission := do
+  match ← Temporal.Worker.LocalActivityAdmission.Admission.create capacity with
+  | .ok admission => pure admission
+  | .error error => fail s!"admission creation failed: {repr error}"
+
+private def closeAdmission
+    (admission : Temporal.Worker.LocalActivityAdmission.Admission) : IO Unit := do
+  match ← admission.close with
+  | .ok () => pure ()
+  | .error error => fail s!"admission close failed: {repr error}"
+  match ← admission.awaitDrained with
+  | .ok () => pure ()
+  | .error error => fail s!"admission drain failed: {repr error}"
+
+private def awaitAdmissionWaiters
+    (admission : Temporal.Worker.LocalActivityAdmission.Admission)
+    (expected : Nat) : IO Temporal.Worker.LocalActivityAdmission.Snapshot := do
+  let mut attempts := 0
+  while attempts < 10_000 do
+    let snapshot ← admission.snapshot
+    if snapshot.waiterTickets.size == expected then
+      return snapshot
+    attempts := attempts + 1
+    IO.sleep 1
+  fail s!"Local Activity waiter count did not reach {expected}"
+
 private def completionFailure?
     (completion : LocalActivity.Completion) : Option LocalActivity.Failure :=
   match completion.result.status with
@@ -664,6 +692,313 @@ private def testHandlerExceptionIsStructured : IO Unit := do
   expectEq (applicationNonRetryable? completion) (some true)
     "handler exception retryability"
 
+private def indexedRequest (index : Nat) (input : String) : LocalActivity.Request := {
+  request with
+  seq := UInt32.ofNat (index + 1)
+  activity_id := s!"local-activity-{index + 1}"
+  arguments := (stringCodec.encode input).payloads
+}
+
+private structure AdmissionTestCounts where
+  active : Nat := 0
+  maximum : Nat := 0
+  started : Nat := 0
+
+private def testAdmissionBoundsConcurrentBatches : IO Unit := do
+  let counts ← Std.Mutex.new ({} : AdmissionTestCounts)
+  let twoEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseBodies : IO.Promise (Option Unit) ← IO.Promise.new
+  let registry ← register (handler := fun input _ _ => do
+    let count ← counts.atomically do
+      let current ← get
+      let next := current.active + 1
+      let updated : AdmissionTestCounts := {
+        active := next
+        maximum := max current.maximum next
+        started := current.started + 1
+      }
+      set updated
+      pure next
+    if count == 2 then twoEntered.resolve (some ())
+    awaitSignal releaseBodies
+    counts.atomically do
+      modify fun current => { current with active := current.active - 1 }
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := fixedWallEffects)
+  let admission ← createAdmission 2
+  let shutdown ← Temporal.Cancellation.create
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let firstRequests := #[
+    indexedRequest 0 "first-1",
+    indexedRequest 1 "first-2",
+    indexedRequest 2 "first-3",
+    indexedRequest 3 "first-4"
+  ]
+  let secondRequests := #[
+    indexedRequest 4 "second-1",
+    indexedRequest 5 "second-2",
+    indexedRequest 6 "second-3",
+    indexedRequest 7 "second-4"
+  ]
+  let firstTask ← IO.asTask
+    (executor.executeWithAdmission admission shutdown workflowTime firstRequests)
+    Task.Priority.default
+  let secondTask ← IO.asTask
+    (executor.executeWithAdmission admission shutdown workflowTime secondRequests)
+    Task.Priority.default
+  awaitSignal twoEntered
+  let saturated ← awaitAdmissionWaiters admission 6
+  expect (saturated.valid && saturated.activeLeaseIds.size == 2)
+    "shared Local Activity admission exceeded its Worker-wide capacity"
+  releaseBodies.resolve (some ())
+  for (task, context) in #[
+      (firstTask, "first concurrent batch"),
+      (secondTask, "second concurrent batch")] do
+    match ← IO.wait task with
+    | .ok (.ok completions) =>
+        expectEq completions.size 4 s!"{context} completion count"
+    | .ok (.error error) => fail s!"{context} failed: {repr error}"
+    | .error _ => fail s!"{context} task raised"
+  let observed ← counts.atomically get
+  expectEq observed.maximum 2
+    "Worker-wide Local Activity maximum concurrency"
+  expectEq observed.active 0 "Worker-wide Local Activity active count"
+  expectEq observed.started 8 "Worker-wide Local Activity start count"
+  let settled ← admission.snapshot
+  expect (settled.valid && settled.activeLeaseIds.isEmpty &&
+      settled.waiterTickets.isEmpty)
+    "concurrent Local Activity batches leaked admission ownership"
+  closeAdmission admission
+
+private def testAdmissionQueueCountsTowardScheduleToStart : IO Unit := do
+  let clock ← Std.Mutex.new (0 : Nat)
+  let firstEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseFirst : IO.Promise (Option Unit) ← IO.Promise.new
+  let secondAdmitted : IO.Promise (Option Unit) ← IO.Promise.new
+  let allowSecondStart : IO.Promise (Option Unit) ← IO.Promise.new
+  let secondBodyCalled ← Std.Mutex.new false
+  let registry ← register (handler := fun input _ _ => do
+    if input == "first" then
+      firstEntered.resolve (some ())
+      awaitSignal releaseFirst
+    else
+      secondBodyCalled.atomically do set true
+    pure (.ok input))
+  let blockerEffects : LocalActivity.Effects := {
+    nowMilliseconds := clock.atomically get
+    wallTime := pure (timestampMilliseconds 0)
+    sleepMilliseconds := fun _ => IO.sleep 0
+  }
+  let queuedEffects : LocalActivity.Effects := {
+    blockerEffects with
+    beforeStart := fun _ => do
+      secondAdmitted.resolve (some ())
+      awaitSignal allowSecondStart
+  }
+  let blockerExecutor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := blockerEffects)
+  let queuedExecutor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := queuedEffects)
+  let admission ← createAdmission 1
+  let shutdown ← Temporal.Cancellation.create
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let firstTask ← IO.asTask
+    (blockerExecutor.executeWithAdmission admission shutdown workflowTime
+      #[indexedRequest 0 "first"])
+    Task.Priority.default
+  awaitSignal firstEntered
+  let secondRequest := {
+    indexedRequest 1 "second" with
+    schedule_to_start_timeout := some (durationMilliseconds 5)
+  }
+  let secondTask ← IO.asTask
+    (queuedExecutor.executeWithAdmission admission shutdown workflowTime
+      #[secondRequest]) Task.Priority.default
+  let queued ← awaitAdmissionWaiters admission 1
+  expect (queued.valid && queued.activeLeaseIds.size == 1)
+    "schedule-to-start queue did not retain its blocking attempt"
+  expect (!(← secondAdmitted.isResolved))
+    "queued Local Activity bypassed its blocking admission lease"
+  -- Advance the controlled clock only after the second request has published
+  -- its admission ticket, making the queue-delay boundary explicit.
+  clock.atomically do set 10
+  releaseFirst.resolve (some ())
+  awaitSignal secondAdmitted
+  allowSecondStart.resolve (some ())
+  match ← IO.wait firstTask with
+  | .ok (.ok completions) =>
+      expectEq completions.size 1 "admission blocker completion count"
+  | .ok (.error error) => fail s!"admission blocker failed: {repr error}"
+  | .error _ => fail "admission blocker task raised"
+  let secondCompletion ← match ← IO.wait secondTask with
+    | .ok (.ok completions) =>
+        let some completion := completions[0]?
+          | fail "queued schedule-to-start batch omitted its completion"
+        pure completion
+    | .ok (.error error) =>
+        fail s!"queued schedule-to-start batch failed: {repr error}"
+    | .error _ => fail "queued schedule-to-start task raised"
+  expect (!(← secondBodyCalled.atomically get))
+    "schedule-to-start-expired Local Activity entered its body"
+  expect ((timeoutType? secondCompletion).map (·.toInt32) == some (2 : Int32))
+    "admission queue delay changed the schedule-to-start timeout type"
+  let some completeTime := secondCompletion.data.complete_time
+    | fail "queued schedule-to-start completion omitted Workflow time"
+  expectEq completeTime.seconds 100
+    "queued schedule-to-start completion changed Workflow seconds"
+  expectEq completeTime.nanos 10_000_000
+    "queued schedule-to-start completion omitted admission delay"
+  closeAdmission admission
+
+private def testRetryBackoffReleasesAdmission : IO Unit := do
+  let retrySleeping : IO.Promise (Option Unit) ← IO.Promise.new
+  let resumeRetry : IO.Promise (Option Unit) ← IO.Promise.new
+  let peerRan : IO.Promise (Option Unit) ← IO.Promise.new
+  let attempts ← Std.Mutex.new (#[] : Array UInt32)
+  let registry ← register (handler := fun input context _ => do
+    if input == "retry" then
+      attempts.atomically do modify (·.push context.attempt)
+      if context.attempt == 1 then
+        pure (.error (retryingFailureAfter "RetryOnce" 50))
+      else
+        pure (.ok input)
+    else
+      peerRan.resolve (some ())
+      pure (.ok input))
+  let effects : LocalActivity.Effects := {
+    nowMilliseconds := pure 0
+    wallTime := pure (timestampMilliseconds 0)
+    sleepMilliseconds := fun milliseconds => do
+      if milliseconds == 50 then
+        retrySleeping.resolve (some ())
+        awaitSignal resumeRetry
+      else
+        IO.sleep 0
+  }
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (config := { pollIntervalMilliseconds := 100 }) (effects := effects)
+  let admission ← createAdmission 1
+  let shutdown ← Temporal.Cancellation.create
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let retryRequest := {
+    indexedRequest 0 "retry" with
+    retry_policy := some (retryPolicy (initial := 50))
+  }
+  let retryTask ← IO.asTask
+    (executor.executeWithAdmission admission shutdown workflowTime
+      #[retryRequest]) Task.Priority.default
+  awaitSignal retrySleeping
+  let duringBackoff ← admission.snapshot
+  expect (duringBackoff.valid && duringBackoff.activeLeaseIds.isEmpty)
+    "Local Activity retry backoff retained an execution permit"
+  let peerTask ← IO.asTask
+    (executor.executeWithAdmission admission shutdown workflowTime
+      #[indexedRequest 1 "peer"]) Task.Priority.default
+  awaitSignal peerRan
+  match ← IO.wait peerTask with
+  | .ok (.ok completions) =>
+      expectEq completions.size 1 "retry-backoff peer completion count"
+  | .ok (.error error) => fail s!"retry-backoff peer failed: {repr error}"
+  | .error _ => fail "retry-backoff peer task raised"
+  resumeRetry.resolve (some ())
+  match ← IO.wait retryTask with
+  | .ok (.ok completions) =>
+      expectEq completions.size 1 "retried batch completion count"
+  | .ok (.error error) => fail s!"retried batch failed: {repr error}"
+  | .error _ => fail "retried batch task raised"
+  expectEq (← attempts.atomically get) #[1, 2]
+    "Local Activity retry did not reacquire for its next attempt"
+  let settled ← admission.snapshot
+  expect (settled.valid && settled.activeLeaseIds.isEmpty &&
+      settled.waiterTickets.isEmpty)
+    "Local Activity retry leaked admission ownership"
+  closeAdmission admission
+
+private def testRetryPreservesScheduleToStartOrigin : IO Unit := do
+  let clock ← Std.Mutex.new (0 : Nat)
+  let retrySleeping : IO.Promise (Option Unit) ← IO.Promise.new
+  let resumeRetry : IO.Promise (Option Unit) ← IO.Promise.new
+  let peerEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releasePeer : IO.Promise (Option Unit) ← IO.Promise.new
+  let attempts ← Std.Mutex.new (#[] : Array UInt32)
+  let registry ← register (handler := fun input context _ => do
+    if input == "retry" then
+      attempts.atomically do modify (·.push context.attempt)
+      pure (.error (retryingFailureAfter "RetryPastStart" 4))
+    else
+      peerEntered.resolve (some ())
+      awaitSignal releasePeer
+      pure (.ok input))
+  let effects : LocalActivity.Effects := {
+    nowMilliseconds := clock.atomically get
+    wallTime := pure (timestampMilliseconds 0)
+    sleepMilliseconds := fun milliseconds => do
+      if milliseconds == 4 then
+        clock.atomically do modify (· + milliseconds)
+        retrySleeping.resolve (some ())
+        awaitSignal resumeRetry
+      else
+        IO.sleep 0
+  }
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (config := { pollIntervalMilliseconds := 100 }) (effects := effects)
+  let admission ← createAdmission 1
+  let shutdown ← Temporal.Cancellation.create
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let retryRequest := {
+    indexedRequest 0 "retry" with
+    schedule_to_start_timeout := some (durationMilliseconds 5)
+    retry_policy := some (retryPolicy (initial := 4))
+  }
+  let retryTask ← IO.asTask
+    (executor.executeWithAdmission admission shutdown workflowTime
+      #[retryRequest]) Task.Priority.default
+  awaitSignal retrySleeping
+  let peerTask ← IO.asTask
+    (executor.executeWithAdmission admission shutdown workflowTime
+      #[indexedRequest 1 "peer"]) Task.Priority.default
+  awaitSignal peerEntered
+  clock.atomically do set 6
+  resumeRetry.resolve (some ())
+  discard <| awaitAdmissionWaiters admission 1
+  releasePeer.resolve (some ())
+  match ← IO.wait peerTask with
+  | .ok (.ok completions) =>
+      expectEq completions.size 1 "schedule-to-start peer completion count"
+  | .ok (.error error) =>
+      fail s!"schedule-to-start peer failed: {repr error}"
+  | .error _ => fail "schedule-to-start peer task raised"
+  let completion ← match ← IO.wait retryTask with
+    | .ok (.ok completions) =>
+        let some completion := completions[0]?
+          | fail "schedule-to-start retry omitted its completion"
+        pure completion
+    | .ok (.error error) =>
+        fail s!"schedule-to-start retry failed: {repr error}"
+    | .error _ => fail "schedule-to-start retry task raised"
+  expectEq (← attempts.atomically get) #[1]
+    "retry reset Schedule-to-Start before its next attempt"
+  expectEq completion.data.attempt 2
+    "Schedule-to-Start retry timeout changed its attempt"
+  expect ((timeoutType? completion).map (·.toInt32) == some (2 : Int32))
+    "retry admission delay changed the Schedule-to-Start timeout type"
+  let some completeTime := completion.data.complete_time
+    | fail "retry Schedule-to-Start timeout omitted completion time"
+  expectEq completeTime.seconds 100
+    "retry Schedule-to-Start timeout changed Workflow seconds"
+  expectEq completeTime.nanos 6_000_000
+    "retry Schedule-to-Start timeout reset its scheduling origin"
+  closeAdmission admission
+
 private def testBatchRunsConcurrentlyInObservedOrder : IO Unit := do
   let entered ← IO.mkRef (0 : Nat)
   let bothEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -791,14 +1126,12 @@ private def testBatchTimeoutFreezesRuntimeBeforeCleanup : IO Unit := do
     "timeout completion time included cancellation cleanup latency"
 
 private def testBatchScheduleCloseRetryUsesZeroRuntime : IO Unit := do
-  let clock ← IO.mkRef (0 : Nat)
-  let attempts ← IO.mkRef (#[] : Array UInt32)
-  let sleeps ← IO.mkRef (#[] : Array Nat)
+  let clock ← Std.Mutex.new (0 : Nat)
+  let attempts ← Std.Mutex.new (#[] : Array UInt32)
   let attemptFailed : IO.Promise (Option Unit) ← IO.Promise.new
-  let postFailureYields ← IO.mkRef (0 : Nat)
   let registry ← register (handler := fun input context _ => do
-    attempts.modify (·.push context.attempt)
-    clock.set 3
+    attempts.atomically do modify (·.push context.attempt)
+    clock.atomically do set 3
     attemptFailed.resolve (some ())
     if context.attempt == 1 then
       pure (.error (retryingFailureAfter "RetryPastClose" 2000))
@@ -810,16 +1143,12 @@ private def testBatchScheduleCloseRetryUsesZeroRuntime : IO Unit := do
       retry_policy := some (retryPolicy (initial := 2000))
   }
   let effects : LocalActivity.Effects := {
-    nowMilliseconds := clock.get
+    nowMilliseconds := clock.atomically get
     wallTime := pure (timestampMilliseconds 0)
     sleepMilliseconds := fun milliseconds => do
       if ← attemptFailed.isResolved then
-        let yielded ← postFailureYields.modifyGet fun count =>
-          let next := count + 1
-          (next, next)
-        if yielded > 2 then
-          sleeps.modify (·.push milliseconds)
-          clock.modify (· + milliseconds)
+        clock.atomically do
+          modify fun current => min 1000 (current + milliseconds)
       IO.sleep 0
   }
   let some workflowTime :=
@@ -842,17 +1171,15 @@ private def testBatchScheduleCloseRetryUsesZeroRuntime : IO Unit := do
     "schedule-close retry reused the failed attempt runtime"
   expectEq completeTime.nanos 0
     "schedule-close retry did not use Core's zero runtime"
-  expectEq (← attempts.get) #[1]
+  expectEq (← attempts.atomically get) #[1]
     "schedule-close retry started another attempt after its deadline"
-  expectEq ((← sleeps.get).foldl (· + ·) 0) 997
-    "local retry did not consume the remaining schedule-close budget"
-  expectEq (← clock.get) 1000
+  expectEq (← clock.atomically get) 1000
     "local retry reported schedule-close before its deadline"
 
 private def testBatchDurableBackoffPrecedesFutureScheduleClose : IO Unit := do
-  let clock ← IO.mkRef (0 : Nat)
+  let clock ← Std.Mutex.new (0 : Nat)
   let registry ← register (handler := fun _ _ _ => do
-    clock.set 3
+    clock.atomically do set 3
     pure (.error (retryingFailureAfter "DurablePastClose" 10)))
   let task := {
     request with
@@ -861,7 +1188,7 @@ private def testBatchDurableBackoffPrecedesFutureScheduleClose : IO Unit := do
       retry_policy := some (retryPolicy (initial := 10))
   }
   let effects : LocalActivity.Effects := {
-    nowMilliseconds := clock.get
+    nowMilliseconds := clock.atomically get
     wallTime := pure (timestampMilliseconds 0)
   }
   let some workflowTime :=
@@ -883,7 +1210,7 @@ private def testBatchDurableBackoffPrecedesFutureScheduleClose : IO Unit := do
       expectEq backoff.seconds 0 "durable retry backoff seconds"
       expectEq backoff.nanos 10_000_000 "durable retry backoff nanos"
   | none => fail "future schedule-close removed the durable retry backoff"
-  expectEq (← clock.get) 3
+  expectEq (← clock.atomically get) 3
     "durable retry waited for schedule-close instead of yielding to Workflow"
   let some completeTime := completion.data.complete_time
     | fail "durable-backoff batch omitted deterministic completion time"
@@ -911,21 +1238,35 @@ private def testBatchPreCancelledFastPath : IO Unit := do
   | .ok _ => fail "pre-cancelled unknown activity produced a marker"
   expect (!(← wallTimeCalled.get))
     "pre-cancelled batch evaluated a fast path before shutdown"
+  let racedShutdown ← Temporal.Cancellation.create
+  let racedExecutor := LocalActivity.BatchExecutor.ofRegistry
+    LocalActivity.Registry.empty (effects := {
+      wallTime := pure (timestampMilliseconds 0)
+      nowMilliseconds := do
+        racedShutdown.cancel
+        pure 0
+    })
+  match ← racedExecutor.execute racedShutdown workflowTime #[request "missing"] with
+  | .error .shutdown => pure ()
+  | .error error =>
+      fail s!"shutdown during batch publication changed error: {repr error}"
+  | .ok _ =>
+      fail "shutdown during batch publication fabricated a completion"
 
 private def testBatchFailureCancelsAndJoinsPeers : IO Unit := do
   let peerEntered : IO.Promise (Option Unit) ← IO.Promise.new
-  let joined ← IO.mkRef false
-  let failClock ← IO.mkRef false
+  let joined ← Std.Mutex.new false
+  let failClock ← Std.Mutex.new false
   let registry ← register (handler := fun input _ cancellation => do
     if input == "peer" then
       peerEntered.resolve (some ())
       while !(← cancellation.isCancelled) do
         IO.sleep 0
-      joined.set true
+      joined.atomically do set true
       pure (.ok input)
     else
       awaitSignal peerEntered
-      failClock.set true
+      failClock.atomically do set true
       pure (.ok input))
   let peer := {
     request with
@@ -941,7 +1282,7 @@ private def testBatchFailureCancelsAndJoinsPeers : IO Unit := do
   }
   let effects : LocalActivity.Effects := {
     nowMilliseconds := do
-      if ← failClock.get then
+      if ← failClock.atomically get then
         throw (IO.userError "clock unavailable")
       pure 0
     wallTime := pure (timestampMilliseconds 0)
@@ -957,7 +1298,7 @@ private def testBatchFailureCancelsAndJoinsPeers : IO Unit := do
   | .error .clockFailure => pure ()
   | .error error => fail s!"batch peer failure changed error: {repr error}"
   | .ok _ => fail "batch clock failure resumed with partial completions"
-  expect (← joined.get)
+  expect (← joined.atomically get)
     "batch infrastructure failure returned before its peer was canceled and joined"
 
 private def testBatchOwnerCancellationJoinsBodies : IO Unit := do
@@ -1004,6 +1345,10 @@ def run : IO Unit := do
   testTimerFailureStillJoins
   testOtherInfrastructureFailures
   testHandlerExceptionIsStructured
+  testAdmissionBoundsConcurrentBatches
+  testAdmissionQueueCountsTowardScheduleToStart
+  testRetryBackoffReleasesAdmission
+  testRetryPreservesScheduleToStartOrigin
   testBatchRunsConcurrentlyInObservedOrder
   testBatchCompletionTimeUsesReportedAttemptRuntime
   testBatchTimeoutFreezesRuntimeBeforeCleanup

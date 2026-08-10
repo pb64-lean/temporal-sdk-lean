@@ -60,6 +60,8 @@ private def localActivityFailure
 
 private partial def drive [Repr FrontendError]
     (executor : Option Temporal.Worker.LocalActivity.BatchExecutor)
+    (admission :
+      Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (driven : Temporal.Workflow.Engine.Drive Output FrontendError) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError Output) := do
@@ -70,18 +72,26 @@ private partial def drive [Repr FrontendError]
         | let error : Temporal.Workflow.Engine.Error FrontendError :=
             .localActivitiesRequireDriving suspension.requests.size
           return .error (.taskFailure (classify error))
-      let completions ← match ← executor.execute shutdown
-          suspension.workflowTime suspension.requests with
+      let executed ← match admission with
+        | some admission =>
+            executor.executeWithAdmission admission shutdown
+              suspension.workflowTime suspension.requests
+        | none =>
+            executor.execute shutdown suspension.workflowTime
+              suspension.requests
+      let completions ← match executed with
         | .ok completions => pure completions
         | .error error =>
             return .error (.taskFailure (localActivityFailure error))
       match Temporal.Workflow.Engine.resumeLocalActivities suspension
           completions with
-      | .ok next => drive executor shutdown next
+      | .ok next => drive executor admission shutdown next
       | .error error => pure (.error (.taskFailure (classify error)))
 
 private def runWorkflow [Repr FrontendError]
     (config : Config State FrontendError)
+    (admission :
+      Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (task : Temporal.Workflow.Engine.WorkflowTask) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
@@ -89,10 +99,12 @@ private def runWorkflow [Repr FrontendError]
   match Temporal.Workflow.Engine.runDriven config.temporalNamespace
       config.frontend task with
   | .error error => pure (.error (.taskFailure (classify error)))
-  | .ok driven => drive config.localActivities shutdown driven
+  | .ok driven => drive config.localActivities admission shutdown driven
 
 private def startWorkflow [Repr FrontendError]
     (config : Config State FrontendError)
+    (admission :
+      Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (task : Temporal.Workflow.Engine.WorkflowTask) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
@@ -100,7 +112,7 @@ private def startWorkflow [Repr FrontendError]
   match Temporal.Workflow.Engine.startSessionDriven config.temporalNamespace
       config.frontend task with
   | .error error => pure (.error (.taskFailure (classify error)))
-  | .ok driven => drive config.localActivities shutdown driven
+  | .ok driven => drive config.localActivities admission shutdown driven
 
 private def withFreshShutdown
     (action : Temporal.Cancellation → IO α) : IO α := do
@@ -110,6 +122,8 @@ private def withFreshShutdown
 private def advanceRetained [Repr FrontendError]
     (config : Config State FrontendError)
     (session : IO.Ref (Temporal.Workflow.Engine.Session State FrontendError))
+    (admission :
+      Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (task : Temporal.Workflow.Engine.WorkflowTask) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
@@ -118,7 +132,7 @@ private def advanceRetained [Repr FrontendError]
   let result ← match Temporal.Workflow.Engine.advanceSessionDriven
       config.temporalNamespace current task with
     | .error error => pure (.error (.taskFailure (classify error)))
-    | .ok driven => drive config.localActivities shutdown driven
+    | .ok driven => drive config.localActivities admission shutdown driven
   match result with
   | .error error => pure (.error error)
   | .ok result => pure (.ok {
@@ -132,9 +146,10 @@ private def retainedWorkflow [Repr FrontendError]
       (Temporal.Workflow.Engine.Session State FrontendError)) :
     Temporal.Worker.Runtime.RetainedWorkflow := {
   advance := fun task => withFreshShutdown fun shutdown =>
-    advanceRetained config session shutdown task
+    advanceRetained config session none shutdown task
   advanceWithContext? := some fun context =>
-    advanceRetained config session context.shutdown context.task
+    advanceRetained config session context.localActivityAdmission
+      context.shutdown context.task
   query := fun task => do
     let current ← session.get
     match Temporal.Workflow.Engine.querySession config.temporalNamespace
@@ -147,15 +162,16 @@ private def retainedWorkflow [Repr FrontendError]
 def handler [Repr FrontendError]
     (config : Config State FrontendError) : WorkflowTaskHandler := {
   handle := fun task => withFreshShutdown fun shutdown => do
-    match ← runWorkflow config shutdown task with
+    match ← runWorkflow config none shutdown task with
     | .error error => pure (.error error)
     | .ok result => pure (.ok (workflowReply result))
   handleWithContext? := some fun context => do
-    match ← runWorkflow config context.shutdown context.task with
+    match ← runWorkflow config context.localActivityAdmission
+        context.shutdown context.task with
     | .error error => pure (.error error)
     | .ok result => pure (.ok (workflowReply result))
   startRetained? := some fun task => withFreshShutdown fun shutdown => do
-    match ← startWorkflow config shutdown task with
+    match ← startWorkflow config none shutdown task with
     | .error error => pure (.error error)
     | .ok result => do
         let session ← IO.mkRef result.session
@@ -164,7 +180,8 @@ def handler [Repr FrontendError]
           retained := retainedWorkflow config session
         })
   startRetainedWithContext? := some fun context => do
-    match ← startWorkflow config context.shutdown context.task with
+    match ← startWorkflow config context.localActivityAdmission
+        context.shutdown context.task with
     | .error error => pure (.error error)
     | .ok result => do
         let session ← IO.mkRef result.session

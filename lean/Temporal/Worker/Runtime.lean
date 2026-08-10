@@ -3,6 +3,7 @@ import Temporal.Payloads
 import Temporal.Worker.Capabilities
 import Temporal.Worker.Connection
 import Temporal.Worker.Liveness
+import Temporal.Worker.LocalActivityAdmission
 import Temporal.Worker.PollerGroups
 import Temporal.Worker.WorkflowCache
 import Temporal.Workflow.QueryBoundary
@@ -137,6 +138,9 @@ worker shutdown without taking ownership of the shutdown signal.
 structure WorkflowTaskContext where
   task : WorkflowTask
   shutdown : Temporal.Cancellation
+  /-- Worker-lifetime capacity shared by normal and sticky Workflow pollers. -/
+  localActivityAdmission :
+    Option Temporal.Worker.LocalActivityAdmission.Admission := none
 
 /--
 One candidate retained execution produced by an immutable Workflow Engine
@@ -733,6 +737,8 @@ structure Runtime where
   handlers : Handlers
   effects : Effects := {}
   maxConcurrentActivities : Nat := 512
+  /-- Maximum Local Activity attempts executing across all Workflow Tasks. -/
+  maxConcurrentLocalActivities : Nat := 100
   /-- Number of Activity long polls owned concurrently by this Worker. -/
   maxConcurrentActivityPollers : Nat := 1
   /-- Maximum concurrently polled or executing Workflow Tasks. -/
@@ -742,6 +748,9 @@ structure Runtime where
   private workflowPollKind : WorkflowPollKind := .normal
   private workflowCache : Option
     (Temporal.Worker.WorkflowCache.Cache RetainedWorkflow) := none
+  /-- One admission owner shared by every Workflow poller in this generation. -/
+  private localActivityAdmission : Option
+    Temporal.Worker.LocalActivityAdmission.Admission := none
   /-- Initial versioned poll-routing snapshot from this connection generation. -/
   private initialPollerGroupsInfo : Option
     Temporal.WorkerClient.PollerGroupsInfo := none
@@ -773,7 +782,8 @@ def Runtime.ofConnection
     (expectedNamespaceIdentity : Option String := none)
     (maxConcurrentWorkflowTasks : Nat := 1)
     (sticky : Option StickyConfig := none)
-    (maxConcurrentActivityPollers : Nat := 1) : Runtime := {
+    (maxConcurrentActivityPollers : Nat := 1)
+    (maxConcurrentLocalActivities : Nat := 100) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -783,6 +793,7 @@ def Runtime.ofConnection
   handlers
   effects
   maxConcurrentActivities
+  maxConcurrentLocalActivities
   maxConcurrentActivityPollers
   maxConcurrentWorkflowTasks
   sticky
@@ -799,7 +810,8 @@ def Runtime.createForTest
     (runWorkerGenerationForTest : Option GenerationRunner := none)
     (maxConcurrentWorkflowTasks : Nat := 1)
     (sticky : Option StickyConfig := none)
-    (maxConcurrentActivityPollers : Nat := 1) : Runtime := {
+    (maxConcurrentActivityPollers : Nat := 1)
+    (maxConcurrentLocalActivities : Nat := 100) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -810,6 +822,7 @@ def Runtime.createForTest
   handlers
   effects
   maxConcurrentActivities
+  maxConcurrentLocalActivities
   maxConcurrentActivityPollers
   maxConcurrentWorkflowTasks
   sticky
@@ -1256,16 +1269,35 @@ private def ActivitySupervisor.next
 
 private def ActivitySupervisor.requestClose
     (supervisor : ActivitySupervisor) : IO Unit := do
+  let admissionFailure ←
+    match supervisor.runtime.localActivityAdmission with
+    | none => pure none
+    | some admission =>
+        try
+          match ← admission.close with
+          | .ok () => pure none
+          | .error _ => pure (some (.localFailure .supervisor
+              "Temporal Local Activity admission could not close"))
+        catch _ =>
+          pure (some (.localFailure .supervisor
+            "Temporal Local Activity admission close threw unexpectedly"))
   let wake ← supervisor.state.atomically do
     let state ← get
     let nextWake ← IO.Promise.new
-    set (state.updateControl true nextWake none)
+    set (state.updateControl true nextWake admissionFailure)
     pure state.wake
   wake.resolve ()
   supervisor.signals.stop
 
 private def ActivitySupervisor.recordFailure
     (supervisor : ActivitySupervisor) (error : Error) : IO Unit := do
+  match supervisor.runtime.localActivityAdmission with
+  | none => pure ()
+  | some admission =>
+      try
+        discard <| admission.close
+      catch _ =>
+        pure ()
   let wake ← supervisor.state.atomically do
     let state ← get
     let nextWake ← IO.Promise.new
@@ -2903,7 +2935,11 @@ private def rawWorkflowAttempt
     IO (Except WorkflowHandlerError WorkflowReply) := do
   try
     match runtime.handlers.workflowWithContext? with
-    | some workflow => workflow { task, shutdown }
+    | some workflow => workflow {
+        task
+        shutdown
+        localActivityAdmission := runtime.localActivityAdmission
+      }
     | none => runtime.handlers.workflow task
   catch _ => pure (.error "workflow handler threw unexpectedly")
 
@@ -2914,7 +2950,11 @@ private def retainedStart
       (RetainedWorkflowAttempt × RetainedWorkflow)) := do
   let result ← try
     match runtime.handlers.startRetainedWithContext? with
-    | some start => start { task, shutdown }
+    | some start => start {
+        task
+        shutdown
+        localActivityAdmission := runtime.localActivityAdmission
+      }
     | none =>
         match runtime.handlers.startRetained? with
         | some start => start task
@@ -2925,13 +2965,18 @@ private def retainedStart
     ({ reply := started.reply, publish := started.publish }, started.retained))
 
 private def retainedAdvance
+    (runtime : Runtime)
     (retained : RetainedWorkflow) (shutdown : Temporal.Cancellation)
     (task : WorkflowTask) :
     IO (Except WorkflowHandlerError
       (RetainedWorkflowAttempt × RetainedWorkflow)) := do
   let result ← try
     match retained.advanceWithContext? with
-    | some advance => advance { task, shutdown }
+    | some advance => advance {
+        task
+        shutdown
+        localActivityAdmission := runtime.localActivityAdmission
+      }
     | none => retained.advance task
     catch _ => pure (.error "retained Workflow handler threw unexpectedly")
   pure (result.map fun attempt => (attempt, retained))
@@ -2979,7 +3024,7 @@ private def prepareWorkflow
             if completeHistoryPresent task then
               retainedStart runtime signals.shutdown task
             else
-              retainedAdvance retained signals.shutdown task
+              retainedAdvance runtime retained signals.shutdown task
         | none => retainedStart runtime signals.shutdown task
       match attemptResult with
       | .error handlerError =>
@@ -3592,6 +3637,20 @@ private def joinOwned
   match workflowResult with
   | .ok () => pure ()
   | .error error => activities.recordFailure error
+  match activities.runtime.localActivityAdmission with
+  | none => pure ()
+  | some admission =>
+      let drained : Except Error Unit ← try
+        match ← admission.awaitDrained with
+        | .ok () => pure (Except.ok ())
+        | .error _ => pure (Except.error (.localFailure .supervisor
+            "Temporal Local Activity admission did not drain cleanly"))
+      catch _ =>
+        pure (Except.error (.localFailure .supervisor
+          "Temporal Local Activity admission drain threw unexpectedly"))
+      match drained with
+      | Except.ok () => pure ()
+      | Except.error error => activities.recordFailure error
   let cacheResult ← closeWorkflowCache activities.runtime
   match cacheResult with
   | .ok () => pure ()
@@ -3647,6 +3706,7 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       (runtime.handlers.pollerMode.pollsWorkflow &&
         (!runtime.sdkMetadataSupported ||
           runtime.maxConcurrentWorkflowTasks == 0)) ||
+      runtime.maxConcurrentLocalActivities == 0 ||
       runtime.maxConcurrentActivities == 0 ||
       runtime.maxConcurrentActivityPollers == 0 ||
       runtime.maxConcurrentActivityPollers > runtime.maxConcurrentActivities then
@@ -3664,6 +3724,21 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         | .error error =>
             return .error (.localFailure .supervisor
               s!"could not allocate the Workflow session cache: {repr error}")
+  let admissionResult : Except IO.Error
+      (Except Temporal.Worker.LocalActivityAdmission.Error
+        Temporal.Worker.LocalActivityAdmission.Admission) ← try
+    pure (Except.ok (← Temporal.Worker.LocalActivityAdmission.Admission.create
+      runtime.maxConcurrentLocalActivities))
+  catch error =>
+    pure (Except.error error)
+  let localActivityAdmission ← match admissionResult with
+    | .ok (.ok admission) => pure admission
+    | .ok (.error _) | .error _ =>
+        return .error (.localFailure .supervisor
+          "could not allocate Temporal Local Activity admission")
+  let runtime := {
+    runtime with localActivityAdmission := some localActivityAdmission
+  }
   let signalsResult : Except IO.Error StopSignals ← try
     let shutdown ← Temporal.Cancellation.create
     let workflowPoll ← Temporal.Cancellation.create

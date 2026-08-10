@@ -24,6 +24,13 @@ lean_library(
 )
 
 lean_library(
+    name = "local_activity_admission",
+    srcs = ["LocalActivityAdmission.lean"],
+    deps = ["//lean/Temporal:cancellation"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "workflow_cache",
     srcs = ["WorkflowCache.lean"],
     strip_module_prefix = "lean",
@@ -76,6 +83,7 @@ lean_library(
         ":capabilities",
         ":connection",
         ":liveness",
+        ":local_activity_admission",
         ":poller_groups",
         ":workflow_cache",
         "//lean/Temporal:identifiers",
@@ -113,6 +121,7 @@ lean_library(
     name = "local_activity",
     srcs = ["LocalActivity.lean"],
     deps = [
+        ":local_activity_admission",
         "//lean/Temporal:cancellation",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:payloads",

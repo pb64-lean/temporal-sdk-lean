@@ -236,11 +236,13 @@ private def runtime
     (handlers : Temporal.Worker.Runtime.Handlers := handlers)
     (effects : Temporal.Worker.Runtime.Effects := {})
     (maxConcurrentActivities : Nat := 512)
-    (maxConcurrentWorkflowTasks : Nat := 1) :
+    (maxConcurrentWorkflowTasks : Nat := 1)
+    (maxConcurrentLocalActivities : Nat := 100) :
     WorkerRuntime :=
   Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "queue-1" "worker-1" handlers effects maxConcurrentActivities
     (maxConcurrentWorkflowTasks := maxConcurrentWorkflowTasks)
+    (maxConcurrentLocalActivities := maxConcurrentLocalActivities)
 
 private def testActivitySupervisorSnapshotRejectsInvalidOwnership : IO Unit := do
   let valid : ActivitySnapshot := {
@@ -547,6 +549,19 @@ private def testZeroWorkflowTaskCapacityFailsBeforePolling : IO Unit := do
     "zero Workflow Task capacity was rejected after Workflow polling"
   expectEq (← activityPolls.get) 0
     "zero Workflow Task capacity reached Activity polling"
+  match ← (runtime service workflowOnly
+      (maxConcurrentLocalActivities := 0)).start with
+  | .ok owner =>
+      owner.requestClose
+      discard <| owner.close
+      fail "a Workflow worker started with zero Local Activity capacity"
+  | .error error =>
+      expectEq error.phase .configuration
+        "zero Local Activity capacity changed failure classification"
+  expectEq (← workflowPolls.get) 0
+    "zero Local Activity capacity was rejected after Workflow polling"
+  expectEq (← activityPolls.get) 0
+    "zero Local Activity capacity reached Activity polling"
 
 private def testPartialWorkflowPollerAllocationDoesNotPoll : IO Unit := do
   let workflowPolls ← IO.mkRef (0 : Nat)
