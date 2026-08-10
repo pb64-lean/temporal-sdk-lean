@@ -33,6 +33,7 @@ import Temporal.Workflow.Activation
 import Temporal.Workflow.ActivationBuilder
 import Temporal.Workflow.API
 import Temporal.Workflow.Action
+import Temporal.Workflow.CancellationScope
 import Temporal.Workflow.Command
 import Temporal.Workflow.Deterministic
 import Temporal.Workflow.Engine

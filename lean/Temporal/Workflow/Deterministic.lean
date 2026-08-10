@@ -532,7 +532,13 @@ private def ingestOrderedJob
     let scheduler ← match state.scheduler.ingestActivationJobs #[job] with
       | .ok scheduler => pure scheduler
       | .error error => throw (.scheduler error)
-    pure { state with scheduler }
+    let store ← match job.variant with
+      | .cancelWorkflow cancellation =>
+          match Machine.Store.cancelRootOperations state.store cancellation with
+          | .ok store => pure store
+          | .error error => throw (.action (.store error))
+      | _ => pure state.store
+    pure { state with scheduler, store }
 
 private def processOrderedJobs
     (definition : StatefulDefinition Program Result Shared DefinitionError)

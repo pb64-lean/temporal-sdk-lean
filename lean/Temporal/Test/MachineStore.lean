@@ -127,11 +127,12 @@ private def timerFired
 private def childInitiated
     (eventId : Int64) (control : String)
     (workflowTaskCompletedEventId : Int64 := 4)
-    (temporalNamespace : String := "payments") : Event := {
+    (temporalNamespace : String := "payments")
+    (workflowId : String := "child-1") : Event := {
   event eventId Temporal.Proto.eventStartChildWorkflowExecutionInitiated with
   attributes := some (.start_child_workflow_execution_initiated_event_attributes {
     «namespace» := temporalNamespace
-    workflow_id := "child-1"
+    workflow_id := workflowId
     workflow_type := some { name := "ChildWorkflow" }
     control := control
     workflow_task_completed_event_id := workflowTaskCompletedEventId
@@ -547,6 +548,89 @@ private def testStartElisionAndLocalJobs : IO Unit := do
   expect (sourceIds drained.jobs == #[none, none, none, none])
     "local resolutions invented History sources"
 
+private def testRootCancellationScopesAndOrder : IO Unit := do
+  let signal ← getOk "inherited Signal allocation failed"
+    (createExternalSignal empty (signalAttributes "root-signal"))
+  let detachedActivity ← getOk "detached Activity allocation failed"
+    (createActivity signal.store .tryCancel
+      (activityAttributes "detached-activity") .detached)
+  let child ← getOk "inherited Child allocation failed"
+    (createChild detachedActivity.store (childAttributes "root-child"))
+  let externalCancel ← getOk "external cancellation allocation failed"
+    (createExternalCancel child.store (cancelAttributes "external-cancel"))
+  let timer ← getOk "inherited Timer allocation failed"
+    (createTimer externalCancel.store (timerAttributes "root-timer"))
+  let activity ← getOk "inherited Activity allocation failed"
+    (createActivity timer.store .tryCancel
+      (activityAttributes "root-activity"))
+  let detachedSignal ← getOk "detached Signal allocation failed"
+    (createExternalSignal activity.store
+      (signalAttributes "detached-signal") .detached)
+  let canceled ← getOk "root cancellation fanout failed"
+    (cancelRootOperations detachedSignal.store { reason := "root requested" })
+  let lateInherited ← getOk "late inherited Timer allocation failed"
+    (createTimer canceled (timerAttributes "late-inherited"))
+  let lateDetached ← getOk "late detached Timer allocation failed"
+    (createTimer lateInherited.store (timerAttributes "late-detached") .detached)
+  let finalized ← getOk "root cancellation finalization failed"
+    (finalizeCommands lateDetached.store)
+  expect (finalized.commands.map commandKind == #[
+      .scheduleActivity, .cancelExternal, .signalExternal, .startTimer
+    ])
+    "root cancellation did not preserve detached and external-cancel commands"
+  let drained := drainJobs finalized.store
+  expect (drained.jobs.map (fun job => (jobSeq job).value) == #[1, 3, 5, 6, 8])
+    "root cancellation callbacks did not follow global allocation order"
+  expect (sourceIds drained.jobs == #[none, none, none, none, none])
+    "root cancellation invented History sources"
+  expect (externalCancel.seq.value == 4 && lateDetached.seq.value == 9)
+    "root cancellation consumed or renumbered public operations"
+
+  let durableChild ← getOk "durable Child allocation failed"
+    (createChild empty (childAttributes "durable-child"))
+  let first ← getOk "durable Child start finalization failed"
+    (finalizeCommands durableChild.store)
+  let control ← childControl first.commands
+  let initiated ← getOk "durable Child initiation failed"
+    (applyEvents first.store #[childInitiated 20 control 19
+      (workflowId := "durable-child")])
+  let rootCanceled ← getOk "durable Child root cancellation failed"
+    (cancelRootOperations initiated { reason := "root child reason" })
+  let second ← getOk "durable Child cancellation finalization failed"
+    (finalizeCommands rootCanceled)
+  let cancellation ← cancelCommand second.commands
+  expect (cancellation.reason == "root child reason" &&
+      cancellation.child_workflow_only)
+    "root cancellation did not preserve the Child cancellation reason"
+
+  let pendingActivity ← getOk "pending Activity allocation failed"
+    (createActivity empty .tryCancel
+      (activityAttributes "pending-root-activity"))
+  let sent ← getOk "pending Activity finalization failed"
+    (finalizeCommands pendingActivity.store)
+  let retainedCancel ← getOk "pending Activity root cancellation failed"
+    (cancelRootOperations sent.store { reason := "root before schedule event" })
+  let scheduled ← getOk "pending Activity schedule routing failed"
+    (applyEvents retainedCancel #[
+      activityScheduled 30 "pending-root-activity"
+    ])
+  let drained := drainJobs scheduled
+  let cancellationFinal ← getOk "deferred Activity cancellation failed"
+    (finalizeCommands drained.store)
+  match (cancellationFinal.commands[0]? : Option Command.Intent) with
+  | some (.requestCancelActivity attributes) =>
+      expect (attributes.scheduled_event_id == 30)
+        "retained root cancellation used the wrong Activity schedule event"
+  | _ => fail "retained root cancellation stranded a pending Activity"
+  match drained.jobs[0]? with
+  | some job =>
+      match job.variant with
+      | .resolveActivity resolution =>
+          expect (resolution.seq == pendingActivity.seq)
+            "deferred root cancellation resolved the wrong Activity"
+      | _ => fail "deferred root cancellation produced the wrong job family"
+  | none => fail "deferred root cancellation omitted its Activity resolution"
+
 private def testActivityAndTimerRouting : IO Unit := do
   let activity ← getOk "Activity allocation failed"
     (createActivity empty .tryCancel activityAttributes)
@@ -908,6 +992,7 @@ def run : IO Unit := do
   testUpdateAcceptanceReservations
   testUpdateAcceptanceReservationErrors
   testStartElisionAndLocalJobs
+  testRootCancellationScopesAndOrder
   testActivityAndTimerRouting
   testChildAndExternalRouting
   testChildCancellationAuxiliary

@@ -1,5 +1,6 @@
 import Temporal.Activity
 import Temporal.Payloads
+import Temporal.Workflow.CancellationScope
 import Temporal.Workflow.Deterministic
 import Temporal.Workflow.ProtoReplay
 import Temporal.Workflow.SideEffect
@@ -95,7 +96,7 @@ structure Context where
 
 private def inheritActivityTaskQueue
     (workflowTaskQueue : String) : Action.Action → Action.Action
-  | .createActivity seq policy attributes =>
+  | .createActivity seq policy attributes cancellationScope =>
       if attributes.task_queue.isNone && !workflowTaskQueue.isEmpty then
         .createActivity seq policy {
           attributes with
@@ -103,9 +104,9 @@ private def inheritActivityTaskQueue
             name := workflowTaskQueue
             kind := Temporal.Proto.taskQueueKindNormal
           }
-        }
+        } cancellationScope
       else
-        .createActivity seq policy attributes
+        .createActivity seq policy attributes cancellationScope
   | action => action
 
 private def recordedMarker?
@@ -401,11 +402,13 @@ structure Handle where
   seq : Activation.OperationSeq
 deriving BEq, Repr
 
-def start (attributes : Command.StartTimerAttributes) :
+def start
+    (attributes : Command.StartTimerAttributes)
+    (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Handle :=
   ⟨fun next =>
     .allocateOperation .timer fun seq =>
-      .emit (.createTimer seq attributes) (next ⟨seq⟩)⟩
+      .emit (.createTimer seq attributes cancellationScope) (next ⟨seq⟩)⟩
 
 def cancel (handle : Handle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelTimer handle.seq) (next ())⟩
@@ -414,9 +417,11 @@ def await (handle : Handle) :
     StatefulWorkflow Shared Activation.TimerResolution :=
   ⟨fun next => .waitTimer handle.seq next⟩
 
-def sleep (attributes : Command.StartTimerAttributes) :
+def sleep
+    (attributes : Command.StartTimerAttributes)
+    (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Activation.TimerResolution := do
-  let handle ← start attributes
+  let handle ← start attributes cancellationScope
   await handle
 
 end Timer
@@ -451,6 +456,7 @@ structure Options where
   useWorkflowBuildId : Bool := false
   priority : Option Priority := none
   cancellationPolicy : Machine.Activity.CancellationPolicy := .tryCancel
+  cancellationScope : CancellationScope := .inherit
 
 structure Handle where
   private mk ::
@@ -459,11 +465,13 @@ deriving BEq, Repr
 
 def start
     (cancellationPolicy : Machine.Activity.CancellationPolicy)
-    (attributes : Command.ScheduleActivityAttributes) :
+    (attributes : Command.ScheduleActivityAttributes)
+    (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Handle :=
   ⟨fun next =>
     .allocateOperation .activity fun seq =>
-      .emit (.createActivity seq cancellationPolicy attributes) (next ⟨seq⟩)⟩
+      .emit (.createActivity seq cancellationPolicy attributes cancellationScope)
+        (next ⟨seq⟩)⟩
 
 def cancel
     (handle : Handle)
@@ -477,9 +485,10 @@ def await (handle : Handle) :
 
 def execute
     (cancellationPolicy : Machine.Activity.CancellationPolicy)
-    (attributes : Command.ScheduleActivityAttributes) :
+    (attributes : Command.ScheduleActivityAttributes)
+    (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Activation.ActivityResolution := do
-  let handle ← start cancellationPolicy attributes
+  let handle ← start cancellationPolicy attributes cancellationScope
   await handle
 
 /-- A typed future for the successful result of one server Activity. -/
@@ -554,7 +563,8 @@ def startTyped
     ⟨fun next =>
       .allocateOperation .activity fun seq =>
         let attributes := typedAttributes definition input options seq
-        .emit (.createActivity seq options.cancellationPolicy attributes)
+        .emit (.createActivity seq options.cancellationPolicy attributes
+          options.cancellationScope)
           (next ⟨⟨seq⟩, definition.name, definition.outputCodec⟩)⟩
   else
     ⟨fun _ => .abort (.handlerFailure
@@ -622,19 +632,19 @@ deriving BEq, Repr
 
 /--
 Queue one generated SDK Core Local Activity request. The operation sequence is
-owned by the Workflow scheduler, and the SDK-owned cancellation argument
-deliberately defaults to `WAIT_CANCELLATION_COMPLETED` rather than protobuf's
-zero-valued `TRY_CANCEL`. Callers should leave the generated `seq` and
-`cancellation_type` fields at zero and select non-default policy here.
+owned by the Workflow scheduler, and the SDK-owned cancellation argument uses
+SDK Core's `TRY_CANCEL` language default. Callers should leave the generated
+`seq` and `cancellation_type` fields at zero and select non-default policy here.
 -/
 def start
     (request : Request)
-    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
+    (cancellationType : CancellationType := .TRY_CANCEL)
+    (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Handle :=
   let request := { request with cancellation_type := cancellationType }
   ⟨fun next =>
     .allocateOperation .localActivity fun seq =>
-      .emit (.createLocalActivity seq request) (next ⟨seq⟩)⟩
+      .emit (.createLocalActivity seq request cancellationScope) (next ⟨seq⟩)⟩
 
 /--
 Request cancellation of a Local Activity through its Core policy. The Worker
@@ -652,14 +662,21 @@ def await (handle : Handle) :
 /-- Execute one attempt group, exposing a durable-backoff resolution directly. -/
 def executeOnce
     (request : Request)
-    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
+    (cancellationType : CancellationType := .TRY_CANCEL)
+    (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Activation.LocalActivityResolution := do
-  let handle ← start request cancellationType
+  let handle ← start request cancellationType cancellationScope
   await handle
 
 private def malformedResolution (detail : String) :
     StatefulWorkflow Shared α :=
   ⟨fun _ => .abort (.malformedData s!"Local Activity resolution: {detail}")⟩
+
+private def canceledDuringBackoff : Activation.LocalActivityResolution := {
+  status := some (.cancelled {
+    failure := some (Payloads.failureOfError (.canceled none))
+  })
+}
 
 private def backoffTimerAttributes
     (handle : Handle)
@@ -675,12 +692,15 @@ private def backoffTimerAttributes
 Execute a Local Activity through any durable backoff requested by SDK Core.
 Each durable wait is an ordinary Temporal Timer, followed by a fresh global
 operation sequence carrying Core's next attempt and original schedule time.
+Cancellation during that Timer returns a direct canceled Core resolution and
+does not create another attempt.
 -/
 partial def execute
     (request : Request)
-    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
+    (cancellationType : CancellationType := .TRY_CANCEL)
+    (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Activation.LocalActivityResolution := do
-  let handle ← start request cancellationType
+  let handle ← start request cancellationType cancellationScope
   let resolution ← await handle
   match resolution.status with
   | some (.backoff backoff) =>
@@ -691,6 +711,7 @@ partial def execute
           | malformedResolution "durable backoff omitted its duration"
         let timer ← Timer.sleep
           (backoffTimerAttributes handle backoff.attempt duration)
+          cancellationScope
         match timer with
         | .fired =>
             execute {
@@ -699,8 +720,9 @@ partial def execute
                 attempt := backoff.attempt
                 original_schedule_time := backoff.original_schedule_time
               } cancellationType
+              cancellationScope
         | .canceled =>
-            malformedResolution "private durable-backoff timer was canceled"
+            pure canceledDuringBackoff
   | some (.completed _) | some (.failed _) | some (.cancelled _) =>
       pure resolution
   | none => malformedResolution "status is missing"
@@ -714,11 +736,13 @@ structure Handle where
   seq : Activation.OperationSeq
 deriving BEq, Repr
 
-def start (attributes : Command.StartChildWorkflowAttributes) :
+def start
+    (attributes : Command.StartChildWorkflowAttributes)
+    (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Handle :=
   ⟨fun next =>
     .allocateOperation .child fun seq =>
-      .emit (.createChild seq attributes) (next ⟨seq⟩)⟩
+      .emit (.createChild seq attributes cancellationScope) (next ⟨seq⟩)⟩
 
 def cancel
     (handle : Handle)
@@ -749,11 +773,14 @@ structure CancellationHandle where
   seq : Activation.OperationSeq
 deriving BEq, Repr
 
-def signal (attributes : Command.SignalExternalWorkflowAttributes) :
+def signal
+    (attributes : Command.SignalExternalWorkflowAttributes)
+    (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared SignalHandle :=
   ⟨fun next =>
     .allocateOperation .externalSignal fun seq =>
-      .emit (.createExternalSignal seq attributes) (next ⟨seq⟩)⟩
+      .emit (.createExternalSignal seq attributes cancellationScope)
+        (next ⟨seq⟩)⟩
 
 def cancelSignal (handle : SignalHandle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelExternalSignal handle.seq) (next ())⟩

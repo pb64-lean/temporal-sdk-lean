@@ -352,7 +352,7 @@ private def testStagedLiveDriveAndReplay : IO Unit := do
       #["activity-1", "activity-2"] &&
       firstRequests.map (fun value => value.seq) == #[1, 2] &&
       firstRequests.all fun value =>
-        value.cancellation_type == .WAIT_CANCELLATION_COMPLETED)
+        value.cancellation_type == .TRY_CANCEL)
     "first suspension changed deterministic identity or SDK cancellation default"
   expect (firstSuspension.workflowTime.seconds == 1_700_000_000 &&
       firstSuspension.workflowTime.nanos == 123)

@@ -113,6 +113,33 @@ private def testSequenceMismatchFailsClosed : IO Unit := do
   | .error error => fail s!"sequence mismatch changed error: {repr error}"
   | .ok _ => fail "scheduler/store operation-sequence drift was accepted"
 
+private def testRootCancellationScopePlumbing : IO Unit := do
+  let detached ← getOk "detached Activity action failed" <|
+    apply Machine.Store.empty
+      (.createActivity (seq 1) .tryCancel activity .detached)
+  let canceled ← getStoreOk "root cancellation failed" <|
+    Machine.Store.cancelRootOperations detached { reason := "requested" }
+  let store ← getOk "late inherited Timer action failed" <|
+    apply canceled (.createTimer (seq 2) timer)
+  let finalized ← getStoreOk "root cancellation action finalization failed" <|
+    Machine.Store.finalizeCommands store
+  expect (finalized.commands.map kind == #[.activity])
+    "root cancellation did not shield the detached action"
+  let drained := Machine.Store.drainJobs finalized.store
+  match drained.jobs[0]? with
+  | some job =>
+      match job.variant with
+      | .resolveTimer resolution =>
+          expect (resolution.seq == seq 2 && resolution.resolution == .canceled)
+            "late inherited action did not resolve from retained cancellation"
+      | _ => fail "late inherited action produced the wrong resolution family"
+  | none => fail "late inherited action omitted its cancellation resolution"
+  match finalized.store.activities[0]? with
+  | some entry =>
+      expect (entry.cancellationScope == .detached)
+        "Action.apply lost the detached cancellation scope"
+  | none => fail "detached Activity action was not retained"
+
 private def testLocalActivityCancellationAction : IO Unit := do
   let opened ← getStoreOk "open Local Activity activation" <|
     Machine.Store.beginLocalActivityActivation Machine.Store.empty false
@@ -133,9 +160,28 @@ private def testLocalActivityCancellationAction : IO Unit := do
         "Local Activity cancellation action changed its request policy"
   | _ => fail "Local Activity cancellation action did not reach the Store"
 
+  let opened ← getStoreOk "open scoped Local Activity activation" <|
+    Machine.Store.beginLocalActivityActivation Machine.Store.empty false
+  let canceled ← getStoreOk "cancel scoped Local Activity activation" <|
+    Machine.Store.cancelRootOperations opened { reason := "requested" }
+  let scopedStore ← getOk "apply scoped Local Activity actions" <| applyAll canceled #[
+    .createLocalActivity (seq 1) localActivity .detached,
+    .createLocalActivity (seq 2)
+      { localActivity with activity_id := "local-2" }
+  ]
+  match scopedStore.localActivities[0]?, scopedStore.localActivities[1]? with
+  | some detached, some inherited =>
+      expect (detached.cancellationScope == .detached &&
+          detached.machine.state == .queued &&
+          inherited.cancellationScope == .inherit &&
+          inherited.machine.state == .cancellationQueued)
+        "root cancellation did not distinguish scoped Local Activities"
+  | _, _ => fail "scoped Local Activity actions were not retained"
+
 def run : IO Unit := do
   testOrderedInterpretationAndElision
   testSequenceMismatchFailsClosed
+  testRootCancellationScopePlumbing
   testLocalActivityCancellationAction
   IO.println "Temporal Workflow scheduler-action tests passed"
 

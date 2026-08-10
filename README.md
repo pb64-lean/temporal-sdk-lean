@@ -116,6 +116,13 @@ synchronous and asynchronous Updates, and typed application state whose atomic
 transitions are scheduled and replayed with Workflow fibers. Queries and Update
 validators receive read-only snapshots; accepted Update handlers and ordinary
 Workflow code can change the live state through deterministic instructions.
+Root Workflow cancellation is retained as a level-triggered request: every
+registered or later waiter observes the same reason, and inherited Activities,
+Local Activities, Timers, Child Workflows, and not-yet-sent external Signals are
+canceled in global operation order. These operations accept an explicit
+`CancellationScope.detached` when they must remain live; user-created external
+cancellation requests are never retracted by root cancellation. Sticky session
+advancement and full replay produce byte-identical cancellation commands.
 The layer also provides generic marker/Search Attribute/Memo commands,
 replay-safe side effects, and durable `patched`/`deprecatePatch` code-evolution
 decisions with current and legacy Temporal marker compatibility. A live
@@ -178,10 +185,11 @@ Workflow code can cancel a Local Activity handle before Worker handoff under
 all three Core cancellation policies; this records the canonical cancellation
 marker without registry lookup, admission, or body execution, and replay
 consumes that marker without redispatch. After Worker handoff,
+`TRY_CANCEL` is the Workflow API default. It signals the exact execution and
+resolves the Workflow handle immediately;
 `WAIT_CANCELLATION_COMPLETED` signals the exact execution and waits for its
 actual physical terminal result (completion, failure, confirmed cancellation,
-or timeout), `TRY_CANCEL` signals it and resolves the Workflow handle
-immediately, and `ABANDON` resolves immediately without signaling the body.
+or timeout), while `ABANDON` resolves immediately without signaling the body.
 Late TRY/ABANDON results remain under exact Worker custody but cannot produce a
 second marker or resolution.
 

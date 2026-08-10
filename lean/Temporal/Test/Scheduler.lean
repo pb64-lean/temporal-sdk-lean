@@ -439,6 +439,42 @@ private def testQuiescenceAndCancellation : IO Unit := do
   expect (cancellation.actions == #["requested"])
     "buffered cancellation did not wake its exact waiter"
 
+  let multiWaiterRoot : Program := .spawn
+    (.cancellation fun cancellation =>
+      .emit s!"child:{cancellation.reason}" (.complete "child"))
+    fun childId =>
+      .cancellation fun cancellation =>
+        .emit s!"root:{cancellation.reason}" <|
+          .cancellation fun retained =>
+            .emit s!"late:{retained.reason}" <|
+              .join childId fun _ => .complete "all-canceled"
+  let waiting ← runOk "multiple cancellation waiters did not register" <|
+    Scheduler.create multiWaiterRoot
+  let cancellationJob : Activation.Job := {
+    sourceEventId := none
+    variant := .cancelWorkflow { reason := "first request" }
+  }
+  let awakened ← getOk "multiple cancellation waiters were rejected" <|
+    waiting.scheduler.ingestAt (timestamp 52) #[cancellationJob]
+  match awakened.workflowCancellation? with
+  | some cancellation =>
+      expect (cancellation.reason == "first request")
+        "scheduler did not retain the root cancellation request"
+  | none => fail "scheduler lost the root cancellation request"
+  expectError
+    (awakened.ingestAt (timestamp 53) #[{
+      sourceEventId := none
+      variant := .cancelWorkflow { reason := "second request" }
+    }])
+    .duplicateWorkflowCancellation
+    "duplicate root cancellation"
+  let completed ← runOk "multiple cancellation waiters did not resume" awakened
+  expect (completed.actions == #[
+      "child:first request", "root:first request", "late:first request"
+    ])
+    "root cancellation did not wake FIFO and late waiters with the first reason"
+  expectCompleted completed "all-canceled" "multiple root cancellation waiters"
+
 private def testRootClosureAbandonsRetainedFiber : IO Unit := do
   let retainedProgram : Program :=
     .allocate .timer fun timerSeq =>

@@ -20,6 +20,12 @@ private def getOk (detail : String) : Except RunError α → IO α
 private def bytes (values : Array UInt8) : ByteArray :=
   ByteArray.mk values
 
+private def encodeWireCommand
+    (detail : String) (command : Engine.WireCommand) : IO ByteArray :=
+  match _root_.temporal.api.command.v1.Command.encode command with
+  | .ok encoded => pure encoded
+  | .error _ => fail detail
+
 private def unitCodec : Payloads.Codec Unit := {
   encode := fun _ => { payloads := #[] }
   decode := fun payloads =>
@@ -65,13 +71,18 @@ private def workflowSignaled : Event := {
   })
 }
 
-private def cancellationRequested : Event := {
-  event 3 Temporal.Proto.eventWorkflowExecutionCancelRequested with
+private def cancellationRequestedAt
+    (eventId : Int64)
+    (cause : String := "operator request") : Event := {
+  event eventId Temporal.Proto.eventWorkflowExecutionCancelRequested with
   attributes := some (.workflow_execution_cancel_requested_event_attributes {
-    cause := "operator request"
+    cause
     identity := "operator"
   })
 }
+
+private def cancellationRequested : Event :=
+  cancellationRequestedAt 3
 
 private def workflowTaskScheduled (eventId : Int64) : Event := {
   event eventId Temporal.Proto.eventWorkflowTaskScheduled with
@@ -1947,6 +1958,247 @@ private def localCancellationRegistration : Registered Unit String := {
   workflow := localCancellationWorkflow
 }
 
+private def rootCancellationScopeWorkflow (_ : Unit) : Workflow Unit := do
+  let inherited ← Activity.startTyped typedActivityDefinition "inherited" {
+    typedActivityOptions with cancellationScope := .inherit
+  }
+  let detached ← Activity.startTyped typedActivityDefinition "detached" {
+    typedActivityOptions with cancellationScope := .detached
+  }
+  match ← Activity.awaitTyped inherited with
+  | .canceled _ => pure ()
+  | _ => Workflow.failMessage "inherited Activity survived root cancellation"
+  let cancellation ← Workflow.waitCancellation
+  unless cancellation.reason == "pre-start cancellation" do
+    Workflow.failMessage "late cancellation waiter lost the root reason"
+  let _ := detached
+  Workflow.quiesce
+
+private def rootCancellationScopeRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := rootCancellationScopeWorkflow
+}
+
+private def rootCancellationScopeTask : Engine.WorkflowTask :=
+  task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    cancellationRequestedAt 3 "pre-start cancellation",
+    workflowTaskStarted 4 2 1_700_000_000 7
+  ] 4
+
+private def testRootCancellationScopes : IO Unit := do
+  let result ← getOk "root cancellation scope Workflow failed" <|
+    Engine.run "payments" rootCancellationScopeRegistration.frontend
+      rootCancellationScopeTask
+  expect (result.completion.intents.map commandKind == #[.activity])
+    "root cancellation emitted inherited Activity work"
+  let detached ← scheduledActivityAt result.completion.intents 0
+    "detached Activity after root cancellation"
+  expect (detached.activity_id == "2" &&
+      (← decodedActivityInput detached
+        "detached Activity after root cancellation") == "detached")
+    "detached Activity lost its deterministic identity or input"
+  expect (result.finalStore.activities.size == 2 &&
+      result.completion.forceCreateNewWorkflowTask)
+    "root cancellation did not retain both scoped machines at quiescence"
+  match result.finalStore.activities[0]?, result.finalStore.activities[1]? with
+  | some inherited, some detached =>
+      expect (inherited.cancellationScope == .inherit &&
+          detached.cancellationScope == .detached &&
+          inherited.machine.state.kind == .terminal &&
+          detached.machine.state.kind == .scheduled)
+        "root cancellation scope was not retained by Activity machines"
+  | _, _ => fail "root cancellation scope machines were omitted"
+
+private def retainedRootCancellationWorkflow (_ : Unit) : Workflow Unit := do
+  let inherited ← Activity.startTyped typedActivityDefinition "inherited" {
+    typedActivityOptions with cancellationScope := .inherit
+  }
+  let _detached ← Activity.startTyped typedActivityDefinition "detached" {
+    typedActivityOptions with cancellationScope := .detached
+  }
+  Workflow.quiesce
+  match ← Activity.awaitTyped inherited with
+  | .canceled _ => Workflow.quiesce
+  | _ => Workflow.failMessage "durable inherited Activity survived cancellation"
+
+private def retainedRootCancellationRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := retainedRootCancellationWorkflow
+}
+
+private def retainedRootCancellationInitialHistory : Array Event := #[
+  workflowStarted,
+  workflowTaskScheduled 2,
+  workflowTaskStarted 3 2 1_700_000_000 7
+]
+
+private def retainedRootCancellationDeltaHistory : Array Event := #[
+  workflowTaskCompleted 4 2 3,
+  typedActivityScheduled 5 4 "1",
+  typedActivityScheduled 6 4 "2",
+  cancellationRequestedAt 7 "durable cancellation",
+  workflowTaskScheduled 8,
+  workflowTaskStarted 9 8 1_700_000_100 8
+]
+
+private def retainedRootCancellationInitialTask : Engine.WorkflowTask :=
+  task retainedRootCancellationInitialHistory 3
+
+private def retainedRootCancellationDeltaTask : Engine.WorkflowTask :=
+  let current := task retainedRootCancellationDeltaHistory 9
+  { current with previous_started_event_id := 3 }
+
+private def retainedRootCancellationFullTask : Engine.WorkflowTask :=
+  let current := task
+    (retainedRootCancellationInitialHistory ++
+      retainedRootCancellationDeltaHistory) 9
+  { current with previous_started_event_id := 3 }
+
+private def testRetainedRootCancellationMatchesReplay : IO Unit := do
+  let started ← getOk "root cancellation session start failed" <|
+    Registered.startSession retainedRootCancellationRegistration "payments"
+      retainedRootCancellationInitialTask
+  expect (started.completion.intents.map commandKind == #[.activity, .activity])
+    "root cancellation session did not schedule both scoped Activities"
+  let advanced ← getOk "root cancellation session advance failed" <|
+    Registered.advanceSession "payments" started.session
+      retainedRootCancellationDeltaTask
+  let replayed ← getOk "root cancellation full replay failed" <|
+    Engine.run "payments" retainedRootCancellationRegistration.frontend
+      retainedRootCancellationFullTask
+  expect (advanced.completion.intents.map commandKind == #[.other] &&
+      replayed.completion.intents.map commandKind == #[.other])
+    "durable root cancellation emitted an unexpected command family"
+  match (advanced.completion.intents[0]? : Option Command.Intent) with
+  | some (.requestCancelActivity attributes) =>
+      expect (attributes.scheduled_event_id == 5)
+        "root cancellation targeted the detached Activity"
+  | _ => fail "root cancellation omitted its Activity cancellation request"
+  expect (advanced.matchedCommands.map (·.eventId) == #[5, 6] &&
+      replayed.matchedCommands.map (·.eventId) == #[5, 6])
+    "retained and full replay matched different scoped Activity schedules"
+  let incrementalBytes ← encodeWireCommand
+    "incremental root cancellation command did not encode"
+    advanced.completion.commands[0]!
+  let replayBytes ← encodeWireCommand
+    "full-replay root cancellation command did not encode"
+    replayed.completion.commands[0]!
+  expect (incrementalBytes == replayBytes)
+    "retained root cancellation was not byte-identical to full replay"
+  match advanced.finalStore.activities[0]?, advanced.finalStore.activities[1]? with
+  | some inherited, some detached =>
+      expect (inherited.cancellationScope == .inherit &&
+          detached.cancellationScope == .detached &&
+          inherited.machine.state.kind == .cancelRequested &&
+          detached.machine.state.kind == .scheduled)
+        "retained root cancellation changed scoped Activity lifecycle state"
+  | _, _ => fail "retained root cancellation lost an Activity machine"
+  let some scheduler := advanced.finalState.scheduler
+    | fail "retained root cancellation lost its scheduler"
+  expect (scheduler.workflowCancellation?.map (·.reason) ==
+      some "durable cancellation")
+    "retained root cancellation lost its durable reason"
+
+private def localBackoffRequest : Workflow.LocalActivity.Request := {
+  activity_id := "backoff-local"
+  activity_type := "example.Backoff"
+}
+
+private def localBackoffWorkflow
+    (cancellationScope : CancellationScope) : Workflow String := do
+  let resolution ← LocalActivity.execute localBackoffRequest .TRY_CANCEL
+    cancellationScope
+  match resolution.status with
+  | some (.cancelled cancellation) =>
+      match cancellation.failure with
+      | some failure =>
+          match failure.failure_info with
+          | some (.canceled_failure_info _) => pure failure.«message»
+          | _ => Workflow.failMessage "backoff cancellation lost canceled info"
+      | none => Workflow.failMessage "backoff cancellation lost its Failure"
+  | _ => Workflow.failMessage "backoff cancellation returned another status"
+
+private def internalTimestamp (seconds : Int64) : Activation.WorkflowTimestamp :=
+  (Activation.WorkflowTimestamp.ofParts? seconds 0).getD
+    (panic! "invalid internal test timestamp")
+
+private def testLocalActivityBackoffCancellationScope : IO Unit := do
+  for cancellationScope in [CancellationScope.inherit, .detached] do
+    let root := (localBackoffWorkflow cancellationScope).run fun value =>
+      .done (.value (stringCodec.encode value))
+    let first ← match
+        (Scheduler.Scheduler.create root).run (Internal.driver {}) with
+      | .ok result => pure result
+      | .error error => fail s!"Local Activity did not reach first wait: {repr error}"
+    match (first.actions[0]? : Option Action.Action) with
+    | some (.createLocalActivity operationSeq request actualScope) =>
+        expect (operationSeq.value == 1 &&
+            request.cancellation_type == .TRY_CANCEL &&
+            actualScope == cancellationScope)
+          "Local Activity start lost its default policy or cancellation scope"
+    | _ => fail "Local Activity start emitted the wrong machine action"
+    let afterBackoff ← match first.scheduler.ingestAt
+        (internalTimestamp 10) #[{
+          sourceEventId := none
+          variant := .resolveLocalActivity {
+            seq := .ofNat 1
+            resolution := {
+              status := some (.backoff {
+                attempt := 2
+                backoff_duration := some { seconds := 5 }
+              })
+            }
+          }
+        }] with
+      | .ok scheduler => pure scheduler
+      | .error error => fail s!"Local Activity backoff was rejected: {repr error}"
+    let waitingTimer ← match afterBackoff.run (Internal.driver {}) with
+      | .ok result => pure result
+      | .error error => fail s!"Local Activity backoff Timer failed: {repr error}"
+    match (waitingTimer.actions[0]? : Option Action.Action) with
+    | some (.createTimer operationSeq _ actualScope) =>
+        expect (operationSeq.value == 2 && actualScope == cancellationScope)
+          "Local Activity backoff Timer lost its cancellation scope"
+    | _ => fail "Local Activity backoff did not create its private Timer"
+    let timerResolution :=
+      if cancellationScope == .inherit then
+        Activation.TimerResolution.canceled
+      else
+        Activation.TimerResolution.fired
+    let resumed ← match waitingTimer.scheduler.ingestAt
+        (internalTimestamp 11) #[{
+          sourceEventId := none
+          variant := .resolveTimer {
+            seq := .ofNat 2
+            resolution := timerResolution
+          }
+        }] with
+      | .ok scheduler => pure scheduler
+      | .error error => fail s!"Local Activity backoff Timer result failed: {repr error}"
+    let final ← match resumed.run (Internal.driver {}) with
+      | .ok result => pure result
+      | .error error => fail s!"Local Activity backoff resume failed: {repr error}"
+    if cancellationScope == .inherit then
+      match final.outcome with
+      | .completed (.completed (.value payloads)) =>
+          match stringCodec.decode payloads with
+          | .ok value =>
+              expect (value == "Activity cancelled")
+                "backoff cancellation returned the wrong canonical Failure"
+          | .error error => fail s!"backoff cancellation result was invalid: {repr error}"
+      | _ => fail "canceled Local Activity backoff did not complete"
+    else
+      match (final.actions[0]? : Option Action.Action) with
+      | some (.createLocalActivity operationSeq request actualScope) =>
+          expect (operationSeq.value == 3 && request.attempt == 2 &&
+              actualScope == .detached)
+            "detached Local Activity backoff did not preserve its retry chain"
+      | _ => fail "fired detached backoff did not create its next attempt"
+
 private def testTypedOperationWaits : IO Unit := do
   let result ← getOk "typed local cancellation Workflow failed" <|
     Engine.run "payments" localCancellationRegistration.frontend firstTask
@@ -2295,6 +2547,9 @@ def runTests : IO Unit := do
   testTypedActivityResults
   testMalformedTypedActivityResult
   testInvalidTypedActivityCloseTimeouts
+  testRootCancellationScopes
+  testRetainedRootCancellationMatchesReplay
+  testLocalActivityBackoffCancellationScope
   testTypedOperationWaits
   testChildStartAndResultWaits
   testExplicitFailureAndDecodeFailure

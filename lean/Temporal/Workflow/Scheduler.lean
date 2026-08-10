@@ -486,9 +486,8 @@ structure Scheduler (Program Result : Type) where
   workflowTime : Option WorkflowTimestamp
   signalWaiters : List (SignalWaiter Program)
   signalBuffer : List Activation.WorkflowSignal
-  cancellationWaiter : Option (CancellationWaiter Program)
-  cancellationBuffer : Option Activation.WorkflowCancellation
-  cancellationConsumed : Bool
+  cancellationWaiters : List (CancellationWaiter Program)
+  workflowCancellation : Option Activation.WorkflowCancellation
   operationWaiters : List (OperationWaiter Program)
   knownOperations : List OperationRegistration
   pendingResolutions : List OperationResolution
@@ -531,9 +530,8 @@ def create (root : Program) : Scheduler Program Result :=
     workflowTime := none
     signalWaiters := []
     signalBuffer := []
-    cancellationWaiter := none
-    cancellationBuffer := none
-    cancellationConsumed := false
+    cancellationWaiters := []
+    workflowCancellation := none
     operationWaiters := []
     knownOperations := []
     pendingResolutions := []
@@ -556,6 +554,12 @@ def signalBufferCount (scheduler : Scheduler Program Result) : Nat :=
 
 def operationWaitCount (scheduler : Scheduler Program Result) : Nat :=
   scheduler.operationWaiters.length
+
+/-- The root cancellation request, retained for every present and future waiter. -/
+def workflowCancellation?
+    (scheduler : Scheduler Program Result) :
+    Option Activation.WorkflowCancellation :=
+  scheduler.workflowCancellation
 
 /--
 Advance deterministic Workflow time monotonically without opening an
@@ -891,36 +895,31 @@ private def registerCancellation
     (fiberId : FiberId)
     (resume : Activation.WorkflowCancellation → Program) :
     Except Error (Scheduler Program Result) :=
-  if scheduler.cancellationConsumed || scheduler.cancellationWaiter.isSome then
-    throw (.duplicateWaitRegistration .cancellation)
-  else
-    match scheduler.cancellationBuffer with
-    | some cancellation =>
-        pure <| enqueue {
-          scheduler with
-          cancellationBuffer := none
-          cancellationConsumed := true
-        } { id := fiberId, program := resume cancellation }
-    | none => pure {
-        scheduler with
-        cancellationWaiter := some { fiberId, resume }
-      }
+  match scheduler.workflowCancellation with
+  | some cancellation =>
+      pure <| enqueue scheduler { id := fiberId, program := resume cancellation }
+  | none => pure {
+      scheduler with
+      cancellationWaiters :=
+        scheduler.cancellationWaiters ++ [{ fiberId, resume }]
+    }
 
 private def ingestCancellation
     (scheduler : Scheduler Program Result)
     (cancellation : Activation.WorkflowCancellation) :
     Except Error (Scheduler Program Result) :=
-  if scheduler.cancellationConsumed || scheduler.cancellationBuffer.isSome then
+  if scheduler.workflowCancellation.isSome then
     throw .duplicateWorkflowCancellation
   else
-    match scheduler.cancellationWaiter with
-    | some waiter =>
-        pure <| enqueue {
-          scheduler with
-          cancellationWaiter := none
-          cancellationConsumed := true
-        } { id := waiter.fiberId, program := waiter.resume cancellation }
-    | none => pure { scheduler with cancellationBuffer := some cancellation }
+    pure <| scheduler.cancellationWaiters.foldl
+      (fun scheduler waiter => enqueue scheduler {
+        id := waiter.fiberId
+        program := waiter.resume cancellation
+      }) {
+        scheduler with
+        cancellationWaiters := []
+        workflowCancellation := some cancellation
+      }
 
 private def registerJoin
     (scheduler : Scheduler Program Result)
@@ -1029,8 +1028,8 @@ private def finishFiber
       quiescent := []
       signalWaiters := []
       signalBuffer := []
-      cancellationWaiter := none
-      cancellationBuffer := none
+      cancellationWaiters := []
+      workflowCancellation := none
       operationWaiters := []
       knownOperations := []
       pendingResolutions := []

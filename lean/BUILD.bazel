@@ -40,6 +40,7 @@ lean_library(
         "//lean/Temporal/Workflow:workflow_api",
         "//lean/Temporal/Workflow:workflow_action",
         "//lean/Temporal/Workflow:child_machine",
+        "//lean/Temporal/Workflow:cancellation_scope",
         "//lean/Temporal/Workflow:command",
         "//lean/Temporal/Workflow:deterministic",
         "//lean/Temporal/Workflow:workflow_engine",

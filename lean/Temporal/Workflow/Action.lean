@@ -1,4 +1,5 @@
 import Temporal.Workflow.Machine.Store
+import Temporal.Workflow.CancellationScope
 import Temporal.Workflow.Scheduler
 
 /-!
@@ -25,24 +26,29 @@ inductive Action where
       (seq : OperationSeq)
       (policy : Machine.Activity.CancellationPolicy)
       (attributes : Command.ScheduleActivityAttributes)
+      (cancellationScope : CancellationScope := .inherit)
   | createLocalActivity
       (seq : OperationSeq)
       (request : Workflow.LocalActivity.Request)
+      (cancellationScope : CancellationScope := .inherit)
   | cancelLocalActivity (seq : OperationSeq)
   | cancelActivity
       (seq : OperationSeq) (details : Option Activation.Payloads := none)
   | createTimer
       (seq : OperationSeq) (attributes : Command.StartTimerAttributes)
+      (cancellationScope : CancellationScope := .inherit)
   | cancelTimer (seq : OperationSeq)
   | createChild
       (seq : OperationSeq)
       (attributes : Command.StartChildWorkflowAttributes)
+      (cancellationScope : CancellationScope := .inherit)
   | cancelChild
       (seq : OperationSeq) (reason : String := "")
       (details : Option Activation.Payloads := none)
   | createExternalSignal
       (seq : OperationSeq)
       (attributes : Command.SignalExternalWorkflowAttributes)
+      (cancellationScope : CancellationScope := .inherit)
   | cancelExternalSignal (seq : OperationSeq)
   | createExternalCancellation
       (seq : OperationSeq)
@@ -72,26 +78,28 @@ private def acceptAllocation
 
 /-- Interpret one action without performing I/O or finalizing commands. -/
 def apply (store : Store) : Action → Except Error Store
-  | .createActivity seq policy attributes =>
+  | .createActivity seq policy attributes cancellationScope =>
       acceptAllocation .activity seq
-        (Machine.Store.createActivity store policy attributes)
-  | .createLocalActivity seq request =>
+        (Machine.Store.createActivity store policy attributes cancellationScope)
+  | .createLocalActivity seq request cancellationScope =>
       acceptAllocation .localActivity seq
-        (Machine.Store.createLocalActivity store request)
+        (Machine.Store.createLocalActivity store request cancellationScope)
   | .cancelLocalActivity seq =>
       fromStore (Machine.Store.cancelLocalActivity store seq)
   | .cancelActivity seq details =>
       fromStore (Machine.Store.cancelActivity store seq details)
-  | .createTimer seq attributes =>
-      acceptAllocation .timer seq (Machine.Store.createTimer store attributes)
+  | .createTimer seq attributes cancellationScope =>
+      acceptAllocation .timer seq
+        (Machine.Store.createTimer store attributes cancellationScope)
   | .cancelTimer seq => fromStore (Machine.Store.cancelTimer store seq)
-  | .createChild seq attributes =>
-      acceptAllocation .child seq (Machine.Store.createChild store attributes)
+  | .createChild seq attributes cancellationScope =>
+      acceptAllocation .child seq
+        (Machine.Store.createChild store attributes cancellationScope)
   | .cancelChild seq reason details =>
       fromStore (Machine.Store.cancelChild store seq reason details)
-  | .createExternalSignal seq attributes =>
+  | .createExternalSignal seq attributes cancellationScope =>
       acceptAllocation .externalSignal seq
-        (Machine.Store.createExternalSignal store attributes)
+        (Machine.Store.createExternalSignal store attributes cancellationScope)
   | .cancelExternalSignal seq =>
       fromStore (Machine.Store.cancelExternalSignal store seq)
   | .createExternalCancellation seq attributes =>

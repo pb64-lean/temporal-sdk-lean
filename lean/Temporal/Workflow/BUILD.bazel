@@ -39,6 +39,12 @@ lean_library(
 )
 
 lean_library(
+    name = "cancellation_scope",
+    srcs = ["CancellationScope.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "scheduler",
     srcs = ["Scheduler.lean"],
     deps = [":activation"],
@@ -191,6 +197,7 @@ lean_library(
     srcs = ["Machine/Store.lean"],
     deps = [
         ":activity_machine",
+        ":cancellation_scope",
         ":child_machine",
         ":event_jobs",
         ":external_machine",
@@ -282,6 +289,7 @@ lean_library(
     name = "workflow_action",
     srcs = ["Action.lean"],
     deps = [
+        ":cancellation_scope",
         ":machine_store",
         ":scheduler",
     ],
@@ -304,6 +312,7 @@ lean_library(
     name = "workflow_api",
     srcs = ["API.lean"],
     deps = [
+        ":cancellation_scope",
         ":deterministic",
         ":proto_replay",
         ":side_effect",
