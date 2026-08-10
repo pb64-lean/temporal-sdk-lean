@@ -150,6 +150,28 @@ private def cases : Array Case := #[
     intent := .modifyWorkflowProperties {}
     commandType := Temporal.Proto.commandModifyWorkflowProperties
     expected := bytes #[0x08, 0x10, 0x8a, 0x01, 0x00]
+  },
+  {
+    label := "schedule Nexus Operation"
+    intent := .scheduleNexusOperation {
+      endpoint := "e"
+      service := "s"
+      operation := "o"
+    }
+    commandType := .COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION
+    expected := bytes #[
+      0x08, 0x11,
+      0x92, 0x01, 0x09,
+      0x0a, 0x01, 0x65,
+      0x12, 0x01, 0x73,
+      0x1a, 0x01, 0x6f
+    ]
+  },
+  {
+    label := "request Nexus Operation cancellation"
+    intent := .requestCancelNexusOperation { scheduled_event_id := 7 }
+    commandType := .COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION
+    expected := bytes #[0x08, 0x12, 0x9a, 0x01, 0x02, 0x08, 0x07]
   }
 ]
 
@@ -280,6 +302,32 @@ private def testStableIdentityValidation : IO Unit := do
     (toProto (.recordMarker {}))
     (.missingIdentity .markerName)
     "marker name"
+  expectError
+    (toProto (.scheduleNexusOperation {
+      service := "payments"
+      operation := "charge"
+    }))
+    (.missingIdentity .nexusEndpoint)
+    "Nexus endpoint"
+  expectError
+    (toProto (.scheduleNexusOperation {
+      endpoint := "billing"
+      operation := "charge"
+    }))
+    (.missingIdentity .nexusService)
+    "Nexus service"
+  expectError
+    (toProto (.scheduleNexusOperation {
+      endpoint := "billing"
+      service := "payments"
+      operation := "\n"
+    }))
+    (.invalidIdentity .nexusOperation "\n")
+    "unsafe Nexus operation"
+  expectError
+    (toProto (.requestCancelNexusOperation {}))
+    (.invalidScheduledEventId 0)
+    "zero Nexus scheduled event ID"
 
 def main : IO Unit := do
   testExactCommands

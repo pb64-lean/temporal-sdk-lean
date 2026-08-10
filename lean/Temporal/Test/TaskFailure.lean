@@ -199,6 +199,22 @@ private def testEngineClassification : IO Unit := do
     Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     "MalformedWorkflowHistoryError"
 
+  let malformedNexus : Temporal.Workflow.Engine.Error String :=
+    .machineHistory (.nexus (.malformedReference
+      (.nonpositive 7 .scheduledEventId 0)))
+  let _ ← expectTask (ofEngineError malformedNexus)
+    .malformedHistory
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "MalformedWorkflowHistoryError"
+
+  let corruptNexusRequestId : Temporal.Workflow.Engine.Error String :=
+    .machineHistory (.nexus (.malformedReference
+      (.stringMismatch 8 .requestId "expected" "actual")))
+  let _ ← expectTask (ofEngineError corruptNexusRequestId)
+    .malformedHistory
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "MalformedWorkflowHistoryError"
+
 def run : IO Unit := do
   testKindsAndCauses
   testReplayClassification

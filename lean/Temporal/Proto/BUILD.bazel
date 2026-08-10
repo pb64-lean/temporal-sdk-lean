@@ -86,6 +86,23 @@ lean_proto_library(
 )
 
 lean_proto_library(
+    name = "sdk_core_workflow_activation_lean_proto",
+    module_prefix = "Coresdk.WorkflowActivation",
+    proto = "@temporal_sdk_core//:workflow_activation_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+        ":google_empty_lean_proto",
+        ":sdk_core_activity_result_lean_proto",
+        ":sdk_core_child_workflow_lean_proto",
+        ":sdk_core_common_lean_proto",
+        ":sdk_core_nexus_lean_proto",
+        ":update_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
     name = "sdk_core_workflow_commands_lean_proto",
     module_prefix = "Coresdk.WorkflowCommands",
     proto = "@temporal_sdk_core//:workflow_commands_proto",

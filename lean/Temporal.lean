@@ -43,6 +43,7 @@ import Temporal.Workflow.LocalActivity
 import Temporal.Workflow.Machine.Activity
 import Temporal.Workflow.Machine.Child
 import Temporal.Workflow.Machine.External
+import Temporal.Workflow.Machine.Nexus
 import Temporal.Workflow.Machine.Store
 import Temporal.Workflow.Machine.Terminal
 import Temporal.Workflow.Machine.Timer
@@ -80,4 +81,6 @@ policy-correct retained in-flight cancellation.
 The Workflow boundary includes canonical protocol-message Update delivery and
 synchronous acceptance, rejection, and completion handling, plus durable
 patch/deprecation decisions for replay-compatible Workflow code evolution.
+Workflow-originated Nexus operations support asynchronous and synchronous
+completion, generated Core cancellation policies, and sticky/full replay.
 -/

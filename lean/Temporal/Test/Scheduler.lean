@@ -26,6 +26,9 @@ private def expectError
 private def seq (value : Nat) : Activation.OperationSeq :=
   Activation.OperationSeq.ofNat value
 
+private def wireSeq (operationSeq : Activation.OperationSeq) : UInt32 :=
+  UInt32.ofNat operationSeq.value
+
 private def timestamp (seconds : Int64) : Activation.WorkflowTimestamp :=
   (Activation.WorkflowTimestamp.ofParts? seconds 0).getD
     (panic! "invalid test timestamp")
@@ -59,6 +62,12 @@ private inductive Program where
   | childResult
       (seq : Activation.OperationSeq)
       (resume : Activation.ChildResolution → Program)
+  | nexusStart
+      (seq : Activation.OperationSeq)
+      (resume : Activation.ResolveNexusStart → Program)
+  | nexusResult
+      (seq : Activation.OperationSeq)
+      (resume : Activation.ResolveNexus → Program)
   | quiesce (next : Program)
   | complete (result : String)
   | spin
@@ -79,6 +88,8 @@ private def driver
   | .timer operationSeq resume => .waitTimer operationSeq resume
   | .childStart operationSeq resume => .waitChildStart operationSeq resume
   | .childResult operationSeq resume => .waitChildResult operationSeq resume
+  | .nexusStart operationSeq resume => .waitNexusStart operationSeq resume
+  | .nexusResult operationSeq resume => .waitNexusResult operationSeq resume
   | .quiesce next => .quiesce next
   | .complete result => .complete result
   | .spin => .yieldNow .spin
@@ -102,6 +113,8 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .waitTimer _ _
   | .waitChildStart _ _
   | .waitChildResult _ _
+  | .waitNexusStart _ _
+  | .waitNexusResult _ _
   | .waitExternalSignal _ _
   | .waitExternalCancellation _ _
   | .quiesce _
@@ -247,21 +260,23 @@ private def testGlobalOperationAllocation : IO Unit := do
     .allocate .activity fun activitySeq =>
     .allocate .timer fun timerSeq =>
     .allocate .child fun childSeq =>
+    .allocate .nexus fun nexusSeq =>
     .allocate .externalSignal fun signalSeq =>
     .allocate .externalCancellation fun cancelSeq =>
       .emit s!"activity-{activitySeq.value}" <|
       .emit s!"timer-{timerSeq.value}" <|
       .emit s!"child-{childSeq.value}" <|
+      .emit s!"nexus-{nexusSeq.value}" <|
       .emit s!"signal-{signalSeq.value}" <|
       .emit s!"cancel-{cancelSeq.value}" <|
       .quiesce (.complete "allocated")
   let allocated ← runOk "global operation allocation failed"
     (Scheduler.create root)
   expect (allocated.actions == #[
-      "activity-1", "timer-2", "child-3", "signal-4", "cancel-5"
+      "activity-1", "timer-2", "child-3", "nexus-4", "signal-5", "cancel-6"
     ]) "operation families did not share one monotone sequence"
-  expect (allocated.scheduler.knownOperations.length == 6)
-    "Child allocation did not declare both of its typed future phases"
+  expect (allocated.scheduler.knownOperations.length == 8)
+    "paired Child and Nexus allocation did not declare both future phases"
   match allocated.outcome with
   | .quiescent => pure ()
   | _ => fail "operation allocation did not reach its quiescent boundary"
@@ -475,6 +490,293 @@ private def testChildResultCanPrecedeStart : IO Unit := do
     concurrentResolved
   expectCompleted concurrentCompleted "concurrent-child-phases"
     "concurrent Child phases"
+
+private def testNexusPhasesShareSequence : IO Unit := do
+  let root : Program :=
+    .allocate .nexus fun nexusSeq =>
+      .quiesce <| .nexusStart nexusSeq fun start =>
+        match start.status with
+        | some (.operation_token token) =>
+            .emit s!"started-{token}" <| .nexusResult nexusSeq fun result =>
+              match result.result with
+              | some operationResult =>
+                  match operationResult.status with
+                  | some (.completed _) =>
+                      .emit "nexus-completed" (.complete "nexus-phases")
+                  | _ => .complete "wrong-nexus-result"
+              | _ => .complete "wrong-nexus-result"
+        | _ => .complete "wrong-nexus-start"
+  let tracked ← runOk "Nexus operation tracking failed" (Scheduler.create root)
+  match tracked.outcome with
+  | .quiescent => pure ()
+  | _ => fail "tracked Nexus operation did not quiesce"
+  expect (tracked.scheduler.knownOperations.length == 2)
+    "Nexus allocation did not track both start and result phases"
+  let some registration := tracked.scheduler.knownOperations.head?
+    | fail "Nexus allocation lost its start registration"
+  let operationSeq := registration.seq
+  let resolved ← getOk "same-activation Nexus resolutions failed" <|
+    tracked.scheduler.ingestAt (timestamp 45) #[
+      {
+        sourceEventId := none
+        variant := .resolveNexusStart {
+          seq := wireSeq operationSeq
+          status := some (.operation_token "operation-token")
+        }
+      },
+      {
+        sourceEventId := none
+        variant := .resolveNexus {
+          seq := wireSeq operationSeq
+          result := some { status := some (.completed {}) }
+        }
+      }
+    ]
+  let completed ← runOk "Nexus phase waits did not resume" resolved
+  expect (completed.actions == #["started-operation-token", "nexus-completed"])
+    "Nexus start and result were not routed to their paired waits"
+  expectCompleted completed "nexus-phases" "paired Nexus phase run"
+
+private structure NexusResolutionCase where
+  label : String
+  operationKind : OperationKind
+  operationSeq : Activation.OperationSeq
+  job : Activation.Job
+  expected : ResolutionKind
+
+private def expectNexusResolutionKind
+    (test : NexusResolutionCase) : IO Unit := do
+  let root : Program :=
+    .track test.operationKind test.operationSeq <|
+      .quiesce (.complete test.label)
+  let tracked ← runOk s!"{test.label}: tracking failed" (Scheduler.create root)
+  let resolved ← getOk s!"{test.label}: ingestion failed" <|
+    tracked.scheduler.ingestAt (timestamp 46) #[test.job]
+  match resolved.resolutions with
+  | [record] =>
+      expect (record.seq == test.operationSeq && record.kind == test.expected)
+        s!"{test.label}: resolution kind or decoded sequence changed"
+  | records =>
+      fail s!"{test.label}: expected one resolution record, got {records.length}"
+
+private def testNexusCanonicalResolutionKinds : IO Unit := do
+  let ordinarySeq := seq 81
+  let maximumSeq := seq 4_294_967_295
+  let cases : Array NexusResolutionCase := #[
+    {
+      label := "Nexus operation-token start"
+      operationKind := .nexusStart
+      operationSeq := maximumSeq
+      job := {
+        sourceEventId := none
+        variant := .resolveNexusStart {
+          seq := wireSeq maximumSeq
+          status := some (.operation_token "token")
+        }
+      }
+      expected := .nexusStartToken
+    },
+    {
+      label := "Nexus synchronous start"
+      operationKind := .nexusStart
+      operationSeq := ordinarySeq
+      job := {
+        sourceEventId := none
+        variant := .resolveNexusStart {
+          seq := wireSeq ordinarySeq
+          status := some (.started_sync true)
+        }
+      }
+      expected := .nexusStartSync
+    },
+    {
+      label := "Nexus failed start"
+      operationKind := .nexusStart
+      operationSeq := ordinarySeq
+      job := {
+        sourceEventId := none
+        variant := .resolveNexusStart {
+          seq := wireSeq ordinarySeq
+          status := some (.failed { «message» := "start failed" })
+        }
+      }
+      expected := .nexusStartFailed
+    },
+    {
+      label := "Nexus completed result"
+      operationKind := .nexusResult
+      operationSeq := ordinarySeq
+      job := {
+        sourceEventId := none
+        variant := .resolveNexus {
+          seq := wireSeq ordinarySeq
+          result := some { status := some (.completed {}) }
+        }
+      }
+      expected := .nexusCompleted
+    },
+    {
+      label := "Nexus failed result"
+      operationKind := .nexusResult
+      operationSeq := ordinarySeq
+      job := {
+        sourceEventId := none
+        variant := .resolveNexus {
+          seq := wireSeq ordinarySeq
+          result := some {
+            status := some (.failed { «message» := "operation failed" })
+          }
+        }
+      }
+      expected := .nexusFailed
+    },
+    {
+      label := "Nexus cancelled result"
+      operationKind := .nexusResult
+      operationSeq := ordinarySeq
+      job := {
+        sourceEventId := none
+        variant := .resolveNexus {
+          seq := wireSeq ordinarySeq
+          result := some {
+            status := some (.cancelled { «message» := "operation cancelled" })
+          }
+        }
+      }
+      expected := .nexusCancelled
+    },
+    {
+      label := "Nexus timed-out result"
+      operationKind := .nexusResult
+      operationSeq := ordinarySeq
+      job := {
+        sourceEventId := none
+        variant := .resolveNexus {
+          seq := wireSeq ordinarySeq
+          result := some {
+            status := some (.timed_out { «message» := "operation timed out" })
+          }
+        }
+      }
+      expected := .nexusTimedOut
+    }
+  ]
+  for test in cases do
+    expectNexusResolutionKind test
+
+private def testNexusFailedStartRetiresResult : IO Unit := do
+  let root : Program :=
+    .allocate .nexus fun _ => .quiesce (.complete "failed-start")
+  let tracked ← runOk "failed-start Nexus tracking failed"
+    (Scheduler.create root)
+  let some registration := tracked.scheduler.knownOperations.head?
+    | fail "failed-start Nexus allocation lost its registration"
+  let operationSeq := registration.seq
+  let failedJob : Activation.Job := {
+    sourceEventId := none
+    variant := .resolveNexusStart {
+      seq := wireSeq operationSeq
+      status := some (.failed { «message» := "did not start" })
+    }
+  }
+  let failed ← getOk "failed Nexus start ingestion failed" <|
+    tracked.scheduler.ingestAt (timestamp 47) #[failedJob]
+  expect (failed.knownOperations.isEmpty &&
+      failed.pendingResolutions.length == 1 &&
+      failed.pendingResolutions.head?.map OperationResolution.kind ==
+        some .nexusStartFailed)
+    "failed Nexus start retained its unreachable result phase"
+
+  let raced ← getOk "result-before-failed-start ingestion failed" <|
+    tracked.scheduler.ingestAt (timestamp 47) #[
+      {
+        sourceEventId := none
+        variant := .resolveNexus {
+          seq := wireSeq operationSeq
+          result := some {
+            status := some (.cancelled { «message» := "canceled" })
+          }
+        }
+      },
+      failedJob
+    ]
+  expect (raced.knownOperations.isEmpty &&
+      raced.pendingResolutions.length == 1 &&
+      raced.pendingResolutions.head?.map OperationResolution.kind ==
+        some .nexusStartFailed)
+    "failed Nexus start retained a raced, unreachable result"
+
+  let waitingRoot : Program :=
+    .allocate .nexus fun seq =>
+      .nexusResult seq fun _ => .complete "impossible-result"
+  let waiting ← runOk "premature Nexus result wait setup failed"
+    (Scheduler.create waitingRoot)
+  let some waitingRegistration := waiting.scheduler.knownOperations.head?
+    | fail "premature Nexus result wait lost operation registration"
+  expectError
+    (waiting.scheduler.ingestAt (timestamp 47) #[{
+      failedJob with
+      variant := .resolveNexusStart {
+        seq := wireSeq waitingRegistration.seq
+        status := some (.failed { «message» := "did not start" })
+      }
+    }])
+    (.nexusResultWaitBeforeSuccessfulStart waitingRegistration.seq)
+    "premature Nexus result waiter survived a failed start"
+
+private def testMalformedNexusResolutions : IO Unit := do
+  let operationSeq := seq 82
+  let scheduler : Scheduler Program String := Scheduler.create (.complete "unused")
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveNexusStart {
+        seq := 0
+        status := some (.operation_token "invalid")
+      }
+    }])
+    (.invalidNexusOperationSequence 0)
+    "zero Nexus operation sequence"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveNexusStart {
+        seq := wireSeq operationSeq
+        status := none
+      }
+    }])
+    (.missingNexusStartResolutionStatus operationSeq)
+    "missing Nexus start status"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveNexusStart {
+        seq := wireSeq operationSeq
+        status := some (.started_sync false)
+      }
+    }])
+    (.invalidNexusSynchronousStart operationSeq)
+    "false Nexus synchronous-start marker"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveNexus {
+        seq := wireSeq operationSeq
+        result := none
+      }
+    }])
+    (.missingNexusOperationResult operationSeq)
+    "missing Nexus result envelope"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveNexus {
+        seq := wireSeq operationSeq
+        result := some { status := none }
+      }
+    }])
+    (.missingNexusOperationResultStatus operationSeq)
+    "missing Nexus result status"
 
 private def testResolutionBeforeAwait : IO Unit := do
   let activitySeq := seq 31
@@ -714,6 +1016,10 @@ def run : IO Unit := do
   testChildPhasesShareSequence
   testAllocatedChildCanAwaitBothPhases
   testChildResultCanPrecedeStart
+  testNexusPhasesShareSequence
+  testNexusCanonicalResolutionKinds
+  testNexusFailedStartRetiresResult
+  testMalformedNexusResolutions
   testResolutionBeforeAwait
   testQuiescenceAndCancellation
   testRootClosureAbandonsRetainedFiber

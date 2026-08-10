@@ -39,6 +39,13 @@ private def child : Command.StartChildWorkflowAttributes := {
   workflow_type := some { name := "Child" }
 }
 
+private def nexus : Command.ScheduleNexusOperationAttributes := {
+  endpoint := "billing-endpoint"
+  service := "payments"
+  operation := "charge"
+  input := some { data := ByteArray.mk #[0x01] }
+}
+
 private def signal : Command.SignalExternalWorkflowAttributes := {
   «namespace» := "payments"
   execution := some { workflow_id := "external-1" }
@@ -59,6 +66,7 @@ private def localActivity : Workflow.LocalActivity.Request := {
 private inductive Kind where
   | activity
   | child
+  | nexus
   | signal
   | cancellation
   | marker
@@ -69,6 +77,7 @@ deriving BEq, DecidableEq, Repr
 private def kind : Command.Intent → Kind
   | .scheduleActivity _ => .activity
   | .startChildWorkflow _ => .child
+  | .scheduleNexusOperation _ => .nexus
   | .signalExternalWorkflow _ => .signal
   | .requestCancelExternalWorkflow _ => .cancellation
   | .recordMarker _ => .marker
@@ -184,11 +193,53 @@ private def testLocalActivityCancellationAction : IO Unit := do
         "root cancellation did not distinguish scoped Local Activities"
   | _, _ => fail "scoped Local Activity actions were not retained"
 
+private def testNexusActions : IO Unit := do
+  let retained ← getOk "create scoped Nexus action" <|
+    apply Machine.Store.empty
+      (.createNexus (seq 1) nexus .detached .TRY_CANCEL)
+  match retained.nexusOperations[0]? with
+  | some entry =>
+      expect (entry.cancellationScope == .detached &&
+          entry.machine.cancellationType == .TRY_CANCEL)
+        "Nexus action lost its cancellation scope or generated policy"
+  | none => fail "Nexus action did not retain its machine"
+  let scheduled ← getStoreOk "finalize scoped Nexus action" <|
+    Machine.Store.finalizeCommands retained
+  expect (scheduled.commands.map kind == #[.nexus])
+    "Nexus action did not materialize its canonical schedule command"
+
+  let canceled ← getOk "cancel buffered Nexus action" <| applyAll
+    Machine.Store.empty #[
+      .createNexus (seq 1) nexus,
+      .cancelNexus (seq 1)
+    ]
+  let finalized ← getStoreOk "finalize canceled Nexus action" <|
+    Machine.Store.finalizeCommands canceled
+  expect finalized.commands.isEmpty
+    "same-turn Nexus cancellation did not elide its schedule command"
+  let drained := Machine.Store.drainJobs finalized.store
+  match drained.jobs[0]? with
+  | some job =>
+      match job.variant with
+      | .resolveNexusStart resolution =>
+          expect (resolution.seq == 1)
+            "Nexus cancellation resolved the wrong scheduler operation"
+          match resolution.status with
+          | some (.failed failure) =>
+              match failure.failure_info with
+              | some (.nexus_operation_execution_failure_info _) => pure ()
+              | _ =>
+                  fail "Nexus cancellation lost its canonical failure provenance"
+          | _ => fail "Nexus cancellation did not produce a failed start status"
+      | _ => fail "Nexus cancellation produced the wrong resolution family"
+  | none => fail "Nexus cancellation omitted its canonical start resolution"
+
 def run : IO Unit := do
   testOrderedInterpretationAndElision
   testSequenceMismatchFailsClosed
   testRootCancellationScopePlumbing
   testLocalActivityCancellationAction
+  testNexusActions
   IO.println "Temporal Workflow scheduler-action tests passed"
 
 end Temporal.Test.WorkflowAction

@@ -166,9 +166,23 @@ private def testJobFamiliesRemainTyped : IO Unit := do
         resolution := .succeeded
       }
     },
-    signalJob 16 "ready",
+    {
+      sourceEventId := some (eventId 16)
+      variant := .resolveNexusStart {
+        seq := 3
+        status := some (.operation_token "operation-token")
+      }
+    },
     {
       sourceEventId := some (eventId 17)
+      variant := .resolveNexus {
+        seq := 3
+        result := some { status := some (.completed {}) }
+      }
+    },
+    signalJob 18 "ready",
+    {
+      sourceEventId := some (eventId 19)
       variant := .cancelWorkflow { reason := "requested" }
     },
     queryJob "query-1"

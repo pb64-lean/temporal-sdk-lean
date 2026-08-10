@@ -228,6 +228,13 @@ lean_test(
 )
 
 lean_test(
+    name = "nexus_machine_test",
+    srcs = ["NexusMachine.lean"],
+    deps = ["//lean/Temporal/Workflow:nexus_machine"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "external_machine_test",
     srcs = ["ExternalMachine.lean"],
     deps = ["//lean/Temporal/Workflow:external_machine"],
@@ -252,6 +259,13 @@ lean_test(
     name = "workflow_engine_test",
     srcs = ["Engine.lean"],
     deps = ["//lean/Temporal/Workflow:workflow_engine"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "engine_nexus_test",
+    srcs = ["EngineNexus.lean"],
+    deps = ["//lean/Temporal/Workflow:workflow_api"],
     strip_module_prefix = "lean",
 )
 

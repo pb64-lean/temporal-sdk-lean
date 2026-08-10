@@ -47,6 +47,13 @@ inductive Action where
   | cancelChild
       (seq : OperationSeq) (reason : String := "")
       (details : Option Activation.Payloads := none)
+  | createNexus
+      (seq : OperationSeq)
+      (attributes : Command.ScheduleNexusOperationAttributes)
+      (cancellationScope : CancellationScope := .inherit)
+      (cancellationType : Machine.Nexus.CancellationType :=
+        .WAIT_CANCELLATION_COMPLETED)
+  | cancelNexus (seq : OperationSeq)
   | createExternalSignal
       (seq : OperationSeq)
       (attributes : Command.SignalExternalWorkflowAttributes)
@@ -100,6 +107,12 @@ def apply (store : Store) : Action → Except Error Store
           cancellationType)
   | .cancelChild seq reason details =>
       fromStore (Machine.Store.cancelChild store seq reason details)
+  | .createNexus seq attributes cancellationScope cancellationType =>
+      acceptAllocation .nexus seq
+        (Machine.Store.createNexus store attributes cancellationScope
+          cancellationType)
+  | .cancelNexus seq =>
+      fromStore (Machine.Store.cancelNexus store seq)
   | .createExternalSignal seq attributes cancellationScope =>
       acceptAllocation .externalSignal seq
         (Machine.Store.createExternalSignal store attributes cancellationScope)

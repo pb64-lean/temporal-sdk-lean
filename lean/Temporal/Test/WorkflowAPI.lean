@@ -352,6 +352,14 @@ private def childAttributes : Command.StartChildWorkflowAttributes := {
   workflow_type := some { name := "ChildWorkflow" }
 }
 
+private def nexusAttributes : Nexus.ScheduleAttributes := {
+  endpoint := "billing-endpoint"
+  service := "payments"
+  operation := "charge"
+  input := some (Payloads.stringPayload "request")
+  schedule_to_close_timeout := some (duration 30)
+}
+
 private def signalAttributes : Command.SignalExternalWorkflowAttributes := {
   «namespace» := "payments"
   execution := some {
@@ -366,6 +374,30 @@ private def cancellationAttributes :
   «namespace» := "payments"
   workflow_id := "external-2"
   run_id := "external-cancel-run"
+}
+
+private def nexusScheduled
+    (eventId workflowTaskCompletedEventId : Int64) : Event := {
+  event eventId .EVENT_TYPE_NEXUS_OPERATION_SCHEDULED with
+  attributes := some (.nexus_operation_scheduled_event_attributes {
+    endpoint := nexusAttributes.endpoint
+    service := nexusAttributes.service
+    operation := nexusAttributes.operation
+    input := nexusAttributes.input
+    schedule_to_close_timeout := nexusAttributes.schedule_to_close_timeout
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+    request_id := "nexus-request-1"
+  })
+}
+
+private def nexusCompleted
+    (eventId scheduledEventId : Int64) : Event := {
+  event eventId .EVENT_TYPE_NEXUS_OPERATION_COMPLETED with
+  attributes := some (.nexus_operation_completed_event_attributes {
+    scheduled_event_id := scheduledEventId
+    result := some (Payloads.stringPayload "nexus-result")
+    request_id := "nexus-request-1"
+  })
 }
 
 private def markerAttributes : Command.RecordMarkerAttributes := {
@@ -399,6 +431,7 @@ private inductive CommandKind where
   | activity
   | searchAttributes
   | child
+  | nexus
   | properties
   | signal
   | cancellation
@@ -412,6 +445,7 @@ private def commandKind : Command.Intent → CommandKind
   | .scheduleActivity _ => .activity
   | .upsertSearchAttributes _ => .searchAttributes
   | .startChildWorkflow _ => .child
+  | .scheduleNexusOperation _ => .nexus
   | .modifyWorkflowProperties _ => .properties
   | .signalExternalWorkflow _ => .signal
   | .requestCancelExternalWorkflow _ => .cancellation
@@ -2289,6 +2323,114 @@ private def testTypedOperationWaits : IO Unit := do
       | .error error => fail s!"local Workflow result was invalid: {repr error}"
   | _ => fail "local operation Workflow did not complete successfully"
 
+private def nexusSynchronousWorkflow (_ : Unit) : Workflow String := do
+  let handle ← Nexus.start nexusAttributes .detached
+  let startOutcome ← Nexus.awaitStarted handle
+  let started ← match startOutcome with
+    | .ok started => pure started
+    | .error failure => Workflow.fail failure
+  let start := started.resolution
+  unless start.seq == 1 do
+    Workflow.failMessage "Nexus start resolved the wrong operation sequence"
+  match start.status with
+  | some (.started_sync true) => pure ()
+  | _ => Workflow.failMessage "Nexus operation did not start synchronously"
+  let resolution ← Nexus.awaitResult started
+  unless resolution.seq == start.seq do
+    Workflow.failMessage "Nexus result resolved a different operation sequence"
+  let some result := resolution.result
+    | Workflow.failMessage "Nexus result message was missing"
+  match result.status with
+  | some (.completed payload) =>
+      unless payload.data == (Payloads.stringPayload "nexus-result").data do
+        Workflow.failMessage "Nexus completion payload changed"
+      pure "nexus completed"
+  | _ => Workflow.failMessage "Nexus operation did not complete"
+
+private def nexusSynchronousRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := nexusSynchronousWorkflow
+}
+
+private def nexusInitialHistory : Array Event := #[
+  workflowStarted,
+  workflowTaskScheduled 2,
+  workflowTaskStarted 3 2 1_700_000_000 7
+]
+
+private def nexusResolutionDelta : Array Event := #[
+  workflowTaskCompleted 4 2 3,
+  nexusScheduled 5 4,
+  nexusCompleted 6 5,
+  workflowTaskScheduled 7,
+  workflowTaskStarted 8 7 1_700_000_100 8
+]
+
+private def nexusInitialTask : Engine.WorkflowTask :=
+  task nexusInitialHistory 3
+
+private def nexusResolutionDeltaTask : Engine.WorkflowTask :=
+  let current := task nexusResolutionDelta 8
+  { current with previous_started_event_id := 3 }
+
+private def nexusResolutionFullTask : Engine.WorkflowTask :=
+  let current := task (nexusInitialHistory ++ nexusResolutionDelta) 8
+  { current with previous_started_event_id := 3 }
+
+private def locallyCanceledNexusWorkflow (_ : Unit) : Workflow String := do
+  let handle ← Nexus.start nexusAttributes
+    (cancellationType := .TRY_CANCEL)
+  Nexus.cancel handle
+  match ← Nexus.awaitStarted handle with
+  | .error failure =>
+      match failure.failure_info with
+      | some (.nexus_operation_execution_failure_info _) =>
+          pure "nexus canceled"
+      | _ => Workflow.failMessage "Nexus cancellation lost failure provenance"
+  | .ok _ => Workflow.failMessage "Nexus cancellation unexpectedly started"
+
+private def locallyCanceledNexusRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := locallyCanceledNexusWorkflow
+}
+
+private def testRawNexusAPI : IO Unit := do
+  let started ← getOk "Nexus API session start failed" <|
+    Registered.startSession nexusSynchronousRegistration "payments"
+      nexusInitialTask
+  expect (started.completion.intents.map commandKind == #[.nexus])
+    "Nexus.start did not emit one canonical schedule command"
+  match started.finalStore.nexusOperations[0]? with
+  | some entry =>
+      expect (entry.cancellationScope == .detached &&
+          entry.machine.cancellationType == .WAIT_CANCELLATION_COMPLETED)
+        "Nexus.start lost its scope or generated default cancellation policy"
+  | none => fail "Nexus.start did not retain its operation machine"
+
+  let sticky ← getOk "Nexus API sticky resolution failed" <|
+    Registered.advanceSession "payments" started.session nexusResolutionDeltaTask
+  let replayed ← getOk "Nexus API full replay failed" <|
+    Engine.run "payments" nexusSynchronousRegistration.frontend
+      nexusResolutionFullTask
+  expect (sticky.completion.intents.map commandKind == #[.terminal] &&
+      replayed.completion.intents.map commandKind == #[.terminal])
+    "Nexus start/result waits did not complete through both replay modes"
+  expect ((← terminalString sticky.completion.intents
+      "sticky Nexus result") == "nexus completed" &&
+    (← terminalString replayed.completion.intents
+      "full Nexus result") == "nexus completed")
+    "Nexus canonical start/result messages changed across replay modes"
+
+  let canceled ← getOk "local Nexus API cancellation failed" <|
+    Engine.run "payments" locallyCanceledNexusRegistration.frontend firstTask
+  expect (canceled.completion.intents.map commandKind == #[.terminal])
+    "Nexus.cancel leaked a schedule command before server custody"
+  expect ((← terminalString canceled.completion.intents
+      "locally canceled Nexus result") == "nexus canceled")
+    "Nexus.cancel did not resume its canonical failed-start waiter"
+
 private def childPolicyWorkflow (_ : Unit) : Workflow String := do
   let waitCompleted ← Child.start {
     childAttributes with workflow_id := "child-wait-completed"
@@ -2764,6 +2906,7 @@ def runTests : IO Unit := do
   testRetainedRootCancellationMatchesReplay
   testLocalActivityBackoffCancellationScope
   testTypedOperationWaits
+  testRawNexusAPI
   testChildCancellationPolicies
   testExplicitFailureAndDecodeFailure
   testRootTerminalOperations

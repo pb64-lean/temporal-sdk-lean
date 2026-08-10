@@ -34,6 +34,8 @@ inductive CommandKind where
   | upsertSearchAttributes
   | modifyWorkflowProperties
   | protocolMessage
+  | scheduleNexusOperation
+  | requestCancelNexusOperation
 deriving BEq, DecidableEq, Repr
 
 def kindOfIntent : Intent → CommandKind
@@ -53,6 +55,8 @@ def kindOfIntent : Intent → CommandKind
   | .upsertSearchAttributes _ => .upsertSearchAttributes
   | .modifyWorkflowProperties _ => .modifyWorkflowProperties
   | .protocolMessage _ => .protocolMessage
+  | .scheduleNexusOperation _ => .scheduleNexusOperation
+  | .requestCancelNexusOperation _ => .requestCancelNexusOperation
 
 def kindOfEvent? (eventType : Int32) : Option CommandKind :=
   if eventType == Temporal.Proto.eventActivityTaskScheduled.toInt32 then
@@ -93,6 +97,12 @@ def kindOfEvent? (eventType : Int32) : Option CommandKind :=
       eventType ==
         _root_.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED.toInt32 then
     some .protocolMessage
+  else if eventType ==
+      _root_.temporal.api.enums.v1.EventType.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED.toInt32 then
+    some .scheduleNexusOperation
+  else if eventType ==
+      _root_.temporal.api.enums.v1.EventType.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED.toInt32 then
+    some .requestCancelNexusOperation
   else
     none
 
@@ -329,6 +339,21 @@ private def identityFieldMismatch?
                 none
           | none => some "meta"
       | _, _ => some "attributes"
+  | .scheduleNexusOperation expected =>
+      match event.attributes with
+      | some (.nexus_operation_scheduled_event_attributes actual) =>
+          if expected.endpoint != actual.endpoint then some "endpoint"
+          else if expected.service != actual.service then some "service"
+          else if expected.operation != actual.operation then some "operation"
+          else none
+      | _ => some "attributes"
+  | .requestCancelNexusOperation expected =>
+      match event.attributes with
+      | some (.nexus_operation_cancel_requested_event_attributes actual) =>
+          if expected.scheduled_event_id != actual.scheduled_event_id then
+            some "scheduled_event_id"
+          else none
+      | _ => some "attributes"
 
 private def originatingCompletionId?
     (kind : CommandKind) (event : Event) : Option Int64 :=
@@ -373,6 +398,12 @@ private def originatingCompletionId?
       some (.workflow_properties_modified_event_attributes value) =>
       some value.workflow_task_completed_event_id
   | .protocolMessage, _ => none
+  | .scheduleNexusOperation,
+      some (.nexus_operation_scheduled_event_attributes value) =>
+      some value.workflow_task_completed_event_id
+  | .requestCancelNexusOperation,
+      some (.nexus_operation_cancel_requested_event_attributes value) =>
+      some value.workflow_task_completed_event_id
   | _, _ => none
 
 private structure Cursor where

@@ -33,6 +33,7 @@ lean_library(
     srcs = ["Activation.lean"],
     deps = [
         "//lean/Temporal/Proto:sdk_core_activity_result_lean_proto",
+        "//lean/Temporal/Proto:sdk_core_workflow_activation_lean_proto",
         "//lean/Temporal/Proto:wire",
     ],
     strip_module_prefix = "lean",
@@ -175,6 +176,18 @@ lean_library(
 )
 
 lean_library(
+    name = "nexus_machine",
+    srcs = ["Machine/Nexus.lean"],
+    deps = [
+        ":activation",
+        ":command",
+        "//lean/Temporal/Proto:sdk_core_nexus_lean_proto",
+        "//lean/Temporal/Proto:sdk_core_workflow_activation_lean_proto",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "external_machine",
     srcs = ["Machine/External.lean"],
     deps = [
@@ -204,6 +217,7 @@ lean_library(
         ":event_jobs",
         ":external_machine",
         ":local_activity_machine",
+        ":nexus_machine",
         ":terminal_machine",
         ":timer_machine",
         "//lean/Temporal:identifiers",

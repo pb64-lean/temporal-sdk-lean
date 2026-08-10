@@ -104,6 +104,40 @@ private def childInitiated
   })
 }
 
+private def scheduleNexus
+    (endpoint service operation : String) (input : String := "command") : Intent :=
+  .scheduleNexusOperation {
+    endpoint
+    service
+    operation
+    input := some { data := input.toUTF8 }
+    schedule_to_close_timeout := some { seconds := 10 }
+  }
+
+private def nexusScheduled
+    (id workflowTaskCompletedEventId : Int64)
+    (endpoint service operation : String) (input : String := "history") : Event := {
+  event id .EVENT_TYPE_NEXUS_OPERATION_SCHEDULED with
+  attributes := some (.nexus_operation_scheduled_event_attributes {
+    endpoint
+    service
+    operation
+    input := some { data := input.toUTF8 }
+    schedule_to_close_timeout := some { seconds := 99 }
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+    request_id := "request-1"
+  })
+}
+
+private def nexusCancelRequested
+    (id workflowTaskCompletedEventId scheduledEventId : Int64) : Event := {
+  event id .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED with
+  attributes := some (.nexus_operation_cancel_requested_event_attributes {
+    scheduled_event_id := scheduledEventId
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
 private def testOrderedMatchingAndCompatibleDrift : IO Unit := do
   let matched ← match matchRecordedCommands #[
       scheduleActivity "charge" "ChargeCard" "new-input",
@@ -336,6 +370,74 @@ private def testChildCommandIdentity : IO Unit := do
       | .operationIdentityMismatch 5 0 .startChildWorkflow "control" => true
       | _ => false)
     "Child Workflow control-ID drift was accepted"
+
+private def testNexusCommandIdentity : IO Unit := do
+  let intent := scheduleNexus "billing" "payments" "charge" "new-input"
+  let lifecycle := {
+    event 6 .EVENT_TYPE_NEXUS_OPERATION_STARTED with
+    attributes := some (.nexus_operation_started_event_attributes {
+      scheduled_event_id := 5
+      request_id := "request-1"
+      operation_token := "operation-token"
+    })
+  }
+  let matched ← match matchRecordedCommands #[intent] 4 #[
+      nexusScheduled 5 4 "billing" "payments" "charge" "old-input",
+      lifecycle
+    ] with
+    | .ok matched => pure matched
+    | .error error => fail s!"Nexus schedule replay failed: {repr error}"
+  expect (matched == #[{
+      commandIndex := 0
+      eventId := 5
+      kind := .scheduleNexusOperation
+    }]) "Nexus lifecycle events changed command matching"
+  expectError (matchRecordedCommands #[intent] 4 #[
+      nexusScheduled 5 4 "other" "payments" "charge"
+    ])
+    (fun
+      | .operationIdentityMismatch 5 0 .scheduleNexusOperation "endpoint" => true
+      | _ => false)
+    "Nexus endpoint drift was accepted"
+  expectError (matchRecordedCommands #[intent] 4 #[
+      nexusScheduled 5 4 "billing" "other" "charge"
+    ])
+    (fun
+      | .operationIdentityMismatch 5 0 .scheduleNexusOperation "service" => true
+      | _ => false)
+    "Nexus service drift was accepted"
+  expectError (matchRecordedCommands #[intent] 4 #[
+      nexusScheduled 5 4 "billing" "payments" "other"
+    ])
+    (fun
+      | .operationIdentityMismatch 5 0 .scheduleNexusOperation "operation" => true
+      | _ => false)
+    "Nexus operation drift was accepted"
+
+  let cancelIntent : Intent :=
+    .requestCancelNexusOperation { scheduled_event_id := 5 }
+  let cancelMatched ← match matchRecordedCommands #[cancelIntent] 9 #[
+      nexusCancelRequested 10 9 5
+    ] with
+    | .ok matched => pure matched
+    | .error error => fail s!"Nexus cancellation replay failed: {repr error}"
+  expect (cancelMatched.map (·.kind) == #[.requestCancelNexusOperation])
+    "Nexus cancellation changed command family"
+  expectError (matchRecordedCommands #[cancelIntent] 9 #[
+      nexusCancelRequested 10 9 6
+    ])
+    (fun
+      | .operationIdentityMismatch 10 0 .requestCancelNexusOperation
+          "scheduled_event_id" => true
+      | _ => false)
+    "Nexus cancellation matched another scheduled operation"
+  expectError (matchRecordedCommands #[cancelIntent] 9 #[
+      nexusCancelRequested 10 8 5
+    ])
+    (fun
+      | .workflowTaskCompletionMismatch 10 0 9 8 => true
+      | _ => false)
+    "Nexus cancellation matched another Workflow Task"
 
 private def testImmediateCommandFamilies : IO Unit := do
   let marker := {
@@ -599,6 +701,7 @@ def run : IO Unit := do
   testLocalActivityLedgerOwnsMarkers
   testExternalControlIdentity
   testChildCommandIdentity
+  testNexusCommandIdentity
   testImmediateCommandFamilies
   testUpdateProtocolCorrelation
   testUpdateProtocolCorrelationAcrossTasks

@@ -45,6 +45,13 @@ private def childAttributes
   workflow_type := some { name := "ChildWorkflow" }
 }
 
+private def nexusAttributes : Command.ScheduleNexusOperationAttributes := {
+  endpoint := "payments-endpoint"
+  service := "payments.Service"
+  operation := "authorize"
+  input := some { data := "request".toUTF8 }
+}
+
 private def signalAttributes
     (control : String := "") : Command.SignalExternalWorkflowAttributes := {
   «namespace» := "payments"
@@ -169,6 +176,61 @@ private def childCompleted
   })
 }
 
+private def nexusScheduled
+    (eventId : Int64) (requestId : String)
+    (workflowTaskCompletedEventId : Int64 := 4) : Event := {
+  event eventId .EVENT_TYPE_NEXUS_OPERATION_SCHEDULED with
+  attributes := some (.nexus_operation_scheduled_event_attributes {
+    endpoint := "payments-endpoint"
+    service := "payments.Service"
+    operation := "authorize"
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+    request_id := requestId
+  })
+}
+
+private def nexusStarted
+    (eventId scheduledEventId : Int64) (requestId : String)
+    (operationToken : String := "operation-token") : Event := {
+  event eventId .EVENT_TYPE_NEXUS_OPERATION_STARTED with
+  attributes := some (.nexus_operation_started_event_attributes {
+    scheduled_event_id := scheduledEventId
+    request_id := requestId
+    operation_token := operationToken
+  })
+}
+
+private def nexusCompleted
+    (eventId scheduledEventId : Int64) (requestId : String) : Event := {
+  event eventId .EVENT_TYPE_NEXUS_OPERATION_COMPLETED with
+  attributes := some (.nexus_operation_completed_event_attributes {
+    scheduled_event_id := scheduledEventId
+    request_id := requestId
+    result := some { data := "result".toUTF8 }
+  })
+}
+
+private def nexusCancelRequested
+    (eventId scheduledEventId workflowTaskCompletedEventId : Int64) : Event := {
+  event eventId .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED with
+  attributes := some (.nexus_operation_cancel_requested_event_attributes {
+    scheduled_event_id := scheduledEventId
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
+private def nexusCancelRequestCompleted
+    (eventId requestedEventId workflowTaskCompletedEventId
+      scheduledEventId : Int64) : Event := {
+  event eventId .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_COMPLETED with
+  attributes := some
+    (.nexus_operation_cancel_request_completed_event_attributes {
+      requested_event_id := requestedEventId
+      workflow_task_completed_event_id := workflowTaskCompletedEventId
+      scheduled_event_id := scheduledEventId
+    })
+}
+
 private def signalInitiated
     (eventId : Int64) (control : String)
     (workflowTaskCompletedEventId : Int64 := 4) : Event := {
@@ -263,6 +325,8 @@ private inductive CommandKind where
   | scheduleActivity
   | startTimer
   | startChild
+  | scheduleNexus
+  | cancelNexus
   | signalExternal
   | cancelExternal
   | acceptUpdate
@@ -276,6 +340,8 @@ private def commandKind : Command.Intent → CommandKind
   | .scheduleActivity _ => .scheduleActivity
   | .startTimer _ => .startTimer
   | .startChildWorkflow _ => .startChild
+  | .scheduleNexusOperation _ => .scheduleNexus
+  | .requestCancelNexusOperation _ => .cancelNexus
   | .signalExternalWorkflow _ => .signalExternal
   | .requestCancelExternalWorkflow _ => .cancelExternal
   | .protocolMessage protocol =>
@@ -366,6 +432,8 @@ private def jobSeq (job : Activation.Job) : Activation.OperationSeq :=
   | .resolveTimer value => value.seq
   | .resolveChildStart value => value.seq
   | .resolveChild value => value.seq
+  | .resolveNexusStart value => .ofNat value.seq.toNat
+  | .resolveNexus value => .ofNat value.seq.toNat
   | .resolveExternalSignal value => value.seq
   | .resolveExternalCancellation value => value.seq
   | _ => .ofNat 0
@@ -725,6 +793,104 @@ private def testChildAndExternalRouting : IO Unit := do
       (temporalNamespace := "other")])
     (.child (.nondeterminism (.namespaceMismatch 1 "payments" "other")))
     "Child initiation accepted namespace drift"
+
+private def testNexusPlanRoutingAndCancellation : IO Unit := do
+  let first ← getOk "first Nexus allocation failed"
+    (createNexus empty nexusAttributes)
+  let second ← getOk "second identical Nexus allocation failed"
+    (createNexus first.store nexusAttributes)
+  let finalized ← getOk "Nexus schedule finalization failed"
+    (finalizeCommands second.store)
+  expect (finalized.commands.map commandKind == #[.scheduleNexus, .scheduleNexus])
+    "identical Nexus schedules changed command order"
+  let scheduled ← getOk "Nexus FIFO schedule routing failed"
+    (applyEvents finalized.store #[
+      nexusScheduled 10 "request-a",
+      nexusScheduled 11 "request-b"
+    ])
+  match scheduled.nexusOperations[0]?, scheduled.nexusOperations[1]? with
+  | some firstEntry, some secondEntry =>
+      expect (firstEntry.machine.scheduledEventId.map (·.toInt64) == some 10 &&
+          secondEntry.machine.scheduledEventId.map (·.toInt64) == some 11)
+        "identical Nexus schedules were not FIFO-bound"
+  | _, _ => fail "Nexus schedules were not retained"
+  let completed ← getOk "out-of-allocation Nexus completion routing failed"
+    (applyEvents scheduled #[
+      nexusCompleted 12 11 "request-b",
+      nexusCompleted 13 10 "request-a"
+    ])
+  let completedDrain := drainJobs completed
+  expect (sourceIds completedDrain.jobs == #[some 12, some 12, some 13, some 13])
+    "synchronous Nexus jobs changed event/source order"
+  expect (completedDrain.jobs.map (fun job => (jobSeq job).value) ==
+      #[second.seq.value, second.seq.value, first.seq.value, first.seq.value])
+    "Nexus terminal events did not route by scheduled event ID"
+  match completedDrain.jobs[0]?, completedDrain.jobs[1]? with
+  | some start, some result =>
+      match start.variant, result.variant with
+      | .resolveNexusStart start, .resolveNexus result =>
+          match start.status, result.result.bind (·.status) with
+          | some (.started_sync true), some (.completed _) => pure ()
+          | _, _ =>
+              fail "synchronous Nexus completion used malformed generated payloads"
+      | _, _ => fail "synchronous Nexus jobs used the wrong variants"
+  | _, _ => fail "synchronous Nexus completion omitted jobs"
+
+  let canceledBeforeSend ← getOk "pre-send Nexus allocation failed"
+    (createNexus empty nexusAttributes)
+  let rootCanceled ← getOk "pre-send Nexus root cancellation failed"
+    (cancelRootOperations canceledBeforeSend.store { reason := "stop" })
+  let elided ← getOk "pre-send Nexus finalization failed"
+    (finalizeCommands rootCanceled)
+  expect elided.commands.isEmpty
+    "pre-send root cancellation did not elide Nexus schedule"
+  let elidedDrain := drainJobs elided.store
+  expect (elidedDrain.jobs.size == 1 && sourceIds elidedDrain.jobs == #[none])
+    "pre-send Nexus cancellation did not settle start exactly once"
+
+  let waitRequested ← getOk "wait-requested Nexus allocation failed"
+    (createNexus empty nexusAttributes
+      (cancellationType := .WAIT_CANCELLATION_REQUESTED))
+  let firstCompletion ← getOk "wait-requested schedule finalization failed"
+    (finalizeCommands waitRequested.store)
+  let durable ← getOk "wait-requested schedule routing failed"
+    (applyEvents firstCompletion.store #[nexusScheduled 20 "request-c" 19])
+  let canceled ← getOk "wait-requested Nexus cancellation failed"
+    (cancelNexus durable waitRequested.seq)
+  let cancelCompletion ← getOk "Nexus cancel command finalization failed"
+    (finalizeCommands canceled)
+  expect (cancelCompletion.commands.map commandKind == #[.cancelNexus])
+    "wait-requested Nexus emitted the wrong cancel command"
+  match (cancelCompletion.commands[0]? : Option Command.Intent) with
+  | some (.requestCancelNexusOperation attributes) =>
+      expect (attributes.scheduled_event_id == 20)
+        "Nexus cancellation targeted the wrong schedule"
+  | _ => fail "Nexus cancellation omitted its API command"
+  expect (drainJobs cancelCompletion.store).jobs.isEmpty
+    "wait-requested Nexus resolved before acknowledgment"
+  let acknowledged ← getOk "Nexus cancellation acknowledgment failed"
+    (applyEvents cancelCompletion.store #[
+      nexusCancelRequested 21 20 30,
+      nexusCancelRequestCompleted 22 21 30 20,
+      nexusStarted 23 20 "request-c",
+      nexusCompleted 24 20 "request-c"
+    ])
+  let acknowledgedDrain := drainJobs acknowledged
+  expect (sourceIds acknowledgedDrain.jobs == #[some 22, some 23])
+    "Nexus acknowledgment race resolved twice or lost start custody"
+  match acknowledgedDrain.jobs[0]?, acknowledgedDrain.jobs[1]? with
+  | some result, some start =>
+      match result.variant, start.variant with
+      | .resolveNexus _, .resolveNexusStart _ => pure ()
+      | _, _ => fail "Nexus acknowledgment race changed job families"
+  | _, _ => fail "Nexus acknowledgment race omitted a resolution"
+  expectError
+    (applyEvents acknowledgedDrain.store #[
+      nexusCancelRequestCompleted 25 21 30 20
+    ])
+    (.nexus (.nondeterminism (.illegalEvent (.closed .completed) 25
+      .cancelRequestCompleted)))
+    "duplicate Nexus cancellation acknowledgment"
 
 private structure ChildCancellationFixture where
   store : Store
@@ -1141,6 +1307,7 @@ def run : IO Unit := do
   testRootCancellationScopesAndOrder
   testActivityAndTimerRouting
   testChildAndExternalRouting
+  testNexusPlanRoutingAndCancellation
   testChildCancellationAuxiliary
   testTerminalOrderAndCorrelation
   testDuplicateIdsAndMissingRoutes

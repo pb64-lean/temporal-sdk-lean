@@ -74,6 +74,12 @@ inductive Program (Shared : Type := Unit) where
   | waitChildResult
       (seq : Activation.OperationSeq)
       (resume : Activation.ChildResolution → Program Shared)
+  | waitNexusStart
+      (seq : Activation.OperationSeq)
+      (resume : Activation.ResolveNexusStart → Program Shared)
+  | waitNexusResult
+      (seq : Activation.OperationSeq)
+      (resume : Activation.ResolveNexus → Program Shared)
   | waitExternalSignal
       (seq : Activation.OperationSeq)
       (resume : Activation.ExternalResolution → Program Shared)
@@ -187,6 +193,8 @@ def statefulDriver
     | .waitTimer seq resume => .waitTimer seq resume
     | .waitChildStart seq resume => .waitChildStart seq resume
     | .waitChildResult seq resume => .waitChildResult seq resume
+    | .waitNexusStart seq resume => .waitNexusStart seq resume
+    | .waitNexusResult seq resume => .waitNexusResult seq resume
     | .waitExternalSignal seq resume => .waitExternalSignal seq resume
     | .waitExternalCancellation seq resume => .waitExternalCancellation seq resume
 
@@ -770,6 +778,84 @@ def awaitResult (handle : Handle) :
   ⟨fun next => .waitChildResult handle.seq next⟩
 
 end Child
+
+namespace Nexus
+
+/-- Canonical Temporal API attributes for one Workflow-originated Nexus call. -/
+abbrev ScheduleAttributes := Command.ScheduleNexusOperationAttributes
+/-- Canonical SDK Core cancellation behavior for a Nexus operation. -/
+abbrev CancellationType := Machine.Nexus.CancellationType
+/-- Canonical SDK Core asynchronous, synchronous, or failed start status. -/
+abbrev StartStatus := Machine.Nexus.StartStatus
+/-- Canonical SDK Core start-resolution message. -/
+abbrev StartResolution := Activation.ResolveNexusStart
+/-- Canonical Temporal API failure returned when an operation does not start. -/
+abbrev Failure := Activation.Failure
+/-- Canonical SDK Core terminal-result status. -/
+abbrev ResultStatus := Machine.Nexus.ResultStatus
+/-- Canonical SDK Core terminal result carried by a resolution message. -/
+abbrev OperationResult := Machine.Nexus.Result
+/-- Canonical SDK Core terminal-resolution message. -/
+abbrev Resolution := Activation.ResolveNexus
+
+/-- A deterministic handle to one retained Workflow-side Nexus operation. -/
+structure Handle where
+  private mk ::
+  seq : Activation.OperationSeq
+deriving BEq, Repr
+
+/--
+Evidence that a Nexus operation started successfully. The private constructor
+keeps result waiting behind a successful canonical start resolution.
+-/
+structure Started where
+  private mk ::
+  handle : Handle
+  resolution : StartResolution
+
+/--
+Schedule one Nexus operation. Cancellation waits for the operation to finish by
+default; callers may select any generated SDK Core policy and cancellation
+scope explicitly.
+-/
+def start
+    (attributes : ScheduleAttributes)
+    (cancellationScope : CancellationScope := .inherit)
+    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
+    StatefulWorkflow Shared Handle :=
+  ⟨fun next =>
+    .allocateOperation .nexus fun seq =>
+      .emit (.createNexus seq attributes cancellationScope cancellationType)
+        (next ⟨seq⟩)⟩
+
+/-- Request cancellation through the policy retained when the call was started. -/
+def cancel (handle : Handle) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .emit (.cancelNexus handle.seq) (next ())⟩
+
+private def awaitStartResolution (handle : Handle) :
+    StatefulWorkflow Shared StartResolution :=
+  ⟨fun next => .waitNexusStart handle.seq next⟩
+
+/--
+Await the generated start status. A failed start returns its canonical Failure;
+only asynchronous or synchronous success yields a result-wait capability.
+-/
+def awaitStarted (handle : Handle) :
+    StatefulWorkflow Shared (Except Failure Started) := do
+  let resolution ← awaitStartResolution handle
+  match resolution.status with
+  | some (.failed failure) => pure (.error failure)
+  | some (.operation_token _) | some (.started_sync true) =>
+      pure (.ok ⟨handle, resolution⟩)
+  | some (.started_sync false) | none =>
+      ⟨fun _ => .abort (.malformedData
+        "Nexus start resolution did not identify a successful start")⟩
+
+/-- Await the generated terminal result after the operation has started. -/
+def awaitResult (started : Started) : StatefulWorkflow Shared Resolution :=
+  ⟨fun next => .waitNexusResult started.handle.seq next⟩
+
+end Nexus
 
 namespace External
 

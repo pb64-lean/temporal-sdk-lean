@@ -183,6 +183,8 @@ private def fromMachineHistoryError
   | .timer (.malformedReference _)
   | .child (.malformedEvent _ _ _)
   | .child (.malformedReference _)
+  | .nexus (.malformedEvent _ _ _)
+  | .nexus (.malformedReference _)
   | .external (.malformedEvent _ _ _)
   | .external (.malformedReference _) => malformedHistory detail
   | _ => nondeterminism detail

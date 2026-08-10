@@ -5,6 +5,7 @@ import Temporal.Workflow.Machine.Activity
 import Temporal.Workflow.Machine.Child
 import Temporal.Workflow.Machine.External
 import Temporal.Workflow.Machine.LocalActivity
+import Temporal.Workflow.Machine.Nexus
 import Temporal.Workflow.Machine.Terminal
 import Temporal.Workflow.Machine.Timer
 
@@ -15,7 +16,7 @@ The store owns every retained operation machine for one Workflow execution.
 Language calls allocate one global operation sequence and append placeholders
 to an explicit command plan.  Initial commands are materialized only when the
 completion is finalized, allowing same-activation cancellation to remove a
-buffered Activity, Timer, Child Workflow, or external Signal without changing
+buffered Activity, Timer, Child Workflow, Nexus operation, or external Signal without changing
 the order of any surviving command.
 
 History routing binds initiating events in emitted command order and validates
@@ -36,6 +37,7 @@ inductive OperationKind where
   | localActivity
   | timer
   | child
+  | nexus
   | externalSignal
   | externalCancel
 deriving BEq, DecidableEq, Repr
@@ -51,6 +53,7 @@ inductive PlannedCommand where
   | activityStart (seq : Activation.OperationSeq)
   | timerStart (seq : Activation.OperationSeq)
   | childStart (seq : Activation.OperationSeq)
+  | nexusStart (seq : Activation.OperationSeq)
   | externalSignal (seq : Activation.OperationSeq)
   | externalCancel (seq : Activation.OperationSeq)
   | reservedLocalActivityCancellation (seq : Activation.OperationSeq)
@@ -86,6 +89,10 @@ structure ChildEntry where
   workflowId : String
   cancellationScope : CancellationScope := .inherit
 
+structure NexusEntry where
+  machine : Nexus.Machine
+  cancellationScope : CancellationScope := .inherit
+
 structure SignalEntry where
   machine : External.Signal.Machine
   commandId : String
@@ -103,6 +110,7 @@ structure Store where
   localActivities : Array LocalActivityEntry
   timers : Array TimerEntry
   children : Array ChildEntry
+  nexusOperations : Array NexusEntry
   externalSignals : Array SignalEntry
   externalCancels : Array CancelEntry
   terminal : Terminal.State
@@ -148,6 +156,7 @@ inductive Error where
   | localActivity (error : LocalActivity.Error)
   | timer (error : Timer.Error)
   | child (error : Child.Error)
+  | nexus (error : Nexus.Error)
   | external (error : External.Error)
   | terminal (error : Terminal.Error)
   | eventJobs (error : EventJobs.Error)
@@ -193,6 +202,7 @@ def empty : Store := {
   localActivities := #[]
   timers := #[]
   children := #[]
+  nexusOperations := #[]
   externalSignals := #[]
   externalCancels := #[]
   terminal := .open
@@ -336,6 +346,10 @@ private def timerIndexBySeq?
 private def childIndexBySeq?
     (store : Store) (seq : Activation.OperationSeq) : Option Nat :=
   findIndex? store.children (fun entry => entry.machine.seq == seq)
+
+private def nexusIndexBySeq?
+    (store : Store) (seq : Activation.OperationSeq) : Option Nat :=
+  findIndex? store.nexusOperations (fun entry => entry.machine.seq == seq)
 
 private def signalIndexBySeq?
     (store : Store) (seq : Activation.OperationSeq) : Option Nat :=
@@ -693,6 +707,29 @@ private def createChildUnbound
     seq := seq
   }
 
+/-- Allocate a Nexus operation and reserve its schedule position. -/
+private def createNexusUnbound
+    (store : Store) (attributes : Command.ScheduleNexusOperationAttributes)
+    (cancellationScope : CancellationScope := .inherit)
+    (cancellationType : Nexus.CancellationType :=
+      .WAIT_CANCELLATION_COMPLETED) :
+    Except Error Allocation := do
+  let (store, seq) := allocate store
+  let machine ← match Nexus.create seq attributes cancellationType with
+    | .ok machine => pure machine
+    | .error error => throw (.nexus error)
+  pure {
+    store := {
+      store with
+      nexusOperations := store.nexusOperations.push {
+        machine
+        cancellationScope
+      }
+      commandPlan := store.commandPlan.push (.nexusStart seq)
+    }
+    seq
+  }
+
 /-- Allocate an external Signal, assigning a deterministic control ID if absent. -/
 private def createExternalSignalUnbound
     (store : Store)
@@ -786,6 +823,17 @@ private def absorbChildStep
   }
   enqueueJobs store step.jobs
 
+private def absorbNexusStep
+    (store : Store) (index : Nat) (entry : NexusEntry)
+    (step : Nexus.Transition) : Store :=
+  let store := { store with
+    nexusOperations := store.nexusOperations.set! index {
+      entry with machine := step.machine
+    }
+    commandPlan := appendReady store.commandPlan step.commands
+  }
+  enqueueJobs store step.jobs
+
 private def absorbSignalStep
     (store : Store) (index : Nat) (entry : SignalEntry)
     (step : External.Signal.Step) : Store :=
@@ -854,6 +902,18 @@ def cancelChild
   let store := enqueueJobs store step.jobs
   addChildCancellationCommands store seq step.commands
 
+/-- Request cancellation of one retained Nexus operation. -/
+def cancelNexus
+    (store : Store) (seq : Activation.OperationSeq) : Except Error Store := do
+  let some index := nexusIndexBySeq? store seq
+    | throw (.missingOperation .nexus seq)
+  let some entry := store.nexusOperations[index]?
+    | throw (.missingOperation .nexus seq)
+  let step ← match Nexus.cancel entry.machine with
+    | .ok step => pure step
+    | .error error => throw (.nexus error)
+  pure (absorbNexusStep store index entry step)
+
 /-- Cancel an external Signal while its command is still locally buffered. -/
 def cancelExternalSignal
     (store : Store) (seq : Activation.OperationSeq) : Except Error Store := do
@@ -872,13 +932,14 @@ private inductive CancellationTarget where
   | localActivity (seq : Activation.OperationSeq)
   | timer (seq : Activation.OperationSeq)
   | child (seq : Activation.OperationSeq)
+  | nexus (seq : Activation.OperationSeq)
   | externalSignal (seq : Activation.OperationSeq)
 
 namespace CancellationTarget
 
 private def seq : CancellationTarget → Activation.OperationSeq
   | .activity seq | .localActivity seq | .timer seq | .child seq |
-      .externalSignal seq => seq
+      .nexus seq | .externalSignal seq => seq
 
 private def less (left right : CancellationTarget) : Bool :=
   left.seq.value < right.seq.value
@@ -906,13 +967,18 @@ private def rootCancellationTargets (store : Store) : List CancellationTarget :=
       some (.child entry.machine.seq)
     else
       none
+  let nexusOperations := store.nexusOperations.toList.filterMap fun entry =>
+    if entry.cancellationScope == .inherit then
+      some (.nexus entry.machine.seq)
+    else
+      none
   let signals := store.externalSignals.toList.filterMap fun entry =>
     if entry.cancellationScope == .inherit then
       some (.externalSignal entry.machine.seq)
     else
       none
-  (activities ++ localActivities ++ timers ++ children ++ signals).mergeSort
-    CancellationTarget.less
+  (activities ++ localActivities ++ timers ++ children ++ nexusOperations ++
+    signals).mergeSort CancellationTarget.less
 
 private def cancelRootTarget
     (cancellation : Activation.WorkflowCancellation)
@@ -929,6 +995,7 @@ private def cancelRootTarget
   | .localActivity seq => cancelLocalActivity store seq
   | .timer seq => cancelTimer store seq
   | .child seq => cancelChild store seq cancellation.reason
+  | .nexus seq => cancelNexus store seq
   | .externalSignal seq => cancelExternalSignal store seq
 
 /--
@@ -993,6 +1060,16 @@ def createChild
     Except Error Allocation :=
   bindRootCancellation cancellationScope <|
     createChildUnbound store attributes cancellationScope cancellationType
+
+/-- Allocate a Nexus operation and bind it to the selected cancellation scope. -/
+def createNexus
+    (store : Store) (attributes : Command.ScheduleNexusOperationAttributes)
+    (cancellationScope : CancellationScope := .inherit)
+    (cancellationType : Nexus.CancellationType :=
+      .WAIT_CANCELLATION_COMPLETED) :
+    Except Error Allocation :=
+  bindRootCancellation cancellationScope <|
+    createNexusUnbound store attributes cancellationScope cancellationType
 
 /-- Allocate an external Signal and bind it to the selected cancellation scope. -/
 def createExternalSignal
@@ -1377,6 +1454,27 @@ private def materializeChild
   | .canceledBeforeStart => pure (store, #[])
   | _ => throw (.planStateMismatch .child seq)
 
+private def materializeNexus
+    (store : Store) (seq : Activation.OperationSeq) :
+    Except Error (Store × Array Command.Intent) := do
+  let some index := nexusIndexBySeq? store seq
+    | throw (.missingOperation .nexus seq)
+  let some entry := store.nexusOperations[index]?
+    | throw (.missingOperation .nexus seq)
+  match entry.machine.state with
+  | .created =>
+      let step ← match Nexus.prepareSchedule entry.machine with
+        | .ok step => pure step
+        | .error error => throw (.nexus error)
+      let store := { store with
+        nexusOperations := store.nexusOperations.set! index {
+          entry with machine := step.machine
+        }
+      }
+      pure (enqueueJobs store step.jobs, step.commands)
+  | .canceledBeforeSchedule => pure (store, #[])
+  | _ => throw (.planStateMismatch .nexus seq)
+
 private def materializeSignal
     (store : Store) (seq : Activation.OperationSeq) :
     Except Error (Store × Array Command.Intent) := do
@@ -1424,6 +1522,7 @@ private def materializeOne
   | .activityStart seq => materializeActivity store seq
   | .timerStart seq => materializeTimer store seq
   | .childStart seq => materializeChild store seq
+  | .nexusStart seq => materializeNexus store seq
   | .externalSignal seq => materializeSignal store seq
   | .externalCancel seq => materializeCancel store seq
   | .reservedLocalActivityCancellation seq =>
@@ -1687,6 +1786,70 @@ private def routeChild (store : Store) (event : Event) : Except Error Store := d
     | .error error => throw (.child error)
   pure (absorbChildEvent store index entry step)
 
+private def routeNexus (store : Store) (event : Event) : Except Error Store := do
+  let index? := match event.event_type, event.attributes with
+    | .EVENT_TYPE_NEXUS_OPERATION_SCHEDULED,
+        some (.nexus_operation_scheduled_event_attributes _) =>
+        findIndex? store.nexusOperations (fun (entry : NexusEntry) =>
+          entry.machine.state == Nexus.State.scheduleCommandPending)
+    | .EVENT_TYPE_NEXUS_OPERATION_STARTED,
+        some (.nexus_operation_started_event_attributes attributes) =>
+        findIndex? store.nexusOperations (fun (entry : NexusEntry) =>
+          entry.machine.scheduledEventId.map Activation.EventId.toInt64 ==
+            some attributes.scheduled_event_id)
+    | .EVENT_TYPE_NEXUS_OPERATION_COMPLETED,
+        some (.nexus_operation_completed_event_attributes attributes) =>
+        findIndex? store.nexusOperations (fun (entry : NexusEntry) =>
+          entry.machine.scheduledEventId.map Activation.EventId.toInt64 ==
+            some attributes.scheduled_event_id)
+    | .EVENT_TYPE_NEXUS_OPERATION_FAILED,
+        some (.nexus_operation_failed_event_attributes attributes) =>
+        findIndex? store.nexusOperations (fun (entry : NexusEntry) =>
+          entry.machine.scheduledEventId.map Activation.EventId.toInt64 ==
+            some attributes.scheduled_event_id)
+    | .EVENT_TYPE_NEXUS_OPERATION_CANCELED,
+        some (.nexus_operation_canceled_event_attributes attributes) =>
+        findIndex? store.nexusOperations (fun (entry : NexusEntry) =>
+          entry.machine.scheduledEventId.map Activation.EventId.toInt64 ==
+            some attributes.scheduled_event_id)
+    | .EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT,
+        some (.nexus_operation_timed_out_event_attributes attributes) =>
+        findIndex? store.nexusOperations (fun (entry : NexusEntry) =>
+          entry.machine.scheduledEventId.map Activation.EventId.toInt64 ==
+            some attributes.scheduled_event_id)
+    | .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED,
+        some (.nexus_operation_cancel_requested_event_attributes attributes) =>
+        findIndex? store.nexusOperations (fun (entry : NexusEntry) =>
+          entry.machine.scheduledEventId.map Activation.EventId.toInt64 ==
+            some attributes.scheduled_event_id)
+    | .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_COMPLETED,
+        some (.nexus_operation_cancel_request_completed_event_attributes
+          attributes) =>
+        findIndex? store.nexusOperations (fun (entry : NexusEntry) =>
+          entry.machine.scheduledEventId.map Activation.EventId.toInt64 ==
+            some attributes.scheduled_event_id)
+    | .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_FAILED,
+        some (.nexus_operation_cancel_request_failed_event_attributes
+          attributes) =>
+        findIndex? store.nexusOperations (fun (entry : NexusEntry) =>
+          entry.machine.scheduledEventId.map Activation.EventId.toInt64 ==
+            some attributes.scheduled_event_id)
+    | _, _ => none
+  let some index := index? | unroutable event
+  let some entry := store.nexusOperations[index]? | unroutable event
+  let step ← match Nexus.applyEvent entry.machine event with
+    | .ok step => pure step
+    | .error error => throw (Error.nexus error)
+  let store := absorbNexusStep store index entry step
+  if event.event_type ==
+      _root_.temporal.api.enums.v1.EventType.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED &&
+      entry.cancellationScope == CancellationScope.inherit then
+    match store.rootCancellation with
+    | some _ => cancelNexus store entry.machine.seq
+    | none => pure store
+  else
+    pure store
+
 private def absorbSignalEvent
     (store : Store) (index : Nat) (entry : SignalEntry)
     (step : External.Signal.Step) : Store :=
@@ -1831,6 +1994,17 @@ private def isChildEvent (eventType : EventType) : Bool :=
     eventType == Temporal.Proto.eventChildWorkflowExecutionCanceled ||
     eventType == Temporal.Proto.eventChildWorkflowExecutionTerminated
 
+private def isNexusEvent (eventType : EventType) : Bool :=
+  eventType == .EVENT_TYPE_NEXUS_OPERATION_SCHEDULED ||
+    eventType == .EVENT_TYPE_NEXUS_OPERATION_STARTED ||
+    eventType == .EVENT_TYPE_NEXUS_OPERATION_COMPLETED ||
+    eventType == .EVENT_TYPE_NEXUS_OPERATION_FAILED ||
+    eventType == .EVENT_TYPE_NEXUS_OPERATION_CANCELED ||
+    eventType == .EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT ||
+    eventType == .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED ||
+    eventType == .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_COMPLETED ||
+    eventType == .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_FAILED
+
 private def isExternalSignalEvent (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventSignalExternalWorkflowExecutionInitiated ||
     eventType == Temporal.Proto.eventExternalWorkflowExecutionSignaled ||
@@ -1895,6 +2069,8 @@ private def applyOneEvent (store : Store) (event : Event) : Except Error Store :
     routeTimer store event
   else if isChildEvent event.event_type then
     routeChild store event
+  else if isNexusEvent event.event_type then
+    routeNexus store event
   else if isExternalSignalEvent event.event_type then
     routeExternalSignal store event
   else if isExternalCancelEvent event.event_type then

@@ -205,7 +205,27 @@ private def attributedKnownEvents : Array Event := #[
     attributes := some
       (.upsert_workflow_search_attributes_event_attributes {}) },
   { baseEvent 41 Temporal.Proto.eventWorkflowPropertiesModified with
-    attributes := some (.workflow_properties_modified_event_attributes {}) }
+    attributes := some (.workflow_properties_modified_event_attributes {}) },
+  { baseEvent 41 .EVENT_TYPE_NEXUS_OPERATION_SCHEDULED with
+    attributes := some (.nexus_operation_scheduled_event_attributes {}) },
+  { baseEvent 41 .EVENT_TYPE_NEXUS_OPERATION_STARTED with
+    attributes := some (.nexus_operation_started_event_attributes {}) },
+  { baseEvent 41 .EVENT_TYPE_NEXUS_OPERATION_COMPLETED with
+    attributes := some (.nexus_operation_completed_event_attributes {}) },
+  { baseEvent 41 .EVENT_TYPE_NEXUS_OPERATION_FAILED with
+    attributes := some (.nexus_operation_failed_event_attributes {}) },
+  { baseEvent 41 .EVENT_TYPE_NEXUS_OPERATION_CANCELED with
+    attributes := some (.nexus_operation_canceled_event_attributes {}) },
+  { baseEvent 41 .EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT with
+    attributes := some (.nexus_operation_timed_out_event_attributes {}) },
+  { baseEvent 41 .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED with
+    attributes := some (.nexus_operation_cancel_requested_event_attributes {}) },
+  { baseEvent 41 .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_COMPLETED with
+    attributes := some
+      (.nexus_operation_cancel_request_completed_event_attributes {}) },
+  { baseEvent 41 .EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_FAILED with
+    attributes := some
+      (.nexus_operation_cancel_request_failed_event_attributes {}) }
 ]
 
 private def testEveryKnownEventAcceptsItsExactAttribute : IO Unit := do

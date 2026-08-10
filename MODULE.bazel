@@ -34,8 +34,8 @@ http_archive(
     ],
 )
 
-# Canonical SDK-owned Local Activity command, result, and durable marker
-# schemas. The BUILD overlay selects only their required transitive files.
+# Canonical SDK Core command, activation, result, and marker schemas. The
+# BUILD overlay selects only the required transitive files.
 http_archive(
     name = "temporal_sdk_core",
     build_file = "//bazel:temporal_sdk_core.BUILD.bazel",

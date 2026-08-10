@@ -1,4 +1,5 @@
 import Coresdk.ActivityResult.activity_result
+import Coresdk.WorkflowActivation.workflow_activation
 import Temporal.Proto.Wire
 
 /-!
@@ -25,6 +26,12 @@ abbrev WorkflowExecution :=
 /-- The canonical SDK Core result delivered for one Local Activity. -/
 abbrev LocalActivityResolution :=
   _root_.coresdk.activity_result.ActivityResolution
+/-- The canonical SDK Core start resolution for one Nexus Operation. -/
+abbrev ResolveNexusStart :=
+  _root_.coresdk.workflow_activation.ResolveNexusOperationStart
+/-- The canonical SDK Core terminal resolution for one Nexus Operation. -/
+abbrev ResolveNexus :=
+  _root_.coresdk.workflow_activation.ResolveNexusOperation
 
 /-!
 ## Stable identifiers and Workflow time
@@ -257,6 +264,8 @@ inductive JobVariant where
   | resolveExternalSignal (resolution : ResolveExternalSignal)
   | resolveExternalCancellation
       (resolution : ResolveExternalCancellation)
+  | resolveNexusStart (resolution : ResolveNexusStart)
+  | resolveNexus (resolution : ResolveNexus)
 
 /--
 One frontend job. `sourceEventId = none` is reserved for ancillary work such

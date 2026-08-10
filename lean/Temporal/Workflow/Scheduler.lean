@@ -39,6 +39,8 @@ inductive OperationKind where
   | timer
   | childStart
   | childResult
+  | nexusStart
+  | nexusResult
   | externalSignal
   | externalCancellation
 deriving BEq, DecidableEq, Repr
@@ -49,6 +51,7 @@ inductive OperationFamily where
   | localActivity
   | timer
   | child
+  | nexus
   | externalSignal
   | externalCancellation
 deriving BEq, DecidableEq, Repr
@@ -73,6 +76,13 @@ inductive ResolutionKind where
   | childTimedOut
   | childCanceled
   | childTerminated
+  | nexusStartToken
+  | nexusStartSync
+  | nexusStartFailed
+  | nexusCompleted
+  | nexusFailed
+  | nexusCancelled
+  | nexusTimedOut
   | externalSignalSucceeded
   | externalSignalFailed
   | externalSignalCanceled
@@ -93,6 +103,10 @@ def operation : ResolutionKind → OperationKind
       .childStart
   | .childCompleted | .childFailed | .childTimedOut | .childCanceled |
       .childTerminated => .childResult
+  | .nexusStartToken | .nexusStartSync | .nexusStartFailed =>
+      .nexusStart
+  | .nexusCompleted | .nexusFailed | .nexusCancelled | .nexusTimedOut =>
+      .nexusResult
   | .externalSignalSucceeded | .externalSignalFailed |
       .externalSignalCanceled => .externalSignal
   | .externalCancellationSucceeded | .externalCancellationFailed |
@@ -136,6 +150,12 @@ inductive Error where
   | unknownOperationResolution
       (seq : OperationSeq) (kind : ResolutionKind)
   | missingLocalActivityResolutionStatus (seq : OperationSeq)
+  | invalidNexusOperationSequence (value : UInt32)
+  | invalidNexusSynchronousStart (seq : OperationSeq)
+  | nexusResultWaitBeforeSuccessfulStart (seq : OperationSeq)
+  | missingNexusStartResolutionStatus (seq : OperationSeq)
+  | missingNexusOperationResult (seq : OperationSeq)
+  | missingNexusOperationResultStatus (seq : OperationSeq)
   | resolutionWaitMismatch
       (seq : OperationSeq) (expected received : OperationKind)
   | duplicateWorkflowCancellation
@@ -199,6 +219,12 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | waitChildResult
       (seq : OperationSeq)
       (resume : Activation.ChildResolution → Program)
+  | waitNexusStart
+      (seq : OperationSeq)
+      (resume : Activation.ResolveNexusStart → Program)
+  | waitNexusResult
+      (seq : OperationSeq)
+      (resume : Activation.ResolveNexus → Program)
   | waitExternalSignal
       (seq : OperationSeq)
       (resume : Activation.ExternalResolution → Program)
@@ -245,6 +271,12 @@ inductive Step (Program Action Result : Type) where
   | waitChildResult
       (seq : OperationSeq)
       (resume : Activation.ChildResolution → Program)
+  | waitNexusStart
+      (seq : OperationSeq)
+      (resume : Activation.ResolveNexusStart → Program)
+  | waitNexusResult
+      (seq : OperationSeq)
+      (resume : Activation.ResolveNexus → Program)
   | waitExternalSignal
       (seq : OperationSeq)
       (resume : Activation.ExternalResolution → Program)
@@ -278,6 +310,8 @@ def toStateful
   | .waitTimer seq resume => .waitTimer seq resume
   | .waitChildStart seq resume => .waitChildStart seq resume
   | .waitChildResult seq resume => .waitChildResult seq resume
+  | .waitNexusStart seq resume => .waitNexusStart seq resume
+  | .waitNexusResult seq resume => .waitNexusResult seq resume
   | .waitExternalSignal seq resume => .waitExternalSignal seq resume
   | .waitExternalCancellation seq resume =>
       .waitExternalCancellation seq resume
@@ -311,6 +345,8 @@ def toStateless :
   | .waitTimer seq resume => .waitTimer seq resume
   | .waitChildStart seq resume => .waitChildStart seq resume
   | .waitChildResult seq resume => .waitChildResult seq resume
+  | .waitNexusStart seq resume => .waitNexusStart seq resume
+  | .waitNexusResult seq resume => .waitNexusResult seq resume
   | .waitExternalSignal seq resume => .waitExternalSignal seq resume
   | .waitExternalCancellation seq resume =>
       .waitExternalCancellation seq resume
@@ -378,6 +414,20 @@ inductive OperationResolution where
   | childStart
       (seq : OperationSeq) (value : Activation.ChildStartResolution)
   | childResult (seq : OperationSeq) (value : Activation.ChildResolution)
+  | nexusStartToken
+      (seq : OperationSeq) (value : Activation.ResolveNexusStart)
+  | nexusStartSync
+      (seq : OperationSeq) (value : Activation.ResolveNexusStart)
+  | nexusStartFailed
+      (seq : OperationSeq) (value : Activation.ResolveNexusStart)
+  | nexusCompleted
+      (seq : OperationSeq) (value : Activation.ResolveNexus)
+  | nexusFailed
+      (seq : OperationSeq) (value : Activation.ResolveNexus)
+  | nexusCancelled
+      (seq : OperationSeq) (value : Activation.ResolveNexus)
+  | nexusTimedOut
+      (seq : OperationSeq) (value : Activation.ResolveNexus)
   | externalSignal
       (seq : OperationSeq) (value : Activation.ExternalResolution)
   | externalCancellation
@@ -389,7 +439,10 @@ def seq : OperationResolution → OperationSeq
   | .activity seq _ | .localActivityCompleted seq _ |
       .localActivityFailed seq _ | .localActivityCanceled seq _ |
       .localActivityBackoff seq _ | .timer seq _ | .childStart seq _ |
-      .childResult seq _ | .externalSignal seq _ |
+      .childResult seq _ | .nexusStartToken seq _ |
+      .nexusStartSync seq _ | .nexusStartFailed seq _ |
+      .nexusCompleted seq _ | .nexusFailed seq _ | .nexusCancelled seq _ |
+      .nexusTimedOut seq _ | .externalSignal seq _ |
       .externalCancellation seq _ => seq
 
 def kind : OperationResolution → ResolutionKind
@@ -411,6 +464,13 @@ def kind : OperationResolution → ResolutionKind
   | .childResult _ (.timedOut _) => .childTimedOut
   | .childResult _ (.canceled _) => .childCanceled
   | .childResult _ (.terminated _) => .childTerminated
+  | .nexusStartToken _ _ => .nexusStartToken
+  | .nexusStartSync _ _ => .nexusStartSync
+  | .nexusStartFailed _ _ => .nexusStartFailed
+  | .nexusCompleted _ _ => .nexusCompleted
+  | .nexusFailed _ _ => .nexusFailed
+  | .nexusCancelled _ _ => .nexusCancelled
+  | .nexusTimedOut _ _ => .nexusTimedOut
   | .externalSignal _ .succeeded => .externalSignalSucceeded
   | .externalSignal _ (.failed _) => .externalSignalFailed
   | .externalSignal _ (.canceled _) => .externalSignalCanceled
@@ -670,7 +730,9 @@ private def compatibleOperationKinds
     (left right : OperationKind) : Bool :=
   left == right ||
     (left == .childStart && right == .childResult) ||
-    (left == .childResult && right == .childStart)
+    (left == .childResult && right == .childStart) ||
+    (left == .nexusStart && right == .nexusResult) ||
+    (left == .nexusResult && right == .nexusStart)
 
 private def findIncompatibleResolution
     (scheduler : Scheduler Program Result)
@@ -763,6 +825,9 @@ private def trackFamily
   | .child => do
       let scheduler ← trackOperation scheduler seq .childStart
       trackOperation scheduler seq .childResult
+  | .nexus => do
+      let scheduler ← trackOperation scheduler seq .nexusStart
+      trackOperation scheduler seq .nexusResult
   | .externalSignal => trackOperation scheduler seq .externalSignal
   | .externalCancellation =>
       trackOperation scheduler seq .externalCancellation
@@ -1176,6 +1241,21 @@ private def applyStatefulStep
           | .childResult _ value => some (resume value)
           | _ => none)
       pure (scheduler, shared, actions)
+  | .waitNexusStart seq resume => do
+      let scheduler ← registerOperation scheduler fiber.id seq .nexusStart
+        (fun resolution => match resolution with
+          | .nexusStartToken _ value | .nexusStartSync _ value |
+              .nexusStartFailed _ value => some (resume value)
+          | _ => none)
+      pure (scheduler, shared, actions)
+  | .waitNexusResult seq resume => do
+      let scheduler ← registerOperation scheduler fiber.id seq .nexusResult
+        (fun resolution => match resolution with
+          | .nexusCompleted _ value | .nexusFailed _ value |
+              .nexusCancelled _ value | .nexusTimedOut _ value =>
+              some (resume value)
+          | _ => none)
+      pure (scheduler, shared, actions)
   | .waitExternalSignal seq resume => do
       let scheduler ← registerOperation scheduler fiber.id seq .externalSignal
         (fun resolution => match resolution with
@@ -1258,6 +1338,32 @@ def run
     outcome := result.outcome
   }
 
+/-- Decode SDK Core's one-based wire sequence without admitting zero. -/
+private def nexusOperationSeq
+    (value : UInt32) : Except Error OperationSeq :=
+  let natural := value.toNat
+  if natural == 0 || UInt32.ofNat natural != value then
+    throw (.invalidNexusOperationSequence value)
+  else
+    pure (Activation.OperationSeq.ofNat natural)
+
+/--
+Core never emits a result job after a failed Nexus start. Retire the paired
+result registration and any result that raced ahead of the physical start
+failure so long-running Workflows do not retain an unreachable future.
+-/
+private def retireNexusResultAfterFailedStart
+    (scheduler : Scheduler Program Result) (seq : OperationSeq) :
+    Except Error (Scheduler Program Result) := do
+  if (findOperationWaiterFor scheduler seq .nexusResult).isSome then
+    throw (.nexusResultWaitBeforeSuccessfulStart seq)
+  pure {
+    scheduler with
+    knownOperations := removeKnownOperation scheduler seq .nexusResult
+    pendingResolutions := scheduler.pendingResolutions.filter fun resolution =>
+      !(resolution.seq == seq && resolution.kind.operation == .nexusResult)
+  }
+
 private def ingestOne
     (scheduler : Scheduler Program Result) (job : Activation.Job) :
     Except Error (Scheduler Program Result) :=
@@ -1298,6 +1404,34 @@ private def ingestOne
   | .resolveExternalCancellation resolution =>
       resolveOperation scheduler
         (.externalCancellation resolution.seq resolution.resolution)
+  | .resolveNexusStart resolution => do
+      let seq ← nexusOperationSeq resolution.seq
+      match resolution.status with
+      | some (.operation_token _) =>
+          resolveOperation scheduler (.nexusStartToken seq resolution)
+      | some (.started_sync true) =>
+          resolveOperation scheduler (.nexusStartSync seq resolution)
+      | some (.started_sync false) =>
+          throw (.invalidNexusSynchronousStart seq)
+      | some (.failed _) => do
+          let scheduler ←
+            resolveOperation scheduler (.nexusStartFailed seq resolution)
+          retireNexusResultAfterFailedStart scheduler seq
+      | none => throw (.missingNexusStartResolutionStatus seq)
+  | .resolveNexus resolution => do
+      let seq ← nexusOperationSeq resolution.seq
+      let some result := resolution.result
+        | throw (.missingNexusOperationResult seq)
+      match result.status with
+      | some (.completed _) =>
+          resolveOperation scheduler (.nexusCompleted seq resolution)
+      | some (.failed _) =>
+          resolveOperation scheduler (.nexusFailed seq resolution)
+      | some (.cancelled _) =>
+          resolveOperation scheduler (.nexusCancelled seq resolution)
+      | some (.timed_out _) =>
+          resolveOperation scheduler (.nexusTimedOut seq resolution)
+      | none => throw (.missingNexusOperationResultStatus seq)
 
 private def ingestList
     (scheduler : Scheduler Program Result) : List Activation.Job →

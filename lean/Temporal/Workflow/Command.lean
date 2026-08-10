@@ -48,6 +48,10 @@ abbrev ModifyWorkflowPropertiesAttributes :=
   _root_.temporal.api.command.v1.ModifyWorkflowPropertiesCommandAttributes
 abbrev ProtocolMessageCommandAttributes :=
   _root_.temporal.api.command.v1.ProtocolMessageCommandAttributes
+abbrev ScheduleNexusOperationAttributes :=
+  _root_.temporal.api.command.v1.ScheduleNexusOperationCommandAttributes
+abbrev RequestCancelNexusOperationAttributes :=
+  _root_.temporal.api.command.v1.RequestCancelNexusOperationCommandAttributes
 abbrev ProtocolMessage := _root_.temporal.api.protocol.v1.Message
 
 /-- The durable event expected from one outbound protocol-message command. -/
@@ -90,6 +94,9 @@ inductive Identity where
   | markerName
   | protocolMessageId
   | protocolInstanceId
+  | nexusEndpoint
+  | nexusService
+  | nexusOperation
 deriving BEq, DecidableEq, Repr
 
 inductive Error where
@@ -124,6 +131,9 @@ inductive Intent where
   | upsertSearchAttributes (attributes : UpsertSearchAttributes)
   | modifyWorkflowProperties (attributes : ModifyWorkflowPropertiesAttributes)
   | protocolMessage (intent : ProtocolIntent)
+  | scheduleNexusOperation (attributes : ScheduleNexusOperationAttributes)
+  | requestCancelNexusOperation
+      (attributes : RequestCancelNexusOperationAttributes)
 
 private def requireIdentity
     (identity : Identity) (value : String) : Except Error Unit := do
@@ -202,6 +212,17 @@ private def validateRequestCancelExternalWorkflow
   requireIdentity .workflowId attributes.workflow_id
   optionalIdentity .runId attributes.run_id
 
+private def validateScheduleNexusOperation
+    (attributes : ScheduleNexusOperationAttributes) : Except Error Unit := do
+  requireIdentity .nexusEndpoint attributes.endpoint
+  requireIdentity .nexusService attributes.service
+  requireIdentity .nexusOperation attributes.operation
+
+private def validateRequestCancelNexusOperation
+    (attributes : RequestCancelNexusOperationAttributes) : Except Error Unit := do
+  unless attributes.scheduled_event_id > 0 do
+    throw (.invalidScheduledEventId attributes.scheduled_event_id)
+
 /-- Validate the stable identities carried by an intent. -/
 def validate : Intent → Except Error Unit
   | .scheduleActivity attributes => validateScheduleActivity attributes
@@ -237,6 +258,10 @@ def validate : Intent → Except Error Unit
             throw (.invalidProtocolSequencingEventId sequencingEventId)
       | .updateCompleted updateId =>
           requireIdentity .protocolInstanceId updateId
+  | .scheduleNexusOperation attributes =>
+      validateScheduleNexusOperation attributes
+  | .requestCancelNexusOperation attributes =>
+      validateRequestCancelNexusOperation attributes
 
 /--
 Validate and convert one intent to its exact protobuf command envelope.  Every
@@ -324,6 +349,18 @@ def toProto (intent : Intent) : Except Error WireCommand := do
         command_type := Temporal.Proto.commandProtocolMessage
         attributes := some
           (.protocol_message_command_attributes intent.attributes)
+      }
+    | .scheduleNexusOperation attributes => {
+        command_type :=
+          .COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION
+        attributes := some
+          (.schedule_nexus_operation_command_attributes attributes)
+      }
+    | .requestCancelNexusOperation attributes => {
+        command_type :=
+          .COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION
+        attributes := some
+          (.request_cancel_nexus_operation_command_attributes attributes)
       }
 
 /-- Validate and serialize one intent using the pinned protobuf encoder. -/

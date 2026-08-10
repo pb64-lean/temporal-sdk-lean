@@ -76,6 +76,27 @@ proto_library(
 )
 
 proto_library(
+    name = "workflow_activation_proto",
+    srcs = [
+        "crates/protos/protos/local/temporal/sdk/core/workflow_activation/workflow_activation.proto",
+    ],
+    deps = [
+        ":activity_result_proto",
+        ":child_workflow_proto",
+        ":common_proto",
+        ":nexus_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:empty_proto",
+        "@protobuf//:timestamp_proto",
+        "@temporal_api//:common_v1_proto",
+        "@temporal_api//:enums_v1_proto",
+        "@temporal_api//:failure_v1_proto",
+        "@temporal_api//:update_v1_proto",
+    ],
+    strip_import_prefix = "/crates/protos/protos/local",
+)
+
+proto_library(
     name = "workflow_commands_proto",
     srcs = [
         "crates/protos/protos/local/temporal/sdk/core/workflow_commands/workflow_commands.proto",
