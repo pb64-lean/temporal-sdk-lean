@@ -22,6 +22,7 @@ namespace Temporal.Client
 abbrev WireClient := Temporal.WorkflowClient.Client
 abbrev Service := Temporal.WorkflowClient.Service
 abbrev StartRequest := Temporal.WorkflowClient.StartRequest
+abbrev SignalWithStartRequest := Temporal.WorkflowClient.SignalWithStartRequest
 abbrev ClientError := Temporal.WorkflowClient.Error
 abbrev WorkflowExecutionInfo := Temporal.WorkflowClient.WorkflowExecutionInfo
 abbrev ListWorkflowExecutionsResponse :=
@@ -47,6 +48,7 @@ inductive Field where
   | workflowType
   | workflowId
   | taskQueue
+  | signalName
   | requestId
 deriving BEq, DecidableEq, Repr
 
@@ -88,6 +90,7 @@ inductive Error where
   | visibilityPageLimitExceeded (maximumPages : Nat)
   | visibility (error : ClientError)
   | exactStart (error : ClientError)
+  | signalWithStart (error : ClientError)
   | handle (error : Temporal.WorkflowHandle.Error)
 deriving Repr
 
@@ -163,6 +166,51 @@ structure WorkflowOptions where
   links : Array Link := #[]
   versioningOverride : Option VersioningOverride := none
   priority : Option Priority := none
+
+/--
+Typed options for an atomic Signal-With-Start. The canonical RPC supports the
+same persisted start configuration except completion callbacks and eager
+execution, so unsupported Start-only fields are absent from this type.
+
+The operation fixes closed-ID reuse to `ALLOW_DUPLICATE` and running-ID
+conflicts to `USE_EXISTING`: an existing execution is signaled, while a closed
+chain permits a new execution to be started and signaled atomically.
+-/
+structure SignalWithStartOptions where
+  workflowId : String
+  taskQueue : Option String := none
+  workflowExecutionTimeout : Option Duration := none
+  workflowRunTimeout : Option Duration := none
+  workflowTaskTimeout : Option Duration := none
+  retryPolicy : Option RetryPolicy := none
+  cronSchedule : String := ""
+  memo : Option Memo := none
+  searchAttributes : Option SearchAttributes := none
+  header : Option Header := none
+  workflowStartDelay : Option Duration := none
+  userMetadata : Option UserMetadata := none
+  links : Array Link := #[]
+  versioningOverride : Option VersioningOverride := none
+  priority : Option Priority := none
+
+private def SignalWithStartOptions.workflowOptions
+    (options : SignalWithStartOptions) : WorkflowOptions := {
+  workflowId := options.workflowId
+  taskQueue := options.taskQueue
+  workflowExecutionTimeout := options.workflowExecutionTimeout
+  workflowRunTimeout := options.workflowRunTimeout
+  workflowTaskTimeout := options.workflowTaskTimeout
+  retryPolicy := options.retryPolicy
+  cronSchedule := options.cronSchedule
+  memo := options.memo
+  searchAttributes := options.searchAttributes
+  header := options.header
+  workflowStartDelay := options.workflowStartDelay
+  userMetadata := options.userMetadata
+  links := options.links
+  versioningOverride := options.versioningOverride
+  priority := options.priority
+}
 
 private def retainedStartMapPayload
     (payload : _root_.temporal.api.common.v1.Payload) : Bool :=
@@ -344,6 +392,22 @@ inductive StartResult (Result : Type) where
   /-- The exact immutable request remains the caller's replay custody. -/
   | uncertain (request : StartRequest)
 
+/-- A successful atomic signal together with an exact-run typed handle. -/
+structure SignalWithStartConfirmation (Result : Type) where
+  handle : Temporal.WorkflowHandle.Handle Result
+  disposition : Temporal.WorkflowClient.StartDisposition
+  /-- Preserved exactly; older servers and existing-run responses may omit it. -/
+  firstExecutionRunId : String
+  signalLink : Option Link
+
+inductive SignalWithStartResult (Result : Type) where
+  | confirmed (confirmation : SignalWithStartConfirmation Result)
+  /--
+  The frozen canonical request is retained for reconciliation. It is not a
+  lifecycle-wide safe replay capability after execution closure or ID reuse.
+  -/
+  | uncertain (request : SignalWithStartRequest)
+
 inductive ExecuteResult (Result : Type) where
   | finished (outcome : Temporal.WorkflowHandle.Outcome Result)
   /-- Result polling never starts when Start ownership remains uncertain. -/
@@ -453,6 +517,14 @@ private def validateStart
   Config.validateField .taskQueue taskQueue
   options.validate
   pure taskQueue
+
+private def validateSignalWithStart
+    (client : Client)
+    (workflow : WorkflowDefinition Input Result)
+    (signalName : String)
+    (options : SignalWithStartOptions) : Except Error String := do
+  Config.validateField .signalName signalName
+  client.validateStart workflow options.workflowOptions
 
 private def nextRequestId (client : Client) : IO (Except Error String) := do
   let generated : Except Error String ← try
@@ -611,6 +683,83 @@ private def startRequest
   priority := options.priority
 }
 
+private def signalWithStartRequest
+    (client : Client)
+    (workflow : WorkflowDefinition Input Result)
+    (options : SignalWithStartOptions)
+    (taskQueue requestId signalName : String)
+    (workflowInput : Input)
+    (signalInput : SignalInput)
+    (signalCodec : Temporal.Payloads.Codec SignalInput) :
+    SignalWithStartRequest :=
+  let workflowOptions := options.workflowOptions
+  {
+    «namespace» := client.config.temporalNamespace
+    workflow_id := options.workflowId
+    workflow_type := some { name := workflow.name }
+    task_queue := some {
+      name := taskQueue
+      kind := Temporal.Proto.taskQueueKindNormal
+      normal_name := ""
+    }
+    input := some (workflow.inputCodec.encode workflowInput)
+    workflow_execution_timeout := some
+      (requestExecutionTimeout workflowOptions)
+    workflow_run_timeout := some (requestRunTimeout workflowOptions)
+    workflow_task_timeout := some (requestTaskTimeout workflowOptions)
+    identity := client.config.identity
+    request_id := requestId
+    workflow_id_reuse_policy := Temporal.Proto.workflowIdReuseAllowDuplicate
+    workflow_id_conflict_policy := Temporal.Proto.workflowIdConflictUseExisting
+    signal_name := signalName
+    signal_input := some (signalCodec.encode signalInput)
+    retry_policy := requestRetryPolicy options.retryPolicy
+    cron_schedule := options.cronSchedule
+    memo := requestMemo options.memo
+    search_attributes := requestSearchAttributes options.searchAttributes
+    header := some (options.header.getD {})
+    workflow_start_delay :=
+      if options.cronSchedule.isEmpty then
+        some (options.workflowStartDelay.getD zeroDuration)
+      else none
+    user_metadata := options.userMetadata
+    links := options.links
+    versioning_override := options.versioningOverride
+    priority := options.priority
+  }
+
+private def signalWithStartMayHaveCommitted : ClientError → Bool
+  | .invalidSignalWithStartResponse | .invalidStartResponse => true
+  | .invalidNamespaceResponse
+  | .invalidDescribeResponse
+  | .invalidQueryRequest
+  | .invalidQueryResponse
+  | .invalidListRequest
+  | .invalidCountRequest
+  | .invalidHistoryResponse
+  | .invalidRawHistory
+  | .unsupportedHistoryEncoding _ => false
+  | .transport .requestEncoding
+  | .transport .channelDraining
+  | .transport .channelClosed
+  | .transport .scopeClosed => false
+  | .transport (.rpc status _) =>
+      status.code == .cancelled ||
+      status.code == .unknown ||
+      status.code == .deadlineExceeded ||
+      status.code == .resourceExhausted ||
+      status.code == .aborted ||
+      status.code == .internal ||
+      status.code == .unavailable ||
+      status.code == .dataLoss
+  | .transport .actionFailed
+  | .transport .localDeadlineExceeded
+  | .transport .ownerCancelled
+  | .transport .supervisorInvariant
+  | .transport .responseDecoding
+  | .transport .callActionFailed
+  | .transport .cleanupUncertain => true
+
 /--
 Start one typed Workflow through the exact-start ownership proof.  An
 ambiguous Start is a successful custody transfer containing the immutable
@@ -642,6 +791,66 @@ def startWorkflow
               client.config.identity with
           | .error error => pure (.error (.handle error))
           | .ok handle => pure (.ok (.confirmed handle))
+
+/--
+Atomically signal an existing Workflow or start and signal a new one. Exactly
+one canonical RPC is issued. The returned handle targets the acknowledged run
+exactly, avoiding a Workflow-ID reuse race when `ALLOW_DUPLICATE` later starts
+another chain.
+
+If the transport may have failed after server admission, the operation returns
+`uncertain` with the frozen canonical request as reconciliation evidence; no
+separate Start or Signal fallback is attempted. Signal-With-Start request-ID
+de-duplication is scoped to the current execution, so callers must not treat a
+delayed replay after closure or Workflow-ID reuse as exactly-once.
+-/
+def signalWithStartWorkflow
+    (client : Client)
+    (workflow : WorkflowDefinition Input Result)
+    (workflowInput : Input)
+    (signalName : String)
+    (signalInput : SignalInput)
+    (signalCodec : Temporal.Payloads.Codec SignalInput)
+    (options : SignalWithStartOptions) :
+    IO (Except Error (SignalWithStartResult Result)) := do
+  let taskQueue ← match client.validateSignalWithStart
+      workflow signalName options with
+    | .ok value => pure value
+    | .error error => return .error error
+  let requestId ← match ← client.nextRequestId with
+    | .ok value => pure value
+    | .error error => return .error error
+  let request := client.signalWithStartRequest workflow options taskQueue
+    requestId signalName workflowInput signalInput signalCodec
+  let attempted : Except ClientError Temporal.WorkflowClient.SignalWithStartOutcome ←
+    try
+      client.service.signalWithStart request
+    catch _ =>
+      pure (.error (.transport .actionFailed))
+  match attempted with
+  | .error error =>
+      if signalWithStartMayHaveCommitted error then
+        pure (.ok (.uncertain request))
+      else
+        pure (.error (.signalWithStart error))
+  | .ok outcome =>
+      if outcome.workflowId != options.workflowId ||
+          (outcome.disposition == .freshlyStarted &&
+            !outcome.firstExecutionRunId.isEmpty &&
+            outcome.firstExecutionRunId != outcome.runId) then
+        return .ok (.uncertain request)
+      let identity ← match Temporal.WorkflowHandle.Identity.ofExecution
+          client.config.temporalNamespace outcome.execution with
+        | .ok identity => pure identity
+        | .error _ => return .ok (.uncertain request)
+      let handle := Temporal.WorkflowHandle.Handle.ofService
+        client.service identity workflow.resultCodec client.config.identity
+      pure (.ok (.confirmed {
+        handle
+        disposition := outcome.disposition
+        firstExecutionRunId := outcome.firstExecutionRunId
+        signalLink := outcome.signalLink
+      }))
 
 /--
 Obtain a typed handle for an already-known exact run in this Client's

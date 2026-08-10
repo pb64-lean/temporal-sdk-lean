@@ -31,7 +31,8 @@ resolution, trust anchors, and the certified shared gRPC channel with typed
 unary calls), generated canonical WorkflowService bindings, payload and
 recursive Failure conversion, and typed clients with exact-start ownership. The
 high-level Client and Workflow handles cover start, result polling across
-linked runs, Signals, Queries, Workflow Update start/poll/execute,
+linked runs, atomic Signal-With-Start, Signals, Queries, Workflow Update
+start/poll/execute,
 cancellation, termination, describe, and cancellable Workflow visibility
 listing/counting. Start-derived handles anchor results at the exact reconciled
 run while lifecycle calls use the service's current-run selector; Update,
@@ -49,6 +50,13 @@ immutable exact-start request. Exact ownership deliberately pins Workflow-ID
 reuse to `REJECT_DUPLICATE`, conflicts to `FAIL`, and eager Start off.
 Supplied Retry Policies require a positive maximum-attempt count so event-1
 reconciliation cannot depend on a cluster-level default.
+Typed Signal-With-Start uses the canonical single RPC with independently coded
+Workflow and Signal inputs. It fixes running-ID conflicts to `USE_EXISTING`,
+closed-ID reuse to `ALLOW_DUPLICATE`, and returns an exact-run handle; ambiguous
+transport outcomes retain the complete canonical request as reconciliation
+evidence instead of splitting the operation into separate Start and Signal
+calls. Its request ID is not a lifecycle-wide replay fence after execution
+closure or Workflow-ID reuse.
 Visibility callers can fetch one canonical page directly or
 use the bounded collector; opaque continuation tokens are preserved exactly,
 and grouped Count responses retain their canonical Payload values.

@@ -36,6 +36,7 @@ private structure Captured where
   cancellations : Array CancelRequest := #[]
   terminations : Array TerminateRequest := #[]
   signals : Array SignalRequest := #[]
+  signalWithStarts : Array SignalWithStartRequest := #[]
   lists : Array ListRequest := #[]
   listCancellations : Array Temporal.Cancellation := #[]
   counts : Array CountRequest := #[]
@@ -47,6 +48,7 @@ private structure Captured where
 private structure Harness where
   captured : IO.Ref Captured
   startResponse : IO.Ref StartResponse
+  signalWithStartResponse : IO.Ref SignalWithStartResponse
   namespaceResponse : IO.Ref DescribeNamespaceResponse
   describeResponse : IO.Ref DescribeResponse
   listResponse : IO.Ref ListResponse
@@ -152,6 +154,21 @@ private def Harness.client (h : Harness) : Client :=
                 (_root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse.encode
                   {})
                 |>.mapError fun _ => .responseDecoding
+        else if method ==
+            Temporal.Proto.signalWithStartWorkflowExecutionMethod then
+          match
+              _root_.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.decode
+                encodedRequest with
+          | .error _ => pure (Except.error .requestEncoding)
+          | .ok decoded => do
+              h.captured.modify fun state =>
+                { state with
+                  signalWithStarts := state.signalWithStarts.push decoded
+                }
+              pure <|
+                (_root_.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse.encode
+                  (← h.signalWithStartResponse.get))
+                |>.mapError fun _ => .responseDecoding
         else if method == Temporal.Proto.listWorkflowExecutionsMethod then
           match
               _root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest.decode
@@ -245,6 +262,9 @@ private def harness : IO Harness := do
     started := true
     status := Temporal.Proto.workflowExecutionStatusRunning
   } : StartResponse)
+  let signalWithStartResponse ← IO.mkRef ({
+    run_id := "run-signal-with-start"
+  } : SignalWithStartResponse)
   let namespaceResponse ← IO.mkRef ({
     namespace_info := some {
       name := "default"
@@ -270,6 +290,7 @@ private def harness : IO Harness := do
   pure {
     captured
     startResponse
+    signalWithStartResponse
     namespaceResponse
     describeResponse
     listResponse
@@ -284,6 +305,15 @@ private def encodeStart (value : StartRequest) : IO ByteArray :=
         value with
   | .ok bytes => pure bytes
   | .error _ => fail "could not encode StartWorkflowExecutionRequest"
+
+private def encodeSignalWithStart
+    (value : SignalWithStartRequest) : IO ByteArray :=
+  match
+      _root_.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.encode
+        value with
+  | .ok bytes => pure bytes
+  | .error _ =>
+      fail "could not encode SignalWithStartWorkflowExecutionRequest"
 
 private def encodeDescribeNamespace
     (value : DescribeNamespaceRequest) : IO ByteArray :=
@@ -479,6 +509,33 @@ private def signalRequest : SignalRequest := {
   identity := "client-instance"
   request_id := "signal-7"
   header := some {}
+}
+
+private def signalWithStartRequest : SignalWithStartRequest := {
+  «namespace» := "default"
+  workflow_id := "workflow-signal-with-start"
+  workflow_type := startRequest.workflow_type
+  task_queue := startRequest.task_queue
+  input := startRequest.input
+  workflow_execution_timeout := startRequest.workflow_execution_timeout
+  workflow_run_timeout := startRequest.workflow_run_timeout
+  workflow_task_timeout := startRequest.workflow_task_timeout
+  identity := "client-instance"
+  request_id := "signal-with-start-7"
+  workflow_id_reuse_policy := Temporal.Proto.workflowIdReuseAllowDuplicate
+  workflow_id_conflict_policy := Temporal.Proto.workflowIdConflictUseExisting
+  signal_name := exampleSignal
+  signal_input := signalRequest.input
+  retry_policy := startRequest.retry_policy
+  cron_schedule := "0 12 * * *"
+  memo := startRequest.memo
+  search_attributes := startRequest.search_attributes
+  header := startRequest.header
+  user_metadata := startRequest.user_metadata
+  links := startRequest.links
+  versioning_override := startRequest.versioning_override
+  priority := startRequest.priority
+  time_skipping_config := startRequest.time_skipping_config
 }
 
 private def queryRequest : QueryRequest := {
@@ -898,6 +955,105 @@ private def testCancellableStartFailureParity : IO Unit := do
       fail s!"default cancellable Start did not fail closed: {repr other}"
   expect (!(← defaultCancellation.isCancelled))
     "fail-closed Service default consumed the caller's cancellation"
+
+private def testSignalWithStartTransportAndResponse : IO Unit := do
+  let h ← harness
+  let backlink : _root_.temporal.api.common.v1.Link := {
+    variant := some (.workflow {
+      «namespace» := "default"
+      workflow_id := "workflow-signal-with-start"
+      run_id := "run-existing"
+      reason := "signal-with-start-backlink"
+    })
+  }
+  h.signalWithStartResponse.set {
+    run_id := "run-existing"
+    first_execution_run_id := "run-first"
+    started := false
+    signal_link := some backlink
+  }
+  let outcome ← match ← WorkflowClient.signalWithStart
+      (Harness.client h) signalWithStartRequest with
+    | .ok outcome => pure outcome
+    | .error error => fail s!"Signal-With-Start failed: {repr error}"
+  expectEq outcome.workflowId "workflow-signal-with-start"
+    "Signal-With-Start changed the requested Workflow ID"
+  expectEq outcome.runId "run-existing"
+    "Signal-With-Start changed the acknowledged Run ID"
+  expectEq outcome.firstExecutionRunId "run-first"
+    "Signal-With-Start lost the existing chain's first Run ID"
+  expectEq outcome.disposition .existingOrDeduplicated
+    "Signal-With-Start fabricated a fresh Start"
+  let some observedLink := outcome.signalLink
+    | fail "Signal-With-Start omitted the signal backlink"
+  match observedLink.variant with
+  | some (.workflow linked) =>
+      expect (linked.«namespace» == "default" &&
+          linked.workflow_id == "workflow-signal-with-start" &&
+          linked.run_id == "run-existing" &&
+          linked.reason == "signal-with-start-backlink")
+        "Signal-With-Start changed the canonical signal backlink"
+  | _ => fail "Signal-With-Start changed the signal backlink family"
+
+  let captured ← h.captured.get
+  expectEq captured.calls #[{
+    path :=
+      "/temporal.api.workflowservice.v1.WorkflowService/SignalWithStartWorkflowExecution"
+    deadlineSeconds := none
+    cancellation := false
+  }] "Signal-With-Start transport policy changed"
+  expect (captured.signalWithStarts.size == 1 &&
+      captured.starts.isEmpty && captured.signals.isEmpty)
+    "Signal-With-Start was split into non-atomic RPCs"
+  expect ((← encodeSignalWithStart captured.signalWithStarts[0]!) ==
+      (← encodeSignalWithStart signalWithStartRequest))
+    "Signal-With-Start changed the canonical request"
+
+private def testSignalWithStartErrors : IO Unit := do
+  let malformed ← harness
+  malformed.signalWithStartResponse.set {}
+  match ← WorkflowClient.signalWithStart
+      (Harness.client malformed) signalWithStartRequest with
+  | .error .invalidSignalWithStartResponse => pure ()
+  | .error error =>
+      fail s!"empty Signal-With-Start Run ID returned {repr error}"
+  | .ok _ =>
+      fail "empty Signal-With-Start Run ID was accepted"
+  expectEq (← malformed.captured.get).signalWithStarts.size 1
+    "malformed Signal-With-Start response changed the RPC count"
+
+  let expected := Grpc.Status.error .resourceExhausted
+    "Signal-With-Start overloaded"
+  let peer := Client.ofTrustedInvoker {
+    invoke := fun _ _ _ _ _ _ => pure (.error (.rpc expected))
+  }
+  match ← WorkflowClient.signalWithStart peer signalWithStartRequest with
+  | .error error =>
+      expectEq error.peerStatus? (some expected)
+        "Signal-With-Start lost the exact peer status"
+  | .ok _ => fail "Signal-With-Start peer failure was accepted"
+
+  let localClient := Client.ofTrustedInvoker {
+    invoke := fun _ _ _ _ _ _ => pure (.error .channelClosed)
+  }
+  match ← WorkflowClient.signalWithStart localClient signalWithStartRequest with
+  | .error (.transport .channelClosed) => pure ()
+  | .error error =>
+      fail s!"Signal-With-Start changed the local error: {repr error}"
+  | .ok _ => fail "Signal-With-Start local transport failure was accepted"
+
+  let defaultService : Service := {
+    start := fun _ => pure (.error (.transport .actionFailed))
+    describe := fun _ => pure (.error (.transport .actionFailed))
+    requestCancel := fun _ => pure (.error (.transport .actionFailed))
+    getClosePage := fun _ _ => pure (.error (.transport .actionFailed))
+  }
+  match ← defaultService.signalWithStart signalWithStartRequest with
+  | .error (.transport .channelClosed) => pure ()
+  | .error error =>
+      fail s!"default Signal-With-Start returned {repr error}"
+  | .ok _ =>
+      fail "default Signal-With-Start did not fail closed"
 
 private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   let h ← harness
@@ -1743,6 +1899,8 @@ def run : IO Unit := do
   testStartOwnershipEvidence
   testCancellableStartCapability
   testCancellableStartFailureParity
+  testSignalWithStartTransportAndResponse
+  testSignalWithStartErrors
   testMethodsDeadlinesCancellationAndRequests
   testVisibilityMethodsPaginationAndCanonicalResponses
   testVisibilityValidationAndPeerErrors

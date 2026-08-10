@@ -100,6 +100,7 @@ private def alreadyExists : ClientError → Bool
 
 private def ambiguousStart : ClientError → Bool
   | .invalidStartResponse => true
+  | .invalidSignalWithStartResponse => false
   | .invalidNamespaceResponse
   | .invalidDescribeResponse
   | .invalidQueryRequest

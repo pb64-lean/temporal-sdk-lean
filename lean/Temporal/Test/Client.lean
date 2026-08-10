@@ -20,6 +20,11 @@ private structure RunResult where
   summary : String
 deriving BEq, Repr
 
+private structure WakeSignal where
+  reason : String
+  urgency : Int
+deriving BEq, Repr
+
 private def inputCodec : Temporal.Payloads.Codec LaunchInput := {
   encode := fun input => {
     payloads := #[
@@ -44,6 +49,22 @@ private def resultCodec : Temporal.Payloads.Codec RunResult := {
     match ← Temporal.Payloads.singleDocumentValue payloads "Workflow result" with
     | .string summary => pure { summary }
     | _ => throw (.invalidResult "Workflow result")
+}
+
+private def wakeSignalCodec : Temporal.Payloads.Codec WakeSignal := {
+  encode := fun signal => {
+    payloads := #[
+      Temporal.Payloads.stringPayload signal.reason,
+      Temporal.Payloads.integerPayload signal.urgency
+    ]
+  }
+  decode := fun payloads => do
+    if payloads.payloads.size != 2 then
+      throw (.payloadCount "Wake signal" 2 payloads.payloads.size)
+    pure {
+      reason := ← Temporal.Payloads.stringAt payloads.payloads 0 "reason"
+      urgency := ← Temporal.Payloads.integerAt payloads.payloads 1 "urgency"
+    }
 }
 
 private def workflow : Temporal.Workflow.Definition LaunchInput RunResult := {
@@ -148,6 +169,23 @@ private def configuredWorkflowOptions : WorkflowOptions := {
   priority := some configuredPriority
 }
 
+private def configuredSignalWithStartOptions : SignalWithStartOptions := {
+  workflowId := "workflow-sws-configured"
+  taskQueue := some "payments-sws-configured"
+  workflowExecutionTimeout := some (duration 60 1)
+  workflowRunTimeout := some (duration 50 2)
+  workflowTaskTimeout := some (duration 10 3)
+  retryPolicy := some configuredRetryPolicy
+  cronSchedule := "0 12 * * *"
+  memo := some configuredMemo
+  searchAttributes := some configuredSearchAttributes
+  header := some configuredHeader
+  userMetadata := some configuredUserMetadata
+  links := #[configuredCallbackLink, configuredLink]
+  versioningOverride := some configuredVersioningOverride
+  priority := some configuredPriority
+}
+
 private def config : Config := {
   temporalNamespace := "payments"
   defaultTaskQueue := "payments-default"
@@ -156,6 +194,7 @@ private def config : Config := {
 
 private structure Captured where
   starts : Array StartRequest := #[]
+  signalWithStarts : Array SignalWithStartRequest := #[]
   closeRequests : Array Temporal.WorkflowClient.HistoryRequest := #[]
   closeCancellations : Array Temporal.Cancellation := #[]
   signals : Array Temporal.WorkflowClient.SignalRequest := #[]
@@ -165,6 +204,8 @@ private structure Harness where
   captured : IO.Ref Captured
   startResults : IO.Ref
     (List (Except ClientError Temporal.WorkflowClient.StartOutcome))
+  signalWithStartResults : IO.Ref
+    (List (Except ClientError Temporal.WorkflowClient.SignalWithStartOutcome))
   closePages : IO.Ref (List Temporal.WorkflowClient.ClosePage)
 
 private def Harness.service (harness : Harness) : Service := {
@@ -187,6 +228,16 @@ private def Harness.service (harness : Harness) : Service := {
     harness.captured.modify fun captured =>
       { captured with signals := captured.signals.push request }
     pure (.ok ())
+  signalWithStart := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with
+        signalWithStarts := captured.signalWithStarts.push request
+      }
+    match ← harness.signalWithStartResults.get with
+    | [] => fail "fake service ran out of Signal-With-Start results"
+    | result :: rest =>
+        harness.signalWithStartResults.set rest
+        pure result
   getClosePage := fun cancellation request => do
     harness.captured.modify fun captured => {
       captured with
@@ -203,10 +254,14 @@ private def Harness.service (harness : Harness) : Service := {
 private def harness
     (startResults :
       List (Except ClientError Temporal.WorkflowClient.StartOutcome))
-    (closePages : List Temporal.WorkflowClient.ClosePage := []) : IO Harness := do
+    (closePages : List Temporal.WorkflowClient.ClosePage := [])
+    (signalWithStartResults :
+      List (Except ClientError Temporal.WorkflowClient.SignalWithStartOutcome) :=
+        []) : IO Harness := do
   pure {
     captured := ← IO.mkRef {}
     startResults := ← IO.mkRef startResults
+    signalWithStartResults := ← IO.mkRef signalWithStartResults
     closePages := ← IO.mkRef closePages
   }
 
@@ -260,12 +315,35 @@ private def started
         .existingOrDeduplicated
   }
 
+private def signalWithStartSucceeded
+    (runId workflowId : String)
+    (firstExecutionRunId : String := "")
+    (disposition : Temporal.WorkflowClient.StartDisposition :=
+      .freshlyStarted)
+    (signalLink : Option Link := none) :
+    Except ClientError Temporal.WorkflowClient.SignalWithStartOutcome :=
+  .ok {
+    workflowId
+    runId
+    firstExecutionRunId
+    disposition
+    signalLink
+  }
+
 private def encodeStart (request : StartRequest) : IO ByteArray :=
   match
       _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encode
         request with
   | .ok bytes => pure bytes
   | .error _ => fail "could not encode captured Start request"
+
+private def encodeSignalWithStart
+    (request : SignalWithStartRequest) : IO ByteArray :=
+  match
+      _root_.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.encode
+        request with
+  | .ok bytes => pure bytes
+  | .error _ => fail "could not encode captured Signal-With-Start request"
 
 private def durationValue (value : Option Duration) : Option (Int64 × Int32) :=
   value.map fun duration => (duration.seconds, duration.nanos)
@@ -543,6 +621,194 @@ private def testConfiguredWorkflowOptions : IO Unit := do
   expect ((← ids.calls.get) == 3 && (← sleeps.get) == 0)
     "configured Starts changed request-ID or retry effects"
 
+private def testSignalWithStartConstructionAndConfirmation : IO Unit := do
+  let h ← harness [] (signalWithStartResults := [
+    signalWithStartSucceeded
+      "run-sws-fresh" "workflow-sws-configured" "run-sws-fresh"
+      .freshlyStarted (some configuredLink),
+    signalWithStartSucceeded
+      "run-sws-existing" "workflow-sws-existing" "run-sws-first"
+      .existingOrDeduplicated (some configuredCallbackLink)
+  ])
+  let ids ← generator ["sws-request-fresh", "sws-request-existing"]
+  let sleeps ← IO.mkRef 0
+  let client ← makeClient h ids (effects sleeps)
+  let workflowInput : LaunchInput := { name := "typed-workflow", count := 17 }
+  let signalInput : WakeSignal := { reason := "release", urgency := 9 }
+
+  let fresh ← match ← client.signalWithStartWorkflow workflow workflowInput
+      "wake" signalInput wakeSignalCodec configuredSignalWithStartOptions with
+    | .ok (.confirmed confirmation) => pure confirmation
+    | .ok (.uncertain _) =>
+        fail "successful fresh Signal-With-Start became uncertain"
+    | .error error =>
+        fail s!"configured fresh Signal-With-Start failed: {repr error}"
+  let existing ← match ← client.signalWithStartWorkflow workflow
+      { name := "existing-workflow", count := 4 }
+      "wake-existing" { reason := "nudge", urgency := 2 } wakeSignalCodec {
+        workflowId := "workflow-sws-existing"
+        workflowStartDelay := some (duration 9 4)
+      } with
+    | .ok (.confirmed confirmation) => pure confirmation
+    | .ok (.uncertain _) =>
+        fail "successful existing Signal-With-Start became uncertain"
+    | .error error =>
+        fail s!"existing Signal-With-Start failed: {repr error}"
+
+  expect (fresh.handle.identity.temporalNamespace == "payments" &&
+      fresh.handle.identity.workflowId == "workflow-sws-configured" &&
+      fresh.handle.identity.runId == "run-sws-fresh" &&
+      fresh.disposition == .freshlyStarted &&
+      fresh.firstExecutionRunId == "run-sws-fresh")
+    "fresh Signal-With-Start changed its exact-run confirmation"
+  expect (existing.handle.identity.temporalNamespace == "payments" &&
+      existing.handle.identity.workflowId == "workflow-sws-existing" &&
+      existing.handle.identity.runId == "run-sws-existing" &&
+      existing.disposition == .existingOrDeduplicated &&
+      existing.firstExecutionRunId == "run-sws-first")
+    "existing Signal-With-Start changed its exact-run confirmation"
+  match fresh.signalLink with
+  | some link => match link.variant with
+    | some (.workflow linked) =>
+        expect (linked.workflow_id == "linked-workflow" &&
+            linked.run_id == "linked-run")
+          "fresh Signal-With-Start changed its signal backlink"
+    | _ => fail "fresh Signal-With-Start changed its signal backlink family"
+  | none => fail "fresh Signal-With-Start omitted its signal backlink"
+  match existing.signalLink with
+  | some link => match link.variant with
+    | some (.workflow linked) =>
+        expect (linked.workflow_id == "callback-linked-workflow" &&
+            linked.run_id == "callback-linked-run")
+          "existing Signal-With-Start changed its signal backlink"
+    | _ => fail "existing Signal-With-Start changed its signal backlink family"
+  | none => fail "existing Signal-With-Start omitted its signal backlink"
+
+  let atomicCapture ← h.captured.get
+  expect (atomicCapture.signalWithStarts.size == 2 &&
+      atomicCapture.starts.isEmpty && atomicCapture.signals.isEmpty)
+    "typed Signal-With-Start decomposed its atomic service operation"
+  let configured := atomicCapture.signalWithStarts[0]!
+  expect (configured.«namespace» == "payments" &&
+      configured.workflow_id == "workflow-sws-configured" &&
+      configured.workflow_type.map (·.name) == some "ExampleWorkflow" &&
+      configured.identity == "lean-client@test" &&
+      configured.request_id == "sws-request-fresh" &&
+      configured.signal_name == "wake")
+    "Signal-With-Start lost Client, Workflow, or Signal identity"
+  match configured.task_queue with
+  | some taskQueue =>
+      expect (taskQueue.name == "payments-sws-configured" &&
+          taskQueue.normal_name.isEmpty &&
+          taskQueue.kind == Temporal.Proto.taskQueueKindNormal)
+        "Signal-With-Start changed its configured normal task queue"
+  | none => fail "Signal-With-Start omitted its configured task queue"
+  match configured.input with
+  | some payloads => match inputCodec.decode payloads with
+    | .ok decoded =>
+        expect (decoded == workflowInput)
+          "Signal-With-Start changed typed Workflow input"
+    | .error error =>
+        fail s!"Signal-With-Start Workflow input did not decode: {repr error}"
+  | none => fail "Signal-With-Start omitted typed Workflow input"
+  match configured.signal_input with
+  | some payloads => match wakeSignalCodec.decode payloads with
+    | .ok decoded =>
+        expect (decoded == signalInput)
+          "Signal-With-Start changed independently typed Signal input"
+    | .error error =>
+        fail s!"Signal-With-Start Signal input did not decode: {repr error}"
+  | none => fail "Signal-With-Start omitted typed Signal input"
+  expect (configured.workflow_id_reuse_policy ==
+        Temporal.Proto.workflowIdReuseAllowDuplicate &&
+      configured.workflow_id_conflict_policy ==
+        Temporal.Proto.workflowIdConflictUseExisting)
+    "Signal-With-Start did not pin atomic closed/running-ID policies"
+  expect (durationValue configured.workflow_execution_timeout ==
+        some (60, 1) &&
+      durationValue configured.workflow_run_timeout == some (50, 2) &&
+      durationValue configured.workflow_task_timeout == some (10, 3))
+    "Signal-With-Start changed configured Workflow timeouts"
+  let some retry := configured.retry_policy
+    | fail "Signal-With-Start omitted its configured RetryPolicy"
+  expect (durationValue retry.initial_interval == some (1, 2) &&
+      durationValue retry.maximum_interval == some (5, 6) &&
+      retry.backoff_coefficient == 2.5 && retry.maximum_attempts == 7 &&
+      retry.non_retryable_error_types == #["Fatal"])
+    "Signal-With-Start changed its configured RetryPolicy"
+  expect (configured.cron_schedule == "0 12 * * *" &&
+      configured.workflow_start_delay.isNone)
+    "Signal-With-Start changed its cron or delay fields"
+  let some header := configured.header
+    | fail "Signal-With-Start omitted its configured Header"
+  let some trace := header.fields.get? "trace"
+    | fail "Signal-With-Start omitted its configured Header value"
+  expect ((← payloadString trace "Signal-With-Start Header") == "trace-value")
+    "Signal-With-Start changed its configured Header"
+  let some memo := configured.memo
+    | fail "Signal-With-Start omitted its configured Memo"
+  let some note := memo.fields.get? "note"
+    | fail "Signal-With-Start omitted its configured Memo value"
+  expect ((← payloadString note "Signal-With-Start Memo") == "memo-value" &&
+      memo.fields.size == 1)
+    "Signal-With-Start changed or failed to filter its configured Memo"
+  let some searchAttributes := configured.search_attributes
+    | fail "Signal-With-Start omitted its configured Search Attributes"
+  expect (searchAttributes.indexed_fields.size == 1 &&
+      searchAttributes.indexed_fields.contains "Tenant")
+    "Signal-With-Start changed or failed to filter Search Attributes"
+  let some metadata := configured.user_metadata
+    | fail "Signal-With-Start omitted its configured user metadata"
+  let some summary := metadata.summary
+    | fail "Signal-With-Start omitted its configured user summary"
+  expect ((← payloadString summary "Signal-With-Start summary") == "summary")
+    "Signal-With-Start changed its configured user metadata"
+  expect (configured.links.size == 2)
+    "Signal-With-Start dropped a configured start-and-signal Link"
+  let some versioning := configured.versioning_override
+    | fail "Signal-With-Start omitted its VersioningOverride"
+  match versioning.override with
+  | some (.auto_upgrade true) => pure ()
+  | _ => fail "Signal-With-Start changed its VersioningOverride"
+  let some priority := configured.priority
+    | fail "Signal-With-Start omitted its configured Priority"
+  expect (priority.priority_key == 2 && priority.fairness_key == "tenant-a" &&
+      priority.fairness_weight == 1.5 &&
+      configured.time_skipping_config.isNone)
+    "Signal-With-Start changed Priority or enabled time skipping"
+
+  let existingRequest := atomicCapture.signalWithStarts[1]!
+  expect (existingRequest.workflow_id == "workflow-sws-existing" &&
+      existingRequest.request_id == "sws-request-existing" &&
+      existingRequest.signal_name == "wake-existing" &&
+      existingRequest.task_queue.map (·.name) == some "payments-default" &&
+      durationValue existingRequest.workflow_start_delay == some (9, 4) &&
+      existingRequest.workflow_id_reuse_policy ==
+        Temporal.Proto.workflowIdReuseAllowDuplicate &&
+      existingRequest.workflow_id_conflict_policy ==
+        Temporal.Proto.workflowIdConflictUseExisting)
+    "existing-run Signal-With-Start changed defaults or atomic policies"
+
+  match ← fresh.handle.signal "after-fresh" "after-fresh-request"
+      { reason := "confirm", urgency := 1 } wakeSignalCodec with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"fresh Signal-With-Start handle Signal failed: {repr error}"
+  match ← existing.handle.signal "after-existing" "after-existing-request"
+      { reason := "confirm", urgency := 2 } wakeSignalCodec with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"existing Signal-With-Start handle Signal failed: {repr error}"
+  let handleCapture ← h.captured.get
+  expect (handleCapture.signals.size == 2 &&
+      handleCapture.signals[0]!.workflow_execution.map (·.run_id) ==
+        some "run-sws-fresh" &&
+      handleCapture.signals[1]!.workflow_execution.map (·.run_id) ==
+        some "run-sws-existing")
+    "Signal-With-Start confirmations did not return exact-run handles"
+  expect ((← ids.calls.get) == 2 && (← sleeps.get) == 0)
+    "Signal-With-Start regenerated IDs or invoked Start retry effects"
+
 private def testTypedExecute : IO Unit := do
   let expected : RunResult := { summary := "processed-41" }
   let h ← harness [started "run-result" "workflow-result"] [{
@@ -721,8 +987,35 @@ private def testValidationBeforeEffects : IO Unit := do
     | .ok () => pure ()
     | .error error =>
         fail s!"valid Workflow options were rejected: {repr error}"
-  expect ((← ids.calls.get) == 0 && (← h.captured.get).starts.isEmpty &&
-      (← sleeps.get) == 0)
+  let invalidSignalWithStarts : Array
+      (WorkflowDefinition LaunchInput RunResult × String ×
+        SignalWithStartOptions) := #[
+    ({ workflow with name := "" }, "wake", {
+      workflowId := "workflow-sws"
+    }),
+    (workflow, "", { workflowId := "workflow-sws" }),
+    (workflow, "wake", { workflowId := "\u0000bad" }),
+    (workflow, "wake", {
+      workflowId := "workflow-sws"
+      taskQueue := some " "
+    }),
+    (workflow, "wake", {
+      workflowId := "workflow-sws"
+      workflowExecutionTimeout := some (duration 0)
+    })
+  ]
+  for (definition, signalName, options) in invalidSignalWithStarts do
+    match ← client.signalWithStartWorkflow definition
+        { name := "invalid", count := 1 } signalName
+        { reason := "invalid", urgency := 1 } wakeSignalCodec options with
+    | .error (.invalidField _ _) => pure ()
+    | .error (.invalidWorkflowOptions _) => pure ()
+    | .error error =>
+        fail s!"invalid typed Signal-With-Start returned {repr error}"
+    | .ok _ => fail "invalid typed Signal-With-Start reached the service"
+  let validatedCapture ← h.captured.get
+  expect ((← ids.calls.get) == 0 && validatedCapture.starts.isEmpty &&
+      validatedCapture.signalWithStarts.isEmpty && (← sleeps.get) == 0)
     "validation ran request-ID or service effects"
 
   let invalidIds ← generator ["bad\u0000request"]
@@ -736,8 +1029,27 @@ private def testValidationBeforeEffects : IO Unit := do
   expect ((← h.captured.get).starts.isEmpty)
     "unsafe generated request ID issued an RPC"
 
+  let invalidSignalIds ← generator ["bad\u0000signal-request"]
+  let invalidSignalClient ← makeClient h invalidSignalIds (effects sleeps)
+  match ← invalidSignalClient.signalWithStartWorkflow workflow
+      { name := "x", count := 1 } "wake"
+      { reason := "x", urgency := 1 } wakeSignalCodec {
+        workflowId := "workflow-sws"
+      } with
+  | .error (.invalidField .requestId _) => pure ()
+  | .error error =>
+      fail s!"unsafe Signal-With-Start request ID returned {repr error}"
+  | .ok _ =>
+      fail "unsafe generated request ID reached Signal-With-Start"
+  expect ((← invalidSignalIds.calls.get) == 1 &&
+      (← h.captured.get).signalWithStarts.isEmpty)
+    "unsafe Signal-With-Start request ID issued an RPC"
+
 private def unavailable : ClientError :=
   .transport (.rpc (Grpc.Status.error .unavailable "retry"))
+
+private def invalidArgument : ClientError :=
+  .transport (.rpc (Grpc.Status.error .invalidArgument "definitive"))
 
 private def testUncertainStartPropagation : IO Unit := do
   let h ← harness [.error unavailable, .error unavailable, .error unavailable]
@@ -764,6 +1076,54 @@ private def testUncertainStartPropagation : IO Unit := do
       "exact Start retry changed the immutable request"
   expect ((← ids.calls.get) == 1 && (← sleeps.get) == 2)
     "exact Start ambiguity regenerated the request ID or changed retry delays"
+
+private def testSignalWithStartErrorCustody : IO Unit := do
+  let h ← harness [] (signalWithStartResults := [
+    .error unavailable,
+    .error invalidArgument
+  ])
+  let ids ← generator ["sws-stable-request", "sws-definitive-request"]
+  let sleeps ← IO.mkRef 0
+  let client ← makeClient h ids (effects sleeps)
+  let retained ← match ← client.signalWithStartWorkflow workflow
+      { name := "uncertain", count := 9 }
+      "wake" { reason := "uncertain", urgency := 4 } wakeSignalCodec
+      { configuredSignalWithStartOptions with
+        workflowId := "workflow-sws-uncertain" } with
+    | .ok (.uncertain request) => pure request
+    | .ok (.confirmed _) =>
+        fail "ambiguous Signal-With-Start fabricated a confirmation"
+    | .error error =>
+        fail s!"ambiguous Signal-With-Start escaped as {repr error}"
+  expect (retained.request_id == "sws-stable-request" &&
+      retained.workflow_id == "workflow-sws-uncertain" &&
+      retained.signal_name == "wake")
+    "ambiguous Signal-With-Start did not retain reconciliation evidence"
+
+  match ← client.signalWithStartWorkflow workflow
+      { name := "definitive", count := 3 }
+      "wake" { reason := "definitive", urgency := 1 } wakeSignalCodec {
+        workflowId := "workflow-sws-definitive"
+      } with
+  | .error (.signalWithStart (.transport (.rpc status _))) =>
+      expect (status.code == .invalidArgument)
+        "definitive Signal-With-Start changed the peer status"
+  | .error error =>
+      fail s!"definitive Signal-With-Start returned {repr error}"
+  | .ok _ => fail "definitive Signal-With-Start error returned request custody"
+
+  let captured ← h.captured.get
+  expect (captured.signalWithStarts.size == 2 && captured.starts.isEmpty &&
+      captured.signals.isEmpty && captured.closeRequests.isEmpty)
+    "Signal-With-Start error handling retried or decomposed the atomic RPC"
+  expect (captured.signalWithStarts[0]!.request_id == "sws-stable-request" &&
+      captured.signalWithStarts[1]!.request_id == "sws-definitive-request")
+    "Signal-With-Start error handling changed generated request IDs"
+  expect ((← encodeSignalWithStart captured.signalWithStarts[0]!) ==
+      (← encodeSignalWithStart retained))
+    "ambiguous Signal-With-Start evidence changed the canonical request"
+  expect ((← ids.calls.get) == 2 && (← sleeps.get) == 0)
+    "Signal-With-Start error handling regenerated IDs or used Start retries"
 
 private def testExistingHandle : IO Unit := do
   let h ← harness []
@@ -803,9 +1163,11 @@ private def testExistingHandle : IO Unit := do
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testConfiguredWorkflowOptions
+  testSignalWithStartConstructionAndConfirmation
   testTypedExecute
   testValidationBeforeEffects
   testUncertainStartPropagation
+  testSignalWithStartErrorCustody
   testExistingHandle
   IO.println "Temporal high-level Client tests passed"
 

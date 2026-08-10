@@ -35,6 +35,9 @@ abbrev terminateWorkflowExecutionMethod : Grpc.MethodName :=
 abbrev signalWorkflowExecutionMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.SignalWorkflowExecutionMethod
 
+abbrev signalWithStartWorkflowExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.SignalWithStartWorkflowExecutionMethod
+
 abbrev queryWorkflowMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.QueryWorkflowMethod
 
@@ -104,6 +107,9 @@ abbrev workflowIdReuseRejectDuplicate :=
 
 abbrev workflowIdConflictFail :=
   _root_.temporal.api.enums.v1.WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_FAIL
+
+abbrev workflowIdConflictUseExisting :=
+  _root_.temporal.api.enums.v1.WorkflowIdConflictPolicy.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
 
 abbrev workflowExecutionStatusUnspecified :=
   _root_.temporal.api.enums.v1.WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED

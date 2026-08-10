@@ -36,6 +36,10 @@ abbrev SignalRequest :=
   _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest
 abbrev SignalResponse :=
   _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse
+abbrev SignalWithStartRequest :=
+  _root_.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest
+abbrev SignalWithStartResponse :=
+  _root_.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse
 abbrev QueryRequest :=
   _root_.temporal.api.workflowservice.v1.QueryWorkflowRequest
 abbrev QueryResponse :=
@@ -69,6 +73,7 @@ abbrev WireFailure := _root_.temporal.api.failure.v1.Failure
 inductive Error where
   | transport (error : Temporal.Transport.CallError)
   | invalidStartResponse
+  | invalidSignalWithStartResponse
   | invalidNamespaceResponse
   | invalidDescribeResponse
   | invalidQueryRequest
@@ -111,13 +116,13 @@ structure Execution where
 deriving BEq, Repr
 
 /--
-How Temporal satisfied a successful `StartWorkflowExecution` request.
+Whether a successful Workflow-starting request created a new execution.
 
-The service may return the original run for an idempotent request-ID replay.
-That is still an OK response, but it is observably different from creating a
-new execution and its status may already be terminal.  Older servers omit
-both newer fields, which decodes as a deduplicated acknowledgement with
-`UNSPECIFIED` status.
+For `StartWorkflowExecution`, the service may return the original run for an
+idempotent request-ID replay. That is still an OK response, but is observably
+different from creating a new execution and its status may already be
+terminal. Signal-With-Start also uses the existing case when it signals an
+already-running execution.
 -/
 inductive StartDisposition where
   | freshlyStarted
@@ -143,6 +148,22 @@ structure StartOutcome extends Execution where
   disposition : StartDisposition := .freshlyStarted
   status : Int32 := Temporal.Proto.workflowExecutionStatusRunning.toInt32
 deriving BEq, Repr
+
+/--
+Validated result of one atomic Signal-With-Start request. The optional first
+execution ID and signal backlink are retained exactly as returned by the
+server; neither is inferred for an already-running Workflow.
+-/
+structure SignalWithStartOutcome extends Execution where
+  firstExecutionRunId : String := ""
+  disposition : StartDisposition := .freshlyStarted
+  signalLink : Option _root_.temporal.api.common.v1.Link := none
+
+def SignalWithStartOutcome.execution
+    (outcome : SignalWithStartOutcome) : Execution := {
+  workflowId := outcome.workflowId
+  runId := outcome.runId
+}
 
 instance : Coe Execution StartOutcome where
   coe execution := {
@@ -566,6 +587,39 @@ def signal
       none none request with
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
+
+/--
+Atomically signal the existing Workflow execution or start and signal a new
+one. The request ID belongs to the complete operation and is preserved by the
+canonical request type as reconciliation evidence after an ambiguous transport
+result. Server de-duplication is scoped to the current execution; the request
+is not a lifecycle-wide replay fence after closure or Workflow-ID reuse.
+-/
+def signalWithStart
+    (client : Client) (request : SignalWithStartRequest) :
+    IO (Except Error SignalWithStartOutcome) := do
+  let response ← match ← invoke client
+      Temporal.Proto.signalWithStartWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse.decode
+      none none request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if request.workflow_id.isEmpty || response.run_id.isEmpty ||
+      (response.started && !response.first_execution_run_id.isEmpty &&
+        response.first_execution_run_id != response.run_id) then
+    pure (.error .invalidSignalWithStartResponse)
+  else
+    pure (.ok {
+      workflowId := request.workflow_id
+      runId := response.run_id
+      firstExecutionRunId := response.first_execution_run_id
+      disposition := if response.started then
+        .freshlyStarted
+      else
+        .existingOrDeduplicated
+      signalLink := response.signal_link
+    })
 
 /--
 Fetch one visibility page. The query and continuation token are opaque server
@@ -1010,6 +1064,9 @@ structure Service where
     fun _ => pure (.error (.transport .channelClosed))
   signal : SignalRequest → IO (Except Error Unit) :=
     fun _ => pure (.error (.transport .channelClosed))
+  signalWithStart :
+    SignalWithStartRequest → IO (Except Error SignalWithStartOutcome) :=
+      fun _ => pure (.error (.transport .channelClosed))
   listWorkflowExecutions :
     Temporal.Cancellation →
       ListRequest → IO (Except Error ListResponse) :=
@@ -1044,6 +1101,7 @@ def Client.service (client : Client) : Service := {
   getStartEvidence := WorkflowClient.getStartEvidence client
   terminate := WorkflowClient.terminate client
   signal := WorkflowClient.signal client
+  signalWithStart := WorkflowClient.signalWithStart client
   listWorkflowExecutions := WorkflowClient.listWorkflowExecutions client
   countWorkflowExecutions := WorkflowClient.countWorkflowExecutions client
   query := WorkflowClient.query client
