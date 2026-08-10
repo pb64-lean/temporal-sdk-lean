@@ -42,7 +42,14 @@ backpressure, user-driven heartbeat aggregation, cancellation settlement,
 registration and dispatch, graceful shutdown, and reconnect supervision. The
 first explicit heartbeat is sent immediately, rapid successors coalesce to the
 latest details, and a handler which never heartbeats receives no artificial
-liveness. Workflow Task polling
+liveness. Combined Workflow/Activity Workers also reserve shared Activity
+capacity before requesting same-queue eager execution. The per-Workflow-Task
+`maxEagerActivityReservationsPerWorkflowTask` limit defaults to three and can
+be set to zero to disable eager requests; unavailable capacity clears the
+request without delaying Workflow Task completion. Returned tasks execute only
+after their namespace, exact Workflow run, Workflow type, Activity ID, and
+Activity type match the reservation, while unused reservations and unexpected
+tokens are settled without leaking Worker ownership. Workflow Task polling
 and execution support a configurable bounded set of task owners.  With multiple
 slots, one slow Workflow Task does not monopolize the worker; all accepted tasks
 are still joined before shutdown completes.

@@ -877,6 +877,11 @@ structure Runtime where
   handlers : Handlers
   effects : Effects := {}
   maxConcurrentActivities : Nat := 512
+  /--
+  Maximum Activity slots reserved eagerly by one Workflow Task completion;
+  zero disables eager Activity requests.
+  -/
+  maxEagerActivityReservationsPerWorkflowTask : Nat := 3
   /-- Maximum Local Activity attempts executing across all Workflow Tasks. -/
   maxConcurrentLocalActivities : Nat := 100
   /-- Number of Activity long polls owned concurrently by this Worker. -/
@@ -938,7 +943,8 @@ def Runtime.ofConnection
     (maximumActivityHeartbeatThrottleMilliseconds : Nat :=
       Temporal.Worker.Liveness.maximumHeartbeatThrottleMilliseconds)
     (localActivityTimeoutBufferMilliseconds : Nat :=
-      Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds) : Runtime := {
+      Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds)
+    (maxEagerActivityReservationsPerWorkflowTask : Nat := 3) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -948,6 +954,7 @@ def Runtime.ofConnection
   handlers
   effects
   maxConcurrentActivities
+  maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
   maxConcurrentWorkflowTasks
@@ -975,7 +982,8 @@ def Runtime.createForTest
     (maximumActivityHeartbeatThrottleMilliseconds : Nat :=
       Temporal.Worker.Liveness.maximumHeartbeatThrottleMilliseconds)
     (localActivityTimeoutBufferMilliseconds : Nat :=
-      Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds) : Runtime := {
+      Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds)
+    (maxEagerActivityReservationsPerWorkflowTask : Nat := 3) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -986,6 +994,7 @@ def Runtime.createForTest
   handlers
   effects
   maxConcurrentActivities
+  maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
   maxConcurrentWorkflowTasks
@@ -1897,9 +1906,8 @@ private def safeProtocolIdentity (value : String) : Bool :=
 
 private def validCommand (command : Command) : Bool :=
   match command.attributes with
-  | some (.schedule_activity_task_command_attributes attributes) =>
-      command.command_type == Temporal.Proto.commandScheduleActivityTask &&
-        !attributes.request_eager_execution
+  | some (.schedule_activity_task_command_attributes _) =>
+      command.command_type == Temporal.Proto.commandScheduleActivityTask
   | some (.request_cancel_activity_task_command_attributes _) =>
       command.command_type == Temporal.Proto.commandRequestCancelActivityTask
   | some (.start_timer_command_attributes _) =>
@@ -3014,29 +3022,245 @@ private partial def ActivitySupervisor.reap
           | .ok () => pure (.error error)
           | .error _ => pure (.error error)
 
+private structure EagerActivityReservation where
+  activityId : String
+  activityType : String
+  slot : ActivitySlot
+
+private structure EagerWorkflowCompletion where
+  reply : WorkflowReply
+  reservations : Array EagerActivityReservation
+
+private def setEagerActivityRequest
+    (command : Command)
+    (attributes :
+      _root_.temporal.api.command.v1.ScheduleActivityTaskCommandAttributes)
+    (enabled : Bool) : Command := {
+  command with
+  attributes := some (.schedule_activity_task_command_attributes {
+    attributes with request_eager_execution := enabled
+  })
+}
+
+private def releaseEagerActivityReservations
+    (supervisor : ActivitySupervisor)
+    (reservations : Array EagerActivityReservation) :
+    IO (Except Error Unit) := do
+  let mut firstFailure : Option Error := none
+  for reservation in reservations do
+    match ← supervisor.releaseReserved reservation.slot with
+    | .ok () => pure ()
+    | .error error =>
+        if firstFailure.isNone then
+          firstFailure := some error
+  match firstFailure with
+  | none => pure (.ok ())
+  | some error => pure (.error error)
+
+private def scheduledActivityIdCounts
+    (commands : Array Command) : Std.HashMap String Nat :=
+  commands.foldl (fun counts command =>
+    match command.attributes with
+    | some (.schedule_activity_task_command_attributes attributes) =>
+        counts.insert attributes.activity_id
+          ((counts.get? attributes.activity_id).getD 0 + 1)
+    | _ => counts) {}
+
 /--
-Retain custody of every unexpected Activity token returned with a Workflow Task
-completion. Eager Activity execution is intentionally disabled until it can
-preempt or transfer an outstanding pre-poll reservation without oversubscription.
-The command validator therefore rejects SDK requests for eager execution, while
-this defensive response path fails every transferred token exactly once without
-waiting for capacity or turning the malformed response into a worker failure.
+Reserve shared Activity capacity before asking the service to transfer an
+eager task token. Eager execution is only a best-effort optimization: an
+ineligible command or unavailable slot retains every other command field but
+has its request bit cleared before the Workflow Task completion is sent.
+-/
+private def prepareEagerWorkflowCompletion
+    (supervisor : ActivitySupervisor)
+    (reply : WorkflowReply) : IO (Except Error EagerWorkflowCompletion) := do
+  let runtime := supervisor.runtime
+  let activityIdCounts := scheduledActivityIdCounts reply.commands
+  let mut commands : Array Command := #[]
+  let mut reservations : Array EagerActivityReservation := #[]
+  for command in reply.commands do
+    match command.attributes with
+    | some (.schedule_activity_task_command_attributes attributes) =>
+        if !attributes.request_eager_execution then
+          commands := commands.push command
+        else
+          let sameTaskQueue := attributes.task_queue.any fun taskQueue =>
+            taskQueue.name == runtime.taskQueue
+          let activityType :=
+            attributes.activity_type.map (·.name) |>.getD ""
+          let uniqueActivityId := !attributes.activity_id.isEmpty &&
+            activityIdCounts.get? attributes.activity_id == some 1
+          let eligible := runtime.handlers.pollerMode.pollsActivity &&
+            sameTaskQueue && uniqueActivityId && !activityType.isEmpty &&
+            reservations.size <
+              runtime.maxEagerActivityReservationsPerWorkflowTask
+          if !eligible then
+            commands := commands.push
+              (setEagerActivityRequest command attributes false)
+          else
+            match ← supervisor.tryReserve with
+            | .admitted slot =>
+                commands := commands.push command
+                reservations := reservations.push {
+                  activityId := attributes.activity_id
+                  activityType
+                  slot
+                }
+            | .closing | .wait _ =>
+                commands := commands.push
+                  (setEagerActivityRequest command attributes false)
+            | .failed error =>
+                -- The failed transition already closed the supervisor. Release
+                -- every earlier private reservation before surfacing it.
+                match ← releaseEagerActivityReservations supervisor reservations with
+                | .ok () => return .error error
+                | .error cleanup => return .error cleanup
+    | _ => commands := commands.push command
+  pure (.ok {
+    reply := { reply with commands }
+    reservations
+  })
+
+private def exactWorkflowExecution
+    (expected actual : Option WorkflowExecution) : Bool :=
+  match expected, actual with
+  | some expected, some actual =>
+      !expected.workflow_id.isEmpty && !expected.run_id.isEmpty &&
+        expected.workflow_id == actual.workflow_id &&
+        expected.run_id == actual.run_id
+  | _, _ => false
+
+private def wellFormedEagerActivityTask (task : ActivityTask) : Bool :=
+  !task.task_token.isEmpty && !task.activity_id.isEmpty &&
+    task.workflow_type.isSome && task.activity_type.isSome && task.input.isSome
+
+private def eagerActivityIdCounts
+    (tasks : Array ActivityTask) : Std.HashMap String Nat :=
+  tasks.foldl (fun counts task =>
+    counts.insert task.activity_id
+      ((counts.get? task.activity_id).getD 0 + 1)) {}
+
+private def reportEagerActivityContainment
+    (supervisor : ActivitySupervisor) (detail : String) : IO Unit := do
+  try
+    supervisor.runtime.effects.reportAbandonedActivitySettlement detail
+  catch _ => pure ()
+
+private def settleDefensiveEagerActivity
+    (supervisor : ActivitySupervisor)
+    (task : ActivityTask) (detail : String) : IO Unit := do
+  match ← settleUnstartedActivity supervisor.runtime task detail with
+  | .ok () => pure ()
+  | .error error =>
+      reportEagerActivityContainment supervisor error.detail
+
+/--
+Transfer each returned eager token to its exact reserved Activity slot. The
+completed Workflow namespace, execution, Workflow type, batch-unique Activity
+ID, and scheduled Activity type must all match. Every unmatched or malformed
+token is settled defensively, every unused slot is released, and one failure
+never abandons the rest of the transferred batch.
 -/
 private def handleEagerActivityTasks
     (supervisor : ActivitySupervisor)
-    (tasks : Array ActivityTask) :
-    IO (Except Error Unit) := do
-  let detail :=
-    "Temporal returned an unexpected eager Activity task while eager execution was disabled"
+    (expectedExecution : Option WorkflowExecution)
+    (expectedWorkflowType : String)
+    (executeReturned : Bool)
+    (reservations : Array EagerActivityReservation)
+    (tasks : Array ActivityTask) : IO (Except Error Unit) := do
+  let idCounts := eagerActivityIdCounts tasks
+  let mut remaining := reservations
+  let mut seenTokens : Array ByteArray := #[]
+  let mut firstFailure : Option Error := none
   for task in tasks do
-    match ← settleUnstartedActivity supervisor.runtime task detail with
-    | .ok () => pure ()
-    | .error error =>
-        try
-          supervisor.runtime.effects.reportAbandonedActivitySettlement
-            error.detail
-        catch _ => pure ()
-  pure (.ok ())
+    let tokenCount := tasks.foldl (fun count candidate =>
+      if candidate.task_token == task.task_token then count + 1 else count) 0
+    let ambiguousToken := !task.task_token.isEmpty && tokenCount > 1
+    let tokenAlreadySettled := !task.task_token.isEmpty &&
+      seenTokens.any (fun token => token == task.task_token)
+    unless task.task_token.isEmpty do
+      seenTokens := seenTokens.push task.task_token
+    if ambiguousToken then
+      let error := Error.localFailure .workflowResponse
+        "Temporal returned the same eager Activity task token more than once"
+      if firstFailure.isNone then
+        firstFailure := some error
+      if tokenAlreadySettled then
+        reportEagerActivityContainment supervisor error.detail
+      else
+        settleDefensiveEagerActivity supervisor task error.detail
+    else
+      let uniqueActivityId :=
+        idCounts.get? task.activity_id == some 1
+      let exactExecution :=
+        exactWorkflowExecution expectedExecution task.workflow_execution
+      let workflowTypeMatches := !expectedWorkflowType.isEmpty &&
+        task.workflow_type.any fun workflowType =>
+          workflowType.name == expectedWorkflowType
+      let namespaceMatches :=
+        !supervisor.runtime.temporalNamespace.isEmpty &&
+          task.workflow_namespace == supervisor.runtime.temporalNamespace
+      let reservationMatchCount :=
+        (remaining.filter fun reservation =>
+          reservation.activityId == task.activity_id).size
+      let reservationIndex := remaining.findIdx? fun reservation =>
+        reservation.activityId == task.activity_id
+      if executeReturned && uniqueActivityId && reservationMatchCount == 1 &&
+          exactExecution && workflowTypeMatches && namespaceMatches &&
+          wellFormedEagerActivityTask task then
+        match reservationIndex with
+        | some index =>
+            match remaining[index]? with
+            | some reservation =>
+                let activityTypeMatches := task.activity_type.any fun activityType =>
+                  activityType.name == reservation.activityType
+                if activityTypeMatches then
+                  remaining := remaining.eraseIdxIfInBounds index
+                  match ← supervisor.submitReserved task
+                      (.admitted reservation.slot) with
+                  | .ok () => pure ()
+                  | .error error =>
+                      if firstFailure.isNone then
+                        firstFailure := some error
+                else
+                  settleDefensiveEagerActivity supervisor task
+                    "Temporal returned an eager Activity task with a mismatched Activity type"
+            | none =>
+                let error := Error.localFailure .supervisor
+                  "Temporal eager Activity reservation index was invalid"
+                if firstFailure.isNone then
+                  firstFailure := some error
+                settleDefensiveEagerActivity supervisor task error.detail
+        | none =>
+            settleDefensiveEagerActivity supervisor task
+              "Temporal returned an eager Activity task without an exact reserved command"
+      else
+        settleDefensiveEagerActivity supervisor task
+          "Temporal returned a malformed or mismatched eager Activity task"
+  match ← releaseEagerActivityReservations supervisor remaining with
+  | .ok () => pure ()
+  | .error error =>
+      if firstFailure.isNone then
+        firstFailure := some error
+  match firstFailure with
+  | none => pure (.ok ())
+  | some error => pure (.error error)
+
+private def containUnexpectedFollowupWorkflowTask
+    (runtime : Runtime) (followup : Option WorkflowTask) :
+    IO (Except Error Unit) := do
+  let some followup := followup | return .ok ()
+  let detail :=
+    "Temporal returned an unexpected follow-up workflow task while immediate return was disabled"
+  if followup.task_token.isEmpty then
+    pure (.error (.localFailure .workflowResponse detail))
+  else
+    let resourceId :=
+      (workflowResourceId? followup.workflow_execution).getD ""
+    match ← failTaskLease runtime followup resourceId detail with
+    | .ok () => pure (.error (.localFailure .workflowResponse detail))
+    | .error cleanup => pure (.error cleanup)
 
 private abbrev WorkflowCacheLease :=
   Temporal.Worker.WorkflowCache.Lease RetainedWorkflow
@@ -3608,9 +3832,37 @@ private partial def workflowLoop
           | .error cleanup => return .error cleanup
         let terminal := terminalWorkflowReply reply
         let advertiseSticky := prepared.lease.isSome && !terminal
-        match ← completeWorkflowLease runtime task resourceId reply
+        let eagerCompletion ←
+          match ← prepareEagerWorkflowCompletion activities reply with
+          | .ok eager => pure eager
+          | .error error =>
+              -- Reservation failure is worker-fatal, but this Workflow Task
+              -- token was already accepted and still needs one terminal reply.
+              let taskSettlement ←
+                failTaskLease runtime task resourceId error.detail
+              let preparedCleanup ← dropPrepared runtime prepared true
+              match taskSettlement with
+              | .error cleanup => return .error cleanup
+              | .ok () =>
+                  match preparedCleanup with
+                  | .error cleanup => return .error cleanup
+                  | .ok () => return .error error
+        match ← completeWorkflowLease runtime task resourceId
+            eagerCompletion.reply
             advertiseSticky with
         | .ok response =>
+            let eagerSettlement ← handleEagerActivityTasks activities
+              task.workflow_execution
+              (task.workflow_type.map (·.name) |>.getD "")
+              (response.reset_history_event_id == 0)
+              eagerCompletion.reservations response.activity_tasks
+            let followupSettlement ← containUnexpectedFollowupWorkflowTask
+              runtime response.workflow_task
+            -- A completion response has already transferred both token kinds.
+            -- Contain Activities first and the follow-up Workflow token second
+            -- before cache publication or cleanup can block or fail. Retained
+            -- publication still precedes the cache commit inside
+            -- `commitPrepared`.
             let cacheSettlement ←
               if response.reset_history_event_id != 0 then
                 dropPrepared runtime prepared true
@@ -3618,33 +3870,28 @@ private partial def workflowLoop
                 dropPrepared runtime prepared
               else
                 commitPrepared runtime prepared
-            match cacheSettlement with
-            | .error error => return .error error
-            | .ok () => pure ()
-            match ← handleEagerActivityTasks activities
-                response.activity_tasks with
+            -- Failure priority follows the effect order above: transferred
+            -- Activity custody, transferred Workflow custody, then cache state.
+            match eagerSettlement with
             | .error error => pure (.error error)
             | .ok () =>
-                match response.workflow_task with
-                | none =>
-                    workflowLoop runtime signals activities readiness .clear
-                | some followup =>
-                    let detail :=
-                      "Temporal returned an unexpected follow-up workflow task while immediate return was disabled"
-                    if followup.task_token.isEmpty then
-                      pure (.error (.localFailure .workflowResponse detail))
-                    else
-                      let followupResourceId :=
-                        (workflowResourceId? followup.workflow_execution).getD ""
-                      match ← failTaskLease runtime followup
-                          followupResourceId detail with
-                      | .ok () =>
-                          pure (.error (.localFailure .workflowResponse detail))
-                      | .error cleanup => pure (.error cleanup)
+                match followupSettlement with
+                | .error error => pure (.error error)
+                | .ok () =>
+                    match cacheSettlement with
+                    | .error error => pure (.error error)
+                    | .ok () =>
+                        workflowLoop runtime signals activities readiness .clear
         | .error error =>
-            match ← dropPrepared runtime prepared true with
-            | .ok () => pure (.error error)
+            let reservationCleanup ← releaseEagerActivityReservations
+              activities eagerCompletion.reservations
+            let preparedCleanup ← dropPrepared runtime prepared true
+            match reservationCleanup with
             | .error cleanup => pure (.error cleanup)
+            | .ok () =>
+                match preparedCleanup with
+                | .error cleanup => pure (.error cleanup)
+                | .ok () => pure (.error error)
 
 private def finishActivityPollReservation
     (activities : ActivitySupervisor) (slot : ActivitySlot)

@@ -65,7 +65,8 @@ loading, and the certified shared gRPC channel with typed unary calls —
 together with generated canonical Temporal WorkflowService bindings, Worker
 runtime, and the language-neutral full-history and retained-session Workflow
 replay foundation. The Worker supports bounded sticky execution with
-incremental replay and full-history cache-miss recovery.
+incremental replay and full-history cache-miss recovery, plus capacity-reserved
+same-queue eager Activity execution with exact response correlation.
 The Local Activity foundation provides Core-compatible durable markers, typed
 registration, bounded local retry execution, and retained streaming ownership
 across forced heartbeat Workflow Tasks, including durable pre-handoff and
