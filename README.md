@@ -35,8 +35,11 @@ across linked runs, Signals, Queries, Workflow Update start/poll/execute,
 cancellation, termination, and describe.
 
 The Activity Worker owns configurable bounded polling, concurrency
-backpressure, heartbeat liveness, cancellation settlement, registration and
-dispatch, graceful shutdown, and reconnect supervision.  Workflow Task polling
+backpressure, user-driven heartbeat aggregation, cancellation settlement,
+registration and dispatch, graceful shutdown, and reconnect supervision. The
+first explicit heartbeat is sent immediately, rapid successors coalesce to the
+latest details, and a handler which never heartbeats receives no artificial
+liveness. Workflow Task polling
 and execution support a configurable bounded set of task owners.  With multiple
 slots, one slow Workflow Task does not monopolize the worker; all accepted tasks
 are still joined before shutdown completes.

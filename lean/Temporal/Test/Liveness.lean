@@ -10,207 +10,681 @@ private def fail (detail : String) : IO α :=
 private def expect (condition : Bool) (detail : String) : IO Unit := do
   unless condition do fail detail
 
+private def expectEq [BEq α] [Repr α]
+    (actual expected : α) (detail : String) : IO Unit := do
+  unless actual == expected do
+    fail s!"{detail}: expected {repr expected}, got {repr actual}"
+
+private def contains (whole fragment : String) : Bool :=
+  (whole.splitOn fragment).length > 1
+
+private def expectBodyOk [BEq α] [Repr α]
+    (body : Except String α) (expected : α) (detail : String) : IO Unit := do
+  match body with
+  | .ok actual => expectEq actual expected detail
+  | .error error => fail s!"{detail}: body failed with {error}"
+
+private def expectBodyError
+    (body : Except String α) (expected : String) (detail : String) : IO Unit := do
+  match body with
+  | .ok _ => fail s!"{detail}: body unexpectedly completed"
+  | .error actual => expectEq actual expected detail
+
 private def awaitSignal (signal : IO.Promise (Option Unit)) : IO Unit := do
   let some (some ()) ← IO.wait signal.result?
     | fail "test signal was dropped"
 
-private def testHeartbeatCadenceAndCompletion : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
-  let release : IO.Promise (Option Unit) ← IO.Promise.new
-  let ticks ← IO.mkRef 0
-  let heartbeats ← IO.mkRef 0
-  let result : Except Error (Outcome String String) ← execute shutdown
-    (do
-      heartbeats.modify (· + 1)
-      pure (.ok {}))
-    (fun _ => do
-      awaitSignal release
-      pure (.ok "done"))
-    {
-      sleepMs := fun _ => do
-        let tick ← ticks.modifyGet fun value => (value, value + 1)
-        if tick == heartbeatEveryTicks then release.resolve (some ())
-        IO.sleep 1
-    }
-  match result with
-  | .ok (.completed "done") => pure ()
-  | other => fail s!"liveness owner did not return body completion: {repr other}"
-  expect ((← heartbeats.get) == 2)
-    "heartbeat cadence was not immediate and every sixty ticks"
+private def successfulHeartbeat : HeartbeatResponse := {}
+
+/-!
+## User-driven recording and aggregation
+-/
 
 /--
-The exact derivation rule: 80% of a positive configured heartbeat timeout,
-floored at one 500 ms tick, capped at the 30 s default; absent or zero
-timeouts fall back to the default.
+An Activity which does not call its heartbeat capability must not be kept alive
+by its Worker.  Leave the body alive briefly so the owner has an opportunity to
+make an unsolicited call if that behavior regresses.
 -/
-private def testHeartbeatIntervalDerivationRule : IO Unit := do
-  expect (heartbeatIntervalMilliseconds none == 30_000)
-    "an absent heartbeat timeout changed the default interval"
-  expect (heartbeatIntervalMilliseconds (some 0) == 30_000)
-    "a zero heartbeat timeout was not treated as unset"
-  expect (heartbeatIntervalMilliseconds (some 5_000) == 4_000)
-    "the derived interval was not 80% of the configured timeout"
-  expect (heartbeatIntervalMilliseconds (some 500) == 500)
-    "the derived interval lost its one-tick floor"
-  expect (heartbeatIntervalMilliseconds (some 100_000) == 30_000)
-    "the derived interval lost its default cap"
-  expect (heartbeatTicksOf (some 5_000) == 8)
-    "the derived tick cadence changed"
-  expect (heartbeatTicksOf none == heartbeatEveryTicks)
-    "the fallback tick cadence changed"
+private def testNoUnsolicitedHeartbeat : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let calls ← IO.mkRef (0 : Nat)
+  let result : Except Error (Settlement String String String) ← execute shutdown
+    (fun _ => do
+      calls.modify (· + 1)
+      pure (.ok successfulHeartbeat))
+    (fun _ _ _ => do
+      IO.sleep 20
+      pure (.ok "done"))
+  match result with
+  | .ok settlement =>
+      expectBodyOk settlement.body "done"
+        "an un-heartbeated Activity changed its body result"
+      expectEq settlement.latest none
+        "an un-heartbeated Activity gained recorded details"
+  | .error error =>
+      fail s!"an un-heartbeated Activity failed supervision: {repr error}"
+  expectEq (← calls.get) 0
+    "the Worker emitted an unsolicited Activity heartbeat"
+
+/-- The aggregation interval follows Core's default, ratio, and maximum. -/
+private def testHeartbeatThrottleDerivation : IO Unit := do
+  expectEq defaultLocalActivityTimeoutBufferMilliseconds 5_000
+    "the local Activity timeout grace changed"
+  expectEq (heartbeatThrottleMilliseconds none) 30_000
+    "an absent timeout changed the default heartbeat throttle"
+  expectEq (heartbeatThrottleMilliseconds (some 0)) 30_000
+    "a zero timeout was not treated as absent"
+  expectEq (heartbeatThrottleMilliseconds (some 5_000)) 4_000
+    "the heartbeat throttle was not 80% of the task timeout"
+  expectEq (heartbeatThrottleMilliseconds (some 100_000)) 60_000
+    "the heartbeat throttle exceeded the Worker maximum"
 
 /--
-A 5-second task heartbeat timeout derives a 4-second interval (eight ticks):
-the owner heartbeats immediately and again at tick eight.  Under the 30 s
-default cadence only the immediate heartbeat would have been emitted before
-the body completes, so this test fails if the polled timeout stops driving
-the cadence.
+The first user record wakes the owner immediately, while recording itself does
+not wait for the heartbeat RPC.  The callback waits for proof that `record`
+returned; an in-line RPC implementation would deadlock this test.
 -/
-private def testDerivedHeartbeatCadence : IO Unit := do
+private def testFirstHeartbeatIsImmediateAndNonblocking : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
-  let release : IO.Promise (Option Unit) ← IO.Promise.new
-  let ticks ← IO.mkRef 0
-  let heartbeats ← IO.mkRef 0
-  let result : Except Error (Outcome String String) ← execute shutdown
-    (do
-      heartbeats.modify (· + 1)
-      pure (.ok {}))
-    (fun _ => do
-      awaitSignal release
+  let recordReturned : IO.Promise (Option Unit) ← IO.Promise.new
+  let sendStarted : IO.Promise (Option Unit) ← IO.Promise.new
+  let calls ← IO.mkRef (0 : Nat)
+  let result : Except Error (Settlement String String String) ← execute shutdown
+    (fun details => do
+      calls.modify (· + 1)
+      expectEq details "first"
+        "the first heartbeat RPC received different details"
+      sendStarted.resolve (some ())
+      awaitSignal recordReturned
+      pure (.ok successfulHeartbeat))
+    (fun record _ _ => do
+      expect (← record "first")
+        "the live owner rejected its first heartbeat record"
+      recordReturned.resolve (some ())
+      awaitSignal sendStarted
       pure (.ok "done"))
     {
-      sleepMs := fun _ => do
-        let tick ← ticks.modifyGet fun value => (value, value + 1)
-        if tick == 8 then release.resolve (some ())
-        IO.sleep 1
+      sleepMilliseconds := fun _ =>
+        fail "the first heartbeat was delayed behind a throttle timer"
     }
-    (heartbeatTimeoutMilliseconds := some 5_000)
   match result with
-  | .ok (.completed "done") => pure ()
-  | other => fail s!"derived-cadence owner changed its outcome: {repr other}"
-  expect ((← heartbeats.get) == 2)
-    "the heartbeat cadence was not derived from the task heartbeat timeout"
+  | .ok settlement =>
+      expectBodyOk settlement.body "done"
+        "the first-heartbeat body result changed"
+      expectEq settlement.latest (some "first")
+        "the owner did not retain the first user record"
+  | .error error =>
+      fail s!"first-heartbeat supervision failed: {repr error}"
+  expectEq (← calls.get) 1
+    "the first user heartbeat was not sent exactly once"
 
-private def testServerCancellationJoinsBody : IO Unit := do
+/--
+An accepted first record linearizes before the body return which follows it.
+Even when the body has already settled before supervision begins, the owner
+must start that report before closing its heartbeat state.
+-/
+private def testAcceptedFirstHeartbeatPrecedesSettlement : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
-  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
-  let result ← execute shutdown
-    (pure (.ok { cancel_requested := true }))
-    (fun cancellation => do
+  let bodyReturned : IO.Promise (Option Unit) ← IO.Promise.new
+  let sent ← IO.mkRef (#[] : Array String)
+  let result : Except Error (Settlement String String String) ← execute shutdown
+    (fun details => do
+      sent.modify (·.push details)
+      pure (.ok successfulHeartbeat))
+    (fun record _ _ => do
+      expect (← record "accepted-first")
+        "the live owner rejected the body's first heartbeat"
+      bodyReturned.resolve (some ())
+      pure (.ok "done"))
+    { beforeSupervise := awaitSignal bodyReturned }
+  match result with
+  | .ok settlement =>
+      expectBodyOk settlement.body "done"
+        "the immediately settled body changed its result"
+      expectEq settlement.latest (some "accepted-first")
+        "the immediately settled body lost its accepted heartbeat"
+      expectEq settlement.pending none
+        "the flushed first heartbeat remained pending at settlement"
+  | .error error =>
+      fail s!"accepted-first-heartbeat supervision failed: {repr error}"
+  expectEq (← sent.get) #["accepted-first"]
+    "the accepted first heartbeat was not sent before settlement"
+
+/--
+Body completion remains authoritative over late server control flags, but a
+final NOT_FOUND response proves the token is already gone and must survive in
+the settlement so the runtime can suppress its terminal RPC.
+-/
+private def testFinalHeartbeatNotFoundSurvivesFastCompletion : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let bodyReturned : IO.Promise (Option Unit) ← IO.Promise.new
+  let calls ← IO.mkRef (0 : Nat)
+  let result : Except Error (Settlement String String String) ← execute shutdown
+    (fun details => do
+      calls.modify (· + 1)
+      expectEq details "final-progress"
+        "the final NOT_FOUND heartbeat received different details"
+      pure (.error .notFound))
+    (fun record _ _ => do
+      expect (← record "final-progress")
+        "the live owner rejected its final heartbeat"
+      bodyReturned.resolve (some ())
+      pure (.ok "done"))
+    { beforeSupervise := awaitSignal bodyReturned }
+  let expected : CancellationInfo := { primary := .notFound }
+  match result with
+  | .ok settlement =>
+      expectBodyOk settlement.body "done"
+        "final NOT_FOUND changed the completed body result"
+      expectEq settlement.interruption (some expected)
+        "final NOT_FOUND lost task-token ownership evidence"
+      expect settlement.suppressSettlement
+        "final NOT_FOUND did not suppress terminal settlement"
+      expectEq settlement.latest (some "final-progress")
+        "final NOT_FOUND lost the latest heartbeat details"
+  | .error error =>
+      fail s!"final-NOT_FOUND supervision failed: {repr error}"
+  expectEq (← calls.get) 1
+    "the final NOT_FOUND heartbeat was not attempted exactly once"
+
+/--
+Shutdown may win while a heartbeat is in flight. The owner still joins and
+inspects that exact report, so a concurrent NOT_FOUND prevents the later
+WorkerShutdown failure RPC from targeting a vanished token.
+-/
+private def testShutdownInspectsInFlightNotFound : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let bodyObservedShutdown : IO.Promise (Option Unit) ← IO.Promise.new
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun details => do
+      expectEq details "in-flight"
+        "the shutdown-racing heartbeat received different details"
+      shutdown.cancel
+      awaitSignal bodyObservedShutdown
+      pure (.error .notFound))
+    (fun record _ cancellation => do
+      expect (← record "in-flight")
+        "the owner rejected the shutdown-racing heartbeat"
       cancellation.wait
-      bodyExited.resolve (some ())
-      pure (.error "canceled" : Except String Unit))
-    { sleepMs := fun _ => fail "canceled activity unexpectedly slept" }
+      bodyObservedShutdown.resolve (some ())
+      pure (.error "shutdown"))
   match result with
-  | .ok (.canceled true) => pure ()
-  | other => fail s!"server cancellation changed outcome: {repr other}"
-  expect (← bodyExited.isResolved)
-    "server cancellation returned before the body acknowledged and joined"
+  | .ok settlement =>
+      expectBodyError settlement.body "shutdown"
+        "shutdown/NOT_FOUND changed the joined body result"
+      expect settlement.suppressSettlement
+        "shutdown discarded in-flight NOT_FOUND ownership evidence"
+      let some info := settlement.interruption
+        | fail "shutdown/NOT_FOUND omitted interruption evidence"
+      expectEq info.primary .workerShutdown
+        "the selected shutdown event lost first-interruption precedence"
+  | .error error =>
+      fail s!"shutdown/in-flight-NOT_FOUND supervision failed: {repr error}"
 
-private def testShutdownCancellationJoinsBody : IO Unit := do
+/--
+The first record is sent as A. Records B and C made before the throttle opens
+coalesce to C, while `latest` still proves that the user record was retained.
+-/
+private def testRapidHeartbeatsCoalesceLatest : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let clock ← IO.mkRef (100 : Nat)
+  let delays ← IO.mkRef (#[] : Array Nat)
+  let sent ← IO.mkRef (#[] : Array String)
+  let releaseBody : IO.Promise (Option Unit) ← IO.Promise.new
+  let result : Except Error (Settlement String String String) ← execute shutdown
+    (fun details => do
+      sent.modify (·.push details)
+      if details == "C" then releaseBody.resolve (some ())
+      pure (.ok successfulHeartbeat))
+    (fun record _ _ => do
+      expect (← record "A") "the owner rejected heartbeat A"
+      expect (← record "B") "the owner rejected heartbeat B"
+      expect (← record "C") "the owner rejected heartbeat C"
+      awaitSignal releaseBody
+      pure (.ok "done"))
+    {
+      nowMilliseconds := clock.get
+      sleepMilliseconds := fun milliseconds => do
+        delays.modify (·.push milliseconds)
+        clock.modify (· + milliseconds)
+        IO.sleep 1
+    }
+    (defaultThrottleMilliseconds := 4_000)
+  match result with
+  | .ok settlement =>
+      expectBodyOk settlement.body "done"
+        "the coalesced-heartbeat body result changed"
+      expectEq settlement.latest (some "C")
+        "the latest user heartbeat was not retained"
+      expectEq settlement.pending none
+        "a sent coalesced heartbeat remained pending"
+  | .error error =>
+      fail s!"coalesced-heartbeat supervision failed: {repr error}"
+  expectEq (← sent.get) #["A", "C"]
+    "rapid A/B/C heartbeats were not sent as A followed by latest C"
+  let waits ← delays.get
+  expect (waits.size > 0)
+    "coalesced heartbeats did not wait for the throttle"
+  expectEq waits[0]! 4_000
+    "coalesced heartbeats used the wrong aggregation throttle"
+
+/-!
+## Server and transport interruption
+-/
+
+private def checkControlResponse
+    (response : HeartbeatResponse)
+    (expected : CancellationInfo)
+    (label : String) : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let observed ← IO.mkRef (none : Option CancellationInfo)
+  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun details => do
+      expectEq details "control"
+        s!"{label} heartbeat received different details"
+      pure (.ok response))
+    (fun record cancellationInfo cancellation => do
+      expect (← record "control")
+        s!"{label} heartbeat record was rejected"
+      cancellation.wait
+      observed.set (← cancellationInfo)
+      bodyExited.resolve (some ())
+      pure (.error "acknowledged"))
+  match result with
+  | .ok settlement =>
+      expectBodyError settlement.body "acknowledged"
+        s!"{label} changed the joined body result"
+      expectEq settlement.interruption (some expected)
+        s!"{label} changed the settlement cancellation information"
+  | .error error =>
+      fail s!"{label} supervision failed: {repr error}"
+  expect (← bodyExited.isResolved)
+    s!"{label} returned before the canceled body joined"
+  expectEq (← observed.get) (some expected)
+    s!"{label} was not visible through the body cancellation-info capability"
+
+/-- Cancel takes precedence over reset and pause, without discarding flags. -/
+private def testControlFlagsAndPrecedence : IO Unit := do
+  checkControlResponse
+    {
+      cancel_requested := true
+      activity_reset := true
+      activity_paused := true
+    }
+    {
+      primary := .serverCancelled
+      cancelRequested := true
+      activityReset := true
+      activityPaused := true
+    }
+    "cancel/reset/pause response"
+  checkControlResponse
+    { activity_reset := true, activity_paused := true }
+    {
+      primary := .serverReset
+      activityReset := true
+      activityPaused := true
+    }
+    "reset/pause response"
+  checkControlResponse
+    { activity_paused := true }
+    { primary := .serverPaused, activityPaused := true }
+    "pause response"
+
+/--
+Server cancellation wakes the body but does not evict its heartbeat owner.
+Cleanup may continue heartbeating until the body returns its acknowledgment.
+-/
+private def testCancellationCleanupHeartbeatIsSent : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let clock ← IO.mkRef (0 : Nat)
+  let sent ← IO.mkRef (#[] : Array String)
+  let cleanupSent : IO.Promise (Option Unit) ← IO.Promise.new
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun details => do
+      sent.modify (·.push details)
+      if details == "request-cancel" then
+        pure (.ok { cancel_requested := true })
+      else if details == "cleanup-progress" then
+        cleanupSent.resolve (some ())
+        pure (.ok successfulHeartbeat)
+      else
+        fail s!"unexpected cancellation-cleanup heartbeat: {details}")
+    (fun record _ cancellation => do
+      expect (← record "request-cancel")
+        "the owner rejected the cancellation-triggering heartbeat"
+      cancellation.wait
+      expect (← record "cleanup-progress")
+        "the canceled Activity's live heartbeat owner rejected cleanup progress"
+      awaitSignal cleanupSent
+      pure (.error "acknowledged"))
+    {
+      nowMilliseconds := clock.get
+      sleepMilliseconds := fun milliseconds => do
+        clock.modify (· + milliseconds)
+        IO.sleep 1
+    }
+    (defaultThrottleMilliseconds := 10)
+  let expected : CancellationInfo := {
+    primary := .serverCancelled
+    cancelRequested := true
+  }
+  match result with
+  | .ok settlement =>
+      expectBodyError settlement.body "acknowledged"
+        "cleanup heartbeating changed the canceled body result"
+      expectEq settlement.interruption (some expected)
+        "cleanup heartbeating changed cancellation evidence"
+      expect (!settlement.suppressSettlement)
+        "server cancellation incorrectly discarded terminal ownership"
+  | .error error =>
+      fail s!"cancellation-cleanup heartbeat supervision failed: {repr error}"
+  expectEq (← sent.get) #["request-cancel", "cleanup-progress"]
+    "the heartbeat owner stopped before cancellation cleanup completed"
+
+/-- Ordinary heartbeat RPC errors are reported but do not stop the Activity. -/
+private def testGenericHeartbeatFailureIsNonfatal : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let reported : IO.Promise (Option Unit) ← IO.Promise.new
+  let reports ← IO.mkRef (#[] : Array String)
+  let wasCancelled ← IO.mkRef false
+  let observedInfo ← IO.mkRef (none : Option CancellationInfo)
+  let result : Except Error (Settlement String String String) ← execute shutdown
+    (fun _ => pure (.error (.other "network unavailable")))
+    (fun record cancellationInfo cancellation => do
+      expect (← record "retry-later")
+        "the generic-error heartbeat record was rejected"
+      awaitSignal reported
+      wasCancelled.set (← cancellation.isCancelled)
+      observedInfo.set (← cancellationInfo)
+      pure (.ok "continued"))
+    {
+      reportHeartbeatFailure := fun detail => do
+        reports.modify (·.push detail)
+        reported.resolve (some ())
+    }
+  match result with
+  | .ok settlement =>
+      expectBodyOk settlement.body "continued"
+        "an ordinary heartbeat failure changed the body result"
+      expectEq settlement.interruption none
+        "an ordinary heartbeat failure became an interruption"
+      expectEq settlement.latest (some "retry-later")
+        "an ordinary heartbeat failure lost the user record"
+  | .error error =>
+      fail s!"an ordinary heartbeat failure killed supervision: {repr error}"
+  expectEq (← wasCancelled.get) false
+    "an ordinary heartbeat failure canceled the Activity"
+  expectEq (← observedInfo.get) none
+    "an ordinary heartbeat failure published cancellation information"
+  let messages ← reports.get
+  expectEq messages.size 1
+    "an ordinary heartbeat failure was not reported exactly once"
+  expect (contains messages[0]! "network unavailable")
+    "the heartbeat failure report lost its cause"
+
+/-- NotFound means the server no longer owns the task token. -/
+private def testNotFoundInterruptsAndJoinsBody : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let observed ← IO.mkRef (none : Option CancellationInfo)
+  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun _ => pure (.error .notFound))
+    (fun record cancellationInfo cancellation => do
+      expect (← record "lost-token")
+        "the NotFound heartbeat record was rejected"
+      cancellation.wait
+      expect (!(← record "after-token-loss"))
+        "the owner accepted a heartbeat after losing the task token"
+      observed.set (← cancellationInfo)
+      bodyExited.resolve (some ())
+      pure (.error "stopped"))
+  let expected : CancellationInfo := { primary := .notFound }
+  match result with
+  | .ok settlement =>
+      expectBodyError settlement.body "stopped"
+        "NotFound changed the joined body result"
+      expectEq settlement.interruption (some expected)
+        "NotFound changed the settlement interruption"
+      expect settlement.suppressSettlement
+        "NotFound did not suppress terminal settlement"
+  | .error error =>
+      fail s!"NotFound supervision failed: {repr error}"
+  expect (← bodyExited.isResolved)
+    "NotFound returned before the Activity body joined"
+  expectEq (← observed.get) (some expected)
+    "NotFound was not visible to the Activity body"
+  expect CancellationReason.notFound.suppressesSettlement
+    "NotFound no longer suppresses an invalid terminal settlement"
+
+/-- The local heartbeat deadline applies even when the Activity never records. -/
+private def testHeartbeatTimeoutInterruptsAndJoinsBody : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let clock ← IO.mkRef (0 : Nat)
+  let delays ← IO.mkRef (#[] : Array Nat)
+  let heartbeatCalls ← IO.mkRef (0 : Nat)
+  let observed ← IO.mkRef (none : Option CancellationInfo)
+  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun _ => do
+      heartbeatCalls.modify (· + 1)
+      pure (.ok successfulHeartbeat))
+    (fun _ cancellationInfo cancellation => do
+      cancellation.wait
+      observed.set (← cancellationInfo)
+      bodyExited.resolve (some ())
+      pure (.error "timed out"))
+    {
+      nowMilliseconds := clock.get
+      sleepMilliseconds := fun milliseconds => do
+        delays.modify (·.push milliseconds)
+        clock.modify (· + milliseconds)
+    }
+    (heartbeatTimeoutMilliseconds := some 100)
+    (localTimeoutBufferMilliseconds := 0)
+  let expected : CancellationInfo := { primary := .timedOut }
+  match result with
+  | .ok settlement =>
+      expectBodyError settlement.body "timed out"
+        "heartbeat timeout changed the joined body result"
+      expectEq settlement.interruption (some expected)
+        "heartbeat timeout changed the settlement interruption"
+      expect settlement.suppressSettlement
+        "heartbeat timeout did not suppress terminal settlement"
+      expectEq settlement.latest none
+        "heartbeat timeout manufactured heartbeat details"
+  | .error error =>
+      fail s!"heartbeat-timeout supervision failed: {repr error}"
+  expect (← bodyExited.isResolved)
+    "heartbeat timeout returned before the Activity body joined"
+  expectEq (← observed.get) (some expected)
+    "heartbeat timeout was not visible to the Activity body"
+  expectEq (← heartbeatCalls.get) 0
+    "heartbeat timeout caused an unsolicited heartbeat"
+  let waits ← delays.get
+  expect (waits.size > 0) "heartbeat timeout did not arm a local timer"
+  expectEq waits[0]! 100 "heartbeat timeout armed the wrong local deadline"
+
+/-- A completed report resets heartbeat timeout from completion, including grace. -/
+private def testHeartbeatCompletionResetsBufferedTimeout : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let clock ← IO.mkRef (0 : Nat)
+  let bodyRecorded : IO.Promise (Option Unit) ← IO.Promise.new
+  let delays ← IO.mkRef (#[] : Array Nat)
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun details => do
+      expectEq details "reset-deadline"
+        "the timeout-reset heartbeat received different details"
+      clock.modify (· + 40)
+      pure (.ok successfulHeartbeat))
+    (fun record _ cancellation => do
+      expect (← record "reset-deadline")
+        "the owner rejected the timeout-reset heartbeat"
+      bodyRecorded.resolve (some ())
+      cancellation.wait
+      pure (.error "timed out after reset"))
+    {
+      nowMilliseconds := clock.get
+      sleepMilliseconds := fun milliseconds => do
+        delays.modify (·.push milliseconds)
+        clock.modify (· + milliseconds)
+      beforeSupervise := awaitSignal bodyRecorded
+    }
+    (heartbeatTimeoutMilliseconds := some 100)
+    (localTimeoutBufferMilliseconds := 25)
+  match result with
+  | .ok settlement =>
+      expectBodyError settlement.body "timed out after reset"
+        "the reset heartbeat timeout changed the body result"
+      expect settlement.suppressSettlement
+        "the reset heartbeat timeout did not suppress terminal settlement"
+  | .error error =>
+      fail s!"heartbeat-timeout reset supervision failed: {repr error}"
+  let waits ← delays.get
+  expect (waits.size > 0)
+    "the reset heartbeat timeout did not arm its replacement timer"
+  expectEq waits[0]! 125
+    "heartbeat completion did not reset timeout plus local grace"
+
+/-- Start-to-close is locally enforced even when no heartbeat timeout exists. -/
+private def testStartToCloseTimeoutInterruptsAndJoinsBody : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let clock ← IO.mkRef (0 : Nat)
+  let delays ← IO.mkRef (#[] : Array Nat)
+  let heartbeatCalls ← IO.mkRef (0 : Nat)
+  let observed ← IO.mkRef (none : Option CancellationInfo)
+  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun _ => do
+      heartbeatCalls.modify (· + 1)
+      pure (.ok successfulHeartbeat))
+    (fun _ cancellationInfo cancellation => do
+      cancellation.wait
+      observed.set (← cancellationInfo)
+      bodyExited.resolve (some ())
+      pure (.error "start-to-close timed out"))
+    {
+      nowMilliseconds := clock.get
+      sleepMilliseconds := fun milliseconds => do
+        delays.modify (·.push milliseconds)
+        clock.modify (· + milliseconds)
+    }
+    (startToCloseTimeoutMilliseconds := some 75)
+    (localTimeoutBufferMilliseconds := 0)
+  let expected : CancellationInfo := { primary := .timedOut }
+  match result with
+  | .ok settlement =>
+      expectBodyError settlement.body "start-to-close timed out"
+        "start-to-close timeout changed the joined body result"
+      expectEq settlement.interruption (some expected)
+        "start-to-close timeout changed the settlement interruption"
+      expect settlement.suppressSettlement
+        "start-to-close timeout did not suppress terminal settlement"
+      expectEq settlement.latest none
+        "start-to-close timeout manufactured heartbeat details"
+  | .error error =>
+      fail s!"start-to-close supervision failed: {repr error}"
+  expect (← bodyExited.isResolved)
+    "start-to-close timeout returned before the Activity body joined"
+  expectEq (← observed.get) (some expected)
+    "start-to-close timeout was not visible to the Activity body"
+  expectEq (← heartbeatCalls.get) 0
+    "start-to-close timeout caused an unsolicited heartbeat"
+  let waits ← delays.get
+  expect (waits.size > 0) "start-to-close timeout did not arm a local timer"
+  expectEq waits[0]! 75
+    "start-to-close timeout armed the wrong local deadline"
+
+/-!
+## Local ownership failures
+-/
+
+private def testShutdownInterruptsAndJoinsBody : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
   shutdown.cancel
+  let heartbeatCalls ← IO.mkRef (0 : Nat)
+  let observed ← IO.mkRef (none : Option CancellationInfo)
   let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
-  let heartbeatCalls ← IO.mkRef 0
-  let result : Except Error (Outcome String Unit) ← execute shutdown
-    (do heartbeatCalls.modify (· + 1); pure (.ok {}))
-    (fun cancellation => do
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun _ => do
+      heartbeatCalls.modify (· + 1)
+      pure (.ok successfulHeartbeat))
+    (fun _ cancellationInfo cancellation => do
       cancellation.wait
+      observed.set (← cancellationInfo)
       bodyExited.resolve (some ())
-      pure (.error "shutdown" : Except String Unit))
+      pure (.error "shutdown"))
+  let expected : CancellationInfo := { primary := .workerShutdown }
   match result with
-  -- A worker-local shutdown carries no server cancellation request, so its
-  -- outcome must be distinguishable from a heartbeat-observed cancellation:
-  -- settling it as CANCELED is rejected by the Temporal frontend.
-  | .ok (.canceled false) => pure ()
-  | other => fail s!"worker shutdown changed outcome: {repr other}"
+  | .ok settlement =>
+      expectBodyError settlement.body "shutdown"
+        "Worker shutdown changed the joined body result"
+      expectEq settlement.interruption (some expected)
+        "Worker shutdown changed the settlement interruption"
+      expect (!settlement.suppressSettlement)
+        "Worker shutdown incorrectly discarded terminal ownership"
+  | .error error =>
+      fail s!"Worker shutdown supervision failed: {repr error}"
   expect (← bodyExited.isResolved)
-    "worker shutdown returned before the body acknowledged and joined"
-  expect ((← heartbeatCalls.get) == 0)
-    "a shut-down activity emitted a heartbeat"
-
-private def testHeartbeatFailureCancelsBody : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
-  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
-  let result : Except Error (Outcome String Unit) ← execute shutdown
-    (pure (.error "network down"))
-    (fun cancellation => do
-      cancellation.wait
-      bodyExited.resolve (some ())
-      pure (.error "canceled" : Except String Unit))
-  match result with
-  | .error (.heartbeat "network down") => pure ()
-  | other => fail s!"heartbeat failure classification changed: {repr other}"
-  expect (← bodyExited.isResolved)
-    "heartbeat failure abandoned the activity body"
-
-private def testBodyFailure : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
-  let result : Except Error (Outcome String Unit) ← execute shutdown
-    (pure (.ok {}))
-    (fun _ => pure (.error "agent failed" : Except String Unit))
-    { sleepMs := fun _ => IO.sleep 1 }
-  match result with
-  | .ok (.failed "agent failed") => pure ()
-  | other => fail s!"body failure outcome changed: {repr other}"
-
-private def testTimerFailureCancelsAndJoinsBody : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
-  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
-  let result : Except Error (Outcome String Unit) ← execute shutdown
-    (pure (.ok {}))
-    (fun cancellation => do
-      cancellation.wait
-      bodyExited.resolve (some ())
-      pure (.error "timer failed" : Except String Unit))
-    { sleepMs := fun _ => throw (IO.userError "injected timer failure") }
-  match result with
-  | .error .timer => pure ()
-  | other => fail s!"timer failure changed classification: {repr other}"
-  expect (← bodyExited.isResolved)
-    "timer failure returned before the activity body joined"
+    "Worker shutdown returned before the Activity body joined"
+  expectEq (← observed.get) (some expected)
+    "Worker shutdown was not visible to the Activity body"
+  expectEq (← heartbeatCalls.get) 0
+    "a shut-down Activity emitted a heartbeat"
 
 private def testBodyTaskExceptionIsJoinFailure : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
-  let result : Except Error (Outcome String Unit) ← execute shutdown
-    (pure (.ok {}))
-    (fun _ =>
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun _ => pure (.ok successfulHeartbeat))
+    (fun _ _ _ =>
       (throw (IO.userError "injected body task exception") :
         IO (Except String Unit)))
-    { sleepMs := fun _ => IO.sleep 1 }
   match result with
   | .error .bodyJoin => pure ()
-  | other => fail s!"body task exception changed classification: {repr other}"
+  | .error error =>
+      fail s!"body task exception changed classification: {repr error}"
+  | .ok _ =>
+      fail "body task exception unexpectedly produced a settlement"
 
 private def testPostAllocationExceptionCancelsAndJoinsBody : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
   let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
-  let result : Except Error (Outcome String Unit) ← execute shutdown
-    (pure (.ok {}))
-    (fun cancellation => do
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun _ => pure (.ok successfulHeartbeat))
+    (fun _ _ cancellation => do
       cancellation.wait
       bodyExited.resolve (some ())
-      pure (.error "supervisor exception" : Except String Unit))
+      pure (.error "supervisor exception"))
     {
       beforeSupervise :=
         throw (IO.userError "injected post-allocation supervisor exception")
     }
   match result with
   | .error .supervisorException => pure ()
-  | other =>
-      fail s!"post-allocation exception changed classification: {repr other}"
+  | .error error =>
+      fail s!"post-allocation exception changed classification: {repr error}"
+  | .ok _ =>
+      fail "post-allocation exception unexpectedly produced a settlement"
   expect (← bodyExited.isResolved)
-    "post-allocation supervisor exception abandoned the activity body"
+    "post-allocation supervisor exception abandoned the Activity body"
 
 def run : IO Unit := do
-  testHeartbeatCadenceAndCompletion
-  testHeartbeatIntervalDerivationRule
-  testDerivedHeartbeatCadence
-  testServerCancellationJoinsBody
-  testShutdownCancellationJoinsBody
-  testHeartbeatFailureCancelsBody
-  testBodyFailure
-  testTimerFailureCancelsAndJoinsBody
+  testNoUnsolicitedHeartbeat
+  testHeartbeatThrottleDerivation
+  testFirstHeartbeatIsImmediateAndNonblocking
+  testAcceptedFirstHeartbeatPrecedesSettlement
+  testFinalHeartbeatNotFoundSurvivesFastCompletion
+  testShutdownInspectsInFlightNotFound
+  testRapidHeartbeatsCoalesceLatest
+  testControlFlagsAndPrecedence
+  testCancellationCleanupHeartbeatIsSent
+  testGenericHeartbeatFailureIsNonfatal
+  testNotFoundInterruptsAndJoinsBody
+  testHeartbeatTimeoutInterruptsAndJoinsBody
+  testHeartbeatCompletionResetsBufferedTimeout
+  testStartToCloseTimeoutInterruptsAndJoinsBody
+  testShutdownInterruptsAndJoinsBody
   testBodyTaskExceptionIsJoinFailure
   testPostAllocationExceptionCancelsAndJoinsBody
   IO.println "Temporal activity liveness tests passed"

@@ -1,21 +1,21 @@
 import Temporal.Cancellation
 import Temporal.Proto.WorkerWire
+import Std.Sync.Mutex
 
 /-!
-# Activity liveness owner
+# Activity heartbeat and cancellation owner
 
-An activity body may run for hours.  This owner keeps the task heartbeat-live
-independently of the body, observes both worker shutdown and server-requested
-cancellation every 500 ms, and does not return until the exact body task has
-acknowledged cancellation and joined.
+Temporal Activity heartbeats are user-driven. An Activity which never records
+a heartbeat must not acquire artificial liveness from its Worker. This owner
+therefore sends nothing until the Activity records details, sends the first
+record immediately, and coalesces later records to the latest value while the
+per-task throttle interval is active.
 
-The cadence is an immediate heartbeat, a liveness tick every 500 ms, and
-another heartbeat every derived interval.  The interval rule is exact: with a
-positive per-task heartbeat timeout (from the polled
-`PollActivityTaskQueueResponse.heartbeat_timeout`), heartbeat at 80% of that
-timeout — the reference SDKs' throttle convention — floored at one 500 ms
-tick and capped at the 30-second default; with no configured timeout, use the
-30-second default (sixty ticks).
+The same owner observes heartbeat cancellation responses, local heartbeat
+timeouts, and Worker shutdown. It signals the exact Activity-body cancellation
+token and then joins that body without choosing its application result for it:
+after a cancellation notification, an Activity may still complete, fail, or
+explicitly acknowledge cancellation.
 -/
 
 namespace Temporal.Worker.Liveness
@@ -24,68 +24,268 @@ abbrev Cancellation := Temporal.Cancellation
 abbrev HeartbeatResponse :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse
 
-def tickMilliseconds : Nat := 500
-def heartbeatEveryTicks : Nat := 60
+/-- The default aggregation interval when no heartbeat timeout is configured. -/
+def defaultHeartbeatThrottleMilliseconds : Nat := 30_000
 
-/-- Fallback heartbeat interval when a task carries no heartbeat timeout. -/
-def defaultHeartbeatIntervalMilliseconds : Nat :=
-  tickMilliseconds * heartbeatEveryTicks
+/-- A Worker never aggregates user heartbeats for longer than this interval. -/
+def maximumHeartbeatThrottleMilliseconds : Nat := 60_000
 
 /--
-Heartbeat interval for one task.  Rule: with a positive configured heartbeat
-timeout, 80% of that timeout, floored at one `tickMilliseconds` tick and
-capped at `defaultHeartbeatIntervalMilliseconds`; otherwise the default.
+Grace added to local Activity timers so the server remains the authoritative
+timeout owner instead of racing an SDK-side cancellation at the same instant.
 -/
-def heartbeatIntervalMilliseconds
-    (heartbeatTimeoutMilliseconds : Option Nat) : Nat :=
-  match heartbeatTimeoutMilliseconds with
-  | none => defaultHeartbeatIntervalMilliseconds
-  | some 0 => defaultHeartbeatIntervalMilliseconds
-  | some timeout =>
-      max tickMilliseconds
-        (min defaultHeartbeatIntervalMilliseconds (timeout * 4 / 5))
+def defaultLocalActivityTimeoutBufferMilliseconds : Nat := 5_000
 
-/-- Liveness ticks between heartbeats for one task's derived interval. -/
-def heartbeatTicksOf (heartbeatTimeoutMilliseconds : Option Nat) : Nat :=
-  max 1
-    (heartbeatIntervalMilliseconds heartbeatTimeoutMilliseconds /
-      tickMilliseconds)
+/--
+Temporal Core's aggregation rule: 80% of a positive heartbeat timeout,
+capped by the Worker maximum; absent and zero timeouts use the Worker default.
+-/
+def heartbeatThrottleMilliseconds
+    (heartbeatTimeoutMilliseconds : Option Nat)
+    (defaultMilliseconds : Nat := defaultHeartbeatThrottleMilliseconds)
+    (maximumMilliseconds : Nat := maximumHeartbeatThrottleMilliseconds) : Nat :=
+  min maximumMilliseconds <| match heartbeatTimeoutMilliseconds with
+  | none | some 0 => defaultMilliseconds
+  | some timeout => timeout * 4 / 5
 
-inductive Outcome (ε α : Type) where
-  | completed (value : α)
-  | failed (detail : ε)
-  /--
-  The body was cancelled and joined.  `serverRequested` is true only when the
-  Temporal server itself reported `cancel_requested` through this task's
-  heartbeat.  The distinction is load-bearing for settlement:
-  `RespondActivityTaskCanceled` is only legal after the server recorded a
-  cancellation request, so a worker-local shutdown interruption
-  (`serverRequested = false`) must settle as a failure instead.  This mirrors
-  the Java Temporal SDK, which reaches a canceled respond only through
-  `ActivityCanceledException` raised by a heartbeat that observed the server's
-  cancellation request; any other local abort settles through
-  `RespondActivityTaskFailed`.
-  -/
-  | canceled (serverRequested : Bool)
-deriving Repr
+/-- A heartbeat RPC failure which changes Activity ownership. -/
+inductive HeartbeatFailure where
+  /-- The server no longer owns this Activity task token. -/
+  | notFound
+  /-- A reportable transport/application failure; the Activity keeps running. -/
+  | other (detail : String)
+deriving BEq, DecidableEq, Repr
 
+/-- The first external reason delivered to one Activity body. -/
+inductive CancellationReason where
+  | serverCancelled
+  | serverReset
+  | serverPaused
+  | notFound
+  | timedOut
+  | workerShutdown
+deriving BEq, DecidableEq, Repr
+
+namespace CancellationReason
+
+def isServerControl : CancellationReason → Bool
+  | .serverCancelled | .serverReset | .serverPaused => true
+  | .notFound | .timedOut | .workerShutdown => false
+
+def suppressesSettlement : CancellationReason → Bool
+  | .notFound | .timedOut => true
+  | _ => false
+
+end CancellationReason
+
+/--
+Cancellation evidence delivered to an Activity. `primary` follows Temporal's
+cancel > reset > pause precedence, while the individual response flags remain
+available to application code which needs the complete server notification.
+-/
+structure CancellationInfo where
+  primary : CancellationReason
+  cancelRequested : Bool := false
+  activityPaused : Bool := false
+  activityReset : Bool := false
+deriving BEq, DecidableEq, Repr
+
+/--
+The body result plus the heartbeat evidence retained by its owner. `latest`
+tracks the latest user record independently of whether it reached the server;
+`pending` is the latest record not yet sent and is used to flush cancellation
+details before a legal canceled response.
+-/
+structure Settlement (Details Error Value : Type) where
+  body : Except Error Value
+  interruption : Option CancellationInfo
+  /-- The server no longer owns the task token, so no terminal RPC is legal. -/
+  suppressSettlement : Bool := false
+  latest : Option Details
+  pending : Option Details
+
+/-- Failures of local task/timer ownership, not ordinary heartbeat RPC errors. -/
 inductive Error where
   | allocation
-  | heartbeat (detail : String)
-  | heartbeatException
+  | clock
   | timer
   | bodyJoin
   | supervisorException
 deriving BEq, DecidableEq, Repr
 
+private def systemSleepMilliseconds (milliseconds : Nat) : IO Unit := do
+  let sleeper ← (Std.Async.Sleep.mk
+    (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
+  discard <| (Std.Async.Selectable.one #[
+    Std.Async.Selectable.case sleeper.selector fun _ => pure ()
+  ]).block
+
+/-- Replaceable clock, timer, and reporting seams for deterministic tests. -/
 structure Effects where
-  sleepMs : Nat → IO Unit := fun milliseconds =>
-    IO.sleep (UInt32.ofNat milliseconds)
+  nowMilliseconds : IO Nat := IO.monoMsNow
+  sleepMilliseconds : Nat → IO Unit := systemSleepMilliseconds
+  reportHeartbeatFailure : String → IO Unit := fun detail => do
+    try IO.eprintln detail catch _ => pure ()
   /-- Post-allocation seam; production leaves this as the no-op default. -/
   beforeSupervise : IO Unit := pure ()
 
+private structure State (Details : Type) where
+  wake : Cancellation
+  /-- The first record is retained separately so a rapid successor cannot replace it. -/
+  immediate : Option Details := none
+  /-- Latest record after the first, coalesced while a send is in flight/throttled. -/
+  pending : Option Details := none
+  latest : Option Details := none
+  recordingStarted : Bool := false
+  interruption : Option CancellationInfo := none
+  suppressSettlement : Bool := false
+  heartbeatOwnerStopped : Bool := false
+  closed : Bool := false
+
+private def State.stopsHeartbeatOwner (state : State Details) : Bool :=
+  state.heartbeatOwnerStopped
+
+private structure Snapshot (Details : Type) where
+  interruption : Option CancellationInfo
+  suppressSettlement : Bool
+  latest : Option Details
+  pending : Option Details
+
 private abbrev BodyTask (ε α : Type) :=
   Task (Except IO.Error (Except ε α))
+
+private def record
+    (state : Std.Mutex (State Details)) (details : Details) : IO Bool := do
+  let replacement ← Cancellation.create
+  let wake? ← state.atomically do
+    let current ← get
+    if current.closed || current.stopsHeartbeatOwner then
+      pure none
+    else
+      let next := if current.recordingStarted then
+        { current with
+          wake := replacement
+          pending := some details
+          latest := some details }
+      else
+        { current with
+          wake := replacement
+          immediate := some details
+          latest := some details
+          recordingStarted := true }
+      set next
+      pure (some current.wake)
+  match wake? with
+  | none => pure false
+  | some wake =>
+      wake.cancel
+      pure true
+
+private def interruption?
+    (state : Std.Mutex (State Details)) : IO (Option CancellationInfo) :=
+  state.atomically do pure (← get).interruption
+
+private def latchInterruption
+    (state : Std.Mutex (State Details))
+    (info : CancellationInfo) : IO Bool :=
+  state.atomically do
+    let current ← get
+    let isNotFound := info.primary == CancellationReason.notFound
+    if current.closed && !isNotFound then
+      pure false
+    else
+      let isFirst := current.interruption.isNone
+      set { current with
+        interruption := current.interruption.orElse fun _ => some info
+        suppressSettlement := current.suppressSettlement ||
+          info.primary.suppressesSettlement
+        heartbeatOwnerStopped := current.heartbeatOwnerStopped ||
+          info.primary.suppressesSettlement ||
+          info.primary == CancellationReason.workerShutdown }
+      pure (isFirst && !current.closed)
+
+private structure WorkObservation (Details : Type) where
+  wake : Cancellation
+  details : Option Details
+  hasPending : Bool
+  stopped : Bool
+
+/--
+Atomically pair work selection with the exact wake generation which follows
+it. A record before this transaction is returned as work; a record after it
+cancels the returned wake, so no first heartbeat can be lost between a take
+and a subscription.
+-/
+private def takeReady
+    (state : Std.Mutex (State Details)) (pendingIsDue : Bool) :
+    IO (WorkObservation Details) :=
+  state.atomically do
+    let current ← get
+    if current.closed || current.stopsHeartbeatOwner then
+      pure {
+        wake := current.wake
+        details := none
+        hasPending := current.pending.isSome
+        stopped := true
+      }
+    else
+      match current.immediate with
+      | some details =>
+          set { current with immediate := none }
+          pure {
+            wake := current.wake
+            details := some details
+            hasPending := current.pending.isSome
+            stopped := false
+          }
+      | none =>
+          if pendingIsDue then
+            set { current with pending := none }
+            pure {
+              wake := current.wake
+              details := current.pending
+              hasPending := false
+              stopped := false
+            }
+          else
+            pure {
+              wake := current.wake
+              details := none
+              hasPending := current.pending.isSome
+              stopped := false
+            }
+
+/--
+Claim an accepted first record when the body returned before the actor could
+start its immediate report. Later coalesced records remain pending and are
+dropped or attached according to the body's terminal status.
+-/
+private def takeClosingImmediate
+    (state : Std.Mutex (State Details)) : IO (Option Details) :=
+  state.atomically do
+    let current ← get
+    set { current with immediate := none }
+    pure current.immediate
+
+private def closeState
+    (state : Std.Mutex (State Details)) : IO (Snapshot Details) := do
+  let replacement ← Cancellation.create
+  let (wake, snapshot) ← state.atomically do
+    let current ← get
+    let latestPending := current.pending.orElse fun _ => current.immediate
+    set { current with
+      wake := replacement
+      immediate := none
+      pending := none
+      closed := true }
+    pure (current.wake, {
+      interruption := current.interruption
+      suppressSettlement := current.suppressSettlement
+      latest := current.latest
+      pending := latestPending
+    })
+  wake.cancel
+  pure snapshot
 
 private def joinBody (task : BodyTask ε α) :
     IO (Except Error (Except ε α)) := do
@@ -101,103 +301,374 @@ private def cancelAndJoin
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
 
-private def settledOutcome (task : BodyTask ε α) :
-    IO (Except Error (Outcome ε α)) := do
-  match ← joinBody task with
+private def settleBody
+    (state : Std.Mutex (State Details))
+    (task : BodyTask BodyError Value) :
+    IO (Except Error (Settlement Details BodyError Value)) := do
+  let body ← match ← joinBody task with
+    | .ok body => pure body
+    | .error error => return .error error
+  let snapshot ← closeState state
+  pure (.ok {
+    body
+    interruption := snapshot.interruption
+    suppressSettlement := snapshot.suppressSettlement
+    latest := snapshot.latest
+    pending := snapshot.pending
+  })
+
+private inductive WaitEvent where
+  | recorded
+  | shutdown
+  | bodySettled
+  | timer
+deriving BEq
+
+private def waitEvent
+    (effects : Effects)
+    (wake shutdown bodySettled : Cancellation)
+    (milliseconds : Option Nat) : IO (Except Error WaitEvent) := do
+  let selected : Except IO.Error WaitEvent ← try
+    let choices := #[
+      Std.Async.Selectable.case bodySettled.selector fun _ =>
+        pure WaitEvent.bodySettled,
+      Std.Async.Selectable.case shutdown.selector fun _ =>
+        pure WaitEvent.shutdown,
+      Std.Async.Selectable.case wake.selector fun _ =>
+        pure WaitEvent.recorded
+    ]
+    match milliseconds with
+    | none =>
+        pure (Except.ok (← (Std.Async.Selectable.one choices).block))
+    | some delay =>
+        let timerDone ← Cancellation.create
+        let timerTask ← IO.asTask
+          (try effects.sleepMilliseconds delay
+           finally timerDone.cancel)
+          Task.Priority.dedicated
+        let event? : Except IO.Error WaitEvent ← try
+          pure (Except.ok (← (Std.Async.Selectable.one
+            (choices.push <| Std.Async.Selectable.case timerDone.selector fun _ =>
+              pure WaitEvent.timer)).block))
+        catch error =>
+          pure (Except.error error)
+        match event? with
+        | .error error =>
+          if !(← IO.hasFinished timerTask) then IO.cancel timerTask
+          discard <| IO.wait timerTask
+          pure (Except.error error)
+        | .ok event =>
+          if event == .timer then
+            match ← IO.wait timerTask with
+            | .ok _ => pure (Except.ok event)
+            | .error error => pure (Except.error error)
+          else
+            if !(← IO.hasFinished timerTask) then IO.cancel timerTask
+            discard <| IO.wait timerTask
+            pure (Except.ok event)
+  catch error =>
+    pure (Except.error error)
+  match selected with
+  | .ok event => pure (.ok event)
+  | .error _ => pure (.error .timer)
+
+private def reportFailure (effects : Effects) (detail : String) : IO Unit := do
+  try effects.reportHeartbeatFailure detail catch _ => pure ()
+
+/--
+Close a completed body without forgetting that its final in-flight heartbeat
+proved the server no longer owns the task token. Successful control responses
+arriving after body completion do not override the body's terminal choice.
+-/
+private def settleAfterClosingHeartbeat
+    (effects : Effects)
+    (state : Std.Mutex (State Details))
+    (task : BodyTask BodyError Value)
+    (response : Except HeartbeatFailure HeartbeatResponse) :
+    IO (Except Error (Settlement Details BodyError Value)) := do
+  let settled ← settleBody state task
+  match settled with
   | .error error => pure (.error error)
-  | .ok (.ok value) => pure (.ok (.completed value))
-  | .ok (.error detail) => pure (.ok (.failed detail))
+  | .ok settlement =>
+      match response with
+      | .error .notFound =>
+          pure (.ok {
+            settlement with
+            interruption := settlement.interruption.orElse fun _ =>
+              some { primary := .notFound }
+            suppressSettlement := true
+          })
+      | .error (.other detail) =>
+          reportFailure effects
+            s!"could not record final Temporal Activity heartbeat: {detail}"
+          pure (.ok settlement)
+      | .ok _ => pure (.ok settlement)
+
+private def responseInterruption?
+    (response : HeartbeatResponse) : Option CancellationInfo :=
+  let primary := if response.cancel_requested then
+      some CancellationReason.serverCancelled
+    else if response.activity_reset then
+      some CancellationReason.serverReset
+    else if response.activity_paused then
+      some CancellationReason.serverPaused
+    else
+      none
+  primary.map fun primary => {
+    primary
+    cancelRequested := response.cancel_requested
+    activityPaused := response.activity_paused
+    activityReset := response.activity_reset
+  }
+
+private def signalInterruption
+    (state : Std.Mutex (State Details))
+    (bodyCancellation : Cancellation)
+    (info : CancellationInfo) : IO Unit := do
+  if ← latchInterruption state info then bodyCancellation.cancel
+
+private def primaryInterruption
+    (state : Std.Mutex (State Details))
+    (bodyCancellation : Cancellation)
+    (reason : CancellationReason) : IO Unit :=
+  signalInterruption state bodyCancellation { primary := reason }
+
+private def timeoutDeadline
+    (started bufferMilliseconds : Nat)
+    (timeoutMilliseconds : Option Nat) : Option Nat :=
+  timeoutMilliseconds.map fun timeout => started + timeout + bufferMilliseconds
+
+private def earliestDelay
+    (now : Nat) (left right : Option Nat) : Option Nat :=
+  match left.map (·.sub now), right.map (·.sub now) with
+  | some left, some right => some (min left right)
+  | some value, none | none, some value => some value
+  | none, none => none
 
 private partial def supervise
     (effects : Effects)
-    (shutdown bodyCancellation : Cancellation)
-    (heartbeat : IO (Except String HeartbeatResponse))
-    (task : BodyTask ε α)
-    (ticksPerHeartbeat : Nat)
-    (tick : Nat) :
-    IO (Except Error (Outcome ε α)) := do
-  -- Completion wins only once it is observable. Otherwise cancellation owns
-  -- the same still-live task and must join it before returning.
+    (shutdown bodySettled bodyCancellation : Cancellation)
+    (state : Std.Mutex (State Details))
+    (sendHeartbeat : Details → IO (Except HeartbeatFailure HeartbeatResponse))
+    (task : BodyTask BodyError Value)
+    (heartbeatTimeoutMilliseconds : Option Nat)
+    (localTimeoutBufferMilliseconds : Nat)
+    (throttleMilliseconds : Nat)
+    (heartbeatDeadline : Option Nat)
+    (startToCloseDeadline : Option Nat)
+    (lastSendStarted : Option Nat := none) :
+    IO (Except Error (Settlement Details BodyError Value)) := do
+  -- A user record linearizes before the body return which follows it. Preserve
+  -- Core's ordering by starting an accepted first report before eviction.
+  -- Late control flags cannot replace the body's result, while NOT_FOUND still
+  -- proves that the terminal RPC must be suppressed.
   if ← IO.hasFinished task then
-    return (← settledOutcome task)
+    if let some details ← takeClosingImmediate state then
+      let response : Except HeartbeatFailure HeartbeatResponse ← try
+        sendHeartbeat details
+      catch _ =>
+        pure (.error (.other "the Activity heartbeat callback threw"))
+      return ← settleAfterClosingHeartbeat effects state task response
+    return ← settleBody state task
+  let stopped ← state.atomically do
+    pure (← get).stopsHeartbeatOwner
+  if stopped then
+    bodySettled.wait
+    return ← settleBody state task
   if ← shutdown.isCancelled then
-    match ← cancelAndJoin bodyCancellation task with
-    | .ok () => return .ok (.canceled false)
-    | .error error => return .error error
-  if tick % ticksPerHeartbeat == 0 then
-    let beat ← try
-      pure (Except.ok (← heartbeat) :
-        Except Unit (Except String HeartbeatResponse))
-    catch _ =>
-      pure (Except.error () :
-        Except Unit (Except String HeartbeatResponse))
-    match beat with
-    | .error () =>
-        discard <| cancelAndJoin bodyCancellation task
-        return .error .heartbeatException
-    | .ok (.error detail) =>
-        match ← cancelAndJoin bodyCancellation task with
-        | .ok () => return .error (.heartbeat detail)
-        | .error error => return .error error
-    | .ok (.ok response) =>
-        if response.cancel_requested then
-          match ← cancelAndJoin bodyCancellation task with
-          | .ok () => return .ok (.canceled true)
-          | .error error => return .error error
-  let slept ← try
-    effects.sleepMs tickMilliseconds
-    pure true
-  catch _ =>
-    pure false
-  unless slept do
-    discard <| cancelAndJoin bodyCancellation task
-    return .error .timer
-  supervise effects shutdown bodyCancellation heartbeat task
-    ticksPerHeartbeat (tick + 1)
+    primaryInterruption state bodyCancellation .workerShutdown
+    bodySettled.wait
+    return ← settleBody state task
+
+  let now ← try effects.nowMilliseconds catch _ => return .error .clock
+  if heartbeatDeadline.any (now >= ·) ||
+      startToCloseDeadline.any (now >= ·) then
+    primaryInterruption state bodyCancellation .timedOut
+    bodySettled.wait
+    return ← settleBody state task
+
+  let due := match lastSendStarted with
+    | none => true
+    | some started => now >= started + throttleMilliseconds
+  let work ← takeReady state due
+  if work.stopped then
+    bodySettled.wait
+    return ← settleBody state task
+  match work.details with
+  | some details =>
+      let sendDone ← Cancellation.create
+      let sendTask? : Except IO.Error
+          (Task (Except IO.Error (Except HeartbeatFailure HeartbeatResponse))) ← try
+        let sendTask ← IO.asTask (sendHeartbeat details) Task.Priority.dedicated
+        BaseIO.chainTask sendTask fun _ => sendDone.cancel
+        pure (Except.ok sendTask)
+      catch error =>
+        pure (Except.error error)
+      let .ok sendTask := sendTask?
+        | return (Except.error Error.allocation)
+      let timeoutDelay := earliestDelay now heartbeatDeadline startToCloseDeadline
+      let event ← waitEvent effects sendDone shutdown bodySettled timeoutDelay
+      match event with
+      | .error error =>
+          if !(← IO.hasFinished sendTask) then IO.cancel sendTask
+          discard <| IO.wait sendTask
+          return .error error
+      | .ok .bodySettled =>
+          -- Eviction waits for the exact in-flight heartbeat, but a response
+          -- arriving after the body closed cannot change its application
+          -- result. NOT_FOUND still proves that no terminal RPC is legal.
+          let response : Except HeartbeatFailure HeartbeatResponse ←
+            match ← IO.wait sendTask with
+            | .ok response => pure response
+            | .error _ => pure (.error
+                (.other "the Activity heartbeat callback threw"))
+          return ← settleAfterClosingHeartbeat effects state task response
+      | .ok .shutdown =>
+          primaryInterruption state bodyCancellation .workerShutdown
+          let response : Except HeartbeatFailure HeartbeatResponse ←
+            match ← IO.wait sendTask with
+            | .ok response => pure response
+            | .error _ => pure (.error
+                (.other "the Activity heartbeat callback threw"))
+          if let .error .notFound := response then
+            primaryInterruption state bodyCancellation .notFound
+          bodySettled.wait
+          return ← settleBody state task
+      | .ok .timer =>
+          primaryInterruption state bodyCancellation .timedOut
+          discard <| IO.wait sendTask
+          bodySettled.wait
+          return ← settleBody state task
+      | .ok .recorded =>
+          let response : Except HeartbeatFailure HeartbeatResponse ←
+            match ← IO.wait sendTask with
+            | .ok response => pure response
+            | .error _ => pure (.error
+                (.other "the Activity heartbeat callback threw"))
+          if let .error .notFound := response then
+            primaryInterruption state bodyCancellation .notFound
+          -- Completion/shutdown which linearized with the RPC response wins
+          -- before that response can publish a cancellation notification.
+          -- Token loss is ownership evidence, not a cancellation choice.
+          if ← IO.hasFinished task then
+            return ← settleAfterClosingHeartbeat effects state task response
+          if ← shutdown.isCancelled then
+            primaryInterruption state bodyCancellation .workerShutdown
+            bodySettled.wait
+            return ← settleBody state task
+          let after ← try effects.nowMilliseconds catch _ => return .error .clock
+          -- Core treats completion of every report attempt as local liveness,
+          -- including an ordinary reportable RPC error. NOT_FOUND immediately
+          -- transfers ownership instead.
+          let nextDeadline := timeoutDeadline after
+            localTimeoutBufferMilliseconds heartbeatTimeoutMilliseconds
+          match response with
+          | .error .notFound => pure ()
+          | .error (.other detail) =>
+              reportFailure effects
+                s!"could not record Temporal Activity heartbeat: {detail}"
+          | .ok response =>
+              if let some info := responseInterruption? response then
+                signalInterruption state bodyCancellation info
+          supervise effects shutdown bodySettled bodyCancellation state
+            sendHeartbeat task heartbeatTimeoutMilliseconds
+            localTimeoutBufferMilliseconds throttleMilliseconds nextDeadline
+            startToCloseDeadline (some now)
+  | none =>
+      let throttleDelay := if work.hasPending then
+        lastSendStarted.map fun started => (started + throttleMilliseconds).sub now
+      else none
+      let timeoutDelay := earliestDelay now heartbeatDeadline startToCloseDeadline
+      let delay := match throttleDelay, timeoutDelay with
+        | some left, some right => some (min left right)
+        | some value, none | none, some value => some value
+        | none, none => none
+      match ← waitEvent effects work.wake shutdown bodySettled delay with
+      | .error error => return .error error
+      | .ok _ =>
+          supervise effects shutdown bodySettled bodyCancellation state
+            sendHeartbeat task heartbeatTimeoutMilliseconds
+            localTimeoutBufferMilliseconds throttleMilliseconds heartbeatDeadline
+            startToCloseDeadline lastSendStarted
 
 /--
-Start and own one cooperative activity body. `body` must treat its cancellation
-argument as process authority: after it becomes canceled, the body must close
-and join every child, transport, and log owner before returning.
-
-`heartbeatTimeoutMilliseconds` is the polled task's configured heartbeat
-timeout; the heartbeat cadence is derived from it by
-`heartbeatIntervalMilliseconds` and falls back to the 30-second default when
-it is absent.
+Start and own one cooperative Activity body. `recordHeartbeat` only publishes
+the latest user-provided details to this owner; it never performs the RPC on
+the Activity body's stack. `cancellationInfo` exposes the first interruption
+without transferring ownership of its token.
 -/
 def execute
     (shutdown : Cancellation)
-    (heartbeat : IO (Except String HeartbeatResponse))
-    (body : Cancellation → IO (Except ε α))
+    (sendHeartbeat : Details → IO (Except HeartbeatFailure HeartbeatResponse))
+    (body :
+      (Details → IO Bool) →
+      IO (Option CancellationInfo) →
+      Cancellation → IO (Except BodyError Value))
     (effects : Effects := {})
-    (heartbeatTimeoutMilliseconds : Option Nat := none) :
-    IO (Except Error (Outcome ε α)) := do
-  let allocated :
-      Except IO.Error (Cancellation × BodyTask ε α) ← try
-    let cancellation ← Temporal.Cancellation.create
-    let task ← IO.asTask (body cancellation) Task.Priority.dedicated
-    pure (Except.ok (cancellation, task))
+    (heartbeatTimeoutMilliseconds : Option Nat := none)
+    (startToCloseTimeoutMilliseconds : Option Nat := none)
+    (localTimeoutBufferMilliseconds : Nat :=
+      defaultLocalActivityTimeoutBufferMilliseconds)
+    (defaultThrottleMilliseconds : Nat :=
+      defaultHeartbeatThrottleMilliseconds)
+    (maximumThrottleMilliseconds : Nat :=
+      maximumHeartbeatThrottleMilliseconds) :
+    IO (Except Error (Settlement Details BodyError Value)) := do
+  let allocated : Except IO.Error
+      (Cancellation × Cancellation × Std.Mutex (State Details) ×
+        BodyTask BodyError Value) ← try
+    let bodyCancellation ← Cancellation.create
+    let bodySettled ← Cancellation.create
+    let wake ← Cancellation.create
+    let state ← Std.Mutex.new ({ wake } : State Details)
+    let task ← IO.asTask
+      (body (record state) (interruption? state) bodyCancellation)
+      Task.Priority.dedicated
+    BaseIO.chainTask task fun _ => do
+      state.atomically do
+        let current ← get
+        set { current with closed := true }
+      bodySettled.cancel
+    pure (Except.ok (bodyCancellation, bodySettled, state, task))
   catch error =>
     pure (Except.error error)
   match allocated with
   | .error _ => pure (.error .allocation)
-  | .ok (cancellation, task) =>
-      let supervised : Except Unit (Except Error (Outcome ε α)) ← try
+  | .ok (bodyCancellation, bodySettled, state, task) =>
+      let supervised : Except Unit
+          (Except Error (Settlement Details BodyError Value)) ← try
         effects.beforeSupervise
-        pure (Except.ok
-          (← supervise effects shutdown cancellation heartbeat task
-            (heartbeatTicksOf heartbeatTimeoutMilliseconds) 0))
+        let started ← effects.nowMilliseconds
+        let heartbeatDeadline := timeoutDeadline started
+          localTimeoutBufferMilliseconds heartbeatTimeoutMilliseconds
+        let startToCloseDeadline := timeoutDeadline started
+          localTimeoutBufferMilliseconds startToCloseTimeoutMilliseconds
+        let throttle := heartbeatThrottleMilliseconds
+          heartbeatTimeoutMilliseconds defaultThrottleMilliseconds
+          maximumThrottleMilliseconds
+        pure (Except.ok (← supervise effects shutdown bodySettled bodyCancellation
+          state sendHeartbeat task heartbeatTimeoutMilliseconds
+          localTimeoutBufferMilliseconds throttle heartbeatDeadline
+          startToCloseDeadline))
       catch _ =>
         pure (Except.error ())
       match supervised with
-      | Except.ok result => pure result
-      | Except.error () =>
-          -- Once the body task exists, even an unexpected supervisor exception
-          -- must signal and join that exact task before the owner can return.
+      | .ok (.ok settlement) => pure (.ok settlement)
+      | .ok (.error ownerError) =>
           let joined : Except Error Unit ← try
-            cancelAndJoin cancellation task
+            cancelAndJoin bodyCancellation task
           catch _ =>
-            pure (Except.error .bodyJoin)
+            pure (.error .bodyJoin)
+          discard <| closeState state
+          match joined with
+          | .ok () => pure (.error ownerError)
+          | .error error => pure (.error error)
+      | .error () =>
+          let joined : Except Error Unit ← try
+            cancelAndJoin bodyCancellation task
+          catch _ =>
+            pure (.error .bodyJoin)
+          discard <| closeState state
           match joined with
           | .ok () => pure (.error .supervisorException)
           | .error error => pure (.error error)

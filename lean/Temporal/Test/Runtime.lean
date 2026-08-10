@@ -38,6 +38,18 @@ private def canceledInfo?
   | some (.canceled_failure_info info) => some info
   | _ => none
 
+private def expectWorkerShutdownFailure
+    (failure : Failure) (detail : String) : IO Unit := do
+  expectEq failure.«message»
+    "Worker is shutting down and this activity did not complete in time"
+    s!"{detail} changed its diagnostic"
+  let some info := applicationInfo? failure
+    | fail s!"{detail} omitted its application failure metadata"
+  expectEq info.«type» "WorkerShutdown"
+    s!"{detail} changed its failure type"
+  expectEq info.non_retryable false
+    s!"{detail} became non-retryable"
+
 private def exampleWorkflowType : String := "ExampleWorkflow"
 private def reportWorkflowType : String := "ReportWorkflow"
 private def exampleActivityType : String := "ExampleActivity"
@@ -1890,9 +1902,9 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
   let handlerEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let handlerExited : IO.Promise (Option Unit) ← IO.Promise.new
   let taskSettled : IO.Promise (Option Unit) ← IO.Promise.new
-  let canceledRequests ← IO.mkRef
+  let failedRequests ← IO.mkRef
     (#[] : Array
-      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest)
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
   let exact := {
     activityTask with
     task_token := ByteArray.mk #[0xe1, 0x00, 0xff, 0x00, 0xe2]
@@ -1911,17 +1923,17 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
     pollActivity
   let service : Service := {
     base with
-    cancelActivityTask := fun request => do
+    failActivityTask := fun request => do
       expectWorkflowResourceId request.resource_id
-        "activity cancellation omitted its exact workflow resource ID"
-      canceledRequests.modify (·.push request)
+        "activity interruption omitted its exact workflow resource ID"
+      failedRequests.modify (·.push request)
       pure (.ok ())
   }
   let blockingHandlers : Temporal.Worker.Runtime.Handlers := {
     handlers with
     activity := fun context => do
       handlerEntered.resolve (some ())
-      Temporal.Cancellation.wait context.shutdown
+      Temporal.Cancellation.wait context.cancellation
       handlerExited.resolve (some ())
       pure (.ok (.canceled none))
   }
@@ -1966,11 +1978,14 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
     "rejected activity claim moved or dropped its concrete pending slot"
   expectEq quarantined.claimedSequences []
     "rejected activity claim published an uncertified claimed slot"
-  let cancellations ← canceledRequests.get
-  expectEq cancellations.size 1
+  let failures ← failedRequests.get
+  expectEq failures.size 1
     "rejected activity claim did not settle its transferred token exactly once"
-  expect (cancellations[0]!.task_token == exact.task_token)
+  expect (failures[0]!.task_token == exact.task_token)
     "rejected activity claim changed the transferred token"
+  let some failure := failures[0]!.failure
+    | fail "rejected activity claim omitted its local-interruption failure"
+  expectWorkerShutdownFailure failure "rejected activity claim interruption"
   match ← owner.close with
   | .error error =>
       expectEq error.phase .supervisor
@@ -3327,11 +3342,12 @@ private def testRejectedActivitySettlementIsAbandonedNonfatally : IO Unit := do
     "the abandonment report lost its exact activity context"
 
 /--
-The exact rejection shape: a CANCELED respond refused with INVALID_ARGUMENT
-because no server cancellation was requested. The worker reports and abandons
-the task instead of escalating to a fatal worker error.
+A body may acknowledge its worker-local cancellation, but without a server
+cancellation request the runtime must fail the task with Temporal's retryable
+`WorkerShutdown` application failure instead of attempting an illegal CANCELED
+response.
 -/
-private def testRejectedCanceledSettlementIsAbandonedNonfatally : IO Unit := do
+private def testLocalCancellationUsesFailedSettlement : IO Unit := do
   let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let workflowExited : IO.Promise (Option Unit) ← IO.Promise.new
   let workflowCalls ← IO.mkRef (0 : Nat)
@@ -3340,6 +3356,9 @@ private def testRejectedCanceledSettlementIsAbandonedNonfatally : IO Unit := do
   let canceledRequests ← IO.mkRef
     (#[] : Array
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest)
+  let failedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
   let reports ← IO.mkRef (#[] : Array String)
   let exact := {
     activityTask with
@@ -3362,12 +3381,15 @@ private def testRejectedCanceledSettlementIsAbandonedNonfatally : IO Unit := do
     cancelActivityTask := fun request => do
       canceledRequests.modify (·.push request)
       pure (.error invalidArgumentSettleRejection)
+    failActivityTask := fun request => do
+      failedRequests.modify (·.push request)
+      pure (.ok ())
   }
   let testHandlers : Temporal.Worker.Runtime.Handlers := {
     handlers with
     activity := fun context => do
       handlerEntered.resolve (some ())
-      Temporal.Cancellation.wait context.shutdown
+      Temporal.Cancellation.wait context.cancellation
       pure (.ok (.canceled none))
   }
   let effects : Temporal.Worker.Runtime.Effects := {
@@ -3379,7 +3401,7 @@ private def testRejectedCanceledSettlementIsAbandonedNonfatally : IO Unit := do
     | .error error =>
         fail s!"rejected-cancel worker start failed: {repr error}"
   -- Close only after the body owns the task, so shutdown interrupts a live
-  -- handler and the CANCELED respond is actually attempted and rejected.
+  -- handler and exercises the local-cancellation settlement boundary.
   awaitSignal handlerEntered
   match ← owner.close with
   | .ok () => pure ()
@@ -3387,15 +3409,19 @@ private def testRejectedCanceledSettlementIsAbandonedNonfatally : IO Unit := do
       fail s!"rejected canceled settlement killed the worker: {repr error}"
   awaitSignal workflowExited
   let cancellations ← canceledRequests.get
-  expectEq cancellations.size 1
-    "the rejected canceled settlement was retried or repeated"
-  expect (cancellations[0]!.task_token == exact.task_token)
-    "the rejected canceled settlement changed the opaque task token"
+  expectEq cancellations.size 0
+    "worker-local cancellation attempted an unauthorized CANCELED response"
+  let failures ← failedRequests.get
+  expectEq failures.size 1
+    "worker-local cancellation did not fail its task exactly once"
+  expect (failures[0]!.task_token == exact.task_token)
+    "worker-local cancellation changed the opaque task token"
+  let some failure := failures[0]!.failure
+    | fail "worker-local cancellation omitted its failure"
+  expectWorkerShutdownFailure failure "worker-local cancellation"
   let recorded ← reports.get
-  expectEq recorded.size 1
-    "the abandoned canceled settlement was not reported exactly once"
-  expect (recorded[0]!.contains "abandoned-cancel")
-    "the canceled abandonment report lost its exact activity context"
+  expectEq recorded.size 0
+    "a legal local-cancellation failure was falsely reported as abandoned"
 
 private def testHistoryFailureSettlesAndContinues : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -3778,9 +3804,9 @@ private def testOrdinaryActivityRepollsWhileBodyBlocksAndCloseJoins :
   let activityRepoll : IO.Promise (Option Unit) ← IO.Promise.new
   let activityPollExited : IO.Promise (Option Unit) ← IO.Promise.new
   let activityCalls ← IO.mkRef (0 : Nat)
-  let canceledRequests ← IO.mkRef
+  let failedRequests ← IO.mkRef
     (#[] : Array
-      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest)
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
   let owned := { activityTask with
     task_token := ByteArray.mk #[0xa1, 0x00, 0xff]
     activity_id := "ordinary-blocking"
@@ -3799,15 +3825,15 @@ private def testOrdinaryActivityRepollsWhileBodyBlocksAndCloseJoins :
     pollActivity
   let service : Service := {
     base with
-    cancelActivityTask := fun request => do
-      canceledRequests.modify (·.push request)
+    failActivityTask := fun request => do
+      failedRequests.modify (·.push request)
       pure (.ok ())
   }
   let blockingHandlers : Temporal.Worker.Runtime.Handlers := {
     handlers with
     activity := fun context => do
       handlerEntered.resolve (some ())
-      Temporal.Cancellation.wait context.shutdown
+      Temporal.Cancellation.wait context.cancellation
       handlerExited.resolve (some ())
       pure (.ok (.canceled none))
   }
@@ -3880,11 +3906,14 @@ private def testOrdinaryActivityRepollsWhileBodyBlocksAndCloseJoins :
   awaitSignal activityPollExited
   expectEq (← activityCalls.get) 2
     "ordinary activity poller did not repoll while its body was blocked"
-  let cancellations ← canceledRequests.get
-  expectEq cancellations.size 1
+  let failures ← failedRequests.get
+  expectEq failures.size 1
     "ordinary blocking activity was not settled exactly once"
-  expect (cancellations[0]!.task_token == owned.task_token)
+  expect (failures[0]!.task_token == owned.task_token)
     "ordinary blocking activity settlement changed its task token"
+  let some failure := failures[0]!.failure
+    | fail "ordinary blocking activity omitted its interruption failure"
+  expectWorkerShutdownFailure failure "ordinary blocking activity interruption"
 
 private def testEagerActivityCommandIsRejectedTaskLocally : IO Unit :=
   assertTaskLocalWorkflowFailureContinues {
@@ -4009,9 +4038,9 @@ private def testShutdownWhileCapacityWaitingJoinsCleanly : IO Unit := do
   let capacityWaiting : IO.Promise (Option Unit) ← IO.Promise.new
   let unexpectedSecondPoll : IO.Promise (Option Unit) ← IO.Promise.new
   let activitySettled : IO.Promise (Option Unit) ← IO.Promise.new
-  let canceledRequests ← IO.mkRef
+  let failedRequests ← IO.mkRef
     (#[] : Array
-      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest)
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
   let owned := { activityTask with
     task_token := ByteArray.mk #[0xc3, 0x00, 0xff]
     activity_id := "capacity-shutdown-owner"
@@ -4032,8 +4061,8 @@ private def testShutdownWhileCapacityWaitingJoinsCleanly : IO Unit := do
     pollActivity
   let service : Service := {
     base with
-    cancelActivityTask := fun request => do
-      canceledRequests.modify (·.push request)
+    failActivityTask := fun request => do
+      failedRequests.modify (·.push request)
       activitySettled.resolve (some ())
       pure (.ok ())
   }
@@ -4042,7 +4071,7 @@ private def testShutdownWhileCapacityWaitingJoinsCleanly : IO Unit := do
     pollerMode := .activityOnly
     activity := fun context => do
       handlerEntered.resolve (some ())
-      Temporal.Cancellation.wait context.shutdown
+      Temporal.Cancellation.wait context.cancellation
       handlerExited.resolve (some ())
       pure (.ok (.canceled none))
   }
@@ -4071,11 +4100,14 @@ private def testShutdownWhileCapacityWaitingJoinsCleanly : IO Unit := do
     "shutdown woke capacity waiting by starting another Activity poll"
   expect (!(← unexpectedSecondPoll.isResolved))
     "shutdown acquired a second Activity task while waking capacity wait"
-  let cancellations ← canceledRequests.get
-  expectEq cancellations.size 1
+  let failures ← failedRequests.get
+  expectEq failures.size 1
     "shutdown did not settle the live Activity exactly once"
-  expect (cancellations[0]!.task_token == owned.task_token)
+  expect (failures[0]!.task_token == owned.task_token)
     "shutdown changed the live Activity's opaque task token"
+  let some failure := failures[0]!.failure
+    | fail "shutdown omitted the live Activity's interruption failure"
+  expectWorkerShutdownFailure failure "live Activity shutdown"
   let snapshot ← owner.activitySupervisorSnapshot
   expect snapshot.valid
     "shutdown during capacity wait violated the supervisor invariant"
@@ -4209,10 +4241,13 @@ private def testExactGenerationOwnsConcurrentTaskLifecycle : IO Unit := do
       events.modify (·.push "g:activity-heartbeat")
       activityHeartbeat.resolve (some ())
       pure (.ok {})
-    cancelActivityTask := fun request => do
+    failActivityTask := fun request => do
       expectWorkflowResourceId request.resource_id
-        "generation activity cancellation omitted its resource ID"
-      events.modify (·.push "g:activity-cancel")
+        "generation activity interruption omitted its resource ID"
+      let some failure := request.failure
+        | fail "generation activity interruption omitted its failure"
+      expectWorkerShutdownFailure failure "generation activity interruption"
+      events.modify (·.push "g:activity-fail")
       activitySettled.resolve (some ())
       pure (.ok ())
   }
@@ -4222,7 +4257,7 @@ private def testExactGenerationOwnsConcurrentTaskLifecycle : IO Unit := do
       match ← context.heartbeat none with
       | .error error => return .error s!"heartbeat failed: {repr error}"
       | .ok _ => pure ()
-      Temporal.Cancellation.wait context.shutdown
+      Temporal.Cancellation.wait context.cancellation
       pure (.ok (.canceled none))
   }
   let selected :=
@@ -4262,7 +4297,7 @@ private def testExactGenerationOwnsConcurrentTaskLifecycle : IO Unit := do
     "worker polling began before same-generation namespace proof"
   for required in #[
       "g:workflow-poll", "g:history", "g:workflow-complete",
-      "g:activity-poll", "g:activity-heartbeat", "g:activity-cancel"] do
+      "g:activity-poll", "g:activity-heartbeat", "g:activity-fail"] do
     expect (recorded.contains required)
       s!"generation-scoped task lifecycle omitted {required}: {repr recorded}"
 
@@ -5090,7 +5125,7 @@ private abbrev RegistryContext := Temporal.Worker.Runtime.ActivityContext
 private abbrev EnvelopePayloads := Temporal.Payloads.Payloads
 
 private def fastLiveness : Temporal.Worker.Liveness.Effects :=
-  { sleepMs := fun _ => IO.sleep 1 }
+  { sleepMilliseconds := fun _ => IO.sleep 1 }
 
 private def echoDecode (input : EnvelopePayloads) : Except Temporal.Payloads.Error String :=
   Temporal.Payloads.stringAt input.payloads 0 "value"
@@ -5113,14 +5148,17 @@ private def registryTask
 private def registryContext
     (task : Temporal.WorkerClient.PollActivityResponse)
     (shutdown : Temporal.Cancellation)
-    (heartbeats : IO.Ref Nat)
-    (cancelRequested : Bool := false) : RegistryContext := {
-  task
-  shutdown
-  heartbeat := fun _ => do
-    heartbeats.modify (· + 1)
-    pure (.ok { cancel_requested := cancelRequested })
-}
+    (heartbeats : IO.Ref Nat) : IO RegistryContext := do
+  let cancellation ← Temporal.Cancellation.create
+  pure {
+    task
+    shutdown
+    cancellation
+    cancellationInfo := pure none
+    heartbeat := fun _ => do
+      heartbeats.modify (· + 1)
+      pure (.ok ())
+  }
 
 private def replyDocument
     (reply : Temporal.Worker.Runtime.ActivityReply) : IO String := do
@@ -5182,16 +5220,16 @@ private def testRegistryRoutesByActivityTypeWithDecodedInputs : IO Unit := do
     | fail "reverse registration was rejected"
   let shutdown ← Temporal.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
-  let echoReply ← match ← registry.dispatch
-      (registryContext (registryTask "EchoActivity" (some (echoInput "abc")))
-        shutdown heartbeats) with
+  let echoContext ← registryContext
+    (registryTask "EchoActivity" (some (echoInput "abc"))) shutdown heartbeats
+  let echoReply ← match ← registry.dispatch echoContext with
     | .ok reply => pure reply
     | .error detail => fail s!"echo dispatch failed: {detail}"
   expectEq (← replyDocument echoReply) "abc-echo"
     "echo activity result payload changed"
-  let reverseReply ← match ← registry.dispatch
-      (registryContext (registryTask "ReverseActivity" (some (echoInput "abcd")))
-        shutdown heartbeats) with
+  let reverseContext ← registryContext
+    (registryTask "ReverseActivity" (some (echoInput "abcd"))) shutdown heartbeats
+  let reverseReply ← match ← registry.dispatch reverseContext with
     | .ok reply => pure reply
     | .error detail => fail s!"reverse dispatch failed: {detail}"
   expectEq (← replyDocument reverseReply) "dcba"
@@ -5213,7 +5251,8 @@ private def testRegistryTaskLocalFailureShapes : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
   let dispatchReply := fun task => do
-    match ← registry.dispatch (registryContext task shutdown heartbeats) with
+    let context ← registryContext task shutdown heartbeats
+    match ← registry.dispatch context with
     | .ok reply => pure reply
     | .error detail =>
         fail s!"a task-local failure escalated to the worker: {detail}"
@@ -5251,8 +5290,9 @@ private def testRegistryPlainStringFailureStaysMessageOnly : IO Unit := do
     | fail "plain-failure registration was rejected"
   let shutdown ← Temporal.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
+  let context ← registryContext (registryTask "PlainFail") shutdown heartbeats
   let reply ← match ← registry.dispatch
-      (registryContext (registryTask "PlainFail") shutdown heartbeats) with
+      context with
     | .ok reply => pure reply
     | .error detail => fail s!"plain-failure dispatch failed: {detail}"
   match reply with
@@ -5353,161 +5393,606 @@ private def testRegistryStructuredFailureReachesWire : IO Unit := do
   | .error error =>
       fail s!"the structured failure details were invalid: {repr error}"
 
-/--
-The registry threads the polled task's heartbeat timeout into liveness: a
-5-second timeout heartbeats immediately and again at tick eight (the derived
-4-second interval).  Under the 30 s default cadence only the immediate
-heartbeat would have fired, so this test fails if the polled value stops
-reaching the liveness owner.
--/
-private def testRegistryDerivesHeartbeatCadenceFromPolledTimeout : IO Unit := do
-  let release : IO.Promise (Option Unit) ← IO.Promise.new
-  let ticks ← IO.mkRef (0 : Nat)
+/-- A handler which never records a heartbeat must not acquire fake liveness. -/
+private def testRegistrySendsNoUnsolicitedHeartbeat : IO Unit := do
+  let delivered ← IO.mkRef false
+  let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseBody : IO.Promise (Option Unit) ← IO.Promise.new
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
   let heartbeats ← IO.mkRef (0 : Nat)
-  let registry := Temporal.Worker.Runtime.Registry.empty
-    (livenessEffects := {
-      sleepMs := fun _ => do
-        let tick ← ticks.modifyGet fun value => (value, value + 1)
-        if tick == 8 then release.resolve (some ())
-        IO.sleep 1
-    })
-  let some registry := registry.register?
-      "EchoActivity" echoDecode echoEncode
-      (fun value (_ : RegistryContext) (_ : Temporal.Cancellation) => do
-        awaitSignal release
-        pure (.ok value : Except Temporal.Payloads.ActivityError String))
-    | fail "cadence registration was rejected"
-  let shutdown ← Temporal.Cancellation.create
-  let task := {
-    registryTask "EchoActivity" (some (echoInput "beat")) with
-    heartbeat_timeout := some { seconds := 5 }
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
+  let exact := {
+    registryTask "EchoActivity" (some (echoInput "quiet")) with
+    task_token := ByteArray.mk #[0xc1, 0x00, 0xff, 0xc2]
   }
-  let reply ← match ← registry.dispatch
-      (registryContext task shutdown heartbeats) with
-    | .ok reply => pure reply
-    | .error detail => fail s!"cadence dispatch failed: {detail}"
-  expectEq (← replyDocument reply) "beat"
-    "the cadence-driven body changed its result payload"
-  expectEq (← heartbeats.get) 2
-    "the heartbeat cadence was not derived from the polled heartbeat timeout"
-
-private def testRegistryWrapsBodiesInLiveness : IO Unit := do
-  let release : IO.Promise (Option Unit) ← IO.Promise.new
-  let heartbeats ← IO.mkRef (0 : Nat)
-  let registry := Temporal.Worker.Runtime.Registry.empty (livenessEffects := fastLiveness)
+  let base := baseService
+    (fun _ _ => fail "an Activity-only heartbeat test polled Workflow Tasks")
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some exact))
+      else
+        repolled.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+  let service : Service := {
+    base with
+    heartbeatActivityTask := fun _ => do
+      heartbeats.modify (· + 1)
+      pure (.ok {})
+    completeActivityTask := fun request => do
+      completedRequests.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let registry := Temporal.Worker.Runtime.Registry.empty
+    (livenessEffects := fastLiveness)
   let some registry := registry.register?
       "EchoActivity" echoDecode echoEncode
       (fun value _ _ => do
-        -- The body may only proceed once the liveness owner has emitted its
-        -- immediate heartbeat, proving heartbeats are independent of the body.
-        awaitSignal release
-        pure (.ok value))
-    | fail "echo registration was rejected"
-  let shutdown ← Temporal.Cancellation.create
-  let context : RegistryContext := {
-    task := registryTask "EchoActivity" (some (echoInput "live"))
-    shutdown
-    heartbeat := fun _ => do
-      heartbeats.modify (· + 1)
-      release.resolve (some ())
-      pure (.ok {})
+        bodyEntered.resolve (some ())
+        awaitSignal releaseBody
+        pure (.ok value : Except Temporal.Payloads.ActivityError String))
+    | fail "quiet-heartbeat registration was rejected"
+  let assembled :=
+    Temporal.Worker.Runtime.Handlers.ofActivityRegistry registry
+  let owner ← match ← (runtime service assembled).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"quiet-heartbeat worker start failed: {repr error}"
+  awaitSignal bodyEntered
+  IO.sleep 10
+  let unsolicited ← heartbeats.get
+  releaseBody.resolve (some ())
+  awaitSignal settled
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"quiet-heartbeat worker close failed: {repr error}"
+  expectEq unsolicited 0
+    "an Activity which recorded nothing emitted an unsolicited heartbeat"
+  expectEq (← heartbeats.get) 0
+    "Activity completion emitted a synthetic heartbeat"
+  let completions ← completedRequests.get
+  expectEq completions.size 1
+    "the heartbeat-free Activity did not complete exactly once"
+  expect (completions[0]!.task_token == exact.task_token)
+    "heartbeat-free completion changed the opaque task token"
+
+/--
+One explicit heartbeat crosses the runtime-owned RPC boundary. Every response
+flag reaches the exact body cancellation owner, while cancel wins reset and
+pause as the primary reason and the body's explicit acknowledgment details
+remain authoritative for terminal settlement.
+-/
+private def testRegistryManagedHeartbeatCancellationEvidence : IO Unit := do
+  let delivered ← IO.mkRef false
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let heartbeatRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest)
+  let canceledRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest)
+  let completed ← IO.mkRef (0 : Nat)
+  let failed ← IO.mkRef (0 : Nat)
+  let tokenIdentity ← IO.mkRef (false, false)
+  let initialInfo ← IO.mkRef
+    (none : Option Temporal.Worker.Runtime.ActivityCancellationInfo)
+  let observedInfo ← IO.mkRef
+    (none : Option Temporal.Worker.Runtime.ActivityCancellationInfo)
+  let exact := {
+    registryTask "EchoActivity" (some (echoInput "cancel-me")) with
+    task_token := ByteArray.mk #[0xc3, 0x00, 0xff, 0xc4]
   }
-  let reply ← match ← registry.dispatch context with
-    | .ok reply => pure reply
-    | .error detail => fail s!"liveness-wrapped dispatch failed: {detail}"
-  expectEq (← replyDocument reply) "live"
-    "liveness-wrapped completion changed its result payload"
-  expect ((← heartbeats.get) >= 1)
-    "the registry body ran without an immediate liveness heartbeat"
-
-private def testRegistryServerCancellationSettlesCanceled : IO Unit := do
-  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
-  let registry := Temporal.Worker.Runtime.Registry.empty (livenessEffects := fastLiveness)
+  let base := baseService
+    (fun _ _ => fail "an Activity-only cancellation test polled Workflow Tasks")
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some exact))
+      else
+        repolled.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+  let service : Service := {
+    base with
+    heartbeatActivityTask := fun request => do
+      heartbeatRequests.modify (·.push request)
+      pure (.ok {
+        cancel_requested := true
+        activity_paused := true
+        activity_reset := true
+      })
+    cancelActivityTask := fun request => do
+      canceledRequests.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+    completeActivityTask := fun _ => do
+      completed.modify (· + 1)
+      settled.resolve (some ())
+      pure (.ok ())
+    failActivityTask := fun _ => do
+      failed.modify (· + 1)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let registry := Temporal.Worker.Runtime.Registry.empty
+    (livenessEffects := fastLiveness)
   let some registry := registry.register?
       "EchoActivity" echoDecode echoEncode
-      (fun (_ : String) (_ : RegistryContext) cancellation => do
+      (fun (_ : String) context cancellation => do
+        let isContextToken ← Temporal.Cancellation.same
+          cancellation context.cancellation
+        let isShutdownToken ← Temporal.Cancellation.same
+          cancellation context.shutdown
+        tokenIdentity.set (isContextToken, isShutdownToken)
+        initialInfo.set (← context.cancellationInfo)
+        match ← context.heartbeat (some (echoInput "progress-1")) with
+        | .error error =>
+            return .error s!"could not record heartbeat: {repr error}"
+        | .ok () => pure ()
         Temporal.Cancellation.wait cancellation
-        bodyExited.resolve (some ())
-        pure (.error "canceled" : Except Temporal.Payloads.ActivityError String))
-    | fail "echo registration was rejected"
-  let shutdown ← Temporal.Cancellation.create
-  let heartbeats ← IO.mkRef (0 : Nat)
-  let reply ← match ← registry.dispatch
-      (registryContext (registryTask "EchoActivity") shutdown heartbeats
-        (cancelRequested := true)) with
-    | .ok reply => pure reply
-    | .error detail => fail s!"server-cancel dispatch failed: {detail}"
-  match reply with
-  | .canceled none => pure ()
-  | .canceled (some _) => fail "server cancellation gained details"
-  | .completed _ => fail "a server-canceled body reported completion"
-  | .failed failure =>
-      fail s!"a server-observed cancellation settled as failure: \
-        {failure.«message»}"
-  expect (← bodyExited.isResolved)
-    "the canceled reply returned before the body acknowledged and joined"
+        observedInfo.set (← context.cancellationInfo)
+        pure (.error (.canceled (some (echoInput "acknowledged"))) :
+          Except Temporal.Payloads.ActivityError String))
+    | fail "server-cancellation registration was rejected"
+  let assembled :=
+    Temporal.Worker.Runtime.Handlers.ofActivityRegistry registry
+  let owner ← match ← (runtime service assembled).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"server-cancellation worker start failed: {repr error}"
+  awaitSignal settled
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"server-cancellation worker close failed: {repr error}"
+  expectEq (← tokenIdentity.get) (true, false)
+    "the registry did not pass its exact fresh Activity cancellation token"
+  expectEq (← initialInfo.get) none
+    "a fresh Activity began with cancellation evidence"
+  let some info := ← observedInfo.get
+    | fail "the heartbeat response did not publish cancellation evidence"
+  expectEq info.primary
+    Temporal.Worker.Liveness.CancellationReason.serverCancelled
+    "heartbeat flag precedence did not select server cancellation"
+  expect info.cancelRequested
+    "the cancellation evidence dropped cancel_requested"
+  expect info.activityPaused
+    "the cancellation evidence dropped activity_paused"
+  expect info.activityReset
+    "the cancellation evidence dropped activity_reset"
+  let heartbeatLog ← heartbeatRequests.get
+  expectEq heartbeatLog.size 1
+    "one explicit heartbeat did not produce exactly one heartbeat RPC"
+  expect (heartbeatLog[0]!.task_token == exact.task_token)
+    "the managed heartbeat changed the opaque task token"
+  let some heartbeatDetails := heartbeatLog[0]!.details
+    | fail "the managed heartbeat omitted its details"
+  match Temporal.Payloads.stringAt heartbeatDetails.payloads 0 "progress" with
+  | .ok value =>
+      expectEq value "progress-1"
+        "the managed heartbeat changed its details"
+  | .error error =>
+      fail s!"the managed heartbeat details were invalid: {repr error}"
+  let cancellations ← canceledRequests.get
+  expectEq cancellations.size 1
+    "an acknowledged server cancellation did not settle exactly once"
+  expect (cancellations[0]!.task_token == exact.task_token)
+    "server-canceled settlement changed the opaque task token"
+  let some acknowledgment := cancellations[0]!.details
+    | fail "server-canceled settlement omitted acknowledgment details"
+  match Temporal.Payloads.stringAt acknowledgment.payloads 0 "acknowledgment" with
+  | .ok value =>
+      expectEq value "acknowledged"
+        "server-canceled settlement changed acknowledgment details"
+  | .error error =>
+      fail s!"cancellation acknowledgment details were invalid: {repr error}"
+  expectEq (← completed.get) 0
+    "an explicitly canceled body was completed"
+  expectEq (← failed.get) 0
+    "an authorized canceled body was failed"
 
-private def testRegistryFreshCancellationAndLocalInterruption : IO Unit := do
-  let tokens ← IO.mkRef (#[] : Array Temporal.Cancellation)
-  let firstEntered : IO.Promise (Option Unit) ← IO.Promise.new
-  let secondEntered : IO.Promise (Option Unit) ← IO.Promise.new
-  let registry := Temporal.Worker.Runtime.Registry.empty (livenessEffects := fastLiveness)
+/-!
+The first heartbeat stays in flight while the body records two successors.
+The server's cancellation response must preserve the newest successor for the
+pre-cancellation flush, and that flush must finish before the one terminal
+CANCELED response.
+-/
+private def testRegistryCanceledFlushesLatestPendingHeartbeat : IO Unit := do
+  let delivered ← IO.mkRef false
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let firstHeartbeatEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseFirstHeartbeat : IO.Promise (Option Unit) ← IO.Promise.new
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let events ← IO.mkRef (#[] : Array String)
+  let heartbeatRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest)
+  let canceledRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest)
+  let completed ← IO.mkRef (0 : Nat)
+  let failed ← IO.mkRef (0 : Nat)
+  let exact := {
+    registryTask "EchoActivity" (some (echoInput "cancel-during-heartbeat")) with
+    task_token := ByteArray.mk #[0xc9, 0x00, 0xff, 0xca]
+  }
+  let base := baseService
+    (fun _ _ => fail "an Activity-only heartbeat-order test polled Workflow Tasks")
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some exact))
+      else
+        repolled.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+  let service : Service := {
+    base with
+    heartbeatActivityTask := fun request => do
+      heartbeatRequests.modify (·.push request)
+      let some details := request.details
+        | fail "heartbeat-order request omitted its details"
+      let value ← match Temporal.Payloads.stringAt details.payloads 0 "progress" with
+        | .ok value => pure value
+        | .error error =>
+            fail s!"heartbeat-order request details were invalid: {repr error}"
+      match value with
+      | "first" =>
+          events.modify (·.push "heartbeat:first")
+          firstHeartbeatEntered.resolve (some ())
+          awaitSignal releaseFirstHeartbeat
+          pure (.ok { cancel_requested := true })
+      | "latest" =>
+          events.modify (·.push "heartbeat:latest")
+          pure (.ok {})
+      | unexpected =>
+          fail s!"a stale coalesced heartbeat reached the RPC seam: {unexpected}"
+    cancelActivityTask := fun request => do
+      canceledRequests.modify (·.push request)
+      events.modify (·.push "terminal:canceled")
+      settled.resolve (some ())
+      pure (.ok ())
+    completeActivityTask := fun _ => do
+      completed.modify (· + 1)
+      settled.resolve (some ())
+      pure (.ok ())
+    failActivityTask := fun _ => do
+      failed.modify (· + 1)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let registry := Temporal.Worker.Runtime.Registry.empty
+    (livenessEffects := fastLiveness)
   let some registry := registry.register?
       "EchoActivity" echoDecode echoEncode
-      (fun value (_ : RegistryContext) cancellation => do
-        tokens.modify (·.push cancellation)
-        if value == "first" then
-          firstEntered.resolve (some ())
-        else
-          secondEntered.resolve (some ())
+      (fun (_ : String) context cancellation => do
+        match ← context.heartbeat (some (echoInput "first")) with
+        | .error error =>
+            return .error s!"could not record first heartbeat: {repr error}"
+        | .ok () => pure ()
+        awaitSignal firstHeartbeatEntered
+        match ← context.heartbeat (some (echoInput "stale")) with
+        | .error error =>
+            return .error s!"could not record stale heartbeat: {repr error}"
+        | .ok () => pure ()
+        match ← context.heartbeat (some (echoInput "latest")) with
+        | .error error =>
+            return .error s!"could not record latest heartbeat: {repr error}"
+        | .ok () => pure ()
+        releaseFirstHeartbeat.resolve (some ())
         Temporal.Cancellation.wait cancellation
-        pure (.error "interrupted" : Except Temporal.Payloads.ActivityError String))
-    | fail "echo registration was rejected"
-  let shutdown ← Temporal.Cancellation.create
-  let heartbeats ← IO.mkRef (0 : Nat)
-  let dispatchTask := fun (value : String) =>
-    IO.asTask
-      (registry.dispatch
-        (registryContext (registryTask "EchoActivity" (some (echoInput value)))
-          shutdown heartbeats))
-      Task.Priority.dedicated
-  let first ← dispatchTask "first"
-  let second ← dispatchTask "second"
-  awaitSignal firstEntered
-  awaitSignal secondEntered
-  let recorded ← tokens.get
-  expectEq recorded.size 2
-    "concurrent registry bodies did not each receive a cancellation"
-  let some firstToken := recorded[0]?
-    | fail "the first registry body token was lost"
-  let some secondToken := recorded[1]?
-    | fail "the second registry body token was lost"
-  expect (!(← Temporal.Cancellation.same firstToken secondToken))
-    "concurrent registry bodies shared one cancellation token"
-  for token in recorded do
-    expect (!(← Temporal.Cancellation.same token shutdown))
-      "a registry body received the worker shutdown token as its own"
-  Temporal.Cancellation.cancel shutdown
-  let joinReply := fun (task :
-      Task (Except IO.Error
-        (Except String Temporal.Worker.Runtime.ActivityReply))) => do
-    match ← IO.wait task with
-    | .ok (.ok reply) => pure reply
-    | .ok (.error detail) => fail s!"interrupted dispatch failed: {detail}"
-    | .error _ => fail "interrupted dispatch could not be joined"
-  for task in [first, second] do
-    let reply ← joinReply task
-    match reply with
-    | .failed failure =>
-        expect ((failure.«message».splitOn
-            "interrupted by local worker shutdown").length > 1)
-          "a locally interrupted body lost its interruption message"
-        expect (canceledInfo? failure).isSome
-          "a locally interrupted body lost its canceled provenance"
-    | .canceled _ =>
-        fail "a worker-local interruption settled as CANCELED without a \
-          server cancellation request"
-    | .completed _ => fail "an interrupted body reported completion"
+        pure (.error (.canceled (some (echoInput "acknowledged"))) :
+          Except Temporal.Payloads.ActivityError String))
+    | fail "heartbeat-order registration was rejected"
+  let assembled :=
+    Temporal.Worker.Runtime.Handlers.ofActivityRegistry registry
+  let owner ← match ← (runtime service assembled).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"heartbeat-order worker start failed: {repr error}"
+  awaitSignal settled
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"heartbeat-order worker close failed: {repr error}"
+  expectEq (← events.get)
+    #["heartbeat:first", "heartbeat:latest", "terminal:canceled"]
+    "cancellation did not flush the latest pending heartbeat before settlement"
+  let heartbeatLog ← heartbeatRequests.get
+  expectEq heartbeatLog.size 2
+    "in-flight heartbeat successors were not coalesced to one latest flush"
+  for request in heartbeatLog do
+    expect (request.task_token == exact.task_token)
+      "heartbeat-order RPC changed the opaque task token"
+  let some latestDetails := heartbeatLog[1]!.details
+    | fail "the pending heartbeat flush omitted its latest details"
+  match Temporal.Payloads.stringAt latestDetails.payloads 0 "latest progress" with
+  | .ok value =>
+      expectEq value "latest"
+        "the pending heartbeat flush retained a stale record"
+  | .error error =>
+      fail s!"the pending heartbeat flush details were invalid: {repr error}"
+  let cancellations ← canceledRequests.get
+  expectEq cancellations.size 1
+    "server cancellation did not produce exactly one terminal response"
+  expect (cancellations[0]!.task_token == exact.task_token)
+    "server cancellation settlement changed the opaque task token"
+  let some acknowledgment := cancellations[0]!.details
+    | fail "server cancellation settlement omitted body acknowledgment details"
+  match Temporal.Payloads.stringAt acknowledgment.payloads 0 "acknowledgment" with
+  | .ok value =>
+      expectEq value "acknowledged"
+        "server cancellation settlement changed body acknowledgment details"
+  | .error error =>
+      fail s!"server cancellation acknowledgment was invalid: {repr error}"
+  expectEq ((← completed.get) + (← failed.get) + cancellations.size) 1
+    "server cancellation emitted more than one terminal Activity response"
+
+/-!
+NOT_FOUND transfers ownership of the Activity token away from this worker.
+It still cancels the exact body, but no terminal response may follow for that
+already-gone token.
+-/
+private def testRegistryHeartbeatNotFoundSuppressesSettlement : IO Unit := do
+  let delivered ← IO.mkRef false
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyCanceled : IO.Promise (Option Unit) ← IO.Promise.new
+  let heartbeatRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest)
+  let completed ← IO.mkRef (0 : Nat)
+  let failed ← IO.mkRef (0 : Nat)
+  let canceled ← IO.mkRef (0 : Nat)
+  let observedInfo ← IO.mkRef
+    (none : Option Temporal.Worker.Runtime.ActivityCancellationInfo)
+  let exact := {
+    registryTask "EchoActivity" (some (echoInput "missing-token")) with
+    task_token := ByteArray.mk #[0xcb, 0x00, 0xff, 0xcc]
+  }
+  let base := baseService
+    (fun _ _ => fail "an Activity-only NOT_FOUND test polled Workflow Tasks")
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some exact))
+      else
+        repolled.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+  let service : Service := {
+    base with
+    heartbeatActivityTask := fun request => do
+      heartbeatRequests.modify (·.push request)
+      pure (.error (.transport (.rpc
+        (Grpc.Status.error .notFound "Activity task token no longer exists"))))
+    completeActivityTask := fun _ => do
+      completed.modify (· + 1)
+      pure (.ok ())
+    failActivityTask := fun _ => do
+      failed.modify (· + 1)
+      pure (.ok ())
+    cancelActivityTask := fun _ => do
+      canceled.modify (· + 1)
+      pure (.ok ())
+  }
+  let registry := Temporal.Worker.Runtime.Registry.empty
+    (livenessEffects := fastLiveness)
+  let some registry := registry.register?
+      "EchoActivity" echoDecode echoEncode
+      (fun (_ : String) context cancellation => do
+        match ← context.heartbeat (some (echoInput "last-known")) with
+        | .error error =>
+            return .error s!"could not record NOT_FOUND heartbeat: {repr error}"
+        | .ok () => pure ()
+        Temporal.Cancellation.wait cancellation
+        observedInfo.set (← context.cancellationInfo)
+        bodyCanceled.resolve (some ())
+        pure (.error (.canceled (some (echoInput "ignored"))) :
+          Except Temporal.Payloads.ActivityError String))
+    | fail "NOT_FOUND heartbeat registration was rejected"
+  let assembled :=
+    Temporal.Worker.Runtime.Handlers.ofActivityRegistry registry
+  let owner ← match ← (runtime service assembled).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"NOT_FOUND heartbeat worker start failed: {repr error}"
+  awaitSignal bodyCanceled
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"NOT_FOUND heartbeat worker close failed: {repr error}"
+  let heartbeatLog ← heartbeatRequests.get
+  expectEq heartbeatLog.size 1
+    "a non-retryable NOT_FOUND heartbeat was repeated"
+  expect (heartbeatLog[0]!.task_token == exact.task_token)
+    "NOT_FOUND heartbeat changed the opaque task token"
+  let some details := heartbeatLog[0]!.details
+    | fail "NOT_FOUND heartbeat omitted its recorded details"
+  match Temporal.Payloads.stringAt details.payloads 0 "last known progress" with
+  | .ok value =>
+      expectEq value "last-known"
+        "NOT_FOUND heartbeat changed its recorded details"
+  | .error error =>
+      fail s!"NOT_FOUND heartbeat details were invalid: {repr error}"
+  let some info := ← observedInfo.get
+    | fail "NOT_FOUND did not publish Activity cancellation evidence"
+  expectEq info.primary Temporal.Worker.Liveness.CancellationReason.notFound
+    "NOT_FOUND did not cancel the body with token-loss provenance"
+  expectEq (← completed.get) 0
+    "NOT_FOUND was followed by a completed Activity response"
+  expectEq (← failed.get) 0
+    "NOT_FOUND was followed by a failed Activity response"
+  expectEq (← canceled.get) 0
+    "NOT_FOUND was followed by a canceled Activity response"
+  let snapshot ← owner.activitySupervisorSnapshot
+  expectEq snapshot.owned 0
+    "NOT_FOUND retained an Activity capacity owner after worker close"
+
+/-- A cancellation notification does not overwrite a body's successful result. -/
+private def testRegistryCancellationPreservesBodyCompletion : IO Unit := do
+  let delivered ← IO.mkRef false
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
+  let canceled ← IO.mkRef (0 : Nat)
+  let failed ← IO.mkRef (0 : Nat)
+  let exact := {
+    registryTask "EchoActivity" (some (echoInput "finish-anyway")) with
+    task_token := ByteArray.mk #[0xc5, 0x00, 0xff, 0xc6]
+  }
+  let base := baseService
+    (fun _ _ => fail "an Activity-only completion test polled Workflow Tasks")
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some exact))
+      else
+        repolled.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+  let service : Service := {
+    base with
+    heartbeatActivityTask := fun _ =>
+      pure (.ok { cancel_requested := true })
+    completeActivityTask := fun request => do
+      completedRequests.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+    cancelActivityTask := fun _ => do
+      canceled.modify (· + 1)
+      settled.resolve (some ())
+      pure (.ok ())
+    failActivityTask := fun _ => do
+      failed.modify (· + 1)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let registry := Temporal.Worker.Runtime.Registry.empty
+    (livenessEffects := fastLiveness)
+  let some registry := registry.register?
+      "EchoActivity" echoDecode echoEncode
+      (fun value context cancellation => do
+        match ← context.heartbeat none with
+        | .error error =>
+            return .error s!"could not record heartbeat: {repr error}"
+        | .ok () => pure ()
+        Temporal.Cancellation.wait cancellation
+        pure (.ok (value ++ "-completed") :
+          Except Temporal.Payloads.ActivityError String))
+    | fail "completion-authority registration was rejected"
+  let assembled :=
+    Temporal.Worker.Runtime.Handlers.ofActivityRegistry registry
+  let owner ← match ← (runtime service assembled).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"completion-authority worker start failed: {repr error}"
+  awaitSignal settled
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"completion-authority worker close failed: {repr error}"
+  let completions ← completedRequests.get
+  expectEq completions.size 1
+    "server cancellation overwrote the body's successful result"
+  expect (completions[0]!.task_token == exact.task_token)
+    "post-cancellation completion changed the opaque task token"
+  let some result := completions[0]!.result
+    | fail "post-cancellation completion omitted its result"
+  match Temporal.Payloads.stringAt result.payloads 0 "result" with
+  | .ok value =>
+      expectEq value "finish-anyway-completed"
+        "post-cancellation completion changed the body result"
+  | .error error =>
+      fail s!"post-cancellation completion result was invalid: {repr error}"
+  expectEq (← canceled.get) 0
+    "a successful post-cancellation body settled as canceled"
+  expectEq (← failed.get) 0
+    "a successful post-cancellation body settled as failed"
+
+/-- The latest user record is attached to failure even if it remained coalesced. -/
+private def testRegistryFailureRetainsLatestHeartbeatDetails : IO Unit := do
+  let delivered ← IO.mkRef false
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let failedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
+  let exact := {
+    registryTask "EchoActivity" (some (echoInput "fail-after-heartbeat")) with
+    task_token := ByteArray.mk #[0xc7, 0x00, 0xff, 0xc8]
+  }
+  let base := baseService
+    (fun _ _ => fail "an Activity-only failure test polled Workflow Tasks")
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some exact))
+      else
+        repolled.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+  let service : Service := {
+    base with
+    failActivityTask := fun request => do
+      failedRequests.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let registry := Temporal.Worker.Runtime.Registry.empty
+    (livenessEffects := fastLiveness)
+  let some registry := registry.register?
+      "EchoActivity" echoDecode echoEncode
+      (fun (_ : String) context _ => do
+        match ← context.heartbeat (some (echoInput "first")) with
+        | .error error =>
+            return .error s!"could not record first heartbeat: {repr error}"
+        | .ok () => pure ()
+        match ← context.heartbeat (some (echoInput "latest")) with
+        | .error error =>
+            return .error s!"could not record latest heartbeat: {repr error}"
+        | .ok () => pure ()
+        pure (.error "intentional failure" :
+          Except Temporal.Payloads.ActivityError String))
+    | fail "failure-heartbeat registration was rejected"
+  let assembled :=
+    Temporal.Worker.Runtime.Handlers.ofActivityRegistry registry
+  let owner ← match ← (runtime service assembled).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"failure-heartbeat worker start failed: {repr error}"
+  awaitSignal settled
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"failure-heartbeat worker close failed: {repr error}"
+  let failures ← failedRequests.get
+  expectEq failures.size 1
+    "the heartbeat-recording failure did not settle exactly once"
+  expect (failures[0]!.task_token == exact.task_token)
+    "heartbeat-recording failure changed the opaque task token"
+  let some details := failures[0]!.last_heartbeat_details
+    | fail "the failed Activity omitted its latest heartbeat details"
+  match Temporal.Payloads.stringAt details.payloads 0 "latest heartbeat" with
+  | .ok value =>
+      expectEq value "latest"
+        "the failed Activity retained a stale heartbeat record"
+  | .error error =>
+      fail s!"the failed Activity heartbeat details were invalid: {repr error}"
 
 private def testRegistryUnknownTypeSettlesExactTokenThroughRuntime :
     IO Unit := do
@@ -5816,7 +6301,7 @@ def main : IO Unit := do
   testMalformedActivityTaskSettlesExactToken
   testMissingActivityResourceSettlesExactToken
   testRejectedActivitySettlementIsAbandonedNonfatally
-  testRejectedCanceledSettlementIsAbandonedNonfatally
+  testLocalCancellationUsesFailedSettlement
   testHistoryFailureSettlesAndContinues
   testCompletionResponseSettlesEveryTransferredToken
   testUnexpectedEagerTasksFailWithoutWaitingForCapacity
@@ -5845,10 +6330,12 @@ def main : IO Unit := do
   testRegistryTaskLocalFailureShapes
   testRegistryPlainStringFailureStaysMessageOnly
   testRegistryStructuredFailureReachesWire
-  testRegistryDerivesHeartbeatCadenceFromPolledTimeout
-  testRegistryWrapsBodiesInLiveness
-  testRegistryServerCancellationSettlesCanceled
-  testRegistryFreshCancellationAndLocalInterruption
+  testRegistrySendsNoUnsolicitedHeartbeat
+  testRegistryManagedHeartbeatCancellationEvidence
+  testRegistryCanceledFlushesLatestPendingHeartbeat
+  testRegistryHeartbeatNotFoundSuppressesSettlement
+  testRegistryCancellationPreservesBodyCompletion
+  testRegistryFailureRetainsLatestHeartbeatDetails
   testRegistryUnknownTypeSettlesExactTokenThroughRuntime
   testActivityOnlyTopologyAndTaskLocalContinuation
   testWorkflowOnlyTopologyAndCompletionMetadata

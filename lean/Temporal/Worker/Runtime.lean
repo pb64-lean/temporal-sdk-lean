@@ -189,13 +189,27 @@ inductive ActivityReply where
   | failed (failure : Failure)
   | canceled (details : Option Payloads := none)
 
+/-- Primary and full-fidelity cancellation evidence for one Activity body. -/
+abbrev ActivityCancellationReason :=
+  Temporal.Worker.Liveness.CancellationReason
+
+abbrev ActivityCancellationInfo :=
+  Temporal.Worker.Liveness.CancellationInfo
+
 structure ActivityContext where
   task : ActivityTask
   shutdown : Temporal.Cancellation
+  /-- Fresh cancellation authority owned by this exact Activity execution. -/
+  cancellation : Temporal.Cancellation
+  /-- First external interruption, including every heartbeat response flag. -/
+  cancellationInfo : IO (Option ActivityCancellationInfo)
+  /--
+  Record user heartbeat details without waiting for the coalesced network RPC.
+  An error means this Activity owner has already closed.
+  -/
   heartbeat :
     Option Payloads →
-      IO (Except Error
-        _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse)
+      IO (Except Error Unit)
 
 /-- The poller capabilities enabled for one worker runtime. -/
 inductive PollerMode where
@@ -242,6 +256,8 @@ structure Handlers where
     (WorkflowTask → IO (Except WorkflowHandlerError RetainedWorkflowStart)) :=
       none
   activity : ActivityContext → IO (Except String ActivityReply)
+  /-- Clock/timer/reporting seams for runtime-owned Activity supervision. -/
+  activityLivenessEffects : Temporal.Worker.Liveness.Effects := {}
   /-- Shutdown-aware Workflow Task callback, preferred when supplied. -/
   workflowWithContext? : Option
     (WorkflowTaskContext →
@@ -317,10 +333,12 @@ end WorkflowTaskHandler
 Activities register by name with a typed decode/encode pair and a handler
 taking the decoded input, the runtime activity context, and a fresh per-body
 cancellation token.  Dispatch routes each polled task by its activity type;
-execution is liveness-wrapped: heartbeats stay live independently of the body,
-a server-observed `cancel_requested` settles as CANCELED, and a worker-local
-interruption settles as a failure carrying canceled provenance (the frontend
-rejects a CANCELED respond without a prior server cancellation request).
+execution is runtime-owned. Heartbeats are sent only when the handler records
+them, with immediate first delivery and latest-value aggregation thereafter.
+Heartbeat control responses cancel the exact body token but do not choose the
+body's terminal result. A canceled reply is legal only after server control;
+worker-local interruption instead uses Temporal's retryable `WorkerShutdown`
+application failure.
 
 Every malformed task, unknown activity type, or body failure becomes a
 task-local terminal reply — never a worker-fatal error.
@@ -334,17 +352,18 @@ Settlement for a body interrupted locally (worker shutdown) without any
 server-side cancellation request.  The Temporal frontend rejects
 `RespondActivityTaskCanceled` unless cancellation was requested first
 (`unable to mark activity as canceled without activity being request canceled
-first`), so this must settle through `RespondActivityTaskFailed`.  The Java
-SDK produces the same shape for a locally aborted body: a failure whose
-cancellation provenance is carried in the canceled failure-info oneof while the
-activity still fails visibly in the workflow.
+first`), so this must settle through `RespondActivityTaskFailed`.  The
+`WorkerShutdown` application-failure type and retryable flag match the failure
+shape emitted by Temporal Core when a worker cannot finish an Activity during
+shutdown.
 -/
 def locallyInterruptedReply : ActivityReply :=
   .failed {
-    «message» :=
-      "the Temporal activity was interrupted by local worker shutdown \
-        without a server cancellation request"
-    failure_info := some (.canceled_failure_info {})
+    «message» := "Worker is shutting down and this activity did not complete in time"
+    failure_info := some (.application_failure_info {
+      «type» := "WorkerShutdown"
+      non_retryable := false
+    })
   }
 
 /--
@@ -355,42 +374,137 @@ as unset, matching the proto convention that a zero duration means
 private def durationMilliseconds?
     (duration : Option _root_.google.protobuf.Duration) : Option Nat :=
   duration.bind fun duration =>
-    let milliseconds :=
-      duration.seconds.toInt * 1000 + duration.nanos.toInt / 1_000_000
-    if milliseconds ≤ 0 then none else some milliseconds.toNat
+    if duration.seconds < 0 || duration.nanos < 0 ||
+        duration.nanos >= 1_000_000_000 then
+      none
+    else
+      let milliseconds := duration.seconds.toInt.toNat * 1000 +
+        (duration.nanos.toInt.toNat + 999_999) / 1_000_000
+      if milliseconds == 0 then none else some milliseconds
+
+private abbrev HeartbeatSender :=
+  Option Payloads → IO (Except
+    Temporal.Worker.Liveness.HeartbeatFailure
+    Temporal.Worker.Liveness.HeartbeatResponse)
+
+/-- Runtime-private evidence needed before the one terminal Activity RPC. -/
+private structure ActivitySettlement where
+  reply : ActivityReply
+  lastHeartbeatDetails : Option Payloads := none
+  suppressSettlement : Bool := false
+
+private def reportHeartbeatFailure
+    (effects : Temporal.Worker.Liveness.Effects) (detail : String) : IO Unit := do
+  try effects.reportHeartbeatFailure detail catch _ => pure ()
+
+/-- Flush the one latest unsent record before a legal canceled response. -/
+private def flushPendingHeartbeat
+    (sendHeartbeat : HeartbeatSender)
+    (effects : Temporal.Worker.Liveness.Effects)
+    (pending : Option (Option Payloads)) : IO Bool := do
+  let some details := pending | return false
+  let response : Except Temporal.Worker.Liveness.HeartbeatFailure
+      Temporal.Worker.Liveness.HeartbeatResponse ← try
+    sendHeartbeat details
+  catch _ =>
+    pure (.error (.other "the Activity heartbeat callback threw"))
+  match response with
+  | .ok _ => pure false
+  | .error .notFound => pure true
+  | .error (.other detail) =>
+      reportHeartbeatFailure effects
+        s!"could not flush Temporal Activity heartbeat: {detail}"
+      pure false
 
 /--
-Run one activity body under the liveness owner and map its settled outcome to
-the exact terminal reply shape.  The heartbeat cadence is derived from the
-polled task's `heartbeat_timeout` (falling back to the liveness default when
-the task carries none), and a structured body failure settles with
-canonical application failure-info oneof on the wire.
+Own every Activity handler, including low-level `Handlers.activity` callbacks.
+The body receives an asynchronous user-driven heartbeat recorder and one exact
+cancellation token. A cancellation notification never fabricates the body's
+terminal choice; this boundary only rejects canceled settlement when Temporal
+did not authorize it and suppresses replies for tokens known to be gone.
 -/
-def superviseActivity
-    (context : ActivityContext)
-    (body : Temporal.Cancellation →
-      IO (Except Temporal.Payloads.ActivityError Payloads))
-    (effects : Temporal.Worker.Liveness.Effects := {}) :
-    IO ActivityReply := do
-  let heartbeat :
-      IO (Except String Temporal.Worker.Liveness.HeartbeatResponse) := do
-    match ← context.heartbeat none with
-    | .ok response => pure (.ok response)
-    | .error _ => pure (.error "Temporal activity heartbeat failed")
-  match ← Temporal.Worker.Liveness.execute
-      context.shutdown heartbeat body effects
-      (heartbeatTimeoutMilliseconds :=
-        durationMilliseconds? context.task.heartbeat_timeout) with
-  | .error error =>
-      pure (failureReply s!"Temporal activity liveness failed: {repr error}")
-  | .ok (.completed result) => pure (.completed (some result))
-  | .ok (.failed error) =>
-      pure (.failed (Temporal.Payloads.failureOfError error))
-  -- Only a server-observed cancellation request may settle as CANCELED; the
-  -- frontend rejects that respond otherwise and a worker-local interruption
-  -- must fail the task instead.
-  | .ok (.canceled true) => pure (.canceled none)
-  | .ok (.canceled false) => pure locallyInterruptedReply
+private def superviseActivity
+    (task : ActivityTask)
+    (shutdown : Temporal.Cancellation)
+    (sendHeartbeat : HeartbeatSender)
+    (body : ActivityContext → IO (Except String ActivityReply))
+    (effects : Temporal.Worker.Liveness.Effects := {})
+    (defaultThrottleMilliseconds : Nat :=
+      Temporal.Worker.Liveness.defaultHeartbeatThrottleMilliseconds)
+    (maximumThrottleMilliseconds : Nat :=
+      Temporal.Worker.Liveness.maximumHeartbeatThrottleMilliseconds)
+    (localTimeoutBufferMilliseconds : Nat :=
+      Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds) :
+    IO ActivitySettlement := do
+  let owned ← Temporal.Worker.Liveness.execute shutdown sendHeartbeat
+    (fun record cancellationInfo cancellation =>
+      body {
+        task
+        shutdown
+        cancellation
+        cancellationInfo
+        heartbeat := fun details => do
+          if ← record details then
+            pure (.ok ())
+          else
+            pure (.error (.localFailure .activityHandler
+              "cannot heartbeat a settled Temporal Activity"))
+      })
+    effects
+    (heartbeatTimeoutMilliseconds :=
+      durationMilliseconds? task.heartbeat_timeout)
+    (startToCloseTimeoutMilliseconds :=
+      durationMilliseconds? task.start_to_close_timeout)
+    (localTimeoutBufferMilliseconds := localTimeoutBufferMilliseconds)
+    (defaultThrottleMilliseconds := defaultThrottleMilliseconds)
+    (maximumThrottleMilliseconds := maximumThrottleMilliseconds)
+  let settled ← match owned with
+    | .ok settled => pure settled
+    | .error error => return {
+        reply := failureReply
+          s!"Temporal activity liveness failed: {repr error}"
+      }
+  let latest := settled.latest.map fun details => details.getD {}
+  let reply := match settled.body with
+    | .ok reply => reply
+    | .error detail => failureReply detail
+  let primary? := settled.interruption.map (·.primary)
+  if settled.suppressSettlement then
+    return {
+      reply
+      lastHeartbeatDetails := latest
+      suppressSettlement := true
+    }
+  match reply with
+  | .canceled details =>
+      if primary?.any (fun reason => reason.isServerControl) then
+        let suppress ← flushPendingHeartbeat sendHeartbeat effects settled.pending
+        pure {
+          reply := .canceled details
+          lastHeartbeatDetails := latest
+          suppressSettlement := suppress
+        }
+      else if primary? == some .workerShutdown then
+        pure {
+          reply := locallyInterruptedReply
+          lastHeartbeatDetails := latest
+        }
+      else
+        pure {
+          reply := .failed
+            (Temporal.Payloads.failureOfError (.canceled details))
+          lastHeartbeatDetails := latest
+        }
+  | .failed failure =>
+      pure {
+        reply := .failed failure
+        lastHeartbeatDetails := latest
+      }
+  | .completed result =>
+      pure {
+        reply := .completed result
+        lastHeartbeatDetails := latest
+      }
 
 /--
 One registered activity handler: decoded input, the runtime context, and the
@@ -407,9 +521,7 @@ abbrev ActivityHandler (Input Output : Type) :=
 
 private structure ActivityEntry where
   name : String
-  run :
-    ActivityContext → Payloads → Temporal.Worker.Liveness.Effects →
-      IO ActivityReply
+  run : ActivityContext → Payloads → IO ActivityReply
 
 structure Registry where
   private mk ::
@@ -419,8 +531,8 @@ structure Registry where
 namespace Registry
 
 /--
-An empty registry.  `livenessEffects` is a deterministic-test seam; production
-keeps the default 500 ms liveness timer.
+An empty registry. `livenessEffects` is a deterministic-test seam consumed by
+the runtime owner assembled from this registry.
 -/
 def empty
     (livenessEffects : Temporal.Worker.Liveness.Effects := {}) : Registry :=
@@ -445,17 +557,16 @@ def register?
     some (.mk
       (registry.entries.push {
         name
-        run := fun context input effects => do
+        run := fun context input => do
           match decode input with
           | .error error =>
               pure (failureReply s!"{name} payload was invalid: {repr error}")
           | .ok decoded =>
-              superviseActivity context
-                (fun cancellation => do
-                  match ← handler decoded context cancellation with
-                  | .ok output => pure (.ok (encode output))
-                  | .error error => pure (.error error))
-                effects
+              match ← handler decoded context context.cancellation with
+              | .ok output => pure (.completed (some (encode output)))
+              | .error (.canceled details) => pure (.canceled details)
+              | .error error =>
+                  pure (.failed (Temporal.Payloads.failureOfError error))
       })
       registry.livenessEffects)
 
@@ -476,7 +587,7 @@ def dispatch
         | none => pure (failureReply "Temporal activity omitted its type")
         | some activity =>
             match registry.entries.find? (·.name == activity.name) with
-            | some entry => entry.run context input registry.livenessEffects
+            | some entry => entry.run context input
             | none =>
                 pure (failureReply
                   s!"unsupported Temporal activity type '{activity.name}'")
@@ -500,6 +611,7 @@ def Handlers.ofRegistry
   requiresRetainedWorkflowTasks :=
     workflowHandler.requiresRetainedWorkflowTasks
   activity := registry.dispatch
+  activityLivenessEffects := registry.livenessEffects
 }
 
 /--
@@ -514,6 +626,7 @@ def Handlers.ofActivityRegistry
   workflow := fun _ => pure (.error (.message
     "an Activity-only worker cannot handle Workflow Tasks"))
   activity := registry.dispatch
+  activityLivenessEffects := registry.livenessEffects
 }
 
 /--
@@ -770,6 +883,15 @@ structure Runtime where
   maxConcurrentActivityPollers : Nat := 1
   /-- Maximum concurrently polled or executing Workflow Tasks. -/
   maxConcurrentWorkflowTasks : Nat := 1
+  /-- Aggregation interval when an Activity task has no heartbeat timeout. -/
+  defaultActivityHeartbeatThrottleMilliseconds : Nat :=
+    Temporal.Worker.Liveness.defaultHeartbeatThrottleMilliseconds
+  /-- Hard upper bound for one Activity heartbeat aggregation interval. -/
+  maximumActivityHeartbeatThrottleMilliseconds : Nat :=
+    Temporal.Worker.Liveness.maximumHeartbeatThrottleMilliseconds
+  /-- Grace which keeps local Activity timers behind server timeout ownership. -/
+  localActivityTimeoutBufferMilliseconds : Nat :=
+    Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds
   /-- Optional retained-session and sticky-routing configuration. -/
   sticky : Option StickyConfig := none
   private workflowPollKind : WorkflowPollKind := .normal
@@ -810,7 +932,13 @@ def Runtime.ofConnection
     (maxConcurrentWorkflowTasks : Nat := 1)
     (sticky : Option StickyConfig := none)
     (maxConcurrentActivityPollers : Nat := 1)
-    (maxConcurrentLocalActivities : Nat := 100) : Runtime := {
+    (maxConcurrentLocalActivities : Nat := 100)
+    (defaultActivityHeartbeatThrottleMilliseconds : Nat :=
+      Temporal.Worker.Liveness.defaultHeartbeatThrottleMilliseconds)
+    (maximumActivityHeartbeatThrottleMilliseconds : Nat :=
+      Temporal.Worker.Liveness.maximumHeartbeatThrottleMilliseconds)
+    (localActivityTimeoutBufferMilliseconds : Nat :=
+      Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -823,6 +951,9 @@ def Runtime.ofConnection
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
   maxConcurrentWorkflowTasks
+  defaultActivityHeartbeatThrottleMilliseconds
+  maximumActivityHeartbeatThrottleMilliseconds
+  localActivityTimeoutBufferMilliseconds
   sticky
 }
 
@@ -838,7 +969,13 @@ def Runtime.createForTest
     (maxConcurrentWorkflowTasks : Nat := 1)
     (sticky : Option StickyConfig := none)
     (maxConcurrentActivityPollers : Nat := 1)
-    (maxConcurrentLocalActivities : Nat := 100) : Runtime := {
+    (maxConcurrentLocalActivities : Nat := 100)
+    (defaultActivityHeartbeatThrottleMilliseconds : Nat :=
+      Temporal.Worker.Liveness.defaultHeartbeatThrottleMilliseconds)
+    (maximumActivityHeartbeatThrottleMilliseconds : Nat :=
+      Temporal.Worker.Liveness.maximumHeartbeatThrottleMilliseconds)
+    (localActivityTimeoutBufferMilliseconds : Nat :=
+      Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -852,6 +989,9 @@ def Runtime.createForTest
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
   maxConcurrentWorkflowTasks
+  defaultActivityHeartbeatThrottleMilliseconds
+  maximumActivityHeartbeatThrottleMilliseconds
+  localActivityTimeoutBufferMilliseconds
   sticky
 }
 
@@ -2635,8 +2775,11 @@ private def heartbeat
     }
 
 private def settleActivity
-    (runtime : Runtime) (task : ActivityTask) (resourceId : String) :
-    ActivityReply → IO (Except Error Unit)
+    (runtime : Runtime) (task : ActivityTask) (resourceId : String)
+    (reply : ActivityReply)
+    (lastHeartbeatDetails : Option Payloads := none) :
+    IO (Except Error Unit) :=
+  match reply with
   | .completed result =>
       replyWithRetry runtime .activityResponse
         "could not complete the Temporal activity task" 2 <|
@@ -2653,6 +2796,7 @@ private def settleActivity
         runtime.service.failActivityTask {
           task_token := task.task_token
           failure := some failure
+          last_heartbeat_details := lastHeartbeatDetails
           identity := runtime.identity
           «namespace» := runtime.temporalNamespace
           resource_id := resourceId
@@ -2680,8 +2824,9 @@ never surface as success.
 -/
 private def settleActivityOrAbandon
     (runtime : Runtime) (task : ActivityTask) (resourceId : String)
-    (reply : ActivityReply) : IO Unit := do
-  match ← settleActivity runtime task resourceId reply with
+    (reply : ActivityReply)
+    (lastHeartbeatDetails : Option Payloads := none) : IO Unit := do
+  match ← settleActivity runtime task resourceId reply lastHeartbeatDetails with
   | .ok () => pure ()
   | .error error =>
       let report :=
@@ -2722,22 +2867,25 @@ private def handleActivityTask
       settleActivityOrAbandon runtime task resourceId
         (.failed { «message» := detail })
       return .error (.localFailure .activityHandler detail)
-  let replyResult ← try
-    runtime.handlers.activity {
-      task
-      shutdown := signals.shutdown
-      heartbeat := heartbeat runtime task resourceId
-    }
-  catch _ =>
-    pure (.error "activity handler threw unexpectedly")
-  let reply ← match replyResult with
-    | .ok reply => pure reply
-    | .error detail =>
-        let primary := Error.localFailure .activityHandler detail
-        settleActivityOrAbandon runtime task resourceId
-          (.failed { «message» := detail })
-        return .error primary
-  settleActivityOrAbandon runtime task resourceId reply
+  let sendHeartbeat : HeartbeatSender := fun details => do
+    match ← heartbeat runtime task resourceId details with
+    | .ok response => pure (.ok response)
+    | .error error =>
+        if error.peerStatus?.any (fun status => status.code == .notFound) then
+          pure (.error .notFound)
+        else
+          pure (.error (.other s!"{repr error}"))
+  let settlement ← superviseActivity task signals.shutdown sendHeartbeat
+    (fun context => do
+      try runtime.handlers.activity context
+      catch _ => pure (.error "activity handler threw unexpectedly"))
+    runtime.handlers.activityLivenessEffects
+    runtime.defaultActivityHeartbeatThrottleMilliseconds
+    runtime.maximumActivityHeartbeatThrottleMilliseconds
+    runtime.localActivityTimeoutBufferMilliseconds
+  unless settlement.suppressSettlement do
+    settleActivityOrAbandon runtime task resourceId settlement.reply
+      settlement.lastHeartbeatDetails
   pure (.ok ())
 
 private def settleUnstartedActivity
@@ -3843,7 +3991,9 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       runtime.maxConcurrentLocalActivities == 0 ||
       runtime.maxConcurrentActivities == 0 ||
       runtime.maxConcurrentActivityPollers == 0 ||
-      runtime.maxConcurrentActivityPollers > runtime.maxConcurrentActivities then
+      runtime.maxConcurrentActivityPollers > runtime.maxConcurrentActivities ||
+      runtime.defaultActivityHeartbeatThrottleMilliseconds == 0 ||
+      runtime.maximumActivityHeartbeatThrottleMilliseconds == 0 then
     return .error (.localFailure .configuration
       "Temporal worker settings are incomplete")
   match ← runtime.seedPollerGroupRouters with
