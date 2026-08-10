@@ -7,13 +7,15 @@ import Temporal.Payloads
 # Typed Workflow handles and terminal results
 
 This module is a thin language-facing layer over `WorkflowClient.Service`.
-It validates one exact Workflow execution identity, long-polls its close event
-through every pagination token with the caller's cancellation capability,
-optionally follows every server-linked Continue-As-New, retry, and cron run,
-and decodes successful results through an application codec.  Workflow
-failures are converted to the complete bounded `Temporal.Failure.View`;
-recursive causes and typed failure information are never reduced to
-diagnostic strings.
+It keeps result traversal rooted at one exact Workflow run while independently
+addressing lifecycle operations either to that exact run or to the
+server-selected current run for its Workflow ID. Mutation requests retain the
+immutable first-run fence where the canonical API supports it. Close events are
+long-polled through every pagination token with the caller's cancellation
+capability, optionally following every server-linked Continue-As-New, retry,
+and cron run. Workflow failures are converted to the complete bounded
+`Temporal.Failure.View`; recursive causes and typed failure information are
+never reduced to diagnostic strings.
 
 No transport or connection owner is introduced here.  Production handles use
 the existing `WorkflowClient.Client.service`, while deterministic tests may
@@ -32,6 +34,7 @@ inductive IdentityField where
   | temporalNamespace
   | workflowId
   | runId
+  | firstExecutionRunId
   | clientIdentity
 deriving BEq, DecidableEq, Repr
 
@@ -65,6 +68,7 @@ inductive Error where
   | failureDecoding (error : Temporal.Failure.Error)
   | paginationLimitExceeded (maximumEmptyPages : Nat)
   | runChainCycle (runId : String)
+  | currentRunUpdateRequiresExactReference
 deriving Repr
 
 /-- Server-side state under which a Workflow Query should be rejected. -/
@@ -169,12 +173,19 @@ private def nextRun
 end Identity
 
 /--
-A result-typed capability for one exact Workflow run.  `Result` is phantom at
-the identity layer and becomes concrete only through its payload codec.
+A result-typed Workflow capability. `identity.runId` is always the exact run
+where close-result traversal begins. `operationRunId = none` deliberately asks
+the server for the current run associated with the Workflow ID; a present value
+pins lifecycle calls to that exact run. The optional first-run ID fences only
+mutations which expose the canonical `first_execution_run_id` field. Signal,
+Query, and Describe have no such request field and retain the service's
+Workflow-ID reuse race.
 -/
 structure Handle (Result : Type) where
   private mk ::
   identity : Identity
+  private operationRunId : Option String
+  private firstExecutionRunId : Option String
   private service : Service
   private codec : Temporal.Payloads.Codec Result
   private clientIdentity : String
@@ -231,7 +242,24 @@ def ofService
     (service : Service) (identity : Identity)
     (codec : Temporal.Payloads.Codec Result)
     (clientIdentity : String := defaultClientIdentity) : Handle Result :=
-  .mk identity service codec clientIdentity
+  .mk identity (some identity.runId) none service codec clientIdentity
+
+/--
+Construct a handle whose results start at `identity.runId` while lifecycle
+operations use the server's current-run selector. Mutating RPCs carry
+`firstExecutionRunId` wherever the canonical service exposes that fence;
+Signal, Query, and Describe cannot enforce it atomically.
+-/
+def ofServiceForChain
+    (service : Service) (identity : Identity)
+    (firstExecutionRunId : String)
+    (codec : Temporal.Payloads.Codec Result)
+    (clientIdentity : String := defaultClientIdentity) :
+    Except Error (Handle Result) := do
+  Identity.validate .firstExecutionRunId firstExecutionRunId
+  Identity.validate .clientIdentity clientIdentity
+  pure (.mk identity none (some firstExecutionRunId) service codec
+    clientIdentity)
 
 /-- Construct a production handle without creating another transport owner. -/
 def ofClient
@@ -266,15 +294,30 @@ def fromStartOutcome
     (codec : Temporal.Payloads.Codec Result)
     (clientIdentity : String := defaultClientIdentity) :
     Except Error (Handle Result) := do
+  if outcome.disposition == .freshlyStarted &&
+      outcome.firstRunId != outcome.runId then
+    throw (.client .invalidStartResponse)
   let identity ← Identity.ofStartOutcome temporalNamespace outcome
-  Identity.validate .clientIdentity clientIdentity
-  pure (ofClient client identity codec clientIdentity)
+  ofServiceForChain client.service identity outcome.firstRunId codec
+    clientIdentity
 
-private def execution (handle : Handle Result) :
+/--
+Pin lifecycle operations to the exact run where this handle's result traversal
+begins. This removes current-run routing, including its Workflow-ID reuse race,
+and makes ambiguous Update recovery possible for Updates initiated through the
+returned handle. It does not follow a later Continue-As-New or retry run.
+-/
+def pinToResultRun (handle : Handle Result) : Handle Result :=
+  { handle with operationRunId := some handle.identity.runId }
+
+private def operationExecution (handle : Handle Result) :
     _root_.temporal.api.common.v1.WorkflowExecution := {
   workflow_id := handle.identity.workflowId
-  run_id := handle.identity.runId
+  run_id := handle.operationRunId.getD ""
 }
+
+private def firstRunFence (handle : Handle Result) : String :=
+  handle.firstExecutionRunId.getD ""
 
 private def validateClientIdentity
     (handle : Handle Result) : Except Error Unit :=
@@ -300,7 +343,10 @@ private def updateWaitPolicy
 Recover a typed handle for an existing Workflow Update on this exact run.
 This is useful when an initiating RPC had an ambiguous transport outcome: the
 caller can retain the logical Update ID and resume polling without issuing a
-second initiation request.
+second initiation request. A current-run selector cannot safely recover this
+way because the lost response is the only evidence of which exact run accepted
+the Update; use an explicitly exact Workflow handle or `pinToResultRun` before
+initiating the Update when this recovery capability is required.
 -/
 def updateHandle
     (handle : Handle Result)
@@ -311,8 +357,12 @@ def updateHandle
     Except Error (UpdateHandle Output) := do
   handle.validateClientIdentity
   validateRequestText .updateId updateId
+  let some runId := handle.operationRunId
+    | throw .currentRunUpdateRequiresExactReference
+  let identity ← Identity.create handle.identity.temporalNamespace
+    handle.identity.workflowId runId
   pure {
-    identity := handle.identity
+    identity
     updateId
     service := handle.service
     outputCodec
@@ -321,10 +371,11 @@ def updateHandle
   }
 
 /--
-Start one typed Workflow Update on this exact run. The two caller-provided IDs
-retain their canonical roles: `updateId` identifies the logical Update while
-`requestId` identifies the initiating service request. The returned Update
-handle retains the exact run and Update ID for every subsequent Poll.
+Start one typed Workflow Update on this handle's addressed run. The two
+caller-provided IDs retain their canonical roles: `updateId` identifies the
+logical Update while `requestId` identifies the initiating service request.
+Even when the server selects the chain's current run, its response must return
+an exact run before the typed Update handle is constructed.
 -/
 def startUpdate
     (handle : Handle Result)
@@ -334,10 +385,12 @@ def startUpdate
     (options : UpdateOptions)
     (waitFor : Option UpdateWaitStage := some .accepted) :
     IO (Except Error (StartedUpdate Output)) := do
-  let updateHandle ← match handle.updateHandle options.updateId
-      update.outputCodec options.failureLimits with
-    | .ok updateHandle => pure updateHandle
-    | .error error => return .error error
+  match handle.validateClientIdentity with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateRequestText .updateId options.updateId with
+  | .error error => return .error error
+  | .ok () => pure ()
   match validateRequestText .updateName update.name with
   | .error error => return .error error
   | .ok () => pure ()
@@ -346,7 +399,8 @@ def startUpdate
   | .ok () => pure ()
   match ← handle.service.updateWorkflowExecution cancellation {
       «namespace» := handle.identity.temporalNamespace
-      workflow_execution := some handle.execution
+      workflow_execution := some handle.operationExecution
+      first_execution_run_id := handle.firstRunFence
       wait_policy := updateWaitPolicy waitFor
       request := some {
         «meta» := some {
@@ -362,12 +416,28 @@ def startUpdate
     } with
   | .error error => pure (.error (.updateClient error))
   | .ok observation =>
+      let identity ← match Identity.ofExecution
+          handle.identity.temporalNamespace observation.reference.execution with
+        | .ok identity => pure identity
+        | .error error => return .error error
+      let updateHandle : UpdateHandle Output := {
+        identity
+        updateId := observation.reference.updateId
+        service := handle.service
+        outputCodec := update.outputCodec
+        failureLimits := options.failureLimits
+        clientIdentity := handle.clientIdentity
+      }
       match typedUpdateObservation update.outputCodec options.failureLimits
           observation with
       | .ok observation => pure (.ok { handle := updateHandle, observation })
       | .error error => pure (.error error)
 
-/-- Signal this exact run with an explicitly injected request ID. -/
+/--
+Signal this handle's exact run or the Workflow ID's server-selected current
+run. The Signal RPC has no first-run fence, so a current selector can target a
+later unrelated execution after Workflow-ID reuse.
+-/
 def signal
     (handle : Handle Result)
     (name requestId : String)
@@ -385,7 +455,7 @@ def signal
   | .ok () => pure ()
   match ← handle.service.signal {
       «namespace» := handle.identity.temporalNamespace
-      workflow_execution := some handle.execution
+      workflow_execution := some handle.operationExecution
       signal_name := name
       input := some (codec.encode input)
       identity := handle.clientIdentity
@@ -395,9 +465,11 @@ def signal
   | .error error => pure (.error (.client error))
 
 /--
-Execute a typed Query against this exact Workflow run.  Arguments and the
-answer cross the payload boundary through caller-selected codecs, while
-server rejection retains the exact Workflow execution status.
+Execute a typed Query against this handle's exact run or the Workflow ID's
+server-selected current run. Arguments and the answer cross the payload
+boundary through caller-selected codecs, while server rejection retains the
+exact Workflow execution status. Query has no first-run fence, so a current
+selector can observe a later unrelated execution after Workflow-ID reuse.
 -/
 def query
     (handle : Handle Result)
@@ -413,7 +485,7 @@ def query
   | .ok () => pure ()
   match ← handle.service.query cancellation {
       «namespace» := handle.identity.temporalNamespace
-      execution := some handle.execution
+      execution := some handle.operationExecution
       query := some {
         query_type := name
         query_args := some (inputCodec.encode input)
@@ -427,7 +499,7 @@ def query
   | .ok (.rejected status) => pure (.error (.queryRejected status))
   | .error error => pure (.error (.client error))
 
-/-- Request cancellation of this exact run with caller-owned idempotency. -/
+/-- Request cancellation with caller-owned idempotency and any retained chain fence. -/
 def requestCancel
     (handle : Handle Result)
     (requestId : String)
@@ -443,9 +515,10 @@ def requestCancel
   | .ok () => pure ()
   match ← handle.service.requestCancel {
       «namespace» := handle.identity.temporalNamespace
-      workflow_execution := some handle.execution
+      workflow_execution := some handle.operationExecution
       identity := handle.clientIdentity
       request_id := requestId
+      first_execution_run_id := handle.firstRunFence
       reason
     } with
   | .ok () => pure (.ok ())
@@ -463,20 +536,21 @@ private def terminateUsing
   | .ok () => pure ()
   match ← handle.service.terminate {
       «namespace» := handle.identity.temporalNamespace
-      workflow_execution := some handle.execution
+      workflow_execution := some handle.operationExecution
       reason
       details
       identity := handle.clientIdentity
+      first_execution_run_id := handle.firstRunFence
     } with
   | .ok () => pure (.ok ())
   | .error error => pure (.error (.client error))
 
-/-- Terminate this exact run without details. -/
+/-- Terminate this handle's addressed run without details. -/
 def terminate
     (handle : Handle Result) (reason : String) : IO (Except Error Unit) :=
   handle.terminateUsing reason none
 
-/-- Terminate this exact run with codec-produced details. -/
+/-- Terminate this handle's addressed run with codec-produced details. -/
 def terminateWithDetails
     (handle : Handle Result)
     (reason : String)
@@ -484,13 +558,17 @@ def terminateWithDetails
     (codec : Temporal.Payloads.Codec Details) : IO (Except Error Unit) :=
   handle.terminateUsing reason (some (codec.encode details))
 
-/-- Describe the exact run, retaining current status and first-run identity. -/
+/--
+Describe this handle's exact run or the Workflow ID's server-selected current
+run. Describe has no first-run fence, so a current selector can observe a later
+unrelated execution after Workflow-ID reuse.
+-/
 def describe
     (handle : Handle Result) :
     IO (Except Error Temporal.WorkflowClient.Description) := do
   match ← handle.service.describeDetailed {
       «namespace» := handle.identity.temporalNamespace
-      execution := some handle.execution
+      execution := some handle.operationExecution
     } with
   | .ok description => pure (.ok description)
   | .error error => pure (.error (.client error))
@@ -621,7 +699,11 @@ private def nextRun
   if visitedRunIds.any fun visited => visited == runId then
     throw (.runChainCycle runId)
   let identity ← Identity.nextRun handle.identity runId
-  let next : Handle Result := { handle with identity }
+  let next : Handle Result := {
+    handle with
+    identity
+    operationRunId := handle.operationRunId.map fun _ => runId
+  }
   pure (next, visitedRunIds ++ [runId])
 
 private def completedOutcome

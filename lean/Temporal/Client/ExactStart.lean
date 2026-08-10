@@ -228,12 +228,15 @@ private def chainFromStart
   if request.workflow_id.isEmpty ||
       !successfulStartIsFenced request ||
       outcome.workflowId != request.workflow_id ||
-      !validIdentifier outcome.runId then
+      !validIdentifier outcome.runId ||
+      !validIdentifier outcome.firstRunId ||
+      (outcome.disposition == .freshlyStarted &&
+        outcome.firstRunId != outcome.runId) then
     .error .invalidStartResponse
   else
     .ok {
       current := outcome.execution
-      firstRunId := outcome.runId
+      firstRunId := outcome.firstRunId
     }
 
 private def chainFromDescription

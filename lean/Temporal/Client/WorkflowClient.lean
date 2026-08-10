@@ -129,9 +129,17 @@ The exact execution acknowledged by `StartWorkflowExecution`, together with
 the server's fresh-versus-deduplicated distinction and current status.
 
 Defaults preserve the compact deterministic service seams used throughout the
-test suite; the real wire adapter always fills both evidence fields explicitly.
+test suite. The real wire adapter fills disposition and status from the
+response and preserves its optional first-run evidence.
 -/
 structure StartOutcome extends Execution where
+  /--
+  Immutable first run returned for a de-duplicated Start. Fresh Starts and
+  older servers may omit it; `firstRunId` then falls back to `runId` so the
+  handle remains safe, though a later fenced mutation can fail closed when an
+  older server acknowledged an already-advanced chain.
+  -/
+  firstExecutionRunId : String := ""
   disposition : StartDisposition := .freshlyStarted
   status : Int32 := Temporal.Proto.workflowExecutionStatusRunning.toInt32
 deriving BEq, Repr
@@ -146,6 +154,10 @@ def StartOutcome.execution (outcome : StartOutcome) : Execution := {
   workflowId := outcome.workflowId
   runId := outcome.runId
 }
+
+def StartOutcome.firstRunId (outcome : StartOutcome) : String :=
+  if outcome.firstExecutionRunId.isEmpty then outcome.runId
+  else outcome.firstExecutionRunId
 
 structure RequestIdEvidence where
   eventType : Int32
@@ -380,12 +392,15 @@ private def startUsing
       none cancellation request with
     | .ok response => pure response
     | .error error => return .error error
-  if request.workflow_id.isEmpty || response.run_id.isEmpty then
+  if request.workflow_id.isEmpty || response.run_id.isEmpty ||
+      (response.started && !response.first_execution_run_id.isEmpty &&
+        response.first_execution_run_id != response.run_id) then
     pure (.error .invalidStartResponse)
   else
     pure (.ok {
       workflowId := request.workflow_id
       runId := response.run_id
+      firstExecutionRunId := response.first_execution_run_id
       disposition := if response.started then
         .freshlyStarted
       else
@@ -590,9 +605,9 @@ def countWorkflowExecutions
     none (some cancellation) request
 
 /--
-Query one exact Workflow run.  The run ID is mandatory: this operation never
-falls back to whichever run happens to be current.  The caller's cancellation
-capability owns the unary RPC for its complete lifetime.
+Query one exact Workflow run, or the current run when the canonical execution
+contains an empty run ID. The caller's cancellation capability owns the unary
+RPC for its complete lifetime.
 -/
 def query
     (client : Client)
@@ -604,8 +619,7 @@ def query
   let some workflowQuery := request.query
     | return .error .invalidQueryRequest
   if request.«namespace».isEmpty ||
-      execution.workflow_id.isEmpty || execution.run_id.isEmpty ||
-      workflowQuery.query_type.isEmpty then
+      execution.workflow_id.isEmpty || workflowQuery.query_type.isEmpty then
     return .error .invalidQueryRequest
   let response ← match ← invoke client
       Temporal.Proto.queryWorkflowMethod
@@ -650,8 +664,33 @@ private def validUpdateWaitPolicy
         policy.lifecycle_stage == Temporal.Proto.updateLifecycleStageAccepted ||
         policy.lifecycle_stage == Temporal.Proto.updateLifecycleStageCompleted
 
-private def updateRequestReference
-    (request : UpdateRequest) : Except UpdateError UpdateReference := do
+/--
+Correlation retained before an Update response resolves an optional current-run
+target to one exact run. A present run remains an exact response constraint.
+-/
+private structure UpdateReferenceExpectation where
+  workflowId : String
+  runId : Option String
+  updateId : String
+
+private def UpdateReferenceExpectation.ofExact
+    (reference : UpdateReference) : UpdateReferenceExpectation := {
+  workflowId := reference.execution.workflowId
+  runId := some reference.execution.runId
+  updateId := reference.updateId
+}
+
+private def UpdateReferenceExpectation.matches
+    (expected : UpdateReferenceExpectation)
+    (reference : UpdateReference) : Bool :=
+  expected.workflowId == reference.execution.workflowId &&
+    expected.updateId == reference.updateId &&
+    match expected.runId with
+    | none => true
+    | some runId => runId == reference.execution.runId
+
+private def updateRequestReferenceExpectation
+    (request : UpdateRequest) : Except UpdateError UpdateReferenceExpectation := do
   let some execution := request.workflow_execution
     | throw .invalidRequest
   let some update := request.request
@@ -661,15 +700,12 @@ private def updateRequestReference
   let some input := update.input
     | throw .invalidRequest
   if request.«namespace».isEmpty || !validUpdateWaitPolicy request.wait_policy ||
-      execution.workflow_id.isEmpty ||
-      execution.run_id.isEmpty || metadata.update_id.isEmpty ||
+      execution.workflow_id.isEmpty || metadata.update_id.isEmpty ||
       metadata.identity.isEmpty || input.name.isEmpty then
     throw .invalidRequest
   pure {
-    execution := {
-      workflowId := execution.workflow_id
-      runId := execution.run_id
-    }
+    workflowId := execution.workflow_id
+    runId := if execution.run_id.isEmpty then none else some execution.run_id
     updateId := metadata.update_id
   }
 
@@ -691,7 +727,7 @@ private def updateOutcomeOf
   | none => .error .invalidResponse
 
 private def validateUpdateObservation
-    (expected : UpdateReference)
+    (expected : UpdateReferenceExpectation)
     (reference : Option _root_.temporal.api.update.v1.UpdateRef)
     (wireStage :
       _root_.temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage)
@@ -699,7 +735,7 @@ private def validateUpdateObservation
     Except UpdateError UpdateObservation := do
   let some reference := updateReferenceOf? reference
     | throw .invalidResponse
-  unless reference == expected do
+  unless expected.matches reference do
     throw .referenceMismatch
   let stage ← UpdateStage.ofWire wireStage
   let outcome ← wireOutcome.mapM updateOutcomeOf
@@ -708,16 +744,17 @@ private def validateUpdateObservation
   pure { reference, stage, outcome }
 
 /--
-Issue one Workflow Update against an exact run. The caller's cancellation owns
-the complete server wait, and the returned Update reference must match the
-request's exact run and Update ID before it can escape this boundary.
+Issue one Workflow Update against an exact run or the server-selected current
+run. The caller's cancellation owns the complete server wait. Every successful
+response must resolve to an exact run and match the requested Workflow and
+Update IDs; a nonempty requested run remains an exact correlation constraint.
 -/
 def updateWorkflowExecution
     (client : Client)
     (cancellation : Temporal.Cancellation)
     (request : UpdateRequest) :
     IO (Except UpdateError UpdateObservation) := do
-  let expected ← match updateRequestReference request with
+  let expected ← match updateRequestReferenceExpectation request with
     | .ok reference => pure reference
     | .error error => return .error error
   let response ← match ← invoke client
@@ -741,7 +778,7 @@ def pollWorkflowExecutionUpdate
     (request : PollUpdateRequest) :
     IO (Except UpdateError UpdateObservation) := do
   let expected ← match pollUpdateRequestReference request with
-    | .ok reference => pure reference
+    | .ok reference => pure (UpdateReferenceExpectation.ofExact reference)
     | .error error => return .error error
   let response ← match ← invoke client
       Temporal.Proto.pollWorkflowExecutionUpdateMethod

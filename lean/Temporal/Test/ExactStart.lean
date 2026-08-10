@@ -65,10 +65,17 @@ private def validRequest : StartRequest := {
 }
 
 private def validOutcome
-    (runId : String := firstRunId) :
+    (runId : String := firstRunId)
+    (responseFirstRunId : String := "") :
     Temporal.WorkflowClient.StartOutcome := {
   workflowId
   runId
+  firstExecutionRunId := responseFirstRunId
+  disposition :=
+    if responseFirstRunId.isEmpty || responseFirstRunId == runId then
+      .freshlyStarted
+    else
+      .existingOrDeduplicated
 }
 
 private def currentDescription :
@@ -287,13 +294,17 @@ private def testMalformedOkRemainsUncertain : IO Unit := do
     starts.modify (·.push (request.workflow_id, request.request_id))
     pure (.ok {
       workflowId :=
-        if attempt == 2 then "foreign-workflow" else request.workflow_id
+        if attempt == 4 then "foreign-workflow" else request.workflow_id
       runId :=
         if attempt == 0 then ""
         else if attempt == 1 then "run\u0000unsafe"
         else "run-safe-but-wrong-workflow"
+      firstExecutionRunId :=
+        if attempt == 2 then "first\u0000unsafe"
+        else if attempt == 3 then "different-first-run"
+        else ""
     })
-  match ← startWithOwnership (scope service) (countingEffects sleeps)
+  match ← startWithOwnership (scope service) (countingEffects sleeps 5)
       .plain validRequest with
   | .error error =>
       fail s!"malformed OK escaped as an outer error: {repr error}"
@@ -306,9 +317,11 @@ private def testMalformedOkRemainsUncertain : IO Unit := do
         "uncertain custody changed request identity"
   expectEq (← starts.get) #[(workflowId, validRequest.request_id),
       (workflowId, validRequest.request_id),
+      (workflowId, validRequest.request_id),
+      (workflowId, validRequest.request_id),
       (workflowId, validRequest.request_id)]
     "malformed OK did not replay the immutable request to its bound"
-  expectEq (← sleeps.get) 2
+  expectEq (← sleeps.get) 4
     "malformed Start outcomes changed the bounded retry delay count"
 
 /-!
@@ -470,7 +483,7 @@ private def testCancellationOnlyOnInitialAttempt : IO Unit := do
       if attempt == 0 then
         pure (.error (unavailable "first plain replay remained ambiguous"))
       else
-        pure (.ok (validOutcome "run-after-plain-replay"))
+        pure (.ok (validOutcome "run-after-plain-replay" firstRunId))
     startWithCancellation := fun observed request => do
       expect (← Temporal.Cancellation.same observed cancellation)
         "initial Start received a different cancellation capability"
@@ -491,8 +504,8 @@ private def testCancellationOnlyOnInitialAttempt : IO Unit := do
   | .ok (.confirmed chain) =>
       expectEq chain.current.runId "run-after-plain-replay"
         "plain replay lost the acknowledged run"
-      expectEq chain.firstRunId "run-after-plain-replay"
-        "plain replay lost the immutable first run"
+      expectEq chain.firstRunId firstRunId
+        "plain replay ignored the response's immutable first run"
   expectEq (← cancellableStarts.get) 1
     "local cancellation was not confined to the initial attempt"
   expectEq (← plainStarts.get) 2

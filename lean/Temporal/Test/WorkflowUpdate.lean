@@ -252,6 +252,33 @@ private def testLowLevelMethodsAndCorrelation : IO Unit := do
     expect (← Temporal.Cancellation.same observed cancellation)
       "an Update call received a different cancellation capability"
 
+private def testCurrentRunUpdateCorrelation : IO Unit := do
+  let currentRequest : UpdateRequest := {
+    request with
+    workflow_execution := some {
+      workflow_id := "workflow-1"
+      run_id := ""
+    }
+  }
+  let currentRun := "run-current"
+  let harness ← harness [updateResponse .accepted none
+    (wireReference (runId := currentRun))]
+  let observation ← match ← Temporal.WorkflowClient.updateWorkflowExecution
+      harness.client (← Temporal.Cancellation.create) currentRequest with
+    | .ok observation => pure observation
+    | .error error => fail s!"current-run Update failed: {repr error}"
+  expectEq observation.reference {
+      execution := { workflowId := "workflow-1", runId := currentRun }
+      updateId := "update-1"
+    } "current-run Update did not retain the server-resolved exact run"
+  let captured ← harness.captured.get
+  expectEq captured.updates.size 1
+    "current-run Update did not issue exactly one request"
+  let some execution := captured.updates[0]!.workflow_execution
+    | fail "current-run Update omitted its Workflow execution"
+  expect execution.run_id.isEmpty
+    "current-run Update changed its empty requested Run ID"
+
 private def expectUpdateError
     (actual : IO (Except WireError Temporal.WorkflowClient.UpdateObservation))
     (expected : WireError)
@@ -310,6 +337,39 @@ private def testLowLevelValidation : IO Unit := do
       (← Temporal.Cancellation.create) request)
     .referenceMismatch "mismatched Update ID"
 
+  let mismatchedWorkflow ← harness [updateResponse .accepted none
+    (wireReference (workflowId := "other-workflow"))]
+  expectUpdateError
+    (Temporal.WorkflowClient.updateWorkflowExecution mismatchedWorkflow.client
+      (← Temporal.Cancellation.create) {
+        request with
+        workflow_execution := some {
+          workflow_id := "workflow-1"
+          run_id := ""
+        }
+      })
+    .referenceMismatch "current-run Update changed Workflow ID"
+
+  let unresolvedRun ← harness [updateResponse .accepted none
+    (wireReference (runId := ""))]
+  expectUpdateError
+    (Temporal.WorkflowClient.updateWorkflowExecution unresolvedRun.client
+      (← Temporal.Cancellation.create) {
+        request with
+        workflow_execution := some {
+          workflow_id := "workflow-1"
+          run_id := ""
+        }
+      })
+    .invalidResponse "current-run Update response omitted exact Run ID"
+
+  let mismatchedRun ← harness [updateResponse .accepted none
+    (wireReference (runId := "other-run"))]
+  expectUpdateError
+    (Temporal.WorkflowClient.updateWorkflowExecution mismatchedRun.client
+      (← Temporal.Cancellation.create) request)
+    .referenceMismatch "exact-run Update response changed Run ID"
+
   let prematureOutcome ← harness [updateResponse .accepted
     (some (wireOutcome "too-early"))]
   expectUpdateError
@@ -353,6 +413,19 @@ private def handle (harness : Harness) : IO (Temporal.WorkflowHandle.Handle Stri
     | .error error => fail s!"could not refine test Workflow identity: {repr error}"
   pure <| Temporal.WorkflowHandle.Handle.ofClient harness.client identity
     stringCodec "lean-client@test"
+
+private def currentHandle
+    (harness : Harness) : IO (Temporal.WorkflowHandle.Handle String) := do
+  let identity ← match Temporal.WorkflowHandle.Identity.create
+      "default" "workflow-1" "run-result-origin" with
+    | .ok identity => pure identity
+    | .error error =>
+        fail s!"could not refine current-chain identity: {repr error}"
+  match Temporal.WorkflowHandle.Handle.ofServiceForChain
+      harness.client.service identity "run-first" stringCodec
+      "lean-client@test" with
+  | .ok handle => pure handle
+  | .error error => fail s!"could not build current-chain handle: {repr error}"
 
 private def definition : Temporal.WorkflowHandle.UpdateDefinition String String := {
   name := "set-value"
@@ -443,6 +516,60 @@ private def testTypedStartAndPoll : IO Unit := do
   expect (pollWait.lifecycle_stage ==
       Temporal.Proto.updateLifecycleStageCompleted)
     "typed Update Poll did not wait for completion"
+
+private def testTypedCurrentRunStartResolvesExactPoll : IO Unit := do
+  let resolvedReference := wireReference (runId := "run-current")
+  let harness ← harness
+    [updateResponse .accepted none resolvedReference]
+    [pollResponse .completed (some (wireOutcome "current-result"))
+      resolvedReference]
+  let workflow ← currentHandle harness
+  let cancellation ← Temporal.Cancellation.create
+  let started ← match ← workflow.startUpdate cancellation definition
+      "current-input" options with
+    | .ok started => pure started
+    | .error error => fail s!"current-run typed Update failed: {repr error}"
+  let completed ← match ← started.handle.poll cancellation with
+    | .ok completed => pure completed
+    | .error error => fail s!"current-run typed Update Poll failed: {repr error}"
+  match completed.outcome with
+  | some (.succeeded "current-result") => pure ()
+  | some (.succeeded value) =>
+      fail s!"current-run typed Update returned {value}"
+  | _ => fail "current-run typed Update did not complete successfully"
+
+  let captured ← harness.captured.get
+  let some update := captured.updates[0]?
+    | fail "current-run typed Update was not issued"
+  let some execution := update.workflow_execution
+    | fail "current-run typed Update omitted Workflow execution"
+  expect (execution.workflow_id == "workflow-1" && execution.run_id.isEmpty)
+    "current-run typed Update did not use an empty Run ID"
+  expectEq update.first_execution_run_id "run-first"
+    "current-run typed Update lost its first-run fence"
+  let some poll := captured.polls[0]?
+    | fail "current-run typed Update did not issue its Poll"
+  let some reference := poll.update_ref
+    | fail "current-run typed Update Poll omitted its reference"
+  let some polledExecution := reference.workflow_execution
+    | fail "current-run typed Update Poll omitted its exact execution"
+  expectEq polledExecution.run_id "run-current"
+    "current-run typed Update Poll did not pin the resolved run"
+
+  match workflow.updateHandle "update-1" stringCodec with
+  | .error .currentRunUpdateRequiresExactReference => pure ()
+  | .error error =>
+      fail s!"current-run Update recovery returned {repr error}"
+  | .ok _ => fail "current-run Update recovery fabricated an exact reference"
+  let pinnedRecovery ← match workflow.pinToResultRun.updateHandle
+      "update-1" stringCodec with
+    | .ok handle => pure handle
+    | .error error =>
+        fail s!"result-run-pinned Update recovery failed: {repr error}"
+  expectEq pinnedRecovery.identity.runId "run-result-origin"
+    "result-run pin did not recover against the exact result origin"
+  expectEq (← harness.captured.get).calls.size 2
+    "current-run Update recovery reached the transport"
 
 private def testRecoveredUpdateHandle : IO Unit := do
   let recoveryHarness ← harness []
@@ -571,8 +698,10 @@ private def testTypedValidationAndDecoding : IO Unit := do
 
 def run : IO Unit := do
   testLowLevelMethodsAndCorrelation
+  testCurrentRunUpdateCorrelation
   testLowLevelValidation
   testTypedStartAndPoll
+  testTypedCurrentRunStartResolvesExactPoll
   testRecoveredUpdateHandle
   testTypedExecuteRepollsAndConvertsFailure
   testTypedValidationAndDecoding

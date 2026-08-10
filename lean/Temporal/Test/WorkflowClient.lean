@@ -241,6 +241,7 @@ private def harness : IO Harness := do
   let captured ← IO.mkRef ({} : Captured)
   let startResponse ← IO.mkRef ({
     run_id := "run-7"
+    first_execution_run_id := "run-7"
     started := true
     status := Temporal.Proto.workflowExecutionStatusRunning
   } : StartResponse)
@@ -842,6 +843,16 @@ private def testCancellableStartFailureParity : IO Unit := do
       fail (s!"Start response validation diverged: ordinary={repr ordinary}, " ++
         s!"cancellable={repr cancellable}")
 
+  h.startResponse.set {
+    run_id := "run-fresh"
+    first_execution_run_id := "different-first-run"
+    started := true
+  }
+  match ← WorkflowClient.start (Harness.client h) startRequest with
+  | .error .invalidStartResponse => pure ()
+  | other =>
+      fail s!"contradictory fresh-Start evidence was accepted: {repr other}"
+
   let expected := Grpc.Status.error .resourceExhausted "Temporal overloaded"
   let seen ← IO.mkRef
     (#[] : Array (Option Temporal.Cancellation))
@@ -904,6 +915,8 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     "start response lost the requested workflow identity"
   expectEq execution.runId "run-7"
     "start response lost the Temporal run identity"
+  expectEq startOutcome.firstRunId "run-7"
+    "start response lost the immutable first-run identity"
 
   let namespaceIdentity ← match ←
       WorkflowClient.namespaceIdentity client "default" with
@@ -1360,24 +1373,27 @@ private def testQueryValidationAndResponseShape : IO Unit := do
   | .error error => fail s!"ambiguous Query response returned {repr error}"
   | .ok _ => fail "Query response containing both variants was accepted"
 
-  let invalidCancellation ← Temporal.Cancellation.create
-  let invalidRequest : QueryRequest := {
+  h.queryResponse.set { query_result := some resultPayloads }
+  let currentCancellation ← Temporal.Cancellation.create
+  let currentRequest : QueryRequest := {
     queryRequest with
     execution := some {
       workflow_id := "workflow-7"
       run_id := ""
     }
   }
-  let callsBefore := (← h.captured.get).calls.size
   match ← WorkflowClient.query (Harness.client h)
-      invalidCancellation invalidRequest with
-  | .error .invalidQueryRequest => pure ()
-  | .error error => fail s!"inexact Query request returned {repr error}"
-  | .ok _ => fail "Query request without an exact run ID was accepted"
-  expect ((← h.captured.get).calls.size == callsBefore)
-    "invalid exact-run Query request reached the transport"
-  expect (!(← invalidCancellation.isCancelled))
-    "rejected Query request consumed its caller cancellation"
+      currentCancellation currentRequest with
+  | .ok (.answered _) => pure ()
+  | .ok (.rejected _) => fail "current-run Query was unexpectedly rejected"
+  | .error error => fail s!"current-run Query failed: {repr error}"
+  let currentCaptured ← h.captured.get
+  let some forwarded := currentCaptured.queries.back?
+    | fail "current-run Query did not reach the transport"
+  expect (forwarded.execution.map (·.run_id) == some "")
+    "current-run Query changed its empty Run ID"
+  expect (← currentCancellation.isCancelled)
+    "current-run Query did not retain caller cancellation"
 
 private def getPage
     (h : Harness) (response : HistoryResponse) :

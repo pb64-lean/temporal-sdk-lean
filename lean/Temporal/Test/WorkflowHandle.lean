@@ -236,6 +236,16 @@ private def testContinueAsNew : IO Unit := do
     | .error error => fail s!"disabled following failed: {repr error}"
   expect (next.identity.runId == "run-3")
     "returned Continue-As-New handle had the wrong run"
+  match ← next.signal "after-continue" "request-after-continue"
+      "payload" stringCodec with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"returned Continue-As-New handle could not Signal: {repr error}"
+  let continuedSignals := (← exposed.captured.get).signals
+  let some continuedSignal := continuedSignals[0]?
+    | fail "returned Continue-As-New handle did not issue its Signal"
+  expect (continuedSignal.workflow_execution.map (·.run_id) == some "run-3")
+    "returned exact Continue-As-New handle retained the prior operation run"
   expectCompleted (← next.result cancellation) "later"
     "returned Continue-As-New handle"
 
@@ -479,6 +489,14 @@ private def exactExecution
       execution.workflow_id == "workflow-1" && execution.run_id == "run-1"
   | none => false
 
+private def currentExecution
+    (execution : Option _root_.temporal.api.common.v1.WorkflowExecution) :
+    Bool :=
+  match execution with
+  | some execution =>
+      execution.workflow_id == "workflow-1" && execution.run_id.isEmpty
+  | none => false
+
 private def testTypedQuery : IO Unit := do
   let answered ← harness [] [
     .ok (.answered (stringCodec.encode "available"))
@@ -643,6 +661,51 @@ private def testLifecycleRequests : IO Unit := do
   expect (exactExecution captured.descriptions[0]!.execution)
     "Describe request did not target the exact handle run"
 
+private def testCurrentChainLifecycleRequests : IO Unit := do
+  let h ← harness [completedPage "chain-result"] [
+    .ok (.answered (stringCodec.encode "chain-query"))
+  ]
+  let handle ← match Handle.ofServiceForChain h.service
+      (← identity "run-result") "run-first" stringCodec "lean-client@test" with
+    | .ok handle => pure handle
+    | .error error => fail s!"current-chain handle failed: {repr error}"
+
+  expectCompleted (← handle.result (← Temporal.Cancellation.create))
+    "chain-result" "current-chain result anchor"
+  match ← handle.signal "ready" "chain-signal" "signal-input" stringCodec with
+  | .ok () => pure ()
+  | .error error => fail s!"current-chain Signal failed: {repr error}"
+  match ← handle.query (← Temporal.Cancellation.create) "state" "query-input"
+      stringCodec stringCodec with
+  | .ok "chain-query" => pure ()
+  | .ok value => fail s!"current-chain Query returned {value}"
+  | .error error => fail s!"current-chain Query failed: {repr error}"
+  match ← handle.requestCancel "chain-cancel" "cancel current chain" with
+  | .ok () => pure ()
+  | .error error => fail s!"current-chain cancellation failed: {repr error}"
+  match ← handle.terminate "terminate current chain" with
+  | .ok () => pure ()
+  | .error error => fail s!"current-chain termination failed: {repr error}"
+  match ← handle.describe with
+  | .ok _ => pure ()
+  | .error error => fail s!"current-chain Describe failed: {repr error}"
+
+  let captured ← h.captured.get
+  let some resultExecution := captured.requests[0]!.execution
+    | fail "current-chain result omitted its exact execution"
+  expect (resultExecution.workflow_id == "workflow-1" &&
+      resultExecution.run_id == "run-result")
+    "current-chain result did not retain its exact origin run"
+  expect (currentExecution captured.signals[0]!.workflow_execution &&
+      currentExecution captured.queries[0]!.execution &&
+      currentExecution captured.cancelRequests[0]!.workflow_execution &&
+      currentExecution captured.terminations[0]!.workflow_execution &&
+      currentExecution captured.descriptions[0]!.execution)
+    "current-chain lifecycle requests did not use the current-run selector"
+  expect (captured.cancelRequests[0]!.first_execution_run_id == "run-first" &&
+      captured.terminations[0]!.first_execution_run_id == "run-first")
+    "current-chain mutations lost the immutable first-run fence"
+
 private def expectInvalidLifecycle
     (actual : IO (Except Error Unit))
     (expected : RequestField)
@@ -707,6 +770,7 @@ def run : IO Unit := do
   testTypedQuery
   testQueryValidationAndClientError
   testLifecycleRequests
+  testCurrentChainLifecycleRequests
   testLifecycleValidationAndErrors
   IO.println "Temporal Workflow handle tests passed"
 

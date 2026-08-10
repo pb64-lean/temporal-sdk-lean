@@ -11,10 +11,10 @@ channel, or reconnect loop.  Production construction probes the configured
 namespace identity and then delegates every compound exact-start attempt to
 the existing generation-scoped service owner.
 
-The façade owns start, result retrieval, and bounded visibility listing/count,
-while the exact-run handles it returns also provide typed lifecycle
-interactions, Query operations, and correlated Workflow Update
-start/poll/execute operations.
+The façade owns start, result retrieval, and bounded visibility listing/count.
+Its Start handles anchor result traversal at one exact reconciled run while
+using the service's current-run selector for lifecycle interactions, Queries,
+and correlated Workflow Update start/poll/execute operations.
 -/
 
 namespace Temporal.Client
@@ -144,7 +144,7 @@ evidence is persisted.
 Workflow-ID reuse is fixed to `REJECT_DUPLICATE`, conflict handling is fixed to
 `FAIL`, and eager Workflow Start is disabled. `USE_EXISTING` and eager Start
 return different ownership capabilities and cannot safely be represented by
-the exact-run handle returned from this operation.
+the result-anchored handle returned from this operation.
 -/
 structure WorkflowOptions where
   workflowId : String
@@ -637,10 +637,11 @@ def startWorkflow
           client.config.temporalNamespace chain.current with
       | .error error => pure (.error (.handle error))
       | .ok identity =>
-          pure (.ok (.confirmed <|
-            Temporal.WorkflowHandle.Handle.ofService
-              client.service identity workflow.resultCodec
-              client.config.identity))
+          match Temporal.WorkflowHandle.Handle.ofServiceForChain
+              client.service identity chain.firstRunId workflow.resultCodec
+              client.config.identity with
+          | .error error => pure (.error (.handle error))
+          | .ok handle => pure (.ok (.confirmed handle))
 
 /--
 Obtain a typed handle for an already-known exact run in this Client's

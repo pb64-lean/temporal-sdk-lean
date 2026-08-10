@@ -29,11 +29,17 @@ Temporal API schema are pinned as integrity-checked archives.
 The layers present today are the transport stack (endpoint refinement, DNS
 resolution, trust anchors, and the certified shared gRPC channel with typed
 unary calls), generated canonical WorkflowService bindings, payload and
-recursive Failure conversion, and typed clients with exact-start ownership.  The
-high-level Client and exact-run Workflow handles cover start, result polling
-across linked runs, Signals, Queries, Workflow Update start/poll/execute,
+recursive Failure conversion, and typed clients with exact-start ownership. The
+high-level Client and Workflow handles cover start, result polling across
+linked runs, Signals, Queries, Workflow Update start/poll/execute,
 cancellation, termination, describe, and cancellable Workflow visibility
-listing/counting. `Temporal.Client.Connection` acquires and exactly owns the
+listing/counting. Start-derived handles anchor results at the exact reconciled
+run while lifecycle calls use the service's current-run selector; Update,
+cancellation, and termination also carry the immutable first-run fence.
+Explicitly acquired handles remain exact-run capabilities. The service has no
+first-run fence on Signal, Query, or Describe, so their current-run selector has
+the canonical Workflow-ID reuse race. `Temporal.Client.Connection` acquires and
+exactly owns the
 single reconnecting transport beneath an ordinary high-level Client, including
 the initial namespace-identity probe and compensating cleanup if that probe
 fails. Typed Start options carry execution/run/task timeouts, retry

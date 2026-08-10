@@ -159,6 +159,7 @@ private structure Captured where
   closeRequests : Array Temporal.WorkflowClient.HistoryRequest := #[]
   closeCancellations : Array Temporal.Cancellation := #[]
   signals : Array Temporal.WorkflowClient.SignalRequest := #[]
+  cancelRequests : Array Temporal.WorkflowClient.CancelRequest := #[]
 
 private structure Harness where
   captured : IO.Ref Captured
@@ -176,7 +177,12 @@ private def Harness.service (harness : Harness) : Service := {
         harness.startResults.set rest
         pure result
   describe := fun _ => fail "unexpected Describe RPC"
-  requestCancel := fun _ => fail "unexpected Cancel RPC"
+  requestCancel := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with
+        cancelRequests := captured.cancelRequests.push request
+      }
+    pure (.ok ())
   signal := fun request => do
     harness.captured.modify fun captured =>
       { captured with signals := captured.signals.push request }
@@ -240,9 +246,19 @@ private def makeClient
 
 private def started
     (runId : String)
-    (workflowId : String := "workflow-1") :
+    (workflowId : String := "workflow-1")
+    (firstExecutionRunId : String := "") :
     Except ClientError Temporal.WorkflowClient.StartOutcome :=
-  .ok { workflowId, runId }
+  .ok {
+    workflowId
+    runId
+    firstExecutionRunId
+    disposition :=
+      if firstExecutionRunId.isEmpty || firstExecutionRunId == runId then
+        .freshlyStarted
+      else
+        .existingOrDeduplicated
+  }
 
 private def encodeStart (request : StartRequest) : IO ByteArray :=
   match
@@ -262,8 +278,18 @@ private def payloadString
   | .error error => fail s!"{detail} was invalid: {repr error}"
 
 private def testRequestConstructionAndDefaults : IO Unit := do
-  let h ← harness [started "run-1", started "run-2" "workflow-2",
-    started "run-3" "workflow-3"]
+  let h ← harness [
+    started "run-1" "workflow-1" "run-first",
+    started "run-2" "workflow-2",
+    started "run-3" "workflow-3"
+  ] [{
+    event := some (.completed {
+      result := resultCodec.encode { summary := "first-result" }
+      workflowTaskCompletedEventId := 0
+      newExecutionRunId := ""
+    })
+    nextPageToken := ByteArray.empty
+  }]
   let ids ← generator ["request-1", "request-2", "request-3"]
   let sleeps ← IO.mkRef 0
   let client ← makeClient h ids (effects sleeps)
@@ -279,6 +305,20 @@ private def testRequestConstructionAndDefaults : IO Unit := do
       firstHandle.identity.workflowId == "workflow-1" &&
       firstHandle.identity.runId == "run-1")
     "confirmed Start constructed the wrong typed handle"
+  match ← firstHandle.signal "started" "chain-signal-request"
+      { summary := "chain signal" } resultCodec with
+  | .ok () => pure ()
+  | .error error => fail s!"confirmed Start handle Signal failed: {repr error}"
+  match ← firstHandle.requestCancel "chain-cancel-request" with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"confirmed Start handle cancellation failed: {repr error}"
+  match ← firstHandle.result (← Temporal.Cancellation.create) with
+  | .ok (.completed result) =>
+      expect (result.summary == "first-result")
+        "confirmed Start handle decoded the wrong result"
+  | .ok _ => fail "confirmed Start handle returned the wrong result outcome"
+  | .error error => fail s!"confirmed Start handle result failed: {repr error}"
 
   match ← client.startWorkflow workflow input {
       workflowId := "workflow-2"
@@ -295,7 +335,23 @@ private def testRequestConstructionAndDefaults : IO Unit := do
   | .ok (.uncertain _) => fail "finite execution timeout became uncertain"
   | .error error => fail s!"finite execution timeout failed: {repr error}"
 
-  let captured := (← h.captured.get).starts
+  let allCaptured ← h.captured.get
+  let some chainSignal := allCaptured.signals[0]?
+    | fail "confirmed Start handle did not retain the fake service"
+  expect (chainSignal.workflow_execution.map (·.workflow_id) ==
+        some "workflow-1" &&
+      chainSignal.workflow_execution.map (·.run_id) == some "")
+    "confirmed Start handle did not target the current Workflow run"
+  let some chainCancel := allCaptured.cancelRequests[0]?
+    | fail "confirmed Start handle did not issue its cancellation"
+  expect (chainCancel.workflow_execution.map (·.run_id) == some "" &&
+      chainCancel.first_execution_run_id == "run-first")
+    "confirmed Start handle lost its current selector or first-run fence"
+  let some chainResult := allCaptured.closeRequests[0]?
+    | fail "confirmed Start handle did not poll its result"
+  expect (chainResult.execution.map (·.run_id) == some "run-1")
+    "confirmed Start handle did not anchor result polling to the acknowledged run"
+  let captured := allCaptured.starts
   expect (captured.size == 3) "typed Client issued the wrong Start count"
   let first := captured[0]!
   expect (first.«namespace» == "payments" &&
