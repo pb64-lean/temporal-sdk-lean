@@ -26,6 +26,21 @@ abbrev WorkflowExecution :=
 /-- The canonical SDK Core result delivered for one Local Activity. -/
 abbrev LocalActivityResolution :=
   _root_.coresdk.activity_result.ActivityResolution
+/-- The canonical SDK Core start resolution for one Child Workflow. -/
+abbrev ResolveChildStart :=
+  _root_.coresdk.workflow_activation.ResolveChildWorkflowExecutionStart
+/-- The canonical SDK Core terminal resolution for one Child Workflow. -/
+abbrev ResolveChild :=
+  _root_.coresdk.workflow_activation.ResolveChildWorkflowExecution
+
+/--
+The first observable Child outcome. A terminal result can win this race when
+an in-flight Child is cancelled before SDK Core reports a successful start.
+Both branches retain the exact generated SDK Core message.
+-/
+inductive ChildInitialResolution where
+  | start (resolution : ResolveChildStart)
+  | result (resolution : ResolveChild)
 /-- The canonical SDK Core start resolution for one Nexus Operation. -/
 abbrev ResolveNexusStart :=
   _root_.coresdk.workflow_activation.ResolveNexusOperationStart
@@ -213,26 +228,6 @@ structure ResolveTimer where
   seq : OperationSeq
   resolution : TimerResolution
 deriving Repr
-
-inductive ChildStartResolution where
-  | started (runId : String)
-  | failed (failure : Failure)
-  | canceled (failure : Failure)
-
-structure ResolveChildStart where
-  seq : OperationSeq
-  resolution : ChildStartResolution
-
-inductive ChildResolution where
-  | completed (result : Option Payloads := none)
-  | failed (failure : Failure)
-  | timedOut (failure : Failure)
-  | canceled (failure : Failure)
-  | terminated (failure : Failure)
-
-structure ResolveChild where
-  seq : OperationSeq
-  resolution : ChildResolution
 
 inductive ExternalResolution where
   | succeeded

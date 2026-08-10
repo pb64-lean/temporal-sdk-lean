@@ -41,6 +41,16 @@ instance : FrontendErrorClassification
     | .scheduler (.driverAbort (.malformedData _)) => some .malformedHistory
     | .scheduler (.driverAbort (.handlerFailure _)) => some .handler
     | .scheduler (.stepLimitExceeded _) => some .cooperativeStall
+    | .scheduler (.invalidChildOperationSequence _)
+    | .scheduler (.invalidChildStartSuccess _)
+    | .scheduler (.invalidChildStartFailure _)
+    | .scheduler (.missingChildStartCancellationFailure _)
+    | .scheduler (.missingChildStartResolutionStatus _)
+    | .scheduler (.missingChildWorkflowResult _)
+    | .scheduler (.missingChildWorkflowResultStatus _)
+    | .scheduler (.missingChildWorkflowFailure _)
+    | .scheduler (.childResultBeforeSuccessfulStart _ _) =>
+        some .malformedHistory
     | .localTurnLimitExceeded _ => some .cooperativeStall
     | .action (.store (.localActivity (.replayMismatch _))) =>
         some .nondeterminism

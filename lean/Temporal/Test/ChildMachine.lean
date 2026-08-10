@@ -55,14 +55,15 @@ private def startFailedEvent
     (eventId : Int64 := 6) (initiatedEventId : Int64 := 5)
     (workflowTaskCompletedEventId : Int64 := 4)
     (workflowId : String := "child-1")
-    (workflowType : String := "ChildWorkflow") : Event := {
+    (workflowType : String := "ChildWorkflow")
+    (cause : _root_.temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause :=
+      .START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS) : Event := {
   baseEvent eventId Temporal.Proto.eventStartChildWorkflowExecutionFailed with
   attributes := some (.start_child_workflow_execution_failed_event_attributes {
     «namespace» := "payments"
     workflow_id := workflowId
     workflow_type := some { name := workflowType }
-    cause :=
-      .START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS
+    cause := cause
     initiated_event_id := initiatedEventId
     workflow_task_completed_event_id := workflowTaskCompletedEventId
   })
@@ -90,7 +91,10 @@ private def terminalEvent
     (initiatedEventId : Int64 := 5) (startedEventId : Int64 := 6)
     (workflowId : String := "child-1")
     (workflowType : String := "ChildWorkflow")
-    (runId : String := "child-run") : Event :=
+    (runId : String := "child-run")
+    (completedResult : Option Payloads := some {
+      payloads := #[{ data := "result".toUTF8 }]
+    }) : Event :=
   let execution := some {
     workflow_id := workflowId
     run_id := runId
@@ -100,7 +104,7 @@ private def terminalEvent
   | .completed => {
       baseEvent eventId Temporal.Proto.eventChildWorkflowExecutionCompleted with
       attributes := some (.child_workflow_execution_completed_event_attributes {
-        result := some { payloads := #[{ data := "result".toUTF8 }] }
+        result := completedResult
         «namespace» := "payments"
         workflow_execution := execution
         workflow_type := childType
@@ -207,12 +211,20 @@ private def checkStartJob
   expectSource job sourceEventId expected
   match job.variant with
   | .resolveChildStart resolution =>
-      expect (resolution.seq == .ofNat 12) s!"{expected}: wrong sequence"
-      match expected, resolution.resolution with
-      | "started", .started runId =>
-          expect (runId == "child-run") "child start returned the wrong run ID"
-      | "failed", .failed _ => pure ()
-      | "canceled", .canceled _ => pure ()
+      expect (resolution.seq == 12) s!"{expected}: wrong sequence"
+      match expected, resolution.status with
+      | "started", some (.succeeded success) =>
+          expect (success.run_id == "child-run")
+            "child start returned the wrong run ID"
+      | "failed", some (.failed failure) =>
+          expect (failure.workflow_id == "child-1" &&
+              failure.workflow_type == "ChildWorkflow" &&
+              failure.cause ==
+                .START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS)
+            "child start failure lost its canonical identity or cause"
+      | "canceled", some (.cancelled cancellation) =>
+          expect cancellation.failure.isSome
+            "child start cancellation omitted its canonical Failure"
       | _, _ => fail s!"{expected}: wrong child-start resolution"
   | _ => fail s!"{expected}: wrong activation job variant"
 
@@ -263,23 +275,44 @@ private def checkResultJob
   expectSource job sourceEventId s!"{repr kind} result"
   match job.variant with
   | .resolveChild resolution =>
-      expect (resolution.seq == .ofNat 12)
+      expect (resolution.seq == 12)
         s!"{repr kind}: wrong operation sequence"
-      match kind, resolution.resolution with
-      | .completed, .completed result =>
-          expect result.isSome "completed child lost its result"
-      | .failed, .failed failure =>
+      let some result := resolution.result
+        | fail s!"{repr kind}: missing canonical Child result"
+      match kind, result.status with
+      | .completed, some (.completed success) =>
+          expect (success.result.map (·.data) == some "result".toUTF8)
+            "completed child lost or changed its result"
+      | .failed, some (.failed failureResult) =>
+          let some failure := failureResult.failure
+            | fail "failed child omitted its canonical Failure"
           checkFailureIdentity failure "failed child"
             expectedStartedEventId expectedRunId
-      | .timedOut, .timedOut failure =>
+          expect (failure.cause.map (·.«message») == some "child failed")
+            "failed child lost its recorded cause"
+      | .timedOut, some (.failed failureResult) =>
+          let some failure := failureResult.failure
+            | fail "timed-out child omitted its canonical Failure"
           checkFailureIdentity failure "timed-out child"
             expectedStartedEventId expectedRunId
-      | .canceled, .canceled failure =>
+          let some cause := failure.cause
+            | fail "timed-out child omitted its timeout cause"
+          let some (.timeout_failure_info _) := cause.failure_info
+            | fail "timed-out child used the wrong nested failure family"
+      | .canceled, some (.cancelled cancellation) =>
+          let some failure := cancellation.failure
+            | fail "canceled child omitted its canonical Failure"
           checkFailureIdentity failure "canceled child"
             expectedStartedEventId expectedRunId
-      | .terminated, .terminated failure =>
+      | .terminated, some (.failed failureResult) =>
+          let some failure := failureResult.failure
+            | fail "terminated child omitted its canonical Failure"
           checkFailureIdentity failure "terminated child"
             expectedStartedEventId expectedRunId
+          let some cause := failure.cause
+            | fail "terminated child omitted its termination cause"
+          let some (.terminated_failure_info _) := cause.failure_info
+            | fail "terminated child used the wrong nested failure family"
       | _, _ => fail s!"{repr kind}: wrong child-result family"
   | _ => fail s!"{repr kind}: wrong activation job variant"
 
@@ -291,14 +324,24 @@ private def checkCanceledResultJob
   checkResultJob job .canceled sourceEventId expectedStartedEventId expectedRunId
   match job.variant with
   | .resolveChild resolution =>
-      match resolution.resolution with
-      | .canceled failure =>
+      match resolution.result.bind (·.status) with
+      | some (.cancelled cancellation) =>
+          let some failure := cancellation.failure
+            | fail "canceled Child result omitted its canonical Failure"
           checkCanceledFailure failure "canceled Child result"
             expectedStartedEventId expectedRunId 5 expectedDetail
       | _ => fail "canceled Child result used the wrong resolution"
   | _ => fail "canceled Child result used the wrong job family"
 
 private def testStartLifecycle : IO Unit := do
+  expectError
+    (create (.ofNat 0) startAttributes)
+    (.invalidSequence 0)
+    "zero Child operation sequence"
+  expectError
+    (create (.ofNat 4_294_967_296) startAttributes)
+    (.invalidSequence 4_294_967_296)
+    "Child operation sequence larger than the SDK Core UInt32 wire field"
   expectError
     (create (.ofNat 12) (startAttributes (workflowId := " ")))
     (.invalidCommand (.invalidIdentity .workflowId " "))
@@ -310,8 +353,13 @@ private def testStartLifecycle : IO Unit := do
 
   let machine ← fresh
   expect (machine.state == .created &&
-      machine.cancellationType == .WAIT_CANCELLATION_COMPLETED)
+      machine.cancellationType == .WAIT_CANCELLATION_COMPLETED &&
+      machine.wireSeq == 12)
     "child did not begin with the language cancellation default"
+  let maximum ← getOk "maximum SDK Core Child sequence was rejected"
+    (create (.ofNat 4_294_967_295) startAttributes)
+  expect (maximum.wireSeq == 4_294_967_295)
+    "maximum SDK Core Child sequence was truncated"
   let prepared ← getOk "valid child start command failed"
     (prepareStart machine)
   expect (prepared.machine.state == .startCommandPending)
@@ -345,6 +393,14 @@ private def testStartLifecycle : IO Unit := do
   match failed.jobs[0]? with
   | some job => checkStartJob job "failed" (some 6)
   | none => fail "child start failure emitted no resolution"
+
+  let unknownCause :
+      _root_.temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause :=
+    .«Unknown.Value» 77
+  expectError
+    (applyEvent acknowledged.machine (startFailedEvent (cause := unknownCause)))
+    (.malformedEvent 6 .startFailed .cause)
+    "unknown API Child start-failure cause"
 
   let initiatedMachine ← initiated
   let childStarted ← getOk "valid child start event failed"
@@ -466,6 +522,18 @@ private def testMalformedVersusNondeterministic : IO Unit := do
     })
     (.malformedEvent 7 .completed .attributes)
     "child completion omitted attributes"
+  expectError
+    (applyEvent startedMachine
+      (terminalEvent .completed (completedResult := some { payloads := #[] })))
+    (.malformedEvent 7 .completed .result)
+    "child completion accepted a present empty payload collection"
+  expectError
+    (applyEvent startedMachine
+      (terminalEvent .completed (completedResult := some {
+        payloads := #[{ data := "first".toUTF8 }, { data := "second".toUTF8 }]
+      })))
+    (.malformedEvent 7 .completed .result)
+    "child completion accepted multiple payloads in the SDK Core single-result field"
 
 private def testCancellationAndRaces : IO Unit := do
   for (label, policy) in cancellationPolicies do
@@ -483,8 +551,10 @@ private def testCancellationAndRaces : IO Unit := do
         checkStartJob job "canceled" none
         match job.variant with
         | .resolveChildStart resolution =>
-            match resolution.resolution with
-            | .canceled failure =>
+            match resolution.status with
+            | some (.cancelled cancellation) =>
+                let some failure := cancellation.failure
+                  | fail s!"{label}: pre-initiation cancellation omitted its Failure"
                 checkCanceledFailure failure "pre-initiation cancellation"
                   0 "" 0
             | _ => fail s!"{label}: pre-initiation result was not canceled"
@@ -495,21 +565,15 @@ private def testCancellationAndRaces : IO Unit := do
     expect (repeated.commands.isEmpty && repeated.jobs.isEmpty)
       s!"{label}: repeated pre-initiation cancellation was not idempotent"
 
-  let firstDetails : Option Payloads := some {
-    payloads := #[{ data := "first".toUTF8 }]
-  }
-  let replacementDetails : Option Payloads := some {
-    payloads := #[{ data := "replacement".toUTF8 }, {}]
-  }
   for (label, policy) in cancellationPolicies do
     let initiatedMachine ← initiated policy
     let canceledInitiated ← getOk s!"{label} cancel after initiation failed"
-      (cancel initiatedMachine "parent canceled" firstDetails)
+      (cancel initiatedMachine "parent canceled")
     let sendsRequest := policy != .ABANDON
     let resolvesImmediately := policy == .ABANDON || policy == .TRY_CANCEL
     expect (canceledInitiated.machine.state == .initiated &&
         canceledInitiated.machine.cancellationRequested &&
-        !canceledInitiated.machine.startResolutionSettled &&
+        canceledInitiated.machine.startResolutionSettled == resolvesImmediately &&
         canceledInitiated.commands.size == (if sendsRequest then 1 else 0) &&
         canceledInitiated.jobs.size == (if resolvesImmediately then 1 else 0))
       s!"{label}: post-initiation cancellation used the wrong policy effects"
@@ -525,20 +589,21 @@ private def testCancellationAndRaces : IO Unit := do
     if resolvesImmediately then
       match canceledInitiated.jobs[0]? with
       | some job =>
-          checkCanceledResultJob job none 0 "" (some "first".toUTF8)
+          checkCanceledResultJob job none 0 ""
       | none => fail s!"{label}: immediate cancellation omitted its result"
     let repeated ← getOk s!"{label} repeated initiated cancel failed"
-      (cancel canceledInitiated.machine "replacement" replacementDetails)
-    expect (repeated.commands.isEmpty && repeated.jobs.isEmpty &&
-        repeated.machine.cancellationDetails.map (·.payloads.size) == some 1)
-      s!"{label}: repeated cancellation replaced the first request"
+      (cancel canceledInitiated.machine "replacement")
+    expect (repeated.commands.isEmpty && repeated.jobs.isEmpty)
+      s!"{label}: repeated cancellation was not idempotent"
     let racedStart ← getOk s!"{label} child start after cancellation failed"
       (applyEvent repeated.machine startedEvent)
-    expect (racedStart.machine.state == .started && racedStart.jobs.size == 1)
-      s!"{label}: real Child start did not settle the start waiter"
-    match racedStart.jobs[0]? with
-    | some job => checkStartJob job "started" (some 6)
-    | none => fail s!"{label}: racing Child start emitted no resolution"
+    expect (racedStart.machine.state == .started &&
+        racedStart.jobs.size == (if resolvesImmediately then 0 else 1))
+      s!"{label}: racing Child start changed the selected cancellation branch"
+    if !resolvesImmediately then
+      match racedStart.jobs[0]? with
+      | some job => checkStartJob job "started" (some 6)
+      | none => fail s!"{label}: waiting policy omitted its start resolution"
     let racedCompletion ← getOk s!"{label} completion race failed"
       (applyEvent racedStart.machine (terminalEvent .completed))
     expect (racedCompletion.machine.state == .closed .completed &&
@@ -572,7 +637,7 @@ private def testCancellationAndRaces : IO Unit := do
 
   let requestedMachine ← initiated .WAIT_CANCELLATION_REQUESTED
   let requested ← getOk "wait-requested cancellation failed"
-    (cancel requestedMachine "parent canceled" firstDetails)
+    (cancel requestedMachine "parent canceled")
   let acknowledged ← getOk "wait-requested acknowledgment failed"
     (applyCancellationRequestResolution requested.machine (some (eventId 8))
       .succeeded)
@@ -581,7 +646,7 @@ private def testCancellationAndRaces : IO Unit := do
     "wait-requested did not resolve on the positive acknowledgment"
   match acknowledged.jobs[0]? with
   | some job =>
-      checkCanceledResultJob job (some 8) 0 "" (some "first".toUTF8)
+      checkCanceledResultJob job (some 8) 0 ""
   | none => fail "wait-requested acknowledgment omitted its result"
   let duplicateAck ← getOk "duplicate wait-requested acknowledgment failed"
     (applyCancellationRequestResolution acknowledged.machine (some (eventId 8))
@@ -593,11 +658,8 @@ private def testCancellationAndRaces : IO Unit := do
   let terminalAfterAck ← getOk "Child terminal after acknowledgment failed"
     (applyEvent startedAfterAck.machine
       (terminalEvent .completed (eventId := 10) (startedEventId := 9)))
-  expect (startedAfterAck.jobs.size == 1 && terminalAfterAck.jobs.isEmpty)
-    "acknowledgment-first race lost start custody or resolved twice"
-  match startedAfterAck.jobs[0]? with
-  | some job => checkStartJob job "started" (some 9)
-  | none => fail "acknowledgment-first race omitted the real Child start"
+  expect (startedAfterAck.jobs.isEmpty && terminalAfterAck.jobs.isEmpty)
+    "acknowledgment-first race published an unreachable second resolution"
 
   let terminalWinnerMachine ← initiated .WAIT_CANCELLATION_REQUESTED
   let terminalWinner ← getOk "terminal-winner cancellation failed"
@@ -652,19 +714,17 @@ private def testCancellationAndRaces : IO Unit := do
   match waitCompletedTerminal.jobs[0]? with
   | some job =>
       checkCanceledResultJob job (some 10) 9 "child-run"
-        (some "cancel-details".toUTF8)
   | none => fail "wait-completed omitted its recorded cancellation"
 
   let startedRequestedMachine ← started .WAIT_CANCELLATION_REQUESTED
   let startedRequested ← getOk "started wait-requested cancellation failed"
-    (cancel startedRequestedMachine "parent canceled" firstDetails)
+    (cancel startedRequestedMachine "parent canceled")
   let startedAcknowledged ← getOk "started wait-requested ack failed"
     (applyCancellationRequestResolution startedRequested.machine
       (some (eventId 8)) .succeeded)
   match startedAcknowledged.jobs[0]? with
   | some job =>
       checkCanceledResultJob job (some 8) 6 "child-run"
-        (some "first".toUTF8)
   | none => fail "started wait-requested acknowledgment omitted its result"
 
   let initiatedAgain ← initiated .TRY_CANCEL
@@ -678,11 +738,8 @@ private def testCancellationAndRaces : IO Unit := do
   let racedFailure ← getOk "start failure after cancellation failed"
     (applyEvent tryAck.machine startFailedEvent)
   expect (racedFailure.machine.state == .startFailed &&
-      racedFailure.jobs.size == 1)
-    "real start failure did not settle the start waiter after cancellation"
-  match racedFailure.jobs[0]? with
-  | some job => checkStartJob job "failed" (some 6)
-  | none => fail "start failure after cancellation emitted no resolution"
+      racedFailure.jobs.isEmpty)
+    "late start failure repeated an immediately resolved cancellation"
 
   let completionWinner ← started
   let completed ← getOk "completion-first race failed"

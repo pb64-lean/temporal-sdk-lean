@@ -43,6 +43,7 @@ lean_library(
         "//lean/Temporal/Workflow:cancellation_scope",
         "//lean/Temporal/Workflow:command",
         "//lean/Temporal/Workflow:deterministic",
+        "//lean/Temporal/Workflow:definition",
         "//lean/Temporal/Workflow:workflow_engine",
         "//lean/Temporal/Workflow:event_jobs",
         "//lean/Temporal/Workflow:external_machine",

@@ -1,7 +1,9 @@
 import Temporal.Activity
+import Temporal.Identifiers
 import Temporal.Payloads
 import Temporal.Workflow.CancellationScope
 import Temporal.Workflow.Deterministic
+import Temporal.Workflow.Definition
 import Temporal.Workflow.ProtoReplay
 import Temporal.Workflow.SideEffect
 
@@ -70,10 +72,13 @@ inductive Program (Shared : Type := Unit) where
       (resume : Activation.TimerResolution → Program Shared)
   | waitChildStart
       (seq : Activation.OperationSeq)
-      (resume : Activation.ChildStartResolution → Program Shared)
+      (resume : Activation.ResolveChildStart → Program Shared)
   | waitChildResult
       (seq : Activation.OperationSeq)
-      (resume : Activation.ChildResolution → Program Shared)
+      (resume : Activation.ResolveChild → Program Shared)
+  | waitChildInitial
+      (seq : Activation.OperationSeq)
+      (resume : Activation.ChildInitialResolution → Program Shared)
   | waitNexusStart
       (seq : Activation.OperationSeq)
       (resume : Activation.ResolveNexusStart → Program Shared)
@@ -113,6 +118,17 @@ private def inheritActivityTaskQueue
         } cancellationScope
       else
         .createActivity seq policy attributes cancellationScope
+  | .createChild seq attributes cancellationScope cancellationType =>
+      if attributes.task_queue.isNone && !workflowTaskQueue.isEmpty then
+        .createChild seq {
+          attributes with
+          task_queue := some {
+            name := workflowTaskQueue
+            kind := Temporal.Proto.taskQueueKindNormal
+          }
+        } cancellationScope cancellationType
+      else
+        .createChild seq attributes cancellationScope cancellationType
   | action => action
 
 private def recordedMarker?
@@ -193,6 +209,7 @@ def statefulDriver
     | .waitTimer seq resume => .waitTimer seq resume
     | .waitChildStart seq resume => .waitChildStart seq resume
     | .waitChildResult seq resume => .waitChildResult seq resume
+    | .waitChildInitial seq resume => .waitChildInitial seq resume
     | .waitNexusStart seq resume => .waitNexusStart seq resume
     | .waitNexusResult seq resume => .waitNexusResult seq resume
     | .waitExternalSignal seq resume => .waitExternalSignal seq resume
@@ -740,11 +757,38 @@ end LocalActivity
 namespace Child
 
 abbrev CancellationType := Machine.Child.CancellationType
+abbrev StartStatus :=
+  _root_.coresdk.workflow_activation.ResolveChildWorkflowExecutionStart.status_Type
+abbrev StartFailure :=
+  _root_.coresdk.workflow_activation.ResolveChildWorkflowExecutionStartFailure
+abbrev StartResolution := Activation.ResolveChildStart
+abbrev ResultStatus := Machine.Child.ResultStatus
+abbrev Resolution := Activation.ResolveChild
+abbrev Failure := Activation.Failure
 
 structure Handle where
   private mk ::
   seq : Activation.OperationSeq
 deriving BEq, Repr
+
+/-- A canonical Child start that did not produce a result-wait capability. -/
+inductive StartError where
+  | failed (failure : StartFailure)
+  | cancelled (failure : Failure)
+
+/-- Evidence that the Child started and can therefore produce a result job. -/
+structure Started where
+  private mk ::
+  handle : Handle
+  resolution : StartResolution
+
+/--
+The first Child phase observed by a paired wait. Immediate cancellation can
+publish a terminal result before SDK Core publishes a successful start.
+-/
+inductive StartOrResult where
+  | started (started : Started)
+  | resolved (resolution : Resolution)
 
 /--
 Start one Child Workflow. The language default waits for the Child to finish
@@ -764,18 +808,340 @@ def start
 
 def cancel
     (handle : Handle)
-    (reason : String := "")
-    (details : Option Activation.Payloads := none) :
+    (reason : String := "") :
     StatefulWorkflow Shared Unit :=
-  ⟨fun next => .emit (.cancelChild handle.seq reason details) (next ())⟩
+  ⟨fun next => .emit (.cancelChild handle.seq reason) (next ())⟩
 
+private def awaitInitialResolution (handle : Handle) :
+    StatefulWorkflow Shared Activation.ChildInitialResolution :=
+  ⟨fun next => .waitChildInitial handle.seq next⟩
+
+private def decodeStarted
+    (handle : Handle) (resolution : StartResolution) :
+    StatefulWorkflow Shared (Except StartError Started) :=
+  match resolution.status with
+  | some (.succeeded _) => pure (.ok ⟨handle, resolution⟩)
+  | some (.failed failure) => pure (.error (.failed failure))
+  | some (.cancelled cancelled) =>
+      match cancelled.failure with
+      | some failure => pure (.error (.cancelled failure))
+      | none => ⟨fun _ => .abort (.malformedData
+          "Child start cancellation omitted its canonical Failure")⟩
+  | none => ⟨fun _ => .abort (.malformedData
+      "Child start resolution omitted its canonical status")⟩
+
+/--
+Await the canonical start status. Failed and cancelled starts return their
+exact generated data; only success yields a result-wait capability. If an
+immediate cancellation result wins the start race, its exact Failure is
+reported as a cancelled start instead of stranding a direct start waiter.
+-/
 def awaitStarted (handle : Handle) :
-    StatefulWorkflow Shared Activation.ChildStartResolution :=
-  ⟨fun next => .waitChildStart handle.seq next⟩
+    StatefulWorkflow Shared (Except StartError Started) := do
+  match ← awaitInitialResolution handle with
+  | .start resolution => decodeStarted handle resolution
+  | .result resolution =>
+      match resolution.result with
+      | some result =>
+          match result.status with
+          | some (.cancelled cancelled) =>
+              match cancelled.failure with
+              | some failure => pure (.error (.cancelled failure))
+              | none => ⟨fun _ => .abort (.malformedData
+                  "Early Child cancellation omitted its canonical Failure")⟩
+          | _ => ⟨fun _ => .abort (.malformedData
+              "A non-cancellation Child result preceded its successful start")⟩
+      | none => ⟨fun _ => .abort (.malformedData
+          "Early Child resolution omitted its canonical result")⟩
 
-def awaitResult (handle : Handle) :
-    StatefulWorkflow Shared Activation.ChildResolution :=
-  ⟨fun next => .waitChildResult handle.seq next⟩
+/--
+Await whichever Child phase is observable first. Use this after cancellation:
+an unscheduled Child returns a start error, while an in-flight Child using an
+immediate policy can return its canonical terminal result before any start
+resolution. A successful start returns a result-wait capability.
+-/
+def awaitStartOrResult (handle : Handle) :
+    StatefulWorkflow Shared (Except StartError StartOrResult) := do
+  let initial ← awaitInitialResolution handle
+  match initial with
+  | .result resolution => pure (.ok (.resolved resolution))
+  | .start resolution =>
+      match ← decodeStarted handle resolution with
+      | .ok started => pure (.ok (.started started))
+      | .error error => pure (.error error)
+
+/-- Await the canonical terminal result after the Child has started. -/
+def awaitResult (started : Started) : StatefulWorkflow Shared Resolution :=
+  ⟨fun next => .waitChildResult started.handle.seq next⟩
+
+/--
+Await a Child through start and completion while preserving immediate
+result-before-start cancellation. Failed or locally cancelled starts are
+returned separately from canonical terminal results.
+-/
+def awaitOutcome (handle : Handle) :
+    StatefulWorkflow Shared (Except StartError Resolution) := do
+  match ← awaitStartOrResult handle with
+  | .error error => pure (.error error)
+  | .ok (.resolved resolution) => pure (.ok resolution)
+  | .ok (.started started) => pure (.ok (← awaitResult started))
+
+abbrev Duration := _root_.google.protobuf.Duration
+abbrev RetryPolicy := _root_.temporal.api.common.v1.RetryPolicy
+abbrev Memo := _root_.temporal.api.common.v1.Memo
+abbrev SearchAttributes := _root_.temporal.api.common.v1.SearchAttributes
+abbrev Priority := _root_.temporal.api.common.v1.Priority
+abbrev ParentClosePolicy := _root_.temporal.api.enums.v1.ParentClosePolicy
+abbrev WorkflowIdReusePolicy :=
+  _root_.temporal.api.enums.v1.WorkflowIdReusePolicy
+abbrev VersioningOverride :=
+  _root_.temporal.api.workflow.v1.VersioningOverride
+
+/-- Typed Child Workflow start and cancellation options. -/
+structure Options where
+  workflowId : String
+  taskQueue : Option String := none
+  workflowExecutionTimeout : Option Duration := none
+  workflowRunTimeout : Option Duration := none
+  workflowTaskTimeout : Option Duration := none
+  parentClosePolicy : ParentClosePolicy :=
+    .PARENT_CLOSE_POLICY_UNSPECIFIED
+  workflowIdReusePolicy : WorkflowIdReusePolicy :=
+    .WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
+  retryPolicy : Option RetryPolicy := none
+  cronSchedule : String := ""
+  header : Option Activation.Header := none
+  memo : Option Memo := none
+  searchAttributes : Option SearchAttributes := none
+  priority : Option Priority := none
+  versioningOverride : Option VersioningOverride := none
+  cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED
+  cancellationScope : CancellationScope := .inherit
+
+/-- A typed Child future carrying its shared result codec. -/
+structure TypedHandle (Output : Type) where
+  private mk ::
+  raw : Handle
+  workflowName : String
+  workflowId : String
+  resultCodec : Payloads.Codec Output
+
+/-- Evidence that a typed Child has started and can produce a result. -/
+structure TypedStarted (Output : Type) where
+  private mk ::
+  raw : Started
+  handle : TypedHandle Output
+
+/-- Typed terminal Child result; canonical failures remain recoverable values. -/
+inductive Result (Output : Type) where
+  | completed (value : Output)
+  | failed (failure : Failure)
+  | cancelled (failure : Failure)
+
+/-- First typed phase in the start-versus-early-result race. -/
+inductive TypedStartOrResult (Output : Type) where
+  | started (started : TypedStarted Output)
+  | resolved (result : Result Output)
+
+private def positiveCanonicalDuration (timeout : Duration) : Bool :=
+  timeout.seconds >= 0 && timeout.seconds <= 315_576_000_000 &&
+    timeout.nanos >= 0 && timeout.nanos < 1_000_000_000 &&
+    (timeout.seconds > 0 || timeout.nanos > 0)
+
+private def validOptionalDuration : Option Duration → Bool
+  | none => true
+  | some timeout => positiveCanonicalDuration timeout
+
+private def validRetryPolicyDurations : Option RetryPolicy → Bool
+  | none => true
+  | some policy =>
+      validOptionalDuration policy.initial_interval &&
+        validOptionalDuration policy.maximum_interval
+
+private def validRetryPolicyScalars : Option RetryPolicy → Bool
+  | none => true
+  | some policy =>
+      let coefficient := policy.backoff_coefficient
+      (coefficient == 0.0 ||
+        (coefficient.isFinite && coefficient >= 1.0)) &&
+        policy.maximum_attempts >= 0
+
+private def safeIdentity (value : String) : Bool :=
+  _root_.Temporal.Identifiers.isSafeNonBlank value
+
+private def normalizedInput (payloads : Activation.Payloads) :
+    Option Activation.Payloads :=
+  if payloads.payloads.isEmpty then none else some payloads
+
+private def typedAttributes
+    (definition : _root_.Temporal.Workflow.Definition Input Output)
+    (input : Input) (options : Options) :
+    Command.StartChildWorkflowAttributes := {
+  workflow_id := options.workflowId
+  workflow_type := some { name := definition.name }
+  task_queue := options.taskQueue.map fun name => {
+    name
+    kind := Temporal.Proto.taskQueueKindNormal
+  }
+  input := normalizedInput (definition.inputCodec.encode input)
+  workflow_execution_timeout := options.workflowExecutionTimeout
+  workflow_run_timeout := options.workflowRunTimeout
+  workflow_task_timeout := options.workflowTaskTimeout
+  parent_close_policy := options.parentClosePolicy
+  workflow_id_reuse_policy := options.workflowIdReusePolicy
+  retry_policy := options.retryPolicy
+  cron_schedule := options.cronSchedule
+  header := options.header
+  memo := options.memo
+  search_attributes := options.searchAttributes
+  priority := options.priority
+  versioning_override := options.versioningOverride
+}
+
+private def validateTypedStart
+    (definition : _root_.Temporal.Workflow.Definition Input Output)
+    (attributes : Command.StartChildWorkflowAttributes)
+    (options : Options) : Except String Unit := do
+  unless safeIdentity definition.name do
+    throw s!"Child Workflow type '{definition.name}' is not a safe nonblank identity"
+  unless safeIdentity options.workflowId do
+    throw s!"Child Workflow ID '{options.workflowId}' is not a safe nonblank identity"
+  if let some taskQueue := options.taskQueue then
+    unless safeIdentity taskQueue do
+      throw s!"Child Workflow task queue '{taskQueue}' is not a safe nonblank identity"
+  unless validOptionalDuration options.workflowExecutionTimeout &&
+      validOptionalDuration options.workflowRunTimeout &&
+      validOptionalDuration options.workflowTaskTimeout &&
+      validRetryPolicyDurations options.retryPolicy do
+    throw s!"Child Workflow '{definition.name}' timeouts must be positive canonical protobuf durations"
+  unless validRetryPolicyScalars options.retryPolicy do
+    throw s!"Child Workflow '{definition.name}' RetryPolicy requires a finite backoff coefficient of zero or at least one and nonnegative maximum attempts"
+  unless options.parentClosePolicy.isKnown do
+    throw s!"Child Workflow '{definition.name}' has an unknown parent-close policy"
+  unless options.workflowIdReusePolicy.isKnown do
+    throw s!"Child Workflow '{definition.name}' has an unknown Workflow-ID reuse policy"
+  unless options.cancellationType.isKnown do
+    throw s!"Child Workflow '{definition.name}' has an unknown cancellation policy"
+  match Command.validate (.startChildWorkflow attributes) with
+  | .ok () => pure ()
+  | .error error => throw s!"Child Workflow start attributes are invalid: {repr error}"
+
+/-- Start a Child through the shared Client/Worker Workflow definition. -/
+def startTyped
+    (definition : _root_.Temporal.Workflow.Definition Input Output)
+    (input : Input) (options : Options) :
+    StatefulWorkflow Shared (TypedHandle Output) :=
+  let attributes := typedAttributes definition input options
+  match validateTypedStart definition attributes options with
+  | .error detail => ⟨fun _ => .abort (.handlerFailure detail)⟩
+  | .ok () => do
+      let raw ← start attributes options.cancellationScope
+        options.cancellationType
+      pure ⟨raw, definition.name, options.workflowId, definition.resultCodec⟩
+
+/-- Request cancellation of a typed Child future. -/
+def cancelTyped
+    (handle : TypedHandle Output)
+    (reason : String := "") :
+    StatefulWorkflow Shared Unit :=
+  cancel handle.raw reason
+
+private def malformedTypedResult
+    (handle : TypedHandle Output) (detail : String) :
+    StatefulWorkflow Shared α :=
+  ⟨fun _ => .abort (.malformedData
+    s!"Child Workflow '{handle.workflowName}' ({handle.workflowId}) result is invalid: {detail}")⟩
+
+private def decodeTypedResult
+    (handle : TypedHandle Output) (resolution : Resolution) :
+    StatefulWorkflow Shared (Result Output) :=
+  match resolution.result with
+  | none => malformedTypedResult handle "canonical result envelope is missing"
+  | some result =>
+      match result.status with
+      | some (.completed completed) =>
+          let payloads : Activation.Payloads := {
+            payloads := completed.result.map (fun payload => #[payload])
+              |>.getD #[]
+          }
+          match handle.resultCodec.decode payloads with
+          | .ok value => pure (.completed value)
+          | .error error => malformedTypedResult handle s!"{repr error}"
+      | some (.failed failed) =>
+          match failed.failure with
+          | some failure => pure (.failed failure)
+          | none => malformedTypedResult handle "failure is missing"
+      | some (.cancelled cancelled) =>
+          match cancelled.failure with
+          | some failure => pure (.cancelled failure)
+          | none => malformedTypedResult handle "cancellation failure is missing"
+      | none => malformedTypedResult handle "canonical result status is missing"
+
+/-- Await only a typed Child's canonical successful-start capability. -/
+def awaitStartedTyped (handle : TypedHandle Output) :
+    StatefulWorkflow Shared (Except StartError (TypedStarted Output)) := do
+  match ← awaitStarted handle.raw with
+  | .ok started => pure (.ok ⟨started, handle⟩)
+  | .error error => pure (.error error)
+
+/-- Await the first typed Child phase without losing early cancellation. -/
+def awaitStartOrResultTyped (handle : TypedHandle Output) :
+    StatefulWorkflow Shared
+      (Except StartError (TypedStartOrResult Output)) := do
+  match ← awaitStartOrResult handle.raw with
+  | .error error => pure (.error error)
+  | .ok (.started started) =>
+      pure (.ok (.started ⟨started, handle⟩))
+  | .ok (.resolved resolution) =>
+      pure (.ok (.resolved (← decodeTypedResult handle resolution)))
+
+/-- Await a typed Child result after its successful start. -/
+def awaitResultTyped (started : TypedStarted Output) :
+    StatefulWorkflow Shared (Result Output) := do
+  decodeTypedResult started.handle (← awaitResult started.raw)
+
+/-- Await a typed Child through start and terminal result. -/
+def awaitTyped (handle : TypedHandle Output) :
+    StatefulWorkflow Shared (Except StartError (Result Output)) := do
+  match ← awaitStartOrResultTyped handle with
+  | .error error => pure (.error error)
+  | .ok (.resolved result) => pure (.ok result)
+  | .ok (.started started) => pure (.ok (← awaitResultTyped started))
+
+/-- Start and await one typed Child Workflow. -/
+def executeTyped
+    (definition : _root_.Temporal.Workflow.Definition Input Output)
+    (input : Input) (options : Options) :
+    StatefulWorkflow Shared (Except StartError (Result Output)) := do
+  awaitTyped (← startTyped definition input options)
+
+private def startErrorFailure : StartError → Failure
+  | .cancelled failure => failure
+  | .failed failure => Payloads.failureOf
+      s!"Child Workflow '{failure.workflow_type}' ({failure.workflow_id}) failed to start with cause {failure.cause.toInt32}"
+
+/-- Await a successfully started typed Child and propagate non-success. -/
+def awaitResultTypedOrFail (started : TypedStarted Output) :
+    StatefulWorkflow Shared Output := do
+  match ← awaitResultTyped started with
+  | .completed value => pure value
+  | .failed failure | .cancelled failure => Workflow.fail failure
+
+/-- Await a typed Child and propagate start or execution failures. -/
+def awaitTypedOrFail (handle : TypedHandle Output) :
+    StatefulWorkflow Shared Output := do
+  match ← awaitTyped handle with
+  | .error error => Workflow.fail (startErrorFailure error)
+  | .ok (.completed value) => pure value
+  | .ok (.failed failure) | .ok (.cancelled failure) =>
+      Workflow.fail failure
+
+/-- Start and await a typed Child, propagating every non-success result. -/
+def executeTypedOrFail
+    (definition : _root_.Temporal.Workflow.Definition Input Output)
+    (input : Input) (options : Options) :
+    StatefulWorkflow Shared Output := do
+  awaitTypedOrFail (← startTyped definition input options)
 
 end Child
 
@@ -901,9 +1267,18 @@ end External
 
 inductive RegistrationError where
   | inputDecode (error : Payloads.Error)
+  | resultEncode (payloadCount : Nat)
   | query (detail : String)
   | update (detail : String)
 deriving Repr
+
+private def workflowResultPayloads
+    (payloads : Activation.Payloads) :
+    Except RegistrationError (Option Activation.Payloads) :=
+  match payloads.payloads.size with
+  | 0 => pure none
+  | 1 => pure (some payloads)
+  | count => throw (.resultEncode count)
 
 abbrev QueryHandler :=
   Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
@@ -1060,8 +1435,9 @@ def definition
     workflowTaskQueue := activation.metadata.workflowTaskQueue
   }
   terminal := fun
-    | .value payloads =>
-        pure (.completeWorkflow { result := some payloads })
+    | .value payloads => do
+        let result ← workflowResultPayloads payloads
+        pure (.completeWorkflow { result })
     | .terminal (.cancel attributes) =>
         pure (.cancelWorkflow attributes)
     | .terminal (.continueAsNew attributes) =>
@@ -1090,11 +1466,17 @@ def definition
     | .query detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow query failed: {repr error}"
+    | .resultEncode count =>
+        Payloads.failureOf
+          s!"Workflow result codec produced {count} payloads; expected at most one"
     | .update detail => Payloads.failureOf detail
   updateFailure := fun
     | .update detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow update failed: {repr error}"
+    | .resultEncode count =>
+        Payloads.failureOf
+          s!"Workflow result codec produced {count} payloads; expected at most one"
     | .query detail => Payloads.failureOf detail
   schedulerConfig := registered.schedulerConfig
   maxLocalTurns := registered.maxLocalTurns
@@ -1210,8 +1592,9 @@ def definition
     workflowTaskQueue := activation.metadata.workflowTaskQueue
   }
   terminal := fun
-    | .value payloads =>
-        pure (.completeWorkflow { result := some payloads })
+    | .value payloads => do
+        let result ← workflowResultPayloads payloads
+        pure (.completeWorkflow { result })
     | .terminal (.cancel attributes) =>
         pure (.cancelWorkflow attributes)
     | .terminal (.continueAsNew attributes) =>
@@ -1239,11 +1622,17 @@ def definition
     | .query detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow query failed: {repr error}"
+    | .resultEncode count =>
+        Payloads.failureOf
+          s!"Workflow result codec produced {count} payloads; expected at most one"
     | .update detail => Payloads.failureOf detail
   updateFailure := fun
     | .update detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow update failed: {repr error}"
+    | .resultEncode count =>
+        Payloads.failureOf
+          s!"Workflow result codec produced {count} payloads; expected at most one"
     | .query detail => Payloads.failureOf detail
   schedulerConfig := registered.schedulerConfig
   maxLocalTurns := registered.maxLocalTurns

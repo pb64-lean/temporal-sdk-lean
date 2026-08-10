@@ -119,6 +119,12 @@ synchronous and asynchronous Updates, and typed application state whose atomic
 transitions are scheduled and replayed with Workflow fibers. Queries and Update
 validators receive read-only snapshots; accepted Update handlers and ordinary
 Workflow code can change the live state through deterministic instructions.
+A shared `Workflow.Definition` supplies one authoritative Workflow type name and
+input/result codecs to Client starts, Worker registration, and typed Child
+invocation. Codec-backed `Registered` and `StatefulRegistered` Workflow
+completion follows Temporal's singular result contract: zero encoded payloads
+become an absent result, one is preserved, and more than one fails the Workflow
+Task before emitting a completion command.
 Root Workflow cancellation is retained as a level-triggered request: every
 registered or later waiter observes the same reason, and inherited Activities,
 Local Activities, Timers, Child Workflows, and not-yet-sent external Signals are
@@ -131,8 +137,11 @@ Child Workflow cancellation uses the generated SDK Core policy type.
 the actual Child terminal event; `WAIT_CANCELLATION_REQUESTED` resolves when
 the server records that the child-only cancellation request was received;
 `TRY_CANCEL` sends that request and resolves immediately; and `ABANDON`
-resolves immediately without sending it. After durable initiation, only the
-recorded Child-start or start-failed event settles the start handle. Child-owned
+resolves immediately without sending it. Child start and terminal outcomes use
+the generated SDK Core resolution messages directly. A paired first-outcome
+wait preserves Core's immediate-cancellation race, in which a terminal result
+can arrive without a user-visible start resolution; only a successful start
+creates the capability required to wait for the later result. Child-owned
 external cancellation acknowledgments remain internal and never appear as a
 second user-visible external-cancellation operation.
 The layer also provides generic marker/Search Attribute/Memo commands,

@@ -1,5 +1,6 @@
 import Temporal.Client.ExactStart
 import Temporal.Client.WorkflowHandle
+import Temporal.Workflow.Definition
 
 /-!
 # High-level Temporal Client façade
@@ -84,11 +85,9 @@ def defaultStartEffects : Temporal.ExactStart.Effects := {
   sleepMs := fun milliseconds => IO.sleep (UInt32.ofNat milliseconds)
 }
 
-/-- Typed Workflow name and payload conversion contract. -/
-structure WorkflowDefinition (Input Result : Type) where
-  name : String
-  inputCodec : Temporal.Payloads.Codec Input
-  resultCodec : Temporal.Payloads.Codec Result
+/-- Compatibility name for the shared typed Workflow contract. -/
+abbrev WorkflowDefinition (Input Result : Type) :=
+  Temporal.Workflow.Definition Input Result
 
 /--
 Options whose exact-start-safe policies are not caller-configurable.  Every

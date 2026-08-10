@@ -167,10 +167,11 @@ private def childStarted
 private def childCompleted
     (eventId initiatedEventId startedEventId : Int64)
     (workflowId : String := "child-1")
-    (runId : String := "child-run") : Event := {
+    (runId : String := "child-run")
+    (result : Option Activation.Payloads := none) : Event := {
   event eventId Temporal.Proto.eventChildWorkflowExecutionCompleted with
   attributes := some (.child_workflow_execution_completed_event_attributes {
-    result := some { payloads := #[] }
+    result
     «namespace» := "payments"
     workflow_execution := some {
       workflow_id := workflowId
@@ -179,6 +180,62 @@ private def childCompleted
     workflow_type := some { name := "ChildWorkflow" }
     initiated_event_id := initiatedEventId
     started_event_id := startedEventId
+  })
+}
+
+private def childFailed
+    (eventId initiatedEventId startedEventId : Int64)
+    (detail : String)
+    (workflowId : String := "child-1")
+    (runId : String := "child-run") : Event := {
+  event eventId Temporal.Proto.eventChildWorkflowExecutionFailed with
+  attributes := some (.child_workflow_execution_failed_event_attributes {
+    failure := some { «message» := detail }
+    «namespace» := "payments"
+    workflow_execution := some {
+      workflow_id := workflowId
+      run_id := runId
+    }
+    workflow_type := some { name := "ChildWorkflow" }
+    initiated_event_id := initiatedEventId
+    started_event_id := startedEventId
+    retry_state := .RETRY_STATE_NON_RETRYABLE_FAILURE
+  })
+}
+
+private def childCanceled
+    (eventId initiatedEventId startedEventId : Int64)
+    (workflowId : String := "child-1")
+    (runId : String := "child-run")
+    (details : Option Activation.Payloads := none) : Event := {
+  event eventId Temporal.Proto.eventChildWorkflowExecutionCanceled with
+  attributes := some (.child_workflow_execution_canceled_event_attributes {
+    details
+    «namespace» := "payments"
+    workflow_execution := some {
+      workflow_id := workflowId
+      run_id := runId
+    }
+    workflow_type := some { name := "ChildWorkflow" }
+    initiated_event_id := initiatedEventId
+    started_event_id := startedEventId
+  })
+}
+
+private def childStartFailed
+    (eventId initiatedEventId workflowTaskCompletedEventId : Int64)
+    (control : String)
+    (workflowId : String := "child-1") : Event := {
+  event eventId Temporal.Proto.eventStartChildWorkflowExecutionFailed with
+  attributes := some (.start_child_workflow_execution_failed_event_attributes {
+    «namespace» := "payments"
+    workflow_id := workflowId
+    workflow_type := some { name := "ChildWorkflow" }
+    cause :=
+      .START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS
+    control
+    initiated_event_id := initiatedEventId
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
   })
 }
 
@@ -2019,19 +2076,41 @@ private def requireActivityCanceled :
   | _ => Workflow.failMessage "Activity cancellation did not resolve"
 
 private def requireChildStartCanceled :
-    Activation.ChildStartResolution → Workflow Unit
-  | .canceled _ => pure ()
+    Except Child.StartError Child.Resolution → Workflow Unit
+  | .error (.cancelled _) => pure ()
   | _ => Workflow.failMessage "Child start cancellation did not resolve"
 
-private def requireChildCanceled :
-    Activation.ChildResolution → Workflow Unit
-  | .canceled _ => pure ()
-  | _ => Workflow.failMessage "Child result cancellation did not resolve"
+private def requireChildStarted :
+    Except Child.StartError Child.Started → Workflow Child.Started
+  | .ok started => pure started
+  | .error _ => Workflow.failMessage "Child did not start successfully"
 
-private def requireChildCompleted :
-    Activation.ChildResolution → Workflow Unit
-  | .completed _ => pure ()
-  | _ => Workflow.failMessage "Child terminal completion did not resolve"
+private def requireChildCanceled
+    (resolution : Child.Resolution) : Workflow Unit :=
+  match resolution.result with
+  | some result =>
+      match result.status with
+      | some (.cancelled cancelled) =>
+          if cancelled.failure.isSome then pure ()
+          else Workflow.failMessage
+            "Child result cancellation omitted its canonical Failure"
+      | _ => Workflow.failMessage "Child result cancellation did not resolve"
+  | none => Workflow.failMessage "Child result cancellation did not resolve"
+
+private def requireChildCanceledOutcome :
+    Except Child.StartError Child.Resolution → Workflow Unit
+  | .ok resolution => requireChildCanceled resolution
+  | .error _ =>
+      Workflow.failMessage "Child cancellation did not win before start"
+
+private def requireChildCompleted
+    (resolution : Child.Resolution) : Workflow Unit :=
+  match resolution.result with
+  | some result =>
+      match result.status with
+      | some (.completed _) => pure ()
+      | _ => Workflow.failMessage "Child terminal completion did not resolve"
+  | none => Workflow.failMessage "Child terminal completion did not resolve"
 
 private def requireExternalCanceled :
     Activation.ExternalResolution → Workflow Unit
@@ -2051,7 +2130,7 @@ private def localCancellationWorkflow (_ : Unit) : Workflow String := do
 
   let child ← Child.start childAttributes
   Child.cancel child
-  requireChildStartCanceled (← Child.awaitStarted child)
+  requireChildStartCanceled (← Child.awaitOutcome child)
 
   let signal ← External.signal signalAttributes
   External.cancelSignal signal
@@ -2431,6 +2510,645 @@ private def testRawNexusAPI : IO Unit := do
       "locally canceled Nexus result") == "nexus canceled")
     "Nexus.cancel did not resume its canonical failed-start waiter"
 
+private def typedChildDefinition :
+    _root_.Temporal.Workflow.Definition String String := {
+  name := "ChildWorkflow"
+  inputCodec := stringCodec
+  resultCodec := stringCodec
+}
+
+private def typedUnitChildDefinition :
+    _root_.Temporal.Workflow.Definition Unit Unit := {
+  name := "ChildWorkflow"
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+}
+
+private def rejectingChildResultCodec : Payloads.Codec String := {
+  encode := stringCodec.encode
+  decode := fun _ => throw (.invalidResult "typed Child result")
+}
+
+private def rejectingChildDefinition :
+    _root_.Temporal.Workflow.Definition String String := {
+  name := "ChildWorkflow"
+  inputCodec := stringCodec
+  resultCodec := rejectingChildResultCodec
+}
+
+private def typedChildMemo : Child.Memo := {
+  fields := (Std.HashMap.emptyWithCapacity 1).insert
+    "note" (Payloads.stringPayload "memo-value")
+}
+
+private def typedChildSearchAttributes : Child.SearchAttributes := {
+  indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
+    "Tenant" (Payloads.stringPayload "tenant-value")
+}
+
+private def typedChildVersioningOverride : Child.VersioningOverride := {
+  override := some (.auto_upgrade true)
+}
+
+private def defaultTypedChildOptions : Child.Options := {
+  workflowId := "child-1"
+}
+
+private def typedChildOptionsWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Child.startTyped typedChildDefinition "configured-input" {
+    workflowId := "configured-child"
+    taskQueue := some "child-queue"
+    workflowExecutionTimeout := some (duration 10 1)
+    workflowRunTimeout := some (duration 11 2)
+    workflowTaskTimeout := some (duration 12 3)
+    parentClosePolicy := .PARENT_CLOSE_POLICY_REQUEST_CANCEL
+    workflowIdReusePolicy := .WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE
+    retryPolicy := some typedActivityRetryPolicy
+    cronSchedule := "0 12 * * *"
+    header := some typedActivityHeader
+    memo := some typedChildMemo
+    searchAttributes := some typedChildSearchAttributes
+    priority := some typedActivityPriority
+    versioningOverride := some typedChildVersioningOverride
+    cancellationType := .ABANDON
+    cancellationScope := .detached
+  }
+  let _ ← Timer.start timerAttributes
+  let _ ← Child.startTyped typedUnitChildDefinition () {
+    workflowId := "default-child"
+  }
+  Workflow.quiesce
+
+private def typedChildOptionsRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := typedChildOptionsWorkflow
+}
+
+private def startedChildAt
+    (intents : Array Command.Intent) (index : Nat)
+    (detail : String) : IO Command.StartChildWorkflowAttributes := do
+  let some intent := intents[index]?
+    | fail s!"{detail}: command was omitted"
+  match intent with
+  | .startChildWorkflow attributes => pure attributes
+  | _ => fail s!"{detail}: command family changed"
+
+private def decodedChildInput
+    (attributes : Command.StartChildWorkflowAttributes)
+    (detail : String) : IO String := do
+  let some input := attributes.input
+    | fail s!"{detail}: input was omitted"
+  match stringCodec.decode input with
+  | .ok value => pure value
+  | .error error => fail s!"{detail}: input was invalid: {repr error}"
+
+private def testTypedChildOptions : IO Unit := do
+  let parentQueueTask := {
+    firstTask with
+    workflow_execution_task_queue := some {
+      name := "workflow-queue"
+      kind := Temporal.Proto.taskQueueKindNormal
+    }
+  }
+  let result ← getOk "typed Child option projection failed" <|
+    Engine.run "payments" typedChildOptionsRegistration.frontend
+      parentQueueTask
+  expect (result.completion.intents.map commandKind == #[
+      .child, .timer, .child
+    ]) "typed Child scheduling did not preserve interleaved operation order"
+
+  let configured ← startedChildAt result.completion.intents 0
+    "configured typed Child"
+  expect (configured.workflow_id == "configured-child" &&
+      configured.workflow_type.map (fun value => value.name) ==
+        some "ChildWorkflow" &&
+      configured.task_queue.map (fun value => value.name) ==
+        some "child-queue" &&
+      configured.task_queue.map (fun value => value.kind) ==
+        some Temporal.Proto.taskQueueKindNormal &&
+      configured.control == "temporal-lean-child-1")
+    "typed Child changed its canonical identities or routing"
+  expect ((← decodedChildInput configured "configured typed Child") ==
+      "configured-input")
+    "typed Child input codec changed its command payload"
+  expect (durationValue configured.workflow_execution_timeout ==
+      some (10, 1) &&
+      durationValue configured.workflow_run_timeout == some (11, 2) &&
+      durationValue configured.workflow_task_timeout == some (12, 3))
+    "typed Child changed one of its timeout fields"
+  expect (configured.parent_close_policy ==
+      .PARENT_CLOSE_POLICY_REQUEST_CANCEL &&
+      configured.workflow_id_reuse_policy ==
+        .WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE &&
+      configured.cron_schedule == "0 12 * * *")
+    "typed Child changed its lifecycle policy fields"
+
+  let some header := configured.header
+    | fail "typed Child omitted its Header"
+  let some trace := header.fields.get? "trace"
+    | fail "typed Child Header omitted its field"
+  expect (header.fields.size == 1 &&
+      trace.data == (Payloads.stringPayload "trace-value").data)
+    "typed Child changed its Header"
+  let some retryPolicy := configured.retry_policy
+    | fail "typed Child omitted its RetryPolicy"
+  expect (durationValue retryPolicy.initial_interval == some (1, 2) &&
+      retryPolicy.backoff_coefficient == 2.5 &&
+      durationValue retryPolicy.maximum_interval == some (3, 4) &&
+      retryPolicy.maximum_attempts == 5 &&
+      retryPolicy.non_retryable_error_types == #["Fatal"])
+    "typed Child changed its RetryPolicy"
+  let some memo := configured.memo
+    | fail "typed Child omitted its Memo"
+  let some note := memo.fields.get? "note"
+    | fail "typed Child Memo omitted its field"
+  expect (memo.fields.size == 1 &&
+      note.data == (Payloads.stringPayload "memo-value").data)
+    "typed Child changed its Memo"
+  let some search := configured.search_attributes
+    | fail "typed Child omitted its SearchAttributes"
+  let some tenant := search.indexed_fields.get? "Tenant"
+    | fail "typed Child SearchAttributes omitted its field"
+  expect (search.indexed_fields.size == 1 &&
+      tenant.data == (Payloads.stringPayload "tenant-value").data)
+    "typed Child changed its SearchAttributes"
+  let some priority := configured.priority
+    | fail "typed Child omitted its Priority"
+  expect (priority.priority_key == 7 && priority.fairness_key == "tenant" &&
+      priority.fairness_weight == 1.5)
+    "typed Child changed its Priority"
+  let some versioning := configured.versioning_override
+    | fail "typed Child omitted its VersioningOverride"
+  match versioning.override with
+  | some (.auto_upgrade enabled) =>
+      expect enabled "typed Child disabled its auto-upgrade override"
+  | _ => fail "typed Child changed its VersioningOverride family"
+
+  let defaults ← startedChildAt result.completion.intents 2
+    "default typed Child"
+  expect (defaults.workflow_id == "default-child" &&
+      defaults.workflow_type.map (fun value => value.name) ==
+        some "ChildWorkflow" &&
+      defaults.task_queue.map (fun value => value.name) ==
+        some "workflow-queue" &&
+      defaults.task_queue.map (fun value => value.kind) ==
+        some Temporal.Proto.taskQueueKindNormal &&
+      defaults.input.isNone &&
+      defaults.control == "temporal-lean-child-3")
+    "typed Child defaults lost queue inheritance or zero-input normalization"
+  expect (defaults.workflow_execution_timeout.isNone &&
+      defaults.workflow_run_timeout.isNone &&
+      defaults.workflow_task_timeout.isNone &&
+      defaults.parent_close_policy == .PARENT_CLOSE_POLICY_UNSPECIFIED &&
+      defaults.workflow_id_reuse_policy ==
+        .WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE &&
+      defaults.retry_policy.isNone && defaults.cron_schedule.isEmpty &&
+      defaults.header.isNone && defaults.memo.isNone &&
+      defaults.search_attributes.isNone && defaults.priority.isNone &&
+      defaults.versioning_override.isNone)
+    "typed Child canonical defaults changed"
+  match result.finalStore.children[0]?, result.finalStore.children[1]? with
+  | some configuredEntry, some defaultEntry =>
+      expect (configuredEntry.machine.cancellationType == .ABANDON &&
+          configuredEntry.cancellationScope == .detached &&
+          defaultEntry.machine.cancellationType ==
+            .WAIT_CANCELLATION_COMPLETED &&
+          defaultEntry.cancellationScope == .inherit)
+        "typed Child lost its cancellation type or cancellation scope"
+  | _, _ => fail "typed Child scheduling omitted its retained machines"
+
+private def typedChildResultTask (terminal : Event) : Engine.WorkflowTask :=
+  let current := task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 7,
+    workflowTaskCompleted 4 2 3,
+    childInitiated 5 4 "temporal-lean-child-1",
+    childStarted 6 5,
+    terminal,
+    workflowTaskScheduled 8,
+    workflowTaskStarted 9 8 1_700_000_100 8
+  ] 9
+  { current with previous_started_event_id := 3 }
+
+private def typedChildStartFailureTask : Engine.WorkflowTask :=
+  let current := task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 7,
+    workflowTaskCompleted 4 2 3,
+    childInitiated 5 4 "temporal-lean-child-1",
+    childStartFailed 6 5 4 "temporal-lean-child-1",
+    workflowTaskScheduled 7,
+    workflowTaskStarted 8 7 1_700_000_100 8
+  ] 8
+  { current with previous_started_event_id := 3 }
+
+private def typedChildResultText
+    (result : Child.Result String) : Workflow String :=
+  match result with
+  | .completed value => pure s!"completed:{value}"
+  | .failed failure =>
+      pure s!"failed:{failure.«message»}:{failure.cause.map (fun cause =>
+        cause.«message») |>.getD ""}"
+  | .cancelled failure =>
+      pure s!"cancelled:{failure.«message»}"
+
+private def stagedTypedChildWorkflow (_ : Unit) : Workflow String := do
+  let handle ← Child.startTyped typedChildDefinition "request"
+    defaultTypedChildOptions
+  match ← Child.awaitStartOrResultTyped handle with
+  | .error _ => Workflow.failMessage "typed Child did not start"
+  | .ok (.resolved _) =>
+      Workflow.failMessage "typed Child resolved before its recorded start"
+  | .ok (.started started) =>
+      typedChildResultText (← Child.awaitResultTyped started)
+
+private def stagedTypedChildRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := stagedTypedChildWorkflow
+}
+
+private def awaitedTypedChildWorkflow (_ : Unit) : Workflow String := do
+  let handle ← Child.startTyped typedChildDefinition "request"
+    defaultTypedChildOptions
+  match ← Child.awaitTyped handle with
+  | .error (.failed failure) =>
+      pure s!"start-failed:{failure.cause.toInt32}:{failure.workflow_id}:{failure.workflow_type}"
+  | .error (.cancelled failure) =>
+      pure s!"start-cancelled:{failure.«message»}"
+  | .ok result => typedChildResultText result
+
+private def awaitedTypedChildRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := awaitedTypedChildWorkflow
+}
+
+private def executedTypedChildWorkflow (_ : Unit) : Workflow String := do
+  match ← Child.executeTyped typedChildDefinition "request"
+      defaultTypedChildOptions with
+  | .error _ => Workflow.failMessage "typed Child failed to start"
+  | .ok result => typedChildResultText result
+
+private def executedTypedChildRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := executedTypedChildWorkflow
+}
+
+private def executedUnitTypedChildWorkflow (_ : Unit) : Workflow String := do
+  match ← Child.executeTyped typedUnitChildDefinition ()
+      defaultTypedChildOptions with
+  | .error _ => Workflow.failMessage "unit typed Child failed to start"
+  | .ok (.completed ()) => pure "completed:empty"
+  | .ok _ => Workflow.failMessage "unit typed Child did not complete"
+
+private def executedUnitTypedChildRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := executedUnitTypedChildWorkflow
+}
+
+private def locallyCanceledTypedChildWorkflow (_ : Unit) : Workflow String := do
+  let handle ← Child.startTyped typedChildDefinition "request"
+    defaultTypedChildOptions
+  Child.cancelTyped handle "local typed cancellation"
+  match ← Child.awaitStartOrResultTyped handle with
+  | .error (.cancelled failure) =>
+      match failure.cause with
+      | some cause =>
+          match cause.failure_info with
+          | some (.canceled_failure_info info) =>
+              if info.details.isNone then
+                pure s!"start-cancelled:{failure.«message»}:empty"
+              else
+                Workflow.failMessage
+                  "typed Child start cancellation invented details"
+          | _ => Workflow.failMessage "typed Child start cancellation omitted CanceledFailureInfo"
+      | none => Workflow.failMessage "typed Child start cancellation omitted its cause"
+  | _ => Workflow.failMessage "typed Child start cancellation changed family"
+
+private def locallyCanceledTypedChildRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := locallyCanceledTypedChildWorkflow
+}
+
+private def expectTypedChildResult
+    (label expected : String) (registration : Registered Unit String)
+    (terminal : Event) : IO Unit := do
+  let result ← getOk s!"{label} typed Child replay failed" <|
+    Engine.run "payments" registration.frontend
+      (typedChildResultTask terminal)
+  expect (result.matchedCommands.size == 1)
+    s!"{label}: replay did not match the generated Child start"
+  expect (result.completion.intents.size == 1)
+    s!"{label}: typed Child result emitted extra commands"
+  expect ((← terminalString result.completion.intents label) == expected)
+    s!"{label}: typed Child decoded the wrong result"
+
+private def earlyTypedChildOutcome
+    (label : String)
+    (outcome : Except Child.StartError (Child.TypedStartOrResult String)) :
+    Workflow String :=
+  match outcome with
+  | .ok (.resolved (.cancelled failure)) =>
+      pure s!"{label}:{failure.«message»}"
+  | _ => Workflow.failMessage s!"{label} Child did not resolve before start"
+
+private def earlyTypedChildStartOutcome
+    (outcome : Except Child.StartError (Child.TypedStarted String)) :
+    Workflow String :=
+  match outcome with
+  | .error (.cancelled failure) =>
+      pure s!"await-start:{failure.«message»}"
+  | _ => Workflow.failMessage
+      "awaitStartedTyped did not preserve early Child cancellation"
+
+private def earlyTypedChildWorkflow (_ : Unit) : Workflow String := do
+  let tryCancel ← Child.startTyped typedChildDefinition "try" {
+    workflowId := "typed-child-try"
+    cancellationType := .TRY_CANCEL
+  }
+  let abandon ← Child.startTyped typedChildDefinition "abandon" {
+    workflowId := "typed-child-abandon"
+    cancellationType := .ABANDON
+  }
+  let awaitStart ← Child.startTyped typedChildDefinition "await-start" {
+    workflowId := "typed-child-await-start"
+    cancellationType := .TRY_CANCEL
+  }
+  Workflow.quiesce
+  Child.cancelTyped tryCancel "try now"
+  Child.cancelTyped abandon "abandon now"
+  Child.cancelTyped awaitStart "await start now"
+  let tryResult ← earlyTypedChildOutcome "try"
+    (← Child.awaitStartOrResultTyped tryCancel)
+  let abandonResult ← earlyTypedChildOutcome "abandon"
+    (← Child.awaitStartOrResultTyped abandon)
+  let awaitStartResult ← earlyTypedChildStartOutcome
+    (← Child.awaitStartedTyped awaitStart)
+  pure s!"{tryResult}|{abandonResult}|{awaitStartResult}"
+
+private def earlyTypedChildRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := earlyTypedChildWorkflow
+}
+
+private def earlyTypedChildDeltaTask : Engine.WorkflowTask :=
+  let current := task #[
+    workflowTaskCompleted 4 2 3,
+    childInitiated 5 4 "temporal-lean-child-1" "typed-child-try",
+    childInitiated 6 4 "temporal-lean-child-2" "typed-child-abandon",
+    childInitiated 7 4 "temporal-lean-child-3" "typed-child-await-start",
+    workflowTaskScheduled 8,
+    workflowTaskStarted 9 8 1_700_000_100 8
+  ] 9
+  { current with previous_started_event_id := 3 }
+
+private def testTypedChildResults : IO Unit := do
+  expectTypedChildResult "staged completion" "completed:response"
+    stagedTypedChildRegistration <|
+      childCompleted 7 5 6 (result := some (stringCodec.encode "response"))
+  expectTypedChildResult "execution failure"
+    "failed:Child Workflow execution failed:child application failure"
+    executedTypedChildRegistration <|
+      childFailed 7 5 6 "child application failure"
+  expectTypedChildResult "awaited cancellation"
+    "cancelled:Child Workflow execution cancelled"
+    awaitedTypedChildRegistration <|
+      childCanceled 7 5 6 (details := some
+        (stringCodec.encode "server cancellation"))
+
+  let absent ← getOk "zero-payload typed Child result failed" <|
+    Engine.run "payments" executedUnitTypedChildRegistration.frontend
+      (typedChildResultTask (childCompleted 7 5 6))
+  expect (absent.matchedCommands.size == 1 &&
+      (← terminalString absent.completion.intents
+        "zero-payload typed Child") == "completed:empty")
+    "zero-payload typed Child result did not decode as empty Payloads"
+
+  let startFailed ← getOk "typed Child start failure replay failed" <|
+    Engine.run "payments" awaitedTypedChildRegistration.frontend
+      typedChildStartFailureTask
+  expect ((← terminalString startFailed.completion.intents
+      "typed Child start failure") ==
+        "start-failed:1:child-1:ChildWorkflow")
+    "typed Child start failure lost its exact canonical fields"
+
+  let startCanceled ← getOk "typed Child start cancellation failed" <|
+    Engine.run "payments" locallyCanceledTypedChildRegistration.frontend
+      firstTask
+  expect (startCanceled.completion.intents.map commandKind == #[.terminal] &&
+      (← terminalString startCanceled.completion.intents
+        "typed Child start cancellation") ==
+          "start-cancelled:Child Workflow Execution cancelled before scheduled: local typed cancellation:empty")
+    "typed Child start cancellation changed Core's canonical failure"
+
+  let earlyStart ← getOk "early typed Child session start failed" <|
+    Registered.startSession earlyTypedChildRegistration "payments" firstTask
+  expect (earlyStart.completion.intents.map commandKind == #[
+      .child, .child, .child
+    ]) "early typed Child workflow did not schedule every start"
+  let early ← getOk "early typed Child cancellation failed" <|
+    Registered.advanceSession "payments" earlyStart.session
+      earlyTypedChildDeltaTask
+  expect (early.completion.intents.map commandKind == #[
+      .cancellation, .cancellation, .terminal
+    ]) "TRY_CANCEL/ABANDON early Child results emitted the wrong commands"
+  let earlyText ← terminalString (early.completion.intents.extract 2 3)
+    "early typed Child result"
+  expect (earlyText ==
+      "try:Child Workflow execution cancelled|abandon:Child Workflow execution cancelled|await-start:Child Workflow execution cancelled")
+    "typed Child result-before-start race lost its terminal values"
+
+private def malformedTypedChildWorkflow (_ : Unit) : Workflow String := do
+  match ← Child.executeTyped rejectingChildDefinition "request"
+      defaultTypedChildOptions with
+  | .error _ => Workflow.failMessage "rejecting typed Child failed to start"
+  | .ok (.completed value) => pure value
+  | .ok _ => Workflow.failMessage "rejecting typed Child did not complete"
+
+private def malformedTypedChildRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := malformedTypedChildWorkflow
+}
+
+private def testMalformedTypedChildResult : IO Unit := do
+  match Engine.run "payments" malformedTypedChildRegistration.frontend
+      (typedChildResultTask (childCompleted 7 5 6
+        (result := some (stringCodec.encode "response")))) with
+  | .error (.frontendFailure 9
+      (.scheduler (.driverAbort (.malformedData detail)))) =>
+      expect (detail.contains "ChildWorkflow" && detail.contains "child-1" &&
+          detail.contains "typed Child result")
+        "malformed typed Child diagnostic lost its definition or Workflow ID"
+  | .error error =>
+      fail s!"malformed typed Child error changed: {repr error}"
+  | .ok _ =>
+      fail "malformed typed Child result became an application result"
+
+private def invalidTypedChildRegistration
+    (definition : _root_.Temporal.Workflow.Definition String String)
+    (options : Child.Options) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let _ ← Child.startTyped definition "request" options
+    Workflow.quiesce
+}
+
+private def expectInvalidTypedChild
+    (label expectedDetail : String)
+    (definition : _root_.Temporal.Workflow.Definition String String)
+    (options : Child.Options) : IO Unit := do
+  match Engine.run "payments"
+      (invalidTypedChildRegistration definition options).frontend firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.driverAbort (.handlerFailure detail)))) =>
+      expect (detail.contains expectedDetail)
+        s!"{label}: invalid typed Child diagnostic changed: {detail}"
+  | .error error => fail s!"{label}: error changed: {repr error}"
+  | .ok _ => fail s!"{label}: invalid typed Child emitted a command"
+
+private def testInvalidTypedChildOptions : IO Unit := do
+  expectInvalidTypedChild "blank Workflow type" "safe nonblank identity"
+    { typedChildDefinition with name := " " } defaultTypedChildOptions
+  expectInvalidTypedChild "blank Workflow ID" "safe nonblank identity"
+    typedChildDefinition { workflowId := " " }
+  expectInvalidTypedChild "blank Child task queue" "safe nonblank identity"
+    typedChildDefinition {
+      workflowId := "child-1"
+      taskQueue := some " "
+    }
+  let invalidDurations : Array Child.Options := #[
+    { workflowId := "child-1", workflowExecutionTimeout := some (duration 0) },
+    { workflowId := "child-1", workflowRunTimeout := some (duration (-1)) },
+    { workflowId := "child-1", workflowTaskTimeout :=
+        some (duration 1 1_000_000_000) },
+    { workflowId := "child-1", workflowExecutionTimeout :=
+        some (duration 315_576_000_001) }
+  ]
+  for options in invalidDurations do
+    expectInvalidTypedChild "invalid Child timeout"
+      "positive canonical protobuf durations" typedChildDefinition options
+  expectInvalidTypedChild "small RetryPolicy coefficient"
+    "finite backoff coefficient" typedChildDefinition {
+      workflowId := "child-1"
+      retryPolicy := some { backoff_coefficient := 0.5 }
+    }
+  expectInvalidTypedChild "negative RetryPolicy maximum attempts"
+    "nonnegative maximum attempts" typedChildDefinition {
+      workflowId := "child-1"
+      retryPolicy := some { maximum_attempts := -1 }
+    }
+  expectInvalidTypedChild "unknown parent-close policy"
+    "unknown parent-close policy" typedChildDefinition {
+      workflowId := "child-1"
+      parentClosePolicy := .«Unknown.Value» 99
+    }
+  expectInvalidTypedChild "unknown Workflow-ID reuse policy"
+    "unknown Workflow-ID reuse policy" typedChildDefinition {
+      workflowId := "child-1"
+      workflowIdReusePolicy := .«Unknown.Value» 99
+    }
+  expectInvalidTypedChild "unknown Child cancellation policy"
+    "unknown cancellation policy" typedChildDefinition {
+      workflowId := "child-1"
+      cancellationType := .«Unknown.Value» 99
+    }
+
+private def executeTypedChildOrFailWorkflow (_ : Unit) : Workflow String :=
+  Child.executeTypedOrFail typedChildDefinition "request"
+    defaultTypedChildOptions
+
+private def executeTypedChildOrFailRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := executeTypedChildOrFailWorkflow
+}
+
+private def awaitTypedChildOrFailWorkflow (_ : Unit) : Workflow String := do
+  let handle ← Child.startTyped typedChildDefinition "request"
+    defaultTypedChildOptions
+  Child.awaitTypedOrFail handle
+
+private def awaitTypedChildOrFailRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := awaitTypedChildOrFailWorkflow
+}
+
+private def awaitTypedChildResultOrFailWorkflow (_ : Unit) : Workflow String := do
+  let handle ← Child.startTyped typedChildDefinition "request"
+    defaultTypedChildOptions
+  match ← Child.awaitStartOrResultTyped handle with
+  | .ok (.started started) => Child.awaitResultTypedOrFail started
+  | _ => Workflow.failMessage "Child did not start before OrFail result wait"
+
+private def awaitTypedChildResultOrFailRegistration :
+    Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := awaitTypedChildResultOrFailWorkflow
+}
+
+private def workflowFailureAt
+    (intents : Array Command.Intent) (detail : String) : IO Activation.Failure := do
+  let some intent := intents[0]?
+    | fail s!"{detail}: terminal command was omitted"
+  match intent with
+  | .failWorkflow attributes =>
+      let some failureValue := attributes.failure
+        | fail s!"{detail}: Workflow failure was omitted"
+      pure failureValue
+  | _ => fail s!"{detail}: Workflow did not fail"
+
+private def testTypedChildOrFail : IO Unit := do
+  let executed ← getOk "executeTypedOrFail Child replay failed" <|
+    Engine.run "payments" executeTypedChildOrFailRegistration.frontend
+      (typedChildResultTask
+        (childFailed 7 5 6 "execute OrFail cause"))
+  let executedFailure ← workflowFailureAt executed.completion.intents
+    "executeTypedOrFail Child"
+  expect (executedFailure.«message» ==
+      "Child Workflow execution failed" &&
+      executedFailure.cause.map (fun cause => cause.«message») ==
+        some "execute OrFail cause")
+    "executeTypedOrFail changed the canonical Child failure"
+
+  let startFailed ← getOk "awaitTypedOrFail Child replay failed" <|
+    Engine.run "payments" awaitTypedChildOrFailRegistration.frontend
+      typedChildStartFailureTask
+  let startFailure ← workflowFailureAt startFailed.completion.intents
+    "awaitTypedOrFail Child start failure"
+  expect (startFailure.«message».contains "ChildWorkflow" &&
+      startFailure.«message».contains "child-1" &&
+      startFailure.«message».contains "cause 1")
+    "awaitTypedOrFail lost the canonical start-failure identity or cause"
+
+  let canceled ← getOk "awaitResultTypedOrFail Child replay failed" <|
+    Engine.run "payments" awaitTypedChildResultOrFailRegistration.frontend
+      (typedChildResultTask (childCanceled 7 5 6
+        (details := some (stringCodec.encode "OrFail cancellation"))))
+  let canceledFailure ← workflowFailureAt canceled.completion.intents
+    "awaitResultTypedOrFail Child cancellation"
+  let canonicalCancellationCause :=
+    match canceledFailure.cause with
+    | some cause =>
+        match cause.failure_info with
+        | some (.canceled_failure_info info) => info.details.isNone
+        | _ => false
+    | none => false
+  expect (canceledFailure.«message» ==
+      "Child Workflow execution cancelled" && canonicalCancellationCause)
+    "awaitResultTypedOrFail changed the canonical Child cancellation"
+
 private def childPolicyWorkflow (_ : Unit) : Workflow String := do
   let waitCompleted ← Child.start {
     childAttributes with workflow_id := "child-wait-completed"
@@ -2445,16 +3163,20 @@ private def childPolicyWorkflow (_ : Unit) : Workflow String := do
     childAttributes with workflow_id := "child-wait-requested"
   } (cancellationType := .WAIT_CANCELLATION_REQUESTED)
   Workflow.quiesce
+  let waitCompletedStarted ←
+    requireChildStarted (← Child.awaitStarted waitCompleted)
+  let waitRequestedStarted ←
+    requireChildStarted (← Child.awaitStarted waitRequested)
   Child.cancel waitCompleted "wait for completion"
   Child.cancel tryCancel "try cancellation"
   Child.cancel abandon "abandon child"
   Child.cancel waitRequested "wait for acknowledgment"
-  requireChildCanceled (← Child.awaitResult tryCancel)
-  requireChildCanceled (← Child.awaitResult abandon)
+  requireChildCanceledOutcome (← Child.awaitOutcome tryCancel)
+  requireChildCanceledOutcome (← Child.awaitOutcome abandon)
   Workflow.recordMarker markerAttributes
   Workflow.quiesce
-  requireChildCanceled (← Child.awaitResult waitRequested)
-  requireChildCompleted (← Child.awaitResult waitCompleted)
+  requireChildCanceled (← Child.awaitResult waitRequestedStarted)
+  requireChildCompleted (← Child.awaitResult waitCompletedStarted)
   pure "child policies complete"
 
 private def childPolicyRegistration : Registered Unit String := {
@@ -2907,6 +3629,11 @@ def runTests : IO Unit := do
   testLocalActivityBackoffCancellationScope
   testTypedOperationWaits
   testRawNexusAPI
+  testTypedChildOptions
+  testTypedChildResults
+  testMalformedTypedChildResult
+  testInvalidTypedChildOptions
+  testTypedChildOrFail
   testChildCancellationPolicies
   testExplicitFailureAndDecodeFailure
   testRootTerminalOperations

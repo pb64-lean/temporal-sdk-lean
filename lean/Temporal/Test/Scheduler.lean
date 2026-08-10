@@ -29,6 +29,76 @@ private def seq (value : Nat) : Activation.OperationSeq :=
 private def wireSeq (operationSeq : Activation.OperationSeq) : UInt32 :=
   UInt32.ofNat operationSeq.value
 
+private def childStartedJob
+    (operationSeq : Activation.OperationSeq) (runId : String) :
+    Activation.Job := {
+  sourceEventId := none
+  variant := .resolveChildStart {
+    seq := wireSeq operationSeq
+    status := some (.succeeded { run_id := runId })
+  }
+}
+
+private def childStartFailedJob
+    (operationSeq : Activation.OperationSeq) : Activation.Job := {
+  sourceEventId := none
+  variant := .resolveChildStart {
+    seq := wireSeq operationSeq
+    status := some (.failed {
+      workflow_id := "child-id"
+      workflow_type := "ChildWorkflow"
+      cause :=
+        _root_.coresdk.child_workflow.StartChildWorkflowExecutionFailedCause.fromInt32 1
+    })
+  }
+}
+
+private def childStartCancelledJob
+    (operationSeq : Activation.OperationSeq) : Activation.Job := {
+  sourceEventId := none
+  variant := .resolveChildStart {
+    seq := wireSeq operationSeq
+    status := some (.cancelled {
+      failure := some { «message» := "start cancelled" }
+    })
+  }
+}
+
+private def childCompletedJob
+    (operationSeq : Activation.OperationSeq) : Activation.Job := {
+  sourceEventId := none
+  variant := .resolveChild {
+    seq := wireSeq operationSeq
+    result := some { status := some (.completed { result := none }) }
+  }
+}
+
+private def childFailedJob
+    (operationSeq : Activation.OperationSeq) : Activation.Job := {
+  sourceEventId := none
+  variant := .resolveChild {
+    seq := wireSeq operationSeq
+    result := some {
+      status := some (.failed {
+        failure := some { «message» := "child failed" }
+      })
+    }
+  }
+}
+
+private def childCancelledJob
+    (operationSeq : Activation.OperationSeq) : Activation.Job := {
+  sourceEventId := none
+  variant := .resolveChild {
+    seq := wireSeq operationSeq
+    result := some {
+      status := some (.cancelled {
+        failure := some { «message» := "child cancelled" }
+      })
+    }
+  }
+}
+
 private def timestamp (seconds : Int64) : Activation.WorkflowTimestamp :=
   (Activation.WorkflowTimestamp.ofParts? seconds 0).getD
     (panic! "invalid test timestamp")
@@ -58,10 +128,13 @@ private inductive Program where
       (resume : Activation.TimerResolution → Program)
   | childStart
       (seq : Activation.OperationSeq)
-      (resume : Activation.ChildStartResolution → Program)
+      (resume : Activation.ResolveChildStart → Program)
   | childResult
       (seq : Activation.OperationSeq)
-      (resume : Activation.ChildResolution → Program)
+      (resume : Activation.ResolveChild → Program)
+  | childInitial
+      (seq : Activation.OperationSeq)
+      (resume : Activation.ChildInitialResolution → Program)
   | nexusStart
       (seq : Activation.OperationSeq)
       (resume : Activation.ResolveNexusStart → Program)
@@ -88,6 +161,7 @@ private def driver
   | .timer operationSeq resume => .waitTimer operationSeq resume
   | .childStart operationSeq resume => .waitChildStart operationSeq resume
   | .childResult operationSeq resume => .waitChildResult operationSeq resume
+  | .childInitial operationSeq resume => .waitChildInitial operationSeq resume
   | .nexusStart operationSeq resume => .waitNexusStart operationSeq resume
   | .nexusResult operationSeq resume => .waitNexusResult operationSeq resume
   | .quiesce next => .quiesce next
@@ -113,6 +187,7 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .waitTimer _ _
   | .waitChildStart _ _
   | .waitChildResult _ _
+  | .waitChildInitial _ _
   | .waitNexusStart _ _
   | .waitNexusResult _ _
   | .waitExternalSignal _ _
@@ -324,12 +399,14 @@ private def testChildPhasesShareSequence : IO Unit := do
   let root : Program :=
     .track .childStart childSeq <| .track .childResult childSeq <|
       .quiesce <| .childStart childSeq (fun resolution =>
-        match resolution with
-        | .started runId => .emit s!"started-{runId}" <|
+        match resolution.status with
+        | some (.succeeded started) => .emit s!"started-{started.run_id}" <|
             .childResult childSeq (fun result =>
-              match result with
-              | .completed _ =>
-                  .emit "child-completed" (.complete "child-phases")
+              match result.result with
+              | some childResult => match childResult.status with
+                | some (.completed _) =>
+                    .emit "child-completed" (.complete "child-phases")
+                | _ => .complete "wrong-child-result"
               | _ => .complete "wrong-child-result")
         | _ => .complete "wrong-child-start")
   let tracked ← runOk "child operation tracking failed" (Scheduler.create root)
@@ -338,20 +415,8 @@ private def testChildPhasesShareSequence : IO Unit := do
   | _ => fail "tracked child operation did not quiesce"
   let buffered ← getOk "same-activation child resolutions failed" <|
     tracked.scheduler.ingestAt (timestamp 40) #[
-      {
-        sourceEventId := none
-        variant := .resolveChildStart {
-          seq := childSeq
-          resolution := .started "run-2"
-        }
-      },
-      {
-        sourceEventId := none
-        variant := .resolveChild {
-          seq := childSeq
-          resolution := .completed none
-        }
-      }
+      childStartedJob childSeq "run-2",
+      childCompletedJob childSeq
     ]
   let completed ← runOk "buffered child phase consumption failed" buffered
   expect (completed.actions == #["started-run-2", "child-completed"])
@@ -372,11 +437,13 @@ private def testAllocatedChildCanAwaitBothPhases : IO Unit := do
   let root : Program :=
     .allocate .child fun childSeq =>
       .childStart childSeq fun startResult =>
-        match startResult with
-        | .started runId =>
-            .emit s!"started-{runId}" <| .childResult childSeq fun result =>
-              match result with
-              | .completed _ => .complete "allocated-child"
+        match startResult.status with
+        | some (.succeeded started) =>
+            .emit s!"started-{started.run_id}" <| .childResult childSeq fun result =>
+              match result.result with
+              | some childResult => match childResult.status with
+                | some (.completed _) => .complete "allocated-child"
+                | _ => .complete "wrong-child-result"
               | _ => .complete "wrong-child-result"
         | _ => .complete "wrong-child-start"
   let waiting ← runOk "allocated Child start wait conflicted with its result phase"
@@ -389,20 +456,8 @@ private def testAllocatedChildCanAwaitBothPhases : IO Unit := do
   let childSeq := childRegistration.seq
   let resolved ← getOk "allocated Child resolutions were rejected" <|
     waiting.scheduler.ingestAt (timestamp 41) #[
-      {
-        sourceEventId := none
-        variant := .resolveChildStart {
-          seq := childSeq
-          resolution := .started "allocated-run"
-        }
-      },
-      {
-        sourceEventId := none
-        variant := .resolveChild {
-          seq := childSeq
-          resolution := .completed none
-        }
-      }
+      childStartedJob childSeq "allocated-run",
+      childCompletedJob childSeq
     ]
   let completed ← runOk "allocated Child result wait failed" resolved
   expect (completed.actions == #["started-allocated-run"])
@@ -412,84 +467,316 @@ private def testAllocatedChildCanAwaitBothPhases : IO Unit := do
 private def testChildResultCanPrecedeStart : IO Unit := do
   let root : Program :=
     .allocate .child fun childSeq =>
-      .childStart childSeq fun startResult =>
-        match startResult with
-        | .started runId =>
-            .emit s!"started-{runId}" <| .childResult childSeq fun result =>
-              match result with
-              | .canceled _ => .complete "result-before-start"
-              | _ => .complete "wrong-child-result"
-        | _ => .complete "wrong-child-start"
-  let waiting ← runOk "result-before-start Child did not register"
+      .childInitial childSeq fun initial =>
+        match initial with
+        | .result result =>
+            match result.result.bind (·.status) with
+            | some (.cancelled _) => .complete "result-before-start"
+            | _ => .complete "wrong-child-result"
+        | .start _ => .complete "wrong-child-start"
+  let waiting ← runOk "paired Child initial wait did not register"
     (Scheduler.create root)
   let some childRegistration := waiting.scheduler.knownOperations.head?
     | fail "result-before-start Child lost its operation registration"
   let childSeq := childRegistration.seq
-  let resultFirst ← getOk "Child result conflicted with the start waiter" <|
-    waiting.scheduler.ingestAt (timestamp 42) #[{
-      sourceEventId := none
-      variant := .resolveChild {
-        seq := childSeq
-        resolution := .canceled { «message» := "canceled" }
-      }
-    }]
-  expect (resultFirst.pendingResolutions.length == 1 &&
-      resultFirst.operationWaiters.length == 1)
-    "result-before-start was not buffered beside its start waiter"
-  let startedLater ← getOk "Child start after buffered result failed" <|
-    resultFirst.ingestAt (timestamp 43) #[{
+  let resultFirst ← getOk "paired Child wait rejected an early result" <|
+    waiting.scheduler.ingestAt (timestamp 42) #[childCancelledJob childSeq]
+  let completed ← runOk "early Child result did not resume its paired wait"
+    resultFirst
+  expectCompleted completed "result-before-start" "result-before-start Child"
+  expectError
+    (waiting.scheduler.ingestAt (timestamp 42) #[childCompletedJob childSeq])
+    (.childResultBeforeSuccessfulStart childSeq .childCompleted)
+    "completed Child result before successful start"
+  expectError
+    (waiting.scheduler.ingestAt (timestamp 42) #[childFailedJob childSeq])
+    (.childResultBeforeSuccessfulStart childSeq .childFailed)
+    "failed Child result before successful start"
+
+  let directStart : Program :=
+    .allocate .child fun operationSeq =>
+      .childStart operationSeq fun _ => .complete "unreachable-start"
+  let directWaiting ← runOk "direct Child start wait setup failed"
+    (Scheduler.create directStart)
+  let some directRegistration := directWaiting.scheduler.knownOperations.head?
+    | fail "direct Child start wait lost its operation registration"
+  expectError
+    (directWaiting.scheduler.ingestAt (timestamp 43) #[
+      childCancelledJob directRegistration.seq
+    ])
+    (.childStartWaitAfterEarlyResult directRegistration.seq)
+    "early Child result stranded a direct start waiter"
+
+  let deferredStart : Program :=
+    .allocate .child fun operationSeq =>
+      .quiesce <| .childStart operationSeq fun _ =>
+        .complete "unreachable-late-start"
+  let deferredWaiting ← runOk "deferred Child start wait setup failed"
+    (Scheduler.create deferredStart)
+  let some deferredRegistration :=
+      deferredWaiting.scheduler.knownOperations.head?
+    | fail "deferred Child start wait lost its operation registration"
+  let earlyResult ← getOk "early Child result buffering failed" <|
+    deferredWaiting.scheduler.ingestAt (timestamp 44) #[
+      childCancelledJob deferredRegistration.seq
+    ]
+  expectError
+    (earlyResult.run driver)
+    (.childStartWaitAfterEarlyResult deferredRegistration.seq)
+    "late Child start wait survived an already observed early result"
+
+private structure ChildResolutionCase where
+  label : String
+  operationKind : OperationKind
+  operationSeq : Activation.OperationSeq
+  job : Activation.Job
+  expected : ResolutionKind
+  startFirst : Bool := false
+
+private def expectChildResolutionKind
+    (test : ChildResolutionCase) : IO Unit := do
+  let root : Program :=
+    if test.startFirst then
+      .track .childStart test.operationSeq <|
+        .track .childResult test.operationSeq <|
+          .quiesce (.complete test.label)
+    else
+      .track test.operationKind test.operationSeq <|
+        .quiesce (.complete test.label)
+  let tracked ← runOk s!"{test.label}: tracking failed" (Scheduler.create root)
+  let jobs := if test.startFirst then
+    #[childStartedJob test.operationSeq "canonical-run", test.job]
+  else
+    #[test.job]
+  let resolved ← getOk s!"{test.label}: ingestion failed" <|
+    tracked.scheduler.ingestAt (timestamp 45) jobs
+  match resolved.resolutions.getLast? with
+  | some record =>
+      expect (record.seq == test.operationSeq && record.kind == test.expected)
+        s!"{test.label}: resolution kind or decoded sequence changed"
+  | none => fail s!"{test.label}: expected a resolution record"
+
+private def testChildCanonicalResolutionKinds : IO Unit := do
+  let ordinarySeq := seq 80
+  let maximumSeq := seq 4_294_967_295
+  let cases : Array ChildResolutionCase := #[
+    {
+      label := "Child successful start"
+      operationKind := .childStart
+      operationSeq := maximumSeq
+      job := childStartedJob maximumSeq "run-id"
+      expected := .childStartStarted
+    },
+    {
+      label := "Child failed start"
+      operationKind := .childStart
+      operationSeq := ordinarySeq
+      job := childStartFailedJob ordinarySeq
+      expected := .childStartFailed
+    },
+    {
+      label := "Child cancelled start"
+      operationKind := .childStart
+      operationSeq := ordinarySeq
+      job := childStartCancelledJob ordinarySeq
+      expected := .childStartCanceled
+    },
+    {
+      label := "Child completed result"
+      operationKind := .childResult
+      operationSeq := ordinarySeq
+      job := childCompletedJob ordinarySeq
+      expected := .childCompleted
+      startFirst := true
+    },
+    {
+      label := "Child failed result"
+      operationKind := .childResult
+      operationSeq := ordinarySeq
+      job := childFailedJob ordinarySeq
+      expected := .childFailed
+      startFirst := true
+    },
+    {
+      label := "Child cancelled result"
+      operationKind := .childResult
+      operationSeq := ordinarySeq
+      job := childCancelledJob ordinarySeq
+      expected := .childCanceled
+    }
+  ]
+  for test in cases do
+    expectChildResolutionKind test
+
+private def testChildUnsuccessfulStartRetiresResult : IO Unit := do
+  let root : Program :=
+    .allocate .child fun _ => .quiesce (.complete "failed-start")
+  let tracked ← runOk "failed-start Child tracking failed"
+    (Scheduler.create root)
+  let some registration := tracked.scheduler.knownOperations.head?
+    | fail "failed-start Child allocation lost its registration"
+  let operationSeq := registration.seq
+  let failedJob := childStartFailedJob operationSeq
+  let failed ← getOk "failed Child start ingestion failed" <|
+    tracked.scheduler.ingestAt (timestamp 46) #[failedJob]
+  expect (failed.knownOperations.isEmpty &&
+      failed.pendingResolutions.length == 1 &&
+      failed.pendingResolutions.head?.map OperationResolution.kind ==
+        some .childStartFailed)
+    "failed Child start retained its unreachable result phase"
+
+  let cancelled ← getOk "cancelled Child start ingestion failed" <|
+    tracked.scheduler.ingestAt (timestamp 46) #[
+      childStartCancelledJob operationSeq
+    ]
+  expect (cancelled.knownOperations.isEmpty &&
+      cancelled.pendingResolutions.length == 1 &&
+      cancelled.pendingResolutions.head?.map OperationResolution.kind ==
+        some .childStartCanceled)
+    "cancelled Child start retained its unreachable result phase"
+
+  let waitingRoot : Program :=
+    .allocate .child fun childSeq =>
+      .childResult childSeq fun _ => .complete "impossible-result"
+  let waiting ← runOk "premature Child result wait setup failed"
+    (Scheduler.create waitingRoot)
+  let some waitingRegistration := waiting.scheduler.knownOperations.head?
+    | fail "premature Child result wait lost operation registration"
+  expectError
+    (waiting.scheduler.ingestAt (timestamp 46) #[
+      childStartFailedJob waitingRegistration.seq
+    ])
+    (.childResultWaitBeforeSuccessfulStart waitingRegistration.seq)
+    "premature Child result waiter survived a failed start"
+
+  let deferredResultRoot : Program :=
+    .allocate .child fun childSeq =>
+      .quiesce <| .childResult childSeq fun _ =>
+        .complete "impossible-late-result"
+  let deferredResult ← runOk "deferred Child result wait setup failed"
+    (Scheduler.create deferredResultRoot)
+  let some deferredRegistration :=
+      deferredResult.scheduler.knownOperations.head?
+    | fail "deferred Child result wait lost its registration"
+  let failedBeforeWait ← getOk "failed Child start buffering failed" <|
+    deferredResult.scheduler.ingestAt (timestamp 46) #[
+      childStartFailedJob deferredRegistration.seq
+    ]
+  expectError
+    (failedBeforeWait.run driver)
+    (.childResultWaitBeforeSuccessfulStart deferredRegistration.seq)
+    "late Child result wait survived an already observed failed start"
+
+private def testMalformedChildResolutions : IO Unit := do
+  let operationSeq := seq 83
+  let scheduler : Scheduler Program String := Scheduler.create (.complete "unused")
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
       sourceEventId := none
       variant := .resolveChildStart {
-        seq := childSeq
-        resolution := .started "late-run"
+        seq := 0
+        status := some (.succeeded { run_id := "invalid" })
       }
-    }]
-  let completed ← runOk "buffered Child result did not resume after start"
-    startedLater
-  expect (completed.actions == #["started-late-run"])
-    "result-before-start resumed the wrong Child phase"
-  expectCompleted completed "result-before-start" "result-before-start Child"
-
-  let concurrent : Program :=
-    .allocate .child fun operationSeq =>
-      .spawn
-        (.childStart operationSeq fun resolution =>
-          match resolution with
-          | .started _ => .complete "start-observed"
-          | _ => .complete "wrong-start")
-        fun startFiber =>
-          .childResult operationSeq fun resolution =>
-            match resolution with
-            | .canceled _ =>
-                .join startFiber fun _ => .complete "concurrent-child-phases"
-            | _ => .complete "wrong-result"
-  let concurrentWaiting ← runOk "compatible Child waiters conflicted"
-    (Scheduler.create concurrent)
-  expect (concurrentWaiting.scheduler.operationWaiters.length == 2)
-    "Child start and result waiters did not coexist"
-  let some registration := concurrentWaiting.scheduler.knownOperations.head?
-    | fail "concurrent Child lost its operation registration"
-  let concurrentResolved ← getOk "reverse Child resolutions conflicted" <|
-    concurrentWaiting.scheduler.ingestAt (timestamp 44) #[
-      {
-        sourceEventId := none
-        variant := .resolveChild {
-          seq := registration.seq
-          resolution := .canceled { «message» := "canceled" }
-        }
-      },
-      {
-        sourceEventId := none
-        variant := .resolveChildStart {
-          seq := registration.seq
-          resolution := .started "concurrent-run"
+    }])
+    (.invalidChildOperationSequence 0)
+    "zero Child start operation sequence"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveChild {
+        seq := 0
+        result := some { status := some (.completed { result := none }) }
+      }
+    }])
+    (.invalidChildOperationSequence 0)
+    "zero Child result operation sequence"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveChildStart {
+        seq := wireSeq operationSeq
+        status := none
+      }
+    }])
+    (.missingChildStartResolutionStatus operationSeq)
+    "missing Child start status"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveChildStart {
+        seq := wireSeq operationSeq
+        status := some (.succeeded { run_id := "" })
+      }
+    }])
+    (.invalidChildStartSuccess operationSeq)
+    "empty Child start run ID"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveChildStart {
+        seq := wireSeq operationSeq
+        status := some (.failed {
+          workflow_id := ""
+          workflow_type := "ChildWorkflow"
+        })
+      }
+    }])
+    (.invalidChildStartFailure operationSeq)
+    "incomplete Child start failure"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveChildStart {
+        seq := wireSeq operationSeq
+        status := some (.cancelled { failure := none })
+      }
+    }])
+    (.missingChildStartCancellationFailure operationSeq)
+    "missing Child start cancellation failure"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveChild {
+        seq := wireSeq operationSeq
+        result := none
+      }
+    }])
+    (.missingChildWorkflowResult operationSeq)
+    "missing Child result envelope"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveChild {
+        seq := wireSeq operationSeq
+        result := some { status := none }
+      }
+    }])
+    (.missingChildWorkflowResultStatus operationSeq)
+    "missing Child result status"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveChild {
+        seq := wireSeq operationSeq
+        result := some {
+          status := some (.failed { failure := none })
         }
       }
-    ]
-  let concurrentCompleted ← runOk "reverse Child resolutions did not finish"
-    concurrentResolved
-  expectCompleted concurrentCompleted "concurrent-child-phases"
-    "concurrent Child phases"
+    }])
+    (.missingChildWorkflowFailure operationSeq)
+    "missing failed Child failure"
+  expectError
+    (scheduler.ingestAt (timestamp 47) #[{
+      sourceEventId := none
+      variant := .resolveChild {
+        seq := wireSeq operationSeq
+        result := some {
+          status := some (.cancelled { failure := none })
+        }
+      }
+    }])
+    (.missingChildWorkflowFailure operationSeq)
+    "missing cancelled Child failure"
 
 private def testNexusPhasesShareSequence : IO Unit := do
   let root : Program :=
@@ -1016,6 +1303,9 @@ def run : IO Unit := do
   testChildPhasesShareSequence
   testAllocatedChildCanAwaitBothPhases
   testChildResultCanPrecedeStart
+  testChildCanonicalResolutionKinds
+  testChildUnsuccessfulStartRetiresResult
+  testMalformedChildResolutions
   testNexusPhasesShareSequence
   testNexusCanonicalResolutionKinds
   testNexusFailedStartRetiresResult

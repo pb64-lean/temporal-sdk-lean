@@ -36,6 +36,7 @@ import Temporal.Workflow.Action
 import Temporal.Workflow.CancellationScope
 import Temporal.Workflow.Command
 import Temporal.Workflow.Deterministic
+import Temporal.Workflow.Definition
 import Temporal.Workflow.Engine
 import Temporal.Workflow.EventJobs
 import Temporal.Workflow.History

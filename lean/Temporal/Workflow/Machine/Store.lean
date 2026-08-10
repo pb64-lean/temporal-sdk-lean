@@ -887,13 +887,12 @@ History custody without exposing a separate public operation.
 -/
 def cancelChild
     (store : Store) (seq : Activation.OperationSeq)
-    (reason : String := "")
-    (details : Option Activation.Payloads := none) : Except Error Store := do
+    (reason : String := "") : Except Error Store := do
   let some index := childIndexBySeq? store seq
     | throw (.missingOperation .child seq)
   let some entry := store.children[index]?
     | throw (.missingOperation .child seq)
-  let step ← match Child.cancel entry.machine reason details with
+  let step ← match Child.cancel entry.machine reason with
     | .ok step => pure step
     | .error error => throw (.child error)
   let store := { store with

@@ -27,6 +27,13 @@ abbrev Failure := Activation.Failure
 abbrev Payloads := Activation.Payloads
 abbrev CancellationType :=
   _root_.coresdk.child_workflow.ChildWorkflowCancellationType
+abbrev StartStatus :=
+  _root_.coresdk.workflow_activation.ResolveChildWorkflowExecutionStart.status_Type
+abbrev StartFailureCause :=
+  _root_.coresdk.child_workflow.StartChildWorkflowExecutionFailedCause
+abbrev Result := _root_.coresdk.child_workflow.ChildWorkflowResult
+abbrev ResultStatus :=
+  _root_.coresdk.child_workflow.ChildWorkflowResult.status_Type
 abbrev RetryState := _root_.temporal.api.enums.v1.RetryState
 abbrev StartAttributes := Command.StartChildWorkflowAttributes
 abbrev InitiatedAttributes :=
@@ -101,7 +108,9 @@ inductive RequiredField where
   | workflowExecution
   | workflowType
   | runId
+  | result
   | failure
+  | cause
 deriving BEq, DecidableEq, Repr
 
 inductive Nondeterminism where
@@ -122,6 +131,7 @@ deriving BEq, DecidableEq, Repr
 inductive Error where
   | invalidCommand (error : Command.Error)
   | invalidCancellationType (value : Int32)
+  | invalidSequence (value : Nat)
   | malformedEvent
       (eventId : Int64) (kind : EventKind) (field : RequiredField)
   | malformedReference (reference : MalformedReference)
@@ -135,6 +145,8 @@ consuming its racing History Events.
 -/
 structure Machine where
   seq : Activation.OperationSeq
+  /-- Checked SDK Core sequence representation retained without truncation. -/
+  wireSeq : UInt32
   startAttributes : StartAttributes
   temporalNamespace : String
   workflowId : String
@@ -146,7 +158,6 @@ structure Machine where
   runId : String := ""
   cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED
   cancellationRequested : Bool := false
-  cancellationDetails : Option Payloads := none
   startResolutionSettled : Bool := false
   resultResolutionSettled : Bool := false
 
@@ -276,35 +287,41 @@ private def childFailure
     (childFailureInfo machine retryState))
 }
 
-private def canceledCause (details : Option Payloads) : Failure := {
-  failure_info := some (.canceled_failure_info { details := details })
+private def canceledCause : Failure := {
+  failure_info := some (.canceled_failure_info {})
 }
 
 private def canceledFailure
-    (machine : Machine) (details : Option Payloads)
-    (detail : String := "Child Workflow execution canceled") : Failure :=
+    (machine : Machine)
+    (detail : String := "Child Workflow execution cancelled") : Failure :=
   childFailure machine detail .RETRY_STATE_NON_RETRYABLE_FAILURE
-    (some (canceledCause details))
+    (some canceledCause)
 
 private def childStartJob
     (machine : Machine) (sourceEventId : Option Activation.EventId)
-    (resolution : Activation.ChildStartResolution) : Activation.Job := {
+    (status : StartStatus) : Activation.Job := {
   sourceEventId := sourceEventId
   variant := .resolveChildStart {
-    seq := machine.seq
-    resolution := resolution
+    seq := machine.wireSeq
+    status := some status
   }
 }
 
 private def childResultJob
     (machine : Machine) (sourceEventId : Option Activation.EventId)
-    (resolution : Activation.ChildResolution) : Activation.Job := {
+    (status : ResultStatus) : Activation.Job := {
   sourceEventId := sourceEventId
   variant := .resolveChild {
-    seq := machine.seq
-    resolution := resolution
+    seq := machine.wireSeq
+    result := some { status := some status }
   }
 }
+
+private def startFailureCause
+    (cause : _root_.temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause) :
+    StartFailureCause :=
+  _root_.coresdk.child_workflow.StartChildWorkflowExecutionFailedCause.fromInt32
+    cause.toInt32
 
 def create
     (seq : Activation.OperationSeq) (attributes : StartAttributes)
@@ -315,9 +332,12 @@ def create
   | .error error => throw (.invalidCommand error)
   unless cancellationType.isKnown do
     throw (.invalidCancellationType cancellationType.toInt32)
+  if seq.value == 0 || seq.value > 4_294_967_295 then
+    throw (.invalidSequence seq.value)
   let workflowType := attributes.workflow_type.map (·.name) |>.getD ""
   pure {
     seq := seq
+    wireSeq := UInt32.ofNat seq.value
     startAttributes := attributes
     temporalNamespace := attributes.«namespace»
     workflowId := attributes.workflow_id
@@ -341,29 +361,30 @@ def prepareStart (machine : Machine) : Except Error Transition := do
 
 /-- Apply the generated SDK Core cancellation policy without closing History custody. -/
 def cancel
-    (machine : Machine) (reason : String := "")
-    (details : Option Payloads := none) : Except Error Transition := do
+    (machine : Machine) (reason : String := "") : Except Error Transition := do
   unless machine.cancellationType.isKnown do
     throw (.invalidCancellationType machine.cancellationType.toInt32)
   match machine.state with
   | .created | .startCommandPending =>
       let wasPending := machine.state == .startCommandPending
-      let failure := canceledFailure machine details
-        s!"Child Workflow execution canceled before initiation: {reason}"
+      let failure := canceledFailure machine
+        s!"Child Workflow Execution cancelled before scheduled: {reason}"
       pure {
         machine := {
           machine with
           state := .canceledBeforeStart
           startResolutionSettled := true
         }
-        jobs := #[childStartJob machine none (.canceled failure)]
+        jobs := #[childStartJob machine none (.cancelled {
+          failure := some failure
+        })]
         elidePendingStart := wasPending
       }
   | .initiated | .started =>
       if machine.cancellationRequested then
         pure { machine := machine }
       else
-        let failure := canceledFailure machine details
+        let failure := canceledFailure machine
         let sendsRequest := machine.cancellationType != .ABANDON
         let resolvesImmediately :=
           machine.cancellationType == .ABANDON ||
@@ -372,7 +393,8 @@ def cancel
           machine := {
             machine with
             cancellationRequested := true
-            cancellationDetails := details
+            startResolutionSettled :=
+              machine.startResolutionSettled || resolvesImmediately
             resultResolutionSettled := resolvesImmediately
           }
           commands := if sendsRequest then
@@ -386,7 +408,9 @@ def cancel
           else
             #[]
           jobs := if resolvesImmediately then
-            #[childResultJob machine none (.canceled failure)]
+            #[childResultJob machine none (.cancelled {
+              failure := some failure
+            })]
           else
             #[]
         }
@@ -410,10 +434,17 @@ def applyCancellationRequestResolution
     match machine.state, machine.cancellationType, resolution with
     | .initiated, .WAIT_CANCELLATION_REQUESTED, .succeeded
     | .started, .WAIT_CANCELLATION_REQUESTED, .succeeded =>
-        let failure := canceledFailure machine machine.cancellationDetails
+        let failure := canceledFailure machine
         pure {
-          machine := { machine with resultResolutionSettled := true }
-          jobs := #[childResultJob machine sourceEventId (.canceled failure)]
+          machine := {
+            machine with
+            startResolutionSettled :=
+              machine.startResolutionSettled || machine.state == .initiated
+            resultResolutionSettled := true
+          }
+          jobs := #[childResultJob machine sourceEventId (.cancelled {
+            failure := some failure
+          })]
         }
     | _, _, _ => pure { machine := machine }
 
@@ -484,16 +515,21 @@ private def applyStartFailed
   requireInitiatingIdentity machine event attributes.«namespace»
     attributes.control
   requireWorkflowType machine event .startFailed attributes.workflow_type
+  match attributes.cause with
+  | .«Unknown.Value» _ =>
+      throw (.malformedEvent event.event_id .startFailed .cause)
+  | _ => pure ()
   let next := { machine with state := .startFailed }
   if machine.startResolutionSettled then
     pure { machine := next }
   else
-    let failure := childFailure next
-      s!"Child Workflow start failed with cause {attributes.cause.toInt32}"
-      .RETRY_STATE_UNSPECIFIED
     pure {
       machine := { next with startResolutionSettled := true }
-      jobs := #[childStartJob machine (some sourceEventId) (.failed failure)]
+      jobs := #[childStartJob machine (some sourceEventId) (.failed {
+        workflow_id := machine.workflowId
+        workflow_type := machine.workflowType
+        cause := startFailureCause attributes.cause
+      })]
     }
 
 private def applyChildStarted
@@ -519,7 +555,9 @@ private def applyChildStarted
   else
     pure {
       machine := { next with startResolutionSettled := true }
-      jobs := #[childStartJob machine (some sourceEventId) (.started runId)]
+      jobs := #[childStartJob machine (some sourceEventId) (.succeeded {
+        run_id := runId
+      })]
     }
 
 private def finish
@@ -528,7 +566,7 @@ private def finish
     (initiatedEventId startedEventId : Int64)
     (execution : Option _root_.temporal.api.common.v1.WorkflowExecution)
     (workflowType : Option _root_.temporal.api.common.v1.WorkflowType)
-    (resolution : Activation.ChildResolution) : Except Error Transition := do
+    (resolution : ResultStatus) : Except Error Transition := do
   let (expectedInitiated, expectedStarted) ←
     requireStartedState machine event kind
   let sourceEventId ← requireEventId event
@@ -553,9 +591,16 @@ private def applyCompleted
   let some (.child_workflow_execution_completed_event_attributes attributes) :=
       event.attributes
     | throw (.malformedEvent event.event_id .completed .attributes)
+  let result ← match attributes.result with
+    | none => pure none
+    | some payloads =>
+        if payloads.payloads.size == 1 then
+          pure payloads.payloads[0]?
+        else
+          throw (.malformedEvent event.event_id .completed .result)
   finish machine event .completed .completed attributes.initiated_event_id
     attributes.started_event_id attributes.workflow_execution
-    attributes.workflow_type (.completed attributes.result)
+    attributes.workflow_type (.completed { result })
 
 private def applyFailed
     (machine : Machine) (event : Event) : Except Error Transition := do
@@ -570,7 +615,7 @@ private def applyFailed
     attributes.retry_state (some cause)
   finish machine event .failed .failed attributes.initiated_event_id
     attributes.started_event_id attributes.workflow_execution
-    attributes.workflow_type (.failed failure)
+    attributes.workflow_type (.failed { failure := some failure })
 
 private def applyTimedOut
     (machine : Machine) (event : Event) : Except Error Transition := do
@@ -581,13 +626,16 @@ private def applyTimedOut
       event.attributes
     | throw (.malformedEvent event.event_id .timedOut .attributes)
   let cause : Failure := {
-    failure_info := some (.timeout_failure_info {})
+    «message» := "Timed out"
+    failure_info := some (.timeout_failure_info {
+      timeout_type := .TIMEOUT_TYPE_START_TO_CLOSE
+    })
   }
   let failure := childFailure machine "Child Workflow execution timed out"
     attributes.retry_state (some cause)
   finish machine event .timedOut .timedOut attributes.initiated_event_id
     attributes.started_event_id attributes.workflow_execution
-    attributes.workflow_type (.timedOut failure)
+    attributes.workflow_type (.failed { failure := some failure })
 
 private def applyCanceled
     (machine : Machine) (event : Event) : Except Error Transition := do
@@ -597,10 +645,10 @@ private def applyCanceled
   let some (.child_workflow_execution_canceled_event_attributes attributes) :=
       event.attributes
     | throw (.malformedEvent event.event_id .canceled .attributes)
-  let failure := canceledFailure machine attributes.details
+  let failure := canceledFailure machine
   finish machine event .canceled .canceled attributes.initiated_event_id
     attributes.started_event_id attributes.workflow_execution
-    attributes.workflow_type (.canceled failure)
+    attributes.workflow_type (.cancelled { failure := some failure })
 
 private def applyTerminated
     (machine : Machine) (event : Event) : Except Error Transition := do
@@ -611,14 +659,15 @@ private def applyTerminated
       attributes) := event.attributes
     | throw (.malformedEvent event.event_id .terminated .attributes)
   let cause : Failure := {
+    «message» := "Terminated"
     failure_info := some (.terminated_failure_info {})
   }
   let failure := childFailure machine "Child Workflow execution terminated"
-    .RETRY_STATE_UNSPECIFIED
+    .RETRY_STATE_NON_RETRYABLE_FAILURE
     (some cause)
   finish machine event .terminated .terminated attributes.initiated_event_id
     attributes.started_event_id attributes.workflow_execution
-    attributes.workflow_type (.terminated failure)
+    attributes.workflow_type (.failed { failure := some failure })
 
 /-- Apply one routed Child Workflow History Event. -/
 def applyEvent (machine : Machine) (event : Event) : Except Error Transition :=

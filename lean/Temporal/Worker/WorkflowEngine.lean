@@ -2,6 +2,7 @@ import Temporal.Identifiers
 import Temporal.Worker.LocalActivity
 import Temporal.Worker.Runtime
 import Temporal.Workflow.API
+import Temporal.Workflow.Definition
 import Temporal.Workflow.TaskFailure
 
 /-!
@@ -524,6 +525,22 @@ def register?
   registry.registerFrontend? workflowType registered.frontend
 
 /--
+Register a Workflow implementation under its shared definition. The definition
+is authoritative for the type name and both codecs; codec fields retained by
+the lower-level `Registered` compatibility form are deliberately replaced.
+-/
+def registerDefinition?
+    (registry : Registry)
+    (definition : Temporal.Workflow.Definition Input Result)
+    (registered : Temporal.Workflow.Registered Input Result) : Option Registry :=
+  let registered := {
+    registered with
+    inputCodec := definition.inputCodec
+    resultCodec := definition.resultCodec
+  }
+  registry.registerFrontend? definition.name registered.frontend
+
+/--
 Register one codec-backed Workflow with typed deterministic application state.
 The state type remains known until the closed frontend crosses the same
 handler type-erasure boundary as a stateless registration.
@@ -534,6 +551,23 @@ def registerStateful?
     (registered : Temporal.Workflow.StatefulRegistered Input Shared Result) :
     Option Registry :=
   registry.registerFrontend? workflowType registered.frontend
+
+/--
+Register a typed-state Workflow implementation under its shared definition.
+The definition supplies the exact type name and codecs before the frontend is
+closed over its application state.
+-/
+def registerStatefulDefinition?
+    (registry : Registry)
+    (definition : Temporal.Workflow.Definition Input Result)
+    (registered : Temporal.Workflow.StatefulRegistered Input Shared Result) :
+    Option Registry :=
+  let registered := {
+    registered with
+    inputCodec := definition.inputCodec
+    resultCodec := definition.resultCodec
+  }
+  registry.registerFrontend? definition.name registered.frontend
 
 private def invalidWorkflowType :
     Temporal.Worker.Runtime.WorkflowHandlerError :=

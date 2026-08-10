@@ -546,6 +546,75 @@ private def statefulRegistration : StatefulRegistered String Nat String := {
   }
 }
 
+private def rejectingUnitCodec : Temporal.Payloads.Codec Unit := {
+  encode := fun _ => stringCodec.encode "stale-unit"
+  decode := fun _ => throw (.invalidResult "stale Unit codec was used")
+}
+
+private def staleStringCodec : Temporal.Payloads.Codec String := {
+  encode := fun _ => stringCodec.encode "stale-result"
+  decode := fun _ => throw (.invalidResult "stale String codec was used")
+}
+
+private def sharedDefinition : Definition Unit String := {
+  name := "SharedDefinitionWorkflow"
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+}
+
+private def staleRegistration : Registered Unit String := {
+  inputCodec := rejectingUnitCodec
+  resultCodec := staleStringCodec
+  workflow := fun _ => Workflow.pure "definition-output"
+}
+
+private def sharedStatefulDefinition : Definition String String := {
+  name := "SharedStatefulDefinitionWorkflow"
+  inputCodec := stringCodec
+  resultCodec := stringCodec
+}
+
+private def staleStatefulRegistration : StatefulRegistered String Nat String := {
+  inputCodec := staleStringCodec
+  resultCodec := staleStringCodec
+  workflow := fun input => {
+    state := input.length
+    workflow := do
+      let state ← WorkflowState.get
+      pure s!"{input}:{state}"
+  }
+}
+
+private def resultCardinalityPayload : Temporal.Payloads.Payload := {
+  metadata := ({} : Std.HashMap String ByteArray)
+    |>.insert "encoding" "binary/plain".toUTF8
+    |>.insert "cardinality-test" "retained".toUTF8
+  data := ByteArray.mk #[0x00, 0x7f, 0x80, 0xff]
+}
+
+private def resultCodecReturning
+    (encoded : Activation.Payloads) : Temporal.Payloads.Codec Unit := {
+  encode := fun _ => encoded
+  decode := fun _ => pure ()
+}
+
+private def resultCardinalityRegistration
+    (encoded : Activation.Payloads) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := resultCodecReturning encoded
+  workflow := fun _ => Workflow.pure ()
+}
+
+private def statefulResultCardinalityRegistration
+    (encoded : Activation.Payloads) : StatefulRegistered Unit Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := resultCodecReturning encoded
+  workflow := fun _ => {
+    state := ()
+    workflow := Workflow.pure ()
+  }
+}
+
 private def updateRequest (updateId : String) :
     _root_.temporal.api.update.v1.Request := {
   «meta» := some {
@@ -1813,6 +1882,109 @@ private def completionResult?
       attributes.result
   | _ => none
 
+private def completionResultField?
+    (commands : Array Engine.WireCommand) :
+    Option (Option Activation.Payloads) := do
+  if commands.size != 1 then none else
+    let command := commands[0]!
+    if command.command_type !=
+        Temporal.Proto.commandCompleteWorkflowExecution then
+      none
+    else
+      match command.attributes with
+      | some (.complete_workflow_execution_command_attributes attributes) =>
+          some attributes.result
+      | _ => none
+
+private def expectAbsentWorkflowResult
+    (label : String) (commands : Array Engine.WireCommand) : IO Unit := do
+  let some result := completionResultField? commands
+    | fail s!"{label} omitted its sole CompleteWorkflow command"
+  unless result.isNone do
+    fail s!"{label} encoded zero payloads as a present result"
+
+private def expectRetainedWorkflowResult
+    (label : String) (commands : Array Engine.WireCommand) : IO Unit := do
+  let some (some result) := completionResultField? commands
+    | fail s!"{label} omitted its one-payload CompleteWorkflow result"
+  unless result.payloads.size == 1 do
+    fail s!"{label} changed the result payload count"
+  let actual := result.payloads[0]!
+  let expected := resultCardinalityPayload
+  unless actual.data == expected.data &&
+      actual.metadata.size == expected.metadata.size &&
+      actual.metadata.get? "encoding" == expected.metadata.get? "encoding" &&
+      actual.metadata.get? "cardinality-test" ==
+        expected.metadata.get? "cardinality-test" do
+    fail s!"{label} altered the exact result payload envelope"
+
+private def testWorkflowResultCardinality : IO Unit := do
+  let zero : Activation.Payloads := { payloads := #[] }
+  let one : Activation.Payloads := { payloads := #[resultCardinalityPayload] }
+  let multiple : Activation.Payloads := {
+    payloads := #[resultCardinalityPayload, Temporal.Payloads.nullPayload]
+  }
+
+  let statelessZero ← match
+      Registered.startSession (resultCardinalityRegistration zero)
+        "default" currentTask with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"zero-payload Registered Workflow failed: {repr error}"
+  expectAbsentWorkflowResult "zero-payload Registered Workflow"
+    statelessZero.completion.commands
+
+  let statelessOne ← match
+      Registered.startSession (resultCardinalityRegistration one)
+        "default" currentTask with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"one-payload Registered Workflow failed: {repr error}"
+  expectRetainedWorkflowResult "one-payload Registered Workflow"
+    statelessOne.completion.commands
+
+  match Registered.startSession (resultCardinalityRegistration multiple)
+      "default" currentTask with
+  | .error (.frontendFailure 3 (.definition (.resultEncode 2))) => pure ()
+  | .error error =>
+      fail s!"multi-payload Registered Workflow changed error: {repr error}"
+  | .ok result =>
+      fail s!"multi-payload Registered Workflow emitted {result.completion.commands.size} commands"
+
+  let statefulZero ← match StatefulRegistered.startSession
+      (statefulResultCardinalityRegistration zero) "default" currentTask with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"zero-payload StatefulRegistered Workflow failed: {repr error}"
+  expectAbsentWorkflowResult "zero-payload StatefulRegistered Workflow"
+    statefulZero.completion.commands
+
+  let statefulOne ← match StatefulRegistered.startSession
+      (statefulResultCardinalityRegistration one) "default" currentTask with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"one-payload StatefulRegistered Workflow failed: {repr error}"
+  expectRetainedWorkflowResult "one-payload StatefulRegistered Workflow"
+    statefulOne.completion.commands
+
+  match StatefulRegistered.startSession
+      (statefulResultCardinalityRegistration multiple) "default" currentTask with
+  | .error (.frontendFailure 3 (.definition (.resultEncode 2))) => pure ()
+  | .error error =>
+      fail s!"multi-payload StatefulRegistered Workflow changed error: {repr error}"
+  | .ok result =>
+      fail s!"multi-payload StatefulRegistered Workflow emitted {result.completion.commands.size} commands"
+
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := (resultCardinalityRegistration one).frontend
+  }
+  match ← installed.handle currentTask with
+  | .error _ =>
+      fail "Worker adapter rejected a one-payload Workflow"
+  | .ok reply =>
+      expectRetainedWorkflowResult "Worker adapter" reply.commands
+
 private def testTypedWorkflowRegistry : IO Unit := do
   unless (Temporal.Worker.WorkflowEngine.Registry.create? "").isNone &&
       (Temporal.Worker.WorkflowEngine.Registry.create? "   ").isNone &&
@@ -1872,12 +2044,62 @@ private def testTypedWorkflowRegistry : IO Unit := do
   | .error _ =>
       fail "BetaWorkflow registry dispatch failed"
   | .ok reply =>
+      let some command := reply.commands[0]?
+        | fail "BetaWorkflow omitted its completion command"
+      match command.attributes with
+      | some (.complete_workflow_execution_command_attributes attributes) =>
+          unless attributes.result.isNone do
+            fail "zero-value Workflow result was encoded as present-empty"
+      | _ => fail "BetaWorkflow did not complete successfully"
+
+private def testSharedWorkflowDefinitionRegistry : IO Unit := do
+  let some empty := Temporal.Worker.WorkflowEngine.Registry.create? "default"
+    | fail "a safe shared-definition registry namespace was rejected"
+  unless (empty.registerDefinition?
+      { sharedDefinition with name := "" } staleRegistration).isNone do
+    fail "shared Workflow registration admitted an unsafe definition name"
+  let some stateless := empty.registerDefinition?
+      sharedDefinition staleRegistration
+    | fail "shared Workflow definition registration was rejected"
+  unless (stateless.registerDefinition?
+      sharedDefinition staleRegistration).isNone do
+    fail "shared Workflow definition bypassed duplicate-name detection"
+  let some registry := stateless.registerStatefulDefinition?
+      sharedStatefulDefinition staleStatefulRegistration
+    | fail "shared stateful Workflow definition registration was rejected"
+  unless registry.names == #[sharedDefinition.name,
+      sharedStatefulDefinition.name] do
+    fail "shared definitions did not authoritatively supply registry names"
+  let some assembled := registry.workflowOnlyHandlersForNamespace? "default"
+    | fail "shared Workflow definition registry did not assemble"
+
+  match ← assembled.workflow (registeredTask sharedDefinition.name) with
+  | .error _ =>
+      fail "shared Workflow definition did not override its stale input codec"
+  | .ok reply =>
       let some result := completionResult? reply
-        | fail "BetaWorkflow omitted its typed completion result"
-      match unitCodec.decode result with
-      | .ok () => pure ()
+        | fail "shared Workflow definition omitted its result"
+      match stringCodec.decode result with
+      | .ok "definition-output" => pure ()
+      | .ok other =>
+          fail s!"shared Workflow definition produced '{other}'"
       | .error error =>
-          fail s!"BetaWorkflow result did not use its Unit codec: {repr error}"
+          fail s!"shared Workflow definition result was invalid: {repr error}"
+
+  match ← assembled.workflow
+      (registeredTask sharedStatefulDefinition.name
+        (some (stringCodec.encode "stateful"))) with
+  | .error _ =>
+      fail "shared stateful definition did not override its stale input codec"
+  | .ok reply =>
+      let some result := completionResult? reply
+        | fail "shared stateful Workflow definition omitted its result"
+      match stringCodec.decode result with
+      | .ok "stateful:8" => pure ()
+      | .ok other =>
+          fail s!"shared stateful Workflow definition produced '{other}'"
+      | .error error =>
+          fail s!"shared stateful definition result was invalid: {repr error}"
 
 private def testStatefulWorkflowRegistry : IO Unit := do
   let some empty := Temporal.Worker.WorkflowEngine.Registry.create? "default"
@@ -1993,7 +2215,9 @@ def run : IO Unit := do
   testPatchCapabilityAdaptation
   testTypedFailureAdaptation
   testLegacyQueryAdaptation
+  testWorkflowResultCardinality
   testTypedWorkflowRegistry
+  testSharedWorkflowDefinitionRegistry
   testStatefulWorkflowRegistry
   testWorkflowRegistryExactInvocation
   IO.println "Temporal live Workflow Engine adapter tests passed"

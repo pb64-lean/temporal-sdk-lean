@@ -46,7 +46,7 @@ private def resultCodec : Temporal.Payloads.Codec RunResult := {
     | _ => throw (.invalidResult "Workflow result")
 }
 
-private def workflow : WorkflowDefinition LaunchInput RunResult := {
+private def workflow : Temporal.Workflow.Definition LaunchInput RunResult := {
   name := "ExampleWorkflow"
   inputCodec
   resultCodec

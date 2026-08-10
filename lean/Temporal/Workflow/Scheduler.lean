@@ -39,6 +39,8 @@ inductive OperationKind where
   | timer
   | childStart
   | childResult
+  /-- Race a Child start resolution against an early terminal result. -/
+  | childInitial
   | nexusStart
   | nexusResult
   | externalSignal
@@ -73,9 +75,7 @@ inductive ResolutionKind where
   | childStartCanceled
   | childCompleted
   | childFailed
-  | childTimedOut
   | childCanceled
-  | childTerminated
   | nexusStartToken
   | nexusStartSync
   | nexusStartFailed
@@ -101,8 +101,7 @@ def operation : ResolutionKind → OperationKind
   | .timerFired | .timerCanceled => .timer
   | .childStartStarted | .childStartFailed | .childStartCanceled =>
       .childStart
-  | .childCompleted | .childFailed | .childTimedOut | .childCanceled |
-      .childTerminated => .childResult
+  | .childCompleted | .childFailed | .childCanceled => .childResult
   | .nexusStartToken | .nexusStartSync | .nexusStartFailed =>
       .nexusStart
   | .nexusCompleted | .nexusFailed | .nexusCancelled | .nexusTimedOut =>
@@ -150,6 +149,18 @@ inductive Error where
   | unknownOperationResolution
       (seq : OperationSeq) (kind : ResolutionKind)
   | missingLocalActivityResolutionStatus (seq : OperationSeq)
+  | invalidChildOperationSequence (value : UInt32)
+  | invalidChildStartSuccess (seq : OperationSeq)
+  | invalidChildStartFailure (seq : OperationSeq)
+  | missingChildStartCancellationFailure (seq : OperationSeq)
+  | childResultWaitBeforeSuccessfulStart (seq : OperationSeq)
+  | childStartWaitAfterEarlyResult (seq : OperationSeq)
+  | missingChildStartResolutionStatus (seq : OperationSeq)
+  | missingChildWorkflowResult (seq : OperationSeq)
+  | missingChildWorkflowResultStatus (seq : OperationSeq)
+  | missingChildWorkflowFailure (seq : OperationSeq)
+  | childResultBeforeSuccessfulStart
+      (seq : OperationSeq) (kind : ResolutionKind)
   | invalidNexusOperationSequence (value : UInt32)
   | invalidNexusSynchronousStart (seq : OperationSeq)
   | nexusResultWaitBeforeSuccessfulStart (seq : OperationSeq)
@@ -215,10 +226,13 @@ inductive StatefulStep (Program Action Result Shared : Type) where
       (resume : Activation.TimerResolution → Program)
   | waitChildStart
       (seq : OperationSeq)
-      (resume : Activation.ChildStartResolution → Program)
+      (resume : Activation.ResolveChildStart → Program)
   | waitChildResult
       (seq : OperationSeq)
-      (resume : Activation.ChildResolution → Program)
+      (resume : Activation.ResolveChild → Program)
+  | waitChildInitial
+      (seq : OperationSeq)
+      (resume : Activation.ChildInitialResolution → Program)
   | waitNexusStart
       (seq : OperationSeq)
       (resume : Activation.ResolveNexusStart → Program)
@@ -267,10 +281,13 @@ inductive Step (Program Action Result : Type) where
       (resume : Activation.TimerResolution → Program)
   | waitChildStart
       (seq : OperationSeq)
-      (resume : Activation.ChildStartResolution → Program)
+      (resume : Activation.ResolveChildStart → Program)
   | waitChildResult
       (seq : OperationSeq)
-      (resume : Activation.ChildResolution → Program)
+      (resume : Activation.ResolveChild → Program)
+  | waitChildInitial
+      (seq : OperationSeq)
+      (resume : Activation.ChildInitialResolution → Program)
   | waitNexusStart
       (seq : OperationSeq)
       (resume : Activation.ResolveNexusStart → Program)
@@ -310,6 +327,7 @@ def toStateful
   | .waitTimer seq resume => .waitTimer seq resume
   | .waitChildStart seq resume => .waitChildStart seq resume
   | .waitChildResult seq resume => .waitChildResult seq resume
+  | .waitChildInitial seq resume => .waitChildInitial seq resume
   | .waitNexusStart seq resume => .waitNexusStart seq resume
   | .waitNexusResult seq resume => .waitNexusResult seq resume
   | .waitExternalSignal seq resume => .waitExternalSignal seq resume
@@ -345,6 +363,7 @@ def toStateless :
   | .waitTimer seq resume => .waitTimer seq resume
   | .waitChildStart seq resume => .waitChildStart seq resume
   | .waitChildResult seq resume => .waitChildResult seq resume
+  | .waitChildInitial seq resume => .waitChildInitial seq resume
   | .waitNexusStart seq resume => .waitNexusStart seq resume
   | .waitNexusResult seq resume => .waitNexusResult seq resume
   | .waitExternalSignal seq resume => .waitExternalSignal seq resume
@@ -411,9 +430,15 @@ inductive OperationResolution where
   | localActivityBackoff
       (seq : OperationSeq) (value : Activation.LocalActivityResolution)
   | timer (seq : OperationSeq) (value : Activation.TimerResolution)
-  | childStart
-      (seq : OperationSeq) (value : Activation.ChildStartResolution)
-  | childResult (seq : OperationSeq) (value : Activation.ChildResolution)
+  | childStartSucceeded
+      (seq : OperationSeq) (value : Activation.ResolveChildStart)
+  | childStartFailed
+      (seq : OperationSeq) (value : Activation.ResolveChildStart)
+  | childStartCancelled
+      (seq : OperationSeq) (value : Activation.ResolveChildStart)
+  | childCompleted (seq : OperationSeq) (value : Activation.ResolveChild)
+  | childFailed (seq : OperationSeq) (value : Activation.ResolveChild)
+  | childCancelled (seq : OperationSeq) (value : Activation.ResolveChild)
   | nexusStartToken
       (seq : OperationSeq) (value : Activation.ResolveNexusStart)
   | nexusStartSync
@@ -438,8 +463,10 @@ namespace OperationResolution
 def seq : OperationResolution → OperationSeq
   | .activity seq _ | .localActivityCompleted seq _ |
       .localActivityFailed seq _ | .localActivityCanceled seq _ |
-      .localActivityBackoff seq _ | .timer seq _ | .childStart seq _ |
-      .childResult seq _ | .nexusStartToken seq _ |
+      .localActivityBackoff seq _ | .timer seq _ |
+      .childStartSucceeded seq _ | .childStartFailed seq _ |
+      .childStartCancelled seq _ | .childCompleted seq _ |
+      .childFailed seq _ | .childCancelled seq _ | .nexusStartToken seq _ |
       .nexusStartSync seq _ | .nexusStartFailed seq _ |
       .nexusCompleted seq _ | .nexusFailed seq _ | .nexusCancelled seq _ |
       .nexusTimedOut seq _ | .externalSignal seq _ |
@@ -456,14 +483,12 @@ def kind : OperationResolution → ResolutionKind
   | .localActivityBackoff _ _ => .localActivityBackoff
   | .timer _ .fired => .timerFired
   | .timer _ .canceled => .timerCanceled
-  | .childStart _ (.started _) => .childStartStarted
-  | .childStart _ (.failed _) => .childStartFailed
-  | .childStart _ (.canceled _) => .childStartCanceled
-  | .childResult _ (.completed _) => .childCompleted
-  | .childResult _ (.failed _) => .childFailed
-  | .childResult _ (.timedOut _) => .childTimedOut
-  | .childResult _ (.canceled _) => .childCanceled
-  | .childResult _ (.terminated _) => .childTerminated
+  | .childStartSucceeded _ _ => .childStartStarted
+  | .childStartFailed _ _ => .childStartFailed
+  | .childStartCancelled _ _ => .childStartCanceled
+  | .childCompleted _ _ => .childCompleted
+  | .childFailed _ _ => .childFailed
+  | .childCancelled _ _ => .childCanceled
   | .nexusStartToken _ _ => .nexusStartToken
   | .nexusStartSync _ _ => .nexusStartSync
   | .nexusStartFailed _ _ => .nexusStartFailed
@@ -731,8 +756,27 @@ private def compatibleOperationKinds
   left == right ||
     (left == .childStart && right == .childResult) ||
     (left == .childResult && right == .childStart) ||
+    (left == .childInitial &&
+      (right == .childStart || right == .childResult)) ||
+    (right == .childInitial &&
+      (left == .childStart || left == .childResult)) ||
     (left == .nexusStart && right == .nexusResult) ||
     (left == .nexusResult && right == .nexusStart)
+
+/-- Whether a waiter can consume this physical operation resolution. -/
+private def operationWaitAccepts
+    (requested : OperationKind) (resolution : OperationResolution) : Bool :=
+  requested == resolution.operation ||
+    (requested == .childInitial &&
+      (resolution.operation == .childStart ||
+        resolution.operation == .childResult))
+
+private def resolutionRecordAcceptedBy
+    (requested : OperationKind) (record : ResolutionRecord) : Bool :=
+  requested == record.kind.operation ||
+    (requested == .childInitial &&
+      (record.kind.operation == .childStart ||
+        record.kind.operation == .childResult))
 
 private def findIncompatibleResolution
     (scheduler : Scheduler Program Result)
@@ -749,6 +793,18 @@ private def findOperationWaiterFor
     (seq : OperationSeq) (kind : OperationKind) :
     Option (OperationWaiter Program) :=
   findWhere (fun waiter => waiter.seq == seq && waiter.kind == kind)
+    scheduler.operationWaiters
+
+private def findOverlappingChildInitialWaiter
+    (scheduler : Scheduler Program Result)
+    (seq : OperationSeq) (requested : OperationKind) :
+    Option (OperationWaiter Program) :=
+  findWhere (fun waiter =>
+    waiter.seq == seq &&
+      ((requested == .childInitial &&
+          (waiter.kind == .childStart || waiter.kind == .childResult)) ||
+        (waiter.kind == .childInitial &&
+          (requested == .childStart || requested == .childResult))))
     scheduler.operationWaiters
 
 private def findIncompatibleOperationWaiter
@@ -839,8 +895,23 @@ private def registerOperation
     (kind : OperationKind)
     (resume : OperationResolution → Option Program) :
     Except Error (Scheduler Program Result) := do
+  if kind == .childStart &&
+      (findResolutionFor scheduler seq .childStart).isNone &&
+      (findResolutionFor scheduler seq .childResult).isSome then
+    throw (.childStartWaitAfterEarlyResult seq)
+  if kind == .childResult then
+    match findResolutionFor scheduler seq .childStart with
+    | some record =>
+        if record.kind == .childStartFailed ||
+            record.kind == .childStartCanceled then
+          throw (.childResultWaitBeforeSuccessfulStart seq)
+    | none => pure ()
   match findOperationWaiterFor scheduler seq kind with
   | some _ => throw (.duplicateWaitRegistration (.operation kind seq))
+  | none => pure ()
+  match findOverlappingChildInitialWaiter scheduler seq kind with
+  | some waiter =>
+      throw (.conflictingWaitRegistration seq waiter.kind kind)
   | none => pure ()
   match findIncompatibleOperationWaiter scheduler seq kind with
   | some waiter =>
@@ -848,19 +919,30 @@ private def registerOperation
   | none => pure ()
   match takeFirstWhere
       (fun resolution : OperationResolution =>
-        resolution.seq == seq && resolution.operation == kind)
+        resolution.seq == seq && operationWaitAccepts kind resolution)
       scheduler.pendingResolutions with
   | some (resolution, remaining) =>
       match resume resolution with
-      | some program =>
+      | some program => do
+          let scheduler := {
+            scheduler with
+            knownOperations := removeKnownOperation scheduler seq
+              resolution.operation
+          }
+          let scheduler := {
+            scheduler with
+            knownOperations := removeKnownOperation scheduler seq kind
+          }
           pure <| enqueue {
             scheduler with
             pendingResolutions := remaining
-            knownOperations := removeKnownOperation scheduler seq kind
           } { id := fiberId, program }
       | none => throw (.resolutionWaitMismatch seq kind resolution.operation)
   | none =>
-      match findResolutionFor scheduler seq kind with
+      match findWhere
+          (fun record : ResolutionRecord =>
+            record.seq == seq && resolutionRecordAcceptedBy kind record)
+          scheduler.resolutions with
       | some _ =>
           throw (.duplicateWaitRegistration (.operation kind seq))
       | none => pure ()
@@ -907,7 +989,7 @@ private def resolveOperation
   | none => pure ()
   match takeFirstWhere
       (fun waiter : OperationWaiter Program =>
-        waiter.seq == seq && waiter.kind == resolutionKind.operation)
+        waiter.seq == seq && operationWaitAccepts waiter.kind resolution)
       scheduler.operationWaiters with
   | none =>
       match findKnownOperation scheduler seq resolutionKind.operation with
@@ -927,12 +1009,19 @@ private def resolveOperation
       | none =>
           throw (.resolutionWaitMismatch
             seq waiter.kind resolutionKind.operation)
-      | some program =>
+      | some program => do
+          let scheduler := {
+            scheduler with
+            knownOperations := removeKnownOperation scheduler seq
+              resolutionKind.operation
+          }
+          let scheduler := {
+            scheduler with
+            knownOperations := removeKnownOperation scheduler seq waiter.kind
+          }
           pure <| enqueue {
             scheduler with
             operationWaiters := remaining
-            knownOperations := removeKnownOperation scheduler seq
-              resolutionKind.operation
             resolutions := scheduler.resolutions ++ [{
               seq
               kind := resolutionKind
@@ -1232,13 +1321,26 @@ private def applyStatefulStep
   | .waitChildStart seq resume => do
       let scheduler ← registerOperation scheduler fiber.id seq .childStart
         (fun resolution => match resolution with
-          | .childStart _ value => some (resume value)
+          | .childStartSucceeded _ value | .childStartFailed _ value |
+              .childStartCancelled _ value => some (resume value)
           | _ => none)
       pure (scheduler, shared, actions)
   | .waitChildResult seq resume => do
       let scheduler ← registerOperation scheduler fiber.id seq .childResult
         (fun resolution => match resolution with
-          | .childResult _ value => some (resume value)
+          | .childCompleted _ value | .childFailed _ value |
+              .childCancelled _ value => some (resume value)
+          | _ => none)
+      pure (scheduler, shared, actions)
+  | .waitChildInitial seq resume => do
+      let scheduler ← registerOperation scheduler fiber.id seq .childInitial
+        (fun resolution => match resolution with
+          | .childStartSucceeded _ value | .childStartFailed _ value |
+              .childStartCancelled _ value =>
+              some (resume (.start value))
+          | .childCompleted _ value | .childFailed _ value |
+              .childCancelled _ value =>
+              some (resume (.result value))
           | _ => none)
       pure (scheduler, shared, actions)
   | .waitNexusStart seq resume => do
@@ -1339,6 +1441,15 @@ def run
   }
 
 /-- Decode SDK Core's one-based wire sequence without admitting zero. -/
+private def childOperationSeq
+    (value : UInt32) : Except Error OperationSeq :=
+  let natural := value.toNat
+  if natural == 0 || UInt32.ofNat natural != value then
+    throw (.invalidChildOperationSequence value)
+  else
+    pure (Activation.OperationSeq.ofNat natural)
+
+/-- Decode SDK Core's one-based wire sequence without admitting zero. -/
 private def nexusOperationSeq
     (value : UInt32) : Except Error OperationSeq :=
   let natural := value.toNat
@@ -1363,6 +1474,53 @@ private def retireNexusResultAfterFailedStart
     pendingResolutions := scheduler.pendingResolutions.filter fun resolution =>
       !(resolution.seq == seq && resolution.kind.operation == .nexusResult)
   }
+
+/--
+Core never emits a result job after a failed or cancelled Child start. Retire
+the paired result registration and any result that raced ahead of that start
+resolution so an unreachable future cannot remain live.
+-/
+private def retireChildResultAfterUnsuccessfulStart
+    (scheduler : Scheduler Program Result) (seq : OperationSeq) :
+    Except Error (Scheduler Program Result) := do
+  if (findOperationWaiterFor scheduler seq .childResult).isSome then
+    throw (.childResultWaitBeforeSuccessfulStart seq)
+  pure {
+    scheduler with
+    knownOperations := removeKnownOperation scheduler seq .childResult
+    pendingResolutions := scheduler.pendingResolutions.filter fun resolution =>
+      !(resolution.seq == seq && resolution.kind.operation == .childResult)
+  }
+
+/--
+An early Child terminal result (the immediate-cancellation path) is the first
+and only language resolution for that branch. SDK Core consumes any later
+server start event without publishing a start job, so retire the unreachable
+start future. A direct start waiter is an invalid way to observe this race;
+`waitChildInitial` is the lossless paired wait.
+-/
+private def retireChildStartAfterEarlyResult
+    (scheduler : Scheduler Program Result) (seq : OperationSeq) :
+    Except Error (Scheduler Program Result) := do
+  if (findResolutionFor scheduler seq .childStart).isSome then
+    return scheduler
+  if (findOperationWaiterFor scheduler seq .childStart).isSome then
+    throw (.childStartWaitAfterEarlyResult seq)
+  pure {
+    scheduler with
+    knownOperations := removeKnownOperation scheduler seq .childStart
+    pendingResolutions := scheduler.pendingResolutions.filter fun resolution =>
+      !(resolution.seq == seq && resolution.kind.operation == .childStart)
+  }
+
+private def requireChildStarted
+    (scheduler : Scheduler Program Result) (seq : OperationSeq)
+    (kind : ResolutionKind) : Except Error Unit :=
+  match findResolutionFor scheduler seq .childStart with
+  | some record =>
+      unless record.kind == .childStartStarted do
+        throw (.childResultBeforeSuccessfulStart seq kind)
+  | none => throw (.childResultBeforeSuccessfulStart seq kind)
 
 private def ingestOne
     (scheduler : Scheduler Program Result) (job : Activation.Job) :
@@ -1392,12 +1550,53 @@ private def ingestOne
       | none => throw (.missingLocalActivityResolutionStatus resolution.seq)
   | .resolveTimer resolution =>
       resolveOperation scheduler (.timer resolution.seq resolution.resolution)
-  | .resolveChildStart resolution =>
-      resolveOperation scheduler
-        (.childStart resolution.seq resolution.resolution)
-  | .resolveChild resolution =>
-      resolveOperation scheduler
-        (.childResult resolution.seq resolution.resolution)
+  | .resolveChildStart resolution => do
+      let seq ← childOperationSeq resolution.seq
+      match resolution.status with
+      | some (.succeeded succeeded) =>
+          if succeeded.run_id.isEmpty then
+            throw (.invalidChildStartSuccess seq)
+          else
+            resolveOperation scheduler (.childStartSucceeded seq resolution)
+      | some (.failed failed) => do
+          if failed.workflow_id.isEmpty || failed.workflow_type.isEmpty then
+            throw (.invalidChildStartFailure seq)
+          let scheduler ←
+            resolveOperation scheduler (.childStartFailed seq resolution)
+          retireChildResultAfterUnsuccessfulStart scheduler seq
+      | some (.cancelled cancelled) => do
+          if cancelled.failure.isNone then
+            throw (.missingChildStartCancellationFailure seq)
+          let scheduler ←
+            resolveOperation scheduler (.childStartCancelled seq resolution)
+          retireChildResultAfterUnsuccessfulStart scheduler seq
+      | none => throw (.missingChildStartResolutionStatus seq)
+  | .resolveChild resolution => do
+      let seq ← childOperationSeq resolution.seq
+      let some result := resolution.result
+        | throw (.missingChildWorkflowResult seq)
+      match result.status with
+      | some (.completed _) => do
+          requireChildStarted scheduler seq .childCompleted
+          let scheduler ←
+            resolveOperation scheduler (.childCompleted seq resolution)
+          retireChildStartAfterEarlyResult scheduler seq
+      | some (.failed failed) =>
+          if failed.failure.isNone then
+            throw (.missingChildWorkflowFailure seq)
+          else do
+            requireChildStarted scheduler seq .childFailed
+            let scheduler ←
+              resolveOperation scheduler (.childFailed seq resolution)
+            retireChildStartAfterEarlyResult scheduler seq
+      | some (.cancelled cancelled) =>
+          if cancelled.failure.isNone then
+            throw (.missingChildWorkflowFailure seq)
+          else do
+            let scheduler ←
+              resolveOperation scheduler (.childCancelled seq resolution)
+            retireChildStartAfterEarlyResult scheduler seq
+      | none => throw (.missingChildWorkflowResultStatus seq)
   | .resolveExternalSignal resolution =>
       resolveOperation scheduler
         (.externalSignal resolution.seq resolution.resolution)

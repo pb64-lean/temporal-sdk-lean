@@ -141,15 +141,15 @@ private def testJobFamiliesRemainTyped : IO Unit := do
     {
       sourceEventId := some (eventId 12)
       variant := .resolveChildStart {
-        seq
-        resolution := .started "child-run"
+        seq := 3
+        status := some (.succeeded { run_id := "child-run" })
       }
     },
     {
       sourceEventId := some (eventId 13)
       variant := .resolveChild {
-        seq
-        resolution := .completed none
+        seq := 3
+        result := some { status := some (.completed {}) }
       }
     },
     {

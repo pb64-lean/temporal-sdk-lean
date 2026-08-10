@@ -136,6 +136,15 @@ private def testEngineClassification : IO Unit := do
     Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     "MalformedWorkflowHistoryError"
 
+  let malformedChildResolution : Temporal.Workflow.Engine.Error
+      (Temporal.Workflow.Deterministic.Error String) :=
+    .frontendFailure 3 (.scheduler
+      (.missingChildWorkflowResult (.ofNat 1)))
+  let _ ← expectTask (ofEngineError malformedChildResolution)
+    .malformedHistory
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "MalformedWorkflowHistoryError"
+
   let providerAbort : Temporal.Workflow.Engine.Error
       (Temporal.Workflow.Deterministic.Error String) :=
     .frontendFailure 3 (.scheduler (.driverAbort

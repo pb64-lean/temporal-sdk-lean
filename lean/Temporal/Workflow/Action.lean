@@ -46,7 +46,6 @@ inductive Action where
         .WAIT_CANCELLATION_COMPLETED)
   | cancelChild
       (seq : OperationSeq) (reason : String := "")
-      (details : Option Activation.Payloads := none)
   | createNexus
       (seq : OperationSeq)
       (attributes : Command.ScheduleNexusOperationAttributes)
@@ -105,8 +104,8 @@ def apply (store : Store) : Action → Except Error Store
       acceptAllocation .child seq
         (Machine.Store.createChild store attributes cancellationScope
           cancellationType)
-  | .cancelChild seq reason details =>
-      fromStore (Machine.Store.cancelChild store seq reason details)
+  | .cancelChild seq reason =>
+      fromStore (Machine.Store.cancelChild store seq reason)
   | .createNexus seq attributes cancellationScope cancellationType =>
       acceptAllocation .nexus seq
         (Machine.Store.createNexus store attributes cancellationScope

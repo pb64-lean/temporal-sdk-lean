@@ -137,6 +137,7 @@ lean_library(
         ":runtime",
         "//lean/Temporal:identifiers",
         "//lean/Temporal/Workflow:task_failure",
+        "//lean/Temporal/Workflow:definition",
         "//lean/Temporal/Workflow:workflow_api",
     ],
     strip_module_prefix = "lean",

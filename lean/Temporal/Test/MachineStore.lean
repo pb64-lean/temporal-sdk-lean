@@ -160,11 +160,26 @@ private def childStarted
   })
 }
 
+private def childStartFailed
+    (eventId initiatedEventId workflowTaskCompletedEventId : Int64)
+    (control : String) : Event := {
+  event eventId Temporal.Proto.eventStartChildWorkflowExecutionFailed with
+  attributes := some (.start_child_workflow_execution_failed_event_attributes {
+    «namespace» := "payments"
+    workflow_id := "child-1"
+    workflow_type := some { name := "ChildWorkflow" }
+    cause :=
+      .START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS
+    initiated_event_id := initiatedEventId
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+    control := control
+  })
+}
+
 private def childCompleted
     (eventId initiatedEventId startedEventId : Int64) : Event := {
   event eventId Temporal.Proto.eventChildWorkflowExecutionCompleted with
   attributes := some (.child_workflow_execution_completed_event_attributes {
-    result := some { payloads := #[] }
     «namespace» := "payments"
     workflow_execution := some {
       workflow_id := "child-1"
@@ -430,8 +445,8 @@ private def jobSeq (job : Activation.Job) : Activation.OperationSeq :=
   match job.variant with
   | .resolveActivity value => value.seq
   | .resolveTimer value => value.seq
-  | .resolveChildStart value => value.seq
-  | .resolveChild value => value.seq
+  | .resolveChildStart value => .ofNat value.seq.toNat
+  | .resolveChild value => .ofNat value.seq.toNat
   | .resolveNexusStart value => .ofNat value.seq.toNat
   | .resolveNexus value => .ofNat value.seq.toNat
   | .resolveExternalSignal value => value.seq
@@ -779,8 +794,17 @@ private def testChildAndExternalRouting : IO Unit := do
       drained.jobs[3]? with
   | some first, some second, some third, some fourth =>
       match first.variant, second.variant, third.variant, fourth.variant with
-      | .resolveChildStart _, .resolveExternalSignal _,
-          .resolveExternalCancellation _, .resolveChild _ => pure ()
+      | .resolveChildStart start, .resolveExternalSignal _,
+          .resolveExternalCancellation _, .resolveChild result =>
+          expect (start.seq.toNat == child.seq.value &&
+              result.seq.toNat == child.seq.value)
+            "Child jobs did not retain the public operation sequence"
+          match start.status, result.result.bind (·.status) with
+          | some (.succeeded started), some (.completed completed) =>
+              expect (started.run_id == "child-run" && completed.result.isNone)
+                "Child jobs did not use canonical generated resolutions"
+          | _, _ =>
+              fail "Child jobs did not use canonical generated resolutions"
       | _, _, _, _ => fail "Child/external events routed to wrong job families"
   | _, _, _, _ => fail "Child/external routing omitted jobs"
 
@@ -895,6 +919,7 @@ private def testNexusPlanRoutingAndCancellation : IO Unit := do
 private structure ChildCancellationFixture where
   store : Store
   seq : Activation.OperationSeq
+  startControl : String
   command : Command.RequestCancelExternalWorkflowAttributes
 
 private def childCancellationFixture
@@ -916,7 +941,12 @@ private def childCancellationFixture
   expect (command.workflow_id == "child-1" && command.run_id.isEmpty &&
       command.child_workflow_only && !command.control.isEmpty)
     "Child cancellation auxiliary changed target identity"
-  pure { store := second.store, seq := child.seq, command }
+  pure {
+    store := second.store
+    seq := child.seq
+    startControl := childId
+    command
+  }
 
 private def testChildCancellationAuxiliary : IO Unit := do
   let tryCancel ← childCancellationFixture .TRY_CANCEL
@@ -928,8 +958,13 @@ private def testChildCancellationAuxiliary : IO Unit := do
   | some job =>
       match job.variant with
       | .resolveChild resolution =>
-          expect (resolution.seq == tryCancel.seq)
+          expect (resolution.seq.toNat == tryCancel.seq.value)
             "TRY_CANCEL resolved the wrong Child operation"
+          match resolution.result.bind (·.status) with
+          | some (.cancelled cancelled) =>
+              expect cancelled.failure.isSome
+                "TRY_CANCEL omitted the canonical cancellation failure"
+          | _ => fail "TRY_CANCEL emitted a malformed Child result"
       | _ => fail "TRY_CANCEL exposed a non-Child resolution"
   | none => fail "TRY_CANCEL omitted its immediate result"
   let nextTimer ← getOk "post-cancellation Timer allocation failed"
@@ -944,17 +979,8 @@ private def testChildCancellationAuxiliary : IO Unit := do
       childCompleted 14 10 11
     ])
   let afterRace := drainJobs raced
-  expect (afterRace.jobs.size == 1 &&
-      sourceIds afterRace.jobs == #[some 11])
-    "TRY_CANCEL did not retain the real Child-start resolution"
-  match afterRace.jobs[0]? with
-  | some job =>
-      match job.variant with
-      | .resolveChildStart resolution =>
-          expect (resolution.seq == tryCancel.seq)
-            "TRY_CANCEL Child-start event resolved the wrong operation"
-      | _ => fail "TRY_CANCEL racing history exposed the wrong job"
-  | none => fail "TRY_CANCEL racing Child start emitted no resolution"
+  expect afterRace.jobs.isEmpty
+    "TRY_CANCEL emitted a late start after its immediate result"
   match afterRace.store.children[0]? with
   | some entry =>
       expect (entry.machine.state == .closed .completed)
@@ -985,9 +1011,16 @@ private def testChildCancellationAuxiliary : IO Unit := do
   | some first, some second =>
       match first.variant, second.variant with
       | .resolveChildStart start, .resolveChild result =>
-          expect (start.seq == waitRequested.seq &&
-              result.seq == waitRequested.seq)
+          expect (start.seq.toNat == waitRequested.seq.value &&
+              result.seq.toNat == waitRequested.seq.value)
             "WAIT_CANCELLATION_REQUESTED resolved the wrong Child"
+          match start.status, result.result.bind (·.status) with
+          | some (.succeeded started), some (.cancelled cancelled) =>
+              expect (started.run_id == "child-run" &&
+                  cancelled.failure.isSome)
+                "WAIT_CANCELLATION_REQUESTED malformed its generated jobs"
+          | _, _ =>
+              fail "WAIT_CANCELLATION_REQUESTED malformed its generated jobs"
       | _, _ =>
           fail "WAIT_CANCELLATION_REQUESTED exposed an external-cancel job"
   | _, _ => fail "WAIT_CANCELLATION_REQUESTED omitted a Child resolution"
@@ -1063,14 +1096,36 @@ private def testChildCancellationAuxiliary : IO Unit := do
   expect (abandonedDrain.jobs.size == 1 &&
       sourceIds abandonedDrain.jobs == #[none])
     "ABANDON did not publish one immediate Child result"
+  match abandonedDrain.jobs[0]? with
+  | some job =>
+      match job.variant with
+      | .resolveChild result =>
+          expect (result.seq.toNat == abandoned.seq.value)
+            "ABANDON resolved the wrong Child operation"
+          match result.result.bind (·.status) with
+          | some (.cancelled cancelled) =>
+              expect cancelled.failure.isSome
+                "ABANDON omitted the canonical cancellation failure"
+          | _ => fail "ABANDON emitted a malformed Child result"
+      | _ => fail "ABANDON exposed a non-Child resolution"
+  | none => fail "ABANDON omitted its immediate Child result"
   let abandonedHistory ← getOk "ABANDON late Child history failed"
     (applyEvents abandonedDrain.store #[
       childStarted 11 10,
       childCompleted 12 10 11
     ])
   let abandonedHistoryDrain := drainJobs abandonedHistory
-  expect (sourceIds abandonedHistoryDrain.jobs == #[some 11])
-    "ABANDON lost the real start or repeated its Child result"
+  expect abandonedHistoryDrain.jobs.isEmpty
+    "ABANDON emitted a late start or repeated its Child result"
+
+  let failedAfterResult ← childCancellationFixture .TRY_CANCEL
+  let failedAfterResultDrain := drainJobs failedAfterResult.store
+  let failedHistory ← getOk "TRY_CANCEL late start failure failed"
+    (applyEvents failedAfterResultDrain.store #[
+      childStartFailed 11 10 9 failedAfterResult.startControl
+    ])
+  expect (drainJobs failedHistory).jobs.isEmpty
+    "TRY_CANCEL emitted a late start failure after its immediate result"
 
 private def testTerminalOrderAndCorrelation : IO Unit := do
   let timer ← getOk "Timer allocation failed" (createTimer empty timerAttributes)
