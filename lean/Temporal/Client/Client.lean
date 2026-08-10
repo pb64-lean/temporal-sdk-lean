@@ -10,9 +10,10 @@ channel, or reconnect loop.  Production construction probes the configured
 namespace identity and then delegates every compound exact-start attempt to
 the existing generation-scoped service owner.
 
-The façade owns start and result retrieval, while the exact-run handles it
-returns also provide typed lifecycle interactions, Query operations, and
-correlated Workflow Update start/poll/execute operations.
+The façade owns start, result retrieval, and bounded visibility listing/count,
+while the exact-run handles it returns also provide typed lifecycle
+interactions, Query operations, and correlated Workflow Update
+start/poll/execute operations.
 -/
 
 namespace Temporal.Client
@@ -21,6 +22,11 @@ abbrev WireClient := Temporal.WorkflowClient.Client
 abbrev Service := Temporal.WorkflowClient.Service
 abbrev StartRequest := Temporal.WorkflowClient.StartRequest
 abbrev ClientError := Temporal.WorkflowClient.Error
+abbrev WorkflowExecutionInfo := Temporal.WorkflowClient.WorkflowExecutionInfo
+abbrev ListWorkflowExecutionsResponse :=
+  Temporal.WorkflowClient.ListResponse
+abbrev CountWorkflowExecutionsResponse :=
+  Temporal.WorkflowClient.CountResponse
 
 inductive Field where
   | temporalNamespace
@@ -35,6 +41,10 @@ deriving BEq, DecidableEq, Repr
 inductive Error where
   | invalidField (field : Field) (value : String)
   | requestIdGeneration
+  | invalidVisibilityPageSize (pageSize : Nat)
+  | invalidVisibilityPageLimit (maximumPages : Nat)
+  | visibilityPageLimitExceeded (maximumPages : Nat)
+  | visibility (error : ClientError)
   | exactStart (error : ClientError)
   | handle (error : Temporal.WorkflowHandle.Error)
 deriving Repr
@@ -89,6 +99,26 @@ structure WorkflowOptions where
   workflowId : String
   taskQueue : Option String := none
 deriving BEq, Repr
+
+/-- Options shared by one page of the Workflow visibility listing API. -/
+structure WorkflowListPageOptions where
+  /-- Temporal Visibility Query Language expression; empty means all executions. -/
+  query : String := ""
+  /-- Maximum executions requested; zero selects the server's default. -/
+  pageSize : Nat := 0
+deriving BEq, Repr
+
+/--
+Options for collecting a Workflow visibility listing in memory. The page bound
+prevents a malformed or continually-changing server cursor from causing an
+unbounded RPC loop.
+-/
+structure WorkflowListOptions extends WorkflowListPageOptions where
+  maximumPages : Nat := 1024
+deriving BEq, Repr
+
+/-- Largest positive page size representable by the canonical API request. -/
+def maximumWorkflowListPageSize : Nat := 2_147_483_647
 
 inductive StartResult (Result : Type) where
   | confirmed (handle : Temporal.WorkflowHandle.Handle Result)
@@ -269,6 +299,98 @@ def getWorkflowHandle
     | .error error => throw (.handle error)
   pure <| Temporal.WorkflowHandle.Handle.ofService
     client.service identity resultCodec client.config.identity
+
+private def visibilityPageSize
+    (pageSize : Nat) : Except Error Int32 := do
+  if maximumWorkflowListPageSize < pageSize then
+    throw (.invalidVisibilityPageSize pageSize)
+  pure (Int32.ofInt (Int.ofNat pageSize))
+
+/--
+Fetch one Workflow visibility page. The continuation token is an opaque server
+capability and is copied into the canonical request byte-for-byte. The returned
+canonical response retains every current and future `WorkflowExecutionInfo`
+field generated from the pinned Temporal API.
+-/
+def listWorkflowExecutionsPage
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (options : WorkflowListPageOptions := {})
+    (nextPageToken : ByteArray := ByteArray.empty) :
+    IO (Except Error ListWorkflowExecutionsResponse) := do
+  let pageSize ← match visibilityPageSize options.pageSize with
+    | .ok pageSize => pure pageSize
+    | .error error => return .error error
+  match ← client.service.listWorkflowExecutions cancellation {
+      «namespace» := client.config.temporalNamespace
+      page_size := pageSize
+      next_page_token := nextPageToken
+      query := options.query
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.visibility error))
+
+private partial def collectWorkflowExecutionPages
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (options : WorkflowListOptions)
+    (nextPageToken : ByteArray)
+    (pagesFetched : Nat)
+    (accumulated : Array WorkflowExecutionInfo) :
+    IO (Except Error (Array WorkflowExecutionInfo)) := do
+  let pageOptions : WorkflowListPageOptions := {
+    query := options.query
+    pageSize := options.pageSize
+  }
+  let response ← match ← client.listWorkflowExecutionsPage
+      cancellation pageOptions nextPageToken with
+    | .ok response => pure response
+    | .error error => return .error error
+  let accumulated := accumulated ++ response.executions
+  if response.next_page_token.isEmpty then
+    pure (.ok accumulated)
+  else if options.maximumPages <= pagesFetched + 1 then
+    pure (.error (.visibilityPageLimitExceeded options.maximumPages))
+  else
+    collectWorkflowExecutionPages client cancellation options
+      response.next_page_token (pagesFetched + 1) accumulated
+
+/--
+Collect all Workflow executions matching a visibility query. Listing is
+eventually consistent on the Temporal service. At most `maximumPages` RPCs are
+issued, and the same caller-owned cancellation capability owns every page.
+-/
+def listWorkflowExecutions
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (options : WorkflowListOptions := {}) :
+    IO (Except Error (Array WorkflowExecutionInfo)) := do
+  if options.maximumPages = 0 then
+    return .error (.invalidVisibilityPageLimit options.maximumPages)
+  match visibilityPageSize options.pageSize with
+  | .error error => pure (.error error)
+  | .ok _ =>
+      collectWorkflowExecutionPages client cancellation options
+        ByteArray.empty 0 #[]
+
+/--
+Count Workflow executions matching a visibility query. The canonical response
+is returned intact, including grouped counts and their canonical Payloads.
+Ungrouped counts and each group count are approximate. For a grouped query,
+the response can omit groups, so its `count` can be smaller than the total
+number of matching executions.
+-/
+def countWorkflowExecutions
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (query : String := "") :
+    IO (Except Error CountWorkflowExecutionsResponse) := do
+  match ← client.service.countWorkflowExecutions cancellation {
+      «namespace» := client.config.temporalNamespace
+      query
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.visibility error))
 
 /-- Exact Start followed by cancellable, codec-based close-result retrieval. -/
 def executeWorkflow

@@ -32,7 +32,10 @@ unary calls), generated canonical WorkflowService bindings, payload and
 recursive Failure conversion, and typed clients with exact-start ownership.  The
 high-level Client and exact-run Workflow handles cover start, result polling
 across linked runs, Signals, Queries, Workflow Update start/poll/execute,
-cancellation, termination, and describe.
+cancellation, termination, describe, and cancellable Workflow visibility
+listing/counting. Visibility callers can fetch one canonical page directly or
+use the bounded collector; opaque continuation tokens are preserved exactly,
+and grouped Count responses retain their canonical Payload values.
 
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,

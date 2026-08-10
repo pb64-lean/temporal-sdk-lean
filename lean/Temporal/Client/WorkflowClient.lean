@@ -6,8 +6,8 @@ import Temporal.Proto.Wire
 
 This adapter sends genuine Temporal WorkflowService RPCs over grpc-lean.  It
 owns every unary/long-poll call through the shared-channel lifecycle,
-preserves exact peer statuses, and exposes only the operations needed by a
-caller that owns a workflow execution's lifecycle.
+preserves exact peer statuses, and exposes Workflow lifecycle plus visibility
+operations without replacing the canonical generated API messages.
 -/
 
 namespace Temporal.WorkflowClient
@@ -52,6 +52,16 @@ abbrev HistoryRequest :=
   _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest
 abbrev HistoryResponse :=
   _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse
+abbrev ListRequest :=
+  _root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest
+abbrev ListResponse :=
+  _root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse
+abbrev CountRequest :=
+  _root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest
+abbrev CountResponse :=
+  _root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse
+abbrev WorkflowExecutionInfo :=
+  _root_.temporal.api.workflow.v1.WorkflowExecutionInfo
 abbrev HistoryEvent := _root_.temporal.api.history.v1.HistoryEvent
 abbrev Payloads := _root_.temporal.api.common.v1.Payloads
 abbrev WireFailure := _root_.temporal.api.failure.v1.Failure
@@ -63,6 +73,8 @@ inductive Error where
   | invalidDescribeResponse
   | invalidQueryRequest
   | invalidQueryResponse
+  | invalidListRequest
+  | invalidCountRequest
   | invalidHistoryResponse
   | invalidRawHistory
   | unsupportedHistoryEncoding (encoding : Int32)
@@ -550,6 +562,43 @@ def signal
   | .error error => pure (.error error)
 
 /--
+Fetch one visibility page. The query and continuation token are opaque server
+values. A page size of zero is forwarded as Temporal's server-selected
+default; negative sizes are rejected locally. The caller's exact cancellation
+capability owns the unary RPC.
+-/
+def listWorkflowExecutions
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : ListRequest) :
+    IO (Except Error ListResponse) := do
+  if request.«namespace».isEmpty || request.page_size < 0 then
+    return .error .invalidListRequest
+  invoke client
+    Temporal.Proto.listWorkflowExecutionsMethod
+    _root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest.encode
+    _root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse.decode
+    none (some cancellation) request
+
+/--
+Count executions matching one opaque visibility query. The generated canonical
+response, including aggregation Payloads, is preserved without imposing a
+second schema at the SDK boundary.
+-/
+def countWorkflowExecutions
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : CountRequest) :
+    IO (Except Error CountResponse) := do
+  if request.«namespace».isEmpty then
+    return .error .invalidCountRequest
+  invoke client
+    Temporal.Proto.countWorkflowExecutionsMethod
+    _root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest.encode
+    _root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse.decode
+    none (some cancellation) request
+
+/--
 Query one exact Workflow run.  The run ID is mandatory: this operation never
 falls back to whichever run happens to be current.  The caller's cancellation
 capability owns the unary RPC for its complete lifetime.
@@ -942,6 +991,14 @@ structure Service where
     fun _ => pure (.error (.transport .channelClosed))
   signal : SignalRequest → IO (Except Error Unit) :=
     fun _ => pure (.error (.transport .channelClosed))
+  listWorkflowExecutions :
+    Temporal.Cancellation →
+      ListRequest → IO (Except Error ListResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  countWorkflowExecutions :
+    Temporal.Cancellation →
+      CountRequest → IO (Except Error CountResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   query :
     Temporal.Cancellation →
       QueryRequest → IO (Except Error QueryOutcome) :=
@@ -968,6 +1025,8 @@ def Client.service (client : Client) : Service := {
   getStartEvidence := WorkflowClient.getStartEvidence client
   terminate := WorkflowClient.terminate client
   signal := WorkflowClient.signal client
+  listWorkflowExecutions := WorkflowClient.listWorkflowExecutions client
+  countWorkflowExecutions := WorkflowClient.countWorkflowExecutions client
   query := WorkflowClient.query client
   updateWorkflowExecution := WorkflowClient.updateWorkflowExecution client
   pollWorkflowExecutionUpdate :=

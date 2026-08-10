@@ -47,6 +47,12 @@ abbrev pollWorkflowExecutionUpdateMethod : Grpc.MethodName :=
 abbrev getWorkflowExecutionHistoryMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.GetWorkflowExecutionHistoryMethod
 
+abbrev listWorkflowExecutionsMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ListWorkflowExecutionsMethod
+
+abbrev countWorkflowExecutionsMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.CountWorkflowExecutionsMethod
+
 abbrev taskQueueKindNormal :=
   _root_.temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_NORMAL
 

@@ -36,6 +36,10 @@ private structure Captured where
   cancellations : Array CancelRequest := #[]
   terminations : Array TerminateRequest := #[]
   signals : Array SignalRequest := #[]
+  lists : Array ListRequest := #[]
+  listCancellations : Array Temporal.Cancellation := #[]
+  counts : Array CountRequest := #[]
+  countCancellations : Array Temporal.Cancellation := #[]
   queries : Array QueryRequest := #[]
   queryCancellations : Array Temporal.Cancellation := #[]
   histories : Array HistoryRequest := #[]
@@ -45,6 +49,8 @@ private structure Harness where
   startResponse : IO.Ref StartResponse
   namespaceResponse : IO.Ref DescribeNamespaceResponse
   describeResponse : IO.Ref DescribeResponse
+  listResponse : IO.Ref ListResponse
+  countResponse : IO.Ref CountResponse
   queryResponse : IO.Ref QueryResponse
   historyResponse : IO.Ref HistoryResponse
 
@@ -146,6 +152,46 @@ private def Harness.client (h : Harness) : Client :=
                 (_root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse.encode
                   {})
                 |>.mapError fun _ => .responseDecoding
+        else if method == Temporal.Proto.listWorkflowExecutionsMethod then
+          match
+              _root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest.decode
+                encodedRequest with
+          | .error _ => pure (Except.error .requestEncoding)
+          | .ok decoded => do
+              h.captured.modify fun state =>
+                { state with
+                  lists := state.lists.push decoded
+                  listCancellations := match cancellation with
+                    | some signal => state.listCancellations.push signal
+                    | none => state.listCancellations
+                }
+              match cancellation with
+              | some signal => Temporal.Cancellation.cancel signal
+              | none => pure ()
+              pure <|
+                (_root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse.encode
+                  (← h.listResponse.get))
+                |>.mapError fun _ => .responseDecoding
+        else if method == Temporal.Proto.countWorkflowExecutionsMethod then
+          match
+              _root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest.decode
+                encodedRequest with
+          | .error _ => pure (Except.error .requestEncoding)
+          | .ok decoded => do
+              h.captured.modify fun state =>
+                { state with
+                  counts := state.counts.push decoded
+                  countCancellations := match cancellation with
+                    | some signal => state.countCancellations.push signal
+                    | none => state.countCancellations
+                }
+              match cancellation with
+              | some signal => Temporal.Cancellation.cancel signal
+              | none => pure ()
+              pure <|
+                (_root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse.encode
+                  (← h.countResponse.get))
+                |>.mapError fun _ => .responseDecoding
         else if method == Temporal.Proto.queryWorkflowMethod then
           match
               _root_.temporal.api.workflowservice.v1.QueryWorkflowRequest.decode
@@ -215,6 +261,8 @@ private def harness : IO Harness := do
     }
   } : DescribeResponse)
   let historyResponse ← IO.mkRef ({} : HistoryResponse)
+  let listResponse ← IO.mkRef ({} : ListResponse)
+  let countResponse ← IO.mkRef ({} : CountResponse)
   let queryResponse ← IO.mkRef ({
     query_result := some {}
   } : QueryResponse)
@@ -223,6 +271,8 @@ private def harness : IO Harness := do
     startResponse
     namespaceResponse
     describeResponse
+    listResponse
+    countResponse
     queryResponse
     historyResponse
   }
@@ -317,6 +367,20 @@ private def encodeHistory (value : HistoryRequest) : IO ByteArray :=
   | .ok bytes => pure bytes
   | .error _ => fail "could not encode GetWorkflowExecutionHistoryRequest"
 
+private def encodeList (value : ListRequest) : IO ByteArray :=
+  match
+      _root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest.encode
+        value with
+  | .ok bytes => pure bytes
+  | .error _ => fail "could not encode ListWorkflowExecutionsRequest"
+
+private def encodeCount (value : CountRequest) : IO ByteArray :=
+  match
+      _root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest.encode
+        value with
+  | .ok bytes => pure bytes
+  | .error _ => fail "could not encode CountWorkflowExecutionsRequest"
+
 private def startRequest : StartRequest := {
   «namespace» := "default"
   workflow_id := "workflow-7"
@@ -401,6 +465,18 @@ private def queryRequest : QueryRequest := {
     }
   }
   query_reject_condition := Temporal.Proto.queryRejectConditionNone
+}
+
+private def listRequest (token : ByteArray := {}) : ListRequest := {
+  «namespace» := "default"
+  page_size := 2
+  next_page_token := token
+  query := "WorkflowType = 'ExampleWorkflow'"
+}
+
+private def countRequest : CountRequest := {
+  «namespace» := "default"
+  query := "GROUP BY ExecutionStatus"
 }
 
 private def testQueryWireNumbers : IO Unit := do
@@ -909,6 +985,244 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     (← encodeHistory (historyRequest)))
     "history request changed across the typed invoker"
 
+private def testVisibilityMethodsPaginationAndCanonicalResponses : IO Unit := do
+  let h ← harness
+  let client := Harness.client h
+  let continuation := ByteArray.mk #[0xde, 0xad, 0xbe, 0xef]
+  let firstResponse : ListResponse := {
+    executions := #[{
+      execution := some {
+        workflow_id := "workflow-visible-1"
+        run_id := "run-visible-1"
+      }
+      type := some { name := exampleWorkflowType }
+      status := Temporal.Proto.workflowExecutionStatusRunning
+      history_length := 17
+      memo := some {
+        fields := ({} : Std.HashMap String
+          _root_.temporal.api.common.v1.Payload).insert "memo-key" {
+            metadata := {}
+            data := "memo-value".toUTF8
+          }
+      }
+      task_queue := "visibility-queue"
+    }]
+    next_page_token := continuation
+  }
+  h.listResponse.set firstResponse
+
+  let listCancellation ← Temporal.Cancellation.create
+  let first ← match ← WorkflowClient.listWorkflowExecutions
+      client listCancellation (listRequest) with
+    | .ok response => pure response
+    | .error error => fail s!"first visibility page failed: {repr error}"
+  expect (first.next_page_token == continuation)
+    "first visibility page changed its opaque continuation token"
+  let some firstInfo := first.executions[0]?
+    | fail "first visibility page omitted its canonical execution"
+  let some firstExecution := firstInfo.execution
+    | fail "first visibility entry omitted its execution identity"
+  expectEq firstExecution.workflow_id "workflow-visible-1"
+    "visibility response changed its workflow ID"
+  expectEq firstExecution.run_id "run-visible-1"
+    "visibility response changed its run ID"
+  expectEq firstInfo.history_length 17
+    "visibility response changed its history length"
+  expectEq firstInfo.task_queue "visibility-queue"
+    "visibility response changed its task queue"
+  let some memo := firstInfo.memo
+    | fail "visibility response omitted its canonical Memo"
+  expect (memo.fields.contains "memo-key")
+    "visibility response changed its canonical Memo fields"
+
+  let secondResponse : ListResponse := {
+    executions := #[{
+      execution := some {
+        workflow_id := "workflow-visible-2"
+        run_id := "run-visible-2"
+      }
+      type := some { name := exampleWorkflowType }
+      status := Temporal.Proto.workflowExecutionStatusCompleted
+    }]
+  }
+  h.listResponse.set secondResponse
+  let second ← match ← WorkflowClient.listWorkflowExecutions
+      client listCancellation (listRequest continuation) with
+    | .ok response => pure response
+    | .error error => fail s!"second visibility page failed: {repr error}"
+  expect second.next_page_token.isEmpty
+    "terminal visibility page fabricated a continuation token"
+  let some secondInfo := second.executions[0]?
+    | fail "second visibility page omitted its canonical execution"
+  let some secondExecution := secondInfo.execution
+    | fail "second visibility entry omitted its execution identity"
+  expectEq secondExecution.workflow_id "workflow-visible-2"
+    "second visibility page changed its workflow ID"
+
+  let groupedPayload : _root_.temporal.api.common.v1.Payload := {
+    metadata := ({} : Std.HashMap String ByteArray).insert
+      "encoding" "json/plain".toUTF8
+    data := "\"Terminated\"".toUTF8
+  }
+  let countResponse : CountResponse := {
+    count := 9
+    groups := #[{
+      group_values := #[groupedPayload]
+      count := 9
+    }]
+  }
+  h.countResponse.set countResponse
+  let countCancellation ← Temporal.Cancellation.create
+  let counted ← match ← WorkflowClient.countWorkflowExecutions
+      client countCancellation countRequest with
+    | .ok response => pure response
+    | .error error => fail s!"visibility count failed: {repr error}"
+  expectEq counted.count 9 "visibility count changed its total"
+  let some group := counted.groups[0]?
+    | fail "visibility count omitted its aggregation group"
+  expectEq group.count 9 "visibility count changed its group count"
+  let some groupValue := group.group_values[0]?
+    | fail "visibility count omitted its typed group value"
+  expect (groupValue.data == groupedPayload.data)
+    "visibility count changed its typed group value"
+
+  let captured ← h.captured.get
+  expectEq captured.calls #[
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/ListWorkflowExecutions"
+      deadlineSeconds := none
+      cancellation := true
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/ListWorkflowExecutions"
+      deadlineSeconds := none
+      cancellation := true
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/CountWorkflowExecutions"
+      deadlineSeconds := none
+      cancellation := true
+    }
+  ] "visibility RPC method, deadline, or cancellation policy changed"
+  expectEq captured.lists.size 2
+    "visibility pagination issued the wrong List RPC count"
+  expect ((← encodeList captured.lists[0]!) ==
+      (← encodeList (listRequest)))
+    "first visibility request changed across the typed invoker"
+  expect ((← encodeList captured.lists[1]!) ==
+      (← encodeList (listRequest continuation)))
+    "visibility pagination did not feed back the exact continuation token"
+  expectEq captured.listCancellations.size 2
+    "visibility transport observed the wrong List cancellation count"
+  for observed in captured.listCancellations do
+    expect (← Temporal.Cancellation.same observed listCancellation)
+      "visibility pagination substituted the caller's cancellation capability"
+  expectEq captured.counts.size 1
+    "visibility count was not invoked exactly once"
+  expect ((← encodeCount captured.counts[0]!) ==
+      (← encodeCount countRequest))
+    "visibility count request changed across the typed invoker"
+  let some observedCountCancellation := captured.countCancellations[0]?
+    | fail "visibility count transport lost its cancellation capability"
+  expect (← Temporal.Cancellation.same
+      observedCountCancellation countCancellation)
+    "visibility count substituted the caller's cancellation capability"
+
+private def testVisibilityValidationAndPeerErrors : IO Unit := do
+  let h ← harness
+  let client := Harness.client h
+  let cancellation ← Temporal.Cancellation.create
+
+  match ← WorkflowClient.listWorkflowExecutions client cancellation {
+      (listRequest) with «namespace» := "" } with
+  | .error .invalidListRequest => pure ()
+  | _ => fail "empty List namespace was accepted"
+  match ← WorkflowClient.listWorkflowExecutions client cancellation {
+      (listRequest) with page_size := -1 } with
+  | .error .invalidListRequest => pure ()
+  | _ => fail "negative visibility page size was accepted"
+  expectEq (← h.captured.get).calls.size 0
+    "invalid List request reached the transport"
+
+  h.listResponse.set {}
+  match ← WorkflowClient.listWorkflowExecutions client cancellation {
+      (listRequest) with page_size := 0 } with
+  | .ok response =>
+      expect response.executions.isEmpty
+        "server-default page-size request fabricated executions"
+  | .error error =>
+      fail s!"zero visibility page size was not forwarded: {repr error}"
+
+  h.listResponse.set { executions := #[{}] }
+  match ← WorkflowClient.listWorkflowExecutions
+      client cancellation (listRequest) with
+  | .ok response =>
+      let some raw := response.executions[0]?
+        | fail "canonical identity-free visibility entry was dropped"
+      expect raw.execution.isNone
+        "canonical identity-free visibility entry was rewritten"
+  | .error error =>
+      fail s!"decodable canonical visibility page returned {repr error}"
+
+  match ← WorkflowClient.countWorkflowExecutions client cancellation {
+      countRequest with «namespace» := "" } with
+  | .error .invalidCountRequest => pure ()
+  | _ => fail "empty Count namespace was accepted"
+
+  h.countResponse.set {
+    count := -1
+    groups := #[{ count := -1 }]
+  }
+  match ← WorkflowClient.countWorkflowExecutions
+      client cancellation countRequest with
+  | .ok response =>
+      expectEq response.count (-1 : Int64)
+        "canonical Count total was rewritten"
+      let some group := response.groups[0]?
+        | fail "canonical Count group was dropped"
+      expectEq group.count (-1 : Int64)
+        "canonical Count group value was rewritten"
+  | .error error =>
+      fail s!"decodable canonical Count response returned {repr error}"
+
+  let defaultService : Service := {
+    start := fun _ => pure (.error (.transport .actionFailed))
+    describe := fun _ => pure (.error (.transport .actionFailed))
+    requestCancel := fun _ => pure (.error (.transport .actionFailed))
+    getClosePage := fun _ _ => pure (.error (.transport .actionFailed))
+  }
+  let defaultCancellation ← Temporal.Cancellation.create
+  match ← defaultService.listWorkflowExecutions
+      defaultCancellation (listRequest) with
+  | .error (.transport .channelClosed) => pure ()
+  | _ => fail "default List capability did not fail closed"
+  match ← defaultService.countWorkflowExecutions
+      defaultCancellation countRequest with
+  | .error (.transport .channelClosed) => pure ()
+  | _ => fail "default Count capability did not fail closed"
+  expect (!(← defaultCancellation.isCancelled))
+    "fail-closed visibility defaults consumed caller cancellation"
+
+  let expected := Grpc.Status.error .resourceExhausted "visibility overloaded"
+  let peer := Client.ofTrustedInvoker {
+    invoke := fun _ _ _ _ _ _ => pure (.error (.rpc expected))
+  }
+  match ← WorkflowClient.listWorkflowExecutions
+      peer (← Temporal.Cancellation.create) (listRequest) with
+  | .error error =>
+      expectEq error.peerStatus? (some expected)
+        "List peer status was not preserved exactly"
+  | .ok _ => fail "List peer failure was accepted"
+  match ← WorkflowClient.countWorkflowExecutions
+      peer (← Temporal.Cancellation.create) countRequest with
+  | .error error =>
+      expectEq error.peerStatus? (some expected)
+        "Count peer status was not preserved exactly"
+  | .ok _ => fail "Count peer failure was accepted"
+
 private def testQueryValidationAndResponseShape : IO Unit := do
   let h ← harness
   h.queryResponse.set {
@@ -1312,6 +1626,8 @@ def run : IO Unit := do
   testCancellableStartCapability
   testCancellableStartFailureParity
   testMethodsDeadlinesCancellationAndRequests
+  testVisibilityMethodsPaginationAndCanonicalResponses
+  testVisibilityValidationAndPeerErrors
   testQueryValidationAndResponseShape
   testEmptyAndTerminalHistoryMapping
   testCloseEnvelopeValidation
