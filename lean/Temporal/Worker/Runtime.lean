@@ -197,6 +197,10 @@ abbrev ActivityCancellationInfo :=
   Temporal.Worker.Liveness.CancellationInfo
 
 structure ActivityContext where
+  /--
+  Polled task. Runtime and registry dispatch normalize absent input to an
+  explicit empty `Payloads` value before invoking an Activity handler.
+  -/
   task : ActivityTask
   shutdown : Temporal.Cancellation
   /-- Fresh cancellation authority owned by this exact Activity execution. -/
@@ -346,6 +350,15 @@ task-local terminal reply — never a worker-fatal error.
 
 private def failureReply (detail : String) : ActivityReply :=
   .failed (Temporal.Payloads.failureOf detail)
+
+/--
+An absent protobuf `Payloads` message is the canonical zero-argument Activity
+input, not malformed work. Normalize it at handler-dispatch boundaries so
+typed registry codecs and low-level handlers observe the same explicit empty
+value; the operation is idempotent for direct registry dispatch.
+-/
+private def canonicalizeActivityInput (task : ActivityTask) : ActivityTask :=
+  { task with input := some (task.input.getD {}) }
 
 /--
 Settlement for a body interrupted locally (worker shutdown) without any
@@ -579,18 +592,17 @@ def dispatch
     (registry : Registry) (context : ActivityContext) :
     IO (Except String ActivityReply) := do
   let reply ← try
-    match context.task.input with
-    | none =>
-        pure (failureReply "Temporal activity omitted its input payloads")
-    | some input =>
-        match context.task.activity_type with
-        | none => pure (failureReply "Temporal activity omitted its type")
-        | some activity =>
-            match registry.entries.find? (·.name == activity.name) with
-            | some entry => entry.run context input
-            | none =>
-                pure (failureReply
-                  s!"unsupported Temporal activity type '{activity.name}'")
+    let task := canonicalizeActivityInput context.task
+    let context := { context with task }
+    let input := task.input.getD {}
+    match task.activity_type with
+    | none => pure (failureReply "Temporal activity omitted its type")
+    | some activity =>
+        match registry.entries.find? (·.name == activity.name) with
+        | some entry => entry.run context input
+        | none =>
+            pure (failureReply
+              s!"unsupported Temporal activity type '{activity.name}'")
   catch _ =>
     pure (failureReply "the Temporal activity registry failed unexpectedly")
   pure (.ok reply)
@@ -2849,6 +2861,7 @@ private def handleActivityTask
     (signals : StopSignals)
     (task : ActivityTask) :
     IO (Except Error Unit) := do
+  let task := canonicalizeActivityInput task
   if task.task_token.isEmpty then
     return .error (.localFailure .activityPoll
       "Temporal returned an activity task without a task token")
@@ -2860,8 +2873,7 @@ private def handleActivityTask
       (.failed { «message» := primary.detail })
     return .error primary
   let resourceId := resourceId?.getD ""
-  if task.workflow_type.isNone || task.activity_type.isNone ||
-      task.input.isNone then
+  if task.workflow_type.isNone || task.activity_type.isNone then
     let primary := Error.localFailure .activityPoll
       "Temporal returned a malformed activity task"
     settleActivityOrAbandon runtime task resourceId
@@ -3133,7 +3145,7 @@ private def exactWorkflowExecution
 
 private def wellFormedEagerActivityTask (task : ActivityTask) : Bool :=
   !task.task_token.isEmpty && !task.activity_id.isEmpty &&
-    task.workflow_type.isSome && task.activity_type.isSome && task.input.isSome
+    task.workflow_type.isSome && task.activity_type.isSome
 
 private def eagerActivityIdCounts
     (tasks : Array ActivityTask) : Std.HashMap String Nat :=

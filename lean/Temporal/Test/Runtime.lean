@@ -3149,18 +3149,22 @@ private def testMalformedActivityTaskSettlesExactToken : IO Unit := do
   let workflowExited : IO.Promise (Option Unit) ← IO.Promise.new
   let workflowCalls ← IO.mkRef (0 : Nat)
   let delivered ← IO.mkRef false
+  let handlerCalls ← IO.mkRef (0 : Nat)
   let failedRequests ← IO.mkRef
     (#[] : Array
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
   let token := ByteArray.mk #[0x41, 0x00, 0xff, 0x00]
+  let malformed := {
+    activityTask with
+    task_token := token
+    activity_type := none
+    input := none
+  }
   let pollActivity := fun cancellation _ => do
     if !(← delivered.get) then
       delivered.set true
       awaitSignal workflowEntered
-      pure (.ok (some {
-        task_token := token
-        workflow_execution := some { workflow_id := workflowResourceId }
-      }))
+      pure (.ok (some malformed))
     else
       Temporal.Cancellation.wait cancellation
       pure (.error cancelled)
@@ -3175,7 +3179,13 @@ private def testMalformedActivityTaskSettlesExactToken : IO Unit := do
       failedRequests.modify (·.push request)
       pure (.ok ())
   }
-  let owner ← match ← (runtime service).start with
+  let malformedHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    activity := fun _ => do
+      handlerCalls.modify (· + 1)
+      pure (.ok (.completed none))
+  }
+  let owner ← match ← (runtime service malformedHandlers).start with
     | .ok owner => pure owner
     | .error error => fail s!"malformed activity worker start failed: {repr error}"
   match ← owner.await with
@@ -3189,6 +3199,8 @@ private def testMalformedActivityTaskSettlesExactToken : IO Unit := do
     "malformed activity task was not settled exactly once"
   expect (requests[0]!.task_token == token)
     "malformed activity settlement changed the opaque task token"
+  expectEq (← handlerCalls.get) 0
+    "an Activity missing only its activity type reached the user handler"
   match ← owner.close with
   | .error _ => pure ()
   | .ok () => fail "malformed activity owner close lost the failure"
@@ -3657,9 +3669,7 @@ private def testEligibleEagerActivitiesExecuteAndReleaseUnusedReservation :
     workflow_type := some { name := exampleWorkflowType }
     activity_type := some { name := exampleActivityType }
     activity_id := "eager-first"
-    input := some {
-      payloads := #[Temporal.Payloads.stringPayload "eager-input"]
-    }
+    input := none
   }
   let pollWorkflow := fun cancellation _ => do
     if !(← workflowDelivered.get) then
@@ -3691,17 +3701,25 @@ private def testEligibleEagerActivitiesExecuteAndReleaseUnusedReservation :
   let registry := Temporal.Worker.Runtime.Registry.empty
   let some registry := registry.register?
       exampleActivityType
-      (fun input => Temporal.Payloads.stringAt input.payloads 0 "eager input")
+      (fun input =>
+        if input.payloads.isEmpty then
+          .ok ()
+        else
+          .error (.payloadCount "eager input" 0 input.payloads.size))
       (fun value => {
         payloads := #[Temporal.Payloads.stringPayload value]
       })
-      (fun value context _ => do
+      (fun _ context _ => do
         activityHandlerCalls.modify (· + 1)
         expect (context.task.task_token == returned.task_token)
           "eager Activity execution changed the returned task token"
         expectEq context.task.activity_id returned.activity_id
           "eager Activity execution changed the returned activity ID"
-        pure (.ok (value ++ "-eager")))
+        let some input := context.task.input
+          | fail "eager Activity handler observed absent input after normalization"
+        expect input.payloads.isEmpty
+          "eager Activity handler observed nonempty canonical zero arguments"
+        pure (.ok "empty-eager"))
     | fail "eager Activity registration was rejected"
   let workflowHandler :=
     Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback fun _ =>
@@ -3775,7 +3793,7 @@ private def testEligibleEagerActivitiesExecuteAndReleaseUnusedReservation :
     | fail "eager Activity completion omitted its result payloads"
   match Temporal.Payloads.stringAt result.payloads 0 "eager result" with
   | .ok value =>
-      expectEq value "eager-input-eager"
+      expectEq value "empty-eager"
         "eager Activity completion changed its registry result"
   | .error error =>
       fail s!"eager Activity completion returned invalid payloads: {repr error}"
@@ -4553,6 +4571,104 @@ private def testUnexpectedMalformedEagerDoesNotAbandonLaterToken : IO Unit := do
     "unexpected eager settlement abandoned the later token"
   expect (← reports.get).isEmpty
     "successfully failed eager tokens were falsely reported as abandoned"
+
+private def testOrdinaryAbsentActivityInputIsCanonicalized : IO Unit := do
+  let activityPolls ← IO.mkRef (0 : Nat)
+  let handlerCalls ← IO.mkRef (0 : Nat)
+  let activityRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityPollExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let completed : IO.Promise (Option Unit) ← IO.Promise.new
+  let completions ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
+  let failures ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
+  let exact := {
+    activityTask with
+    task_token := ByteArray.mk #[0x91, 0x00, 0xfe, 0x92]
+    activity_id := "ordinary-zero-arguments"
+    input := none
+  }
+  let pollActivity := fun cancellation _ => do
+    let call ← activityPolls.modifyGet fun value => (value, value + 1)
+    if call == 0 then
+      pure (.ok (some exact))
+    else
+      activityRepoll.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      activityPollExited.resolve (some ())
+      pure (.error cancelled)
+  let base := baseService
+    (fun _ _ => fail "an Activity-only worker polled Workflow Tasks")
+    pollActivity
+  let service : Service := {
+    base with
+    completeActivityTask := fun request => do
+      completions.modify (·.push request)
+      completed.resolve (some ())
+      pure (.ok ())
+    failActivityTask := fun request => do
+      failures.modify (·.push request)
+      pure (.ok ())
+  }
+  let lowLevelHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    pollerMode := .activityOnly
+    activity := fun context => do
+      handlerCalls.modify (· + 1)
+      expect (context.task.task_token == exact.task_token)
+        "ordinary zero-argument Activity changed its task token"
+      let some input := context.task.input
+        | fail "ordinary low-level handler observed absent Activity input"
+      expect input.payloads.isEmpty
+        "ordinary low-level handler observed nonempty zero arguments"
+      pure (.ok (.completed (some {})))
+  }
+  let owner ← match ← (runtime service lowLevelHandlers {} 1).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"ordinary zero-argument Activity worker failed to start: {repr error}"
+  awaitSignal completed
+  awaitSignal activityRepoll
+  let active ← waitForActivityOwnership owner 1
+  expect active.valid
+    "ordinary zero-argument execution violated the Activity supervisor invariant"
+  expectEq active.reservedSequences.length 1
+    "ordinary zero-argument repoll escaped private reservation custody"
+  expectEq active.pendingSequences []
+    "ordinary zero-argument repoll became reaper-visible"
+  expectEq active.claimedSequences []
+    "ordinary zero-argument repoll was claimed without a task"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"ordinary zero-argument Activity worker close failed: {repr error}"
+  awaitSignal activityPollExited
+  let closed ← owner.activitySupervisorSnapshot
+  expect closed.valid
+    "ordinary zero-argument close violated the Activity supervisor invariant"
+  expectEq closed.owned 0
+    "ordinary zero-argument close retained Activity ownership"
+  expectEq closed.reservedSequences []
+    "ordinary zero-argument close retained private reservation custody"
+  expectEq closed.pendingSequences []
+    "ordinary zero-argument close retained pending ownership"
+  expectEq closed.claimedSequences []
+    "ordinary zero-argument close retained claimed ownership"
+  expectEq (← handlerCalls.get) 1
+    "ordinary zero-argument Activity did not execute exactly once"
+  let completedRequests ← completions.get
+  expectEq completedRequests.size 1
+    "ordinary zero-argument Activity was not completed exactly once"
+  expect (completedRequests[0]!.task_token == exact.task_token)
+    "ordinary zero-argument completion changed the opaque task token"
+  let some result := completedRequests[0]!.result
+    | fail "ordinary zero-argument completion omitted its result payloads"
+  expect result.payloads.isEmpty
+    "ordinary zero-argument completion fabricated a result payload"
+  expectEq (← failures.get).size 0
+    "ordinary zero-argument Activity was failed instead of completed"
 
 private def testOrdinaryActivityRepollsWhileBodyBlocksAndCloseJoins :
     IO Unit := do
@@ -5955,6 +6071,7 @@ private def testRegistryRegistrationIsUnambiguous : IO Unit := do
 private def testRegistryRoutesByActivityTypeWithDecodedInputs : IO Unit := do
   let echoInputs ← IO.mkRef (#[] : Array String)
   let reverseInputs ← IO.mkRef (#[] : Array String)
+  let zeroArgumentCalls ← IO.mkRef (0 : Nat)
   let registry := Temporal.Worker.Runtime.Registry.empty (livenessEffects := fastLiveness)
   let some registry := registry.register? "EchoActivity" echoDecode echoEncode
       (fun value _ _ => do
@@ -5966,6 +6083,22 @@ private def testRegistryRoutesByActivityTypeWithDecodedInputs : IO Unit := do
         reverseInputs.modify (·.push value)
         pure (.ok (String.ofList value.toList.reverse)))
     | fail "reverse registration was rejected"
+  let some registry := registry.register?
+      "ZeroArgumentActivity"
+      (fun input =>
+        if input.payloads.isEmpty then
+          .ok ()
+        else
+          .error (.payloadCount "activity arguments" 0 input.payloads.size))
+      echoEncode
+      (fun _ context _ => do
+        zeroArgumentCalls.modify (· + 1)
+        let some input := context.task.input
+          | fail "registered zero-argument Activity observed absent input"
+        expect input.payloads.isEmpty
+          "registered zero-argument Activity observed nonempty input"
+        pure (.ok "zero"))
+    | fail "zero-argument registration was rejected"
   let shutdown ← Temporal.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
   let echoContext ← registryContext
@@ -5982,10 +6115,19 @@ private def testRegistryRoutesByActivityTypeWithDecodedInputs : IO Unit := do
     | .error detail => fail s!"reverse dispatch failed: {detail}"
   expectEq (← replyDocument reverseReply) "dcba"
     "reverse activity result payload changed"
+  let zeroContext ← registryContext
+    (registryTask "ZeroArgumentActivity" none) shutdown heartbeats
+  let zeroReply ← match ← registry.dispatch zeroContext with
+    | .ok reply => pure reply
+    | .error detail => fail s!"zero-argument dispatch failed: {detail}"
+  expectEq (← replyDocument zeroReply) "zero"
+    "zero-argument Activity result payload changed"
   expectEq (← echoInputs.get) #["abc"]
     "echo handler did not receive exactly its decoded input"
   expectEq (← reverseInputs.get) #["abcd"]
     "reverse handler did not receive exactly its decoded input"
+  expectEq (← zeroArgumentCalls.get) 1
+    "absent input did not execute the registered zero-argument Activity once"
 
 private def testRegistryTaskLocalFailureShapes : IO Unit := do
   let handlerCalls ← IO.mkRef (0 : Nat)
@@ -6008,8 +6150,8 @@ private def testRegistryTaskLocalFailureShapes : IO Unit := do
     "unsupported Temporal activity type 'UnknownActivity'"
     "an unroutable activity type changed its failure shape"
   expectFailedReply (← dispatchReply (registryTask "EchoActivity" none))
-    "omitted its input payloads"
-    "a missing-input task changed its failure shape"
+    "payload was invalid"
+    "canonical empty input bypassed the registered codec"
   expectFailedReply (← dispatchReply {
       activityTask with
       activity_type := none
@@ -6018,9 +6160,11 @@ private def testRegistryTaskLocalFailureShapes : IO Unit := do
     "omitted its type"
     "a missing-type task changed its failure shape"
   expectFailedReply
-    (← dispatchReply (registryTask "EchoActivity" (some { payloads := #[] })))
+    (← dispatchReply (registryTask "EchoActivity" (some {
+      payloads := #[{}]
+    })))
     "payload was invalid"
-    "a malformed payload changed its failure shape"
+    "a malformed nonempty payload changed its failure shape"
   expectEq (← handlerCalls.get) 0
     "a malformed or unroutable task reached a registered handler"
 
@@ -7060,6 +7204,7 @@ def main : IO Unit := do
   testDuplicateEagerTokenIsContainedOnceAndFailsClosed
   testUnexpectedEagerTasksFailWithoutWaitingForCapacity
   testUnexpectedMalformedEagerDoesNotAbandonLaterToken
+  testOrdinaryAbsentActivityInputIsCanonicalized
   testOrdinaryActivityRepollsWhileBodyBlocksAndCloseJoins
   testCapacityBackpressureWaitsBeforeSecondPoll
   testShutdownWhileCapacityWaitingJoinsCleanly
