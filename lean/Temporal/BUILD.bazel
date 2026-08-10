@@ -43,3 +43,10 @@ lean_library(
     ],
     strip_module_prefix = "lean",
 )
+
+lean_library(
+    name = "activity",
+    srcs = ["Activity.lean"],
+    deps = [":payloads"],
+    strip_module_prefix = "lean",
+)

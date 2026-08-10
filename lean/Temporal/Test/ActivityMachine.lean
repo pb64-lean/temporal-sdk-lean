@@ -54,20 +54,41 @@ private def completedAttributes
   started_event_id := startedEventId
 }
 
+private def failedCause : Failure := {
+  «message» := "activity failed"
+  source := "activity-worker"
+  failure_info := some (.application_failure_info {
+    «type» := "ExampleActivityFailure"
+    non_retryable := true
+  })
+}
+
 private def failedAttributes
     (scheduledEventId : Int64 := 10)
     (startedEventId : Int64 := 11) : FailedAttributes := {
-  failure := some { «message» := "activity failed" }
+  failure := some failedCause
   scheduled_event_id := scheduledEventId
   started_event_id := startedEventId
+  identity := "failure-worker"
+  retry_state := .RETRY_STATE_NON_RETRYABLE_FAILURE
+}
+
+private def timedOutCause : Failure := {
+  «message» := "activity timed out"
+  source := "temporal-server"
+  failure_info := some (.timeout_failure_info {
+    timeout_type := .TIMEOUT_TYPE_START_TO_CLOSE
+  })
 }
 
 private def timedOutAttributes
     (scheduledEventId : Int64 := 10)
-    (startedEventId : Int64 := 11) : TimedOutAttributes := {
-  failure := some { «message» := "activity timed out" }
+    (startedEventId : Int64 := 11)
+    (failure : Option Failure := some timedOutCause) : TimedOutAttributes := {
+  failure
   scheduled_event_id := scheduledEventId
   started_event_id := startedEventId
+  retry_state := .RETRY_STATE_TIMEOUT
 }
 
 private def cancelRequestedAttributes
@@ -75,14 +96,19 @@ private def cancelRequestedAttributes
   scheduled_event_id := scheduledEventId
 }
 
+private def cancellationDetails (value : String) : Payloads := {
+  payloads := #[{ data := value.toUTF8 }]
+}
+
 private def canceledAttributes
     (latestCancelRequestedEventId : Int64 := 12)
     (scheduledEventId : Int64 := 10)
     (startedEventId : Int64 := 11) : CanceledAttributes := {
-  details := some { payloads := #[] }
+  details := some (cancellationDetails "server cancellation")
   latest_cancel_requested_event_id := latestCancelRequestedEventId
   scheduled_event_id := scheduledEventId
   started_event_id := startedEventId
+  identity := "cancel-worker"
 }
 
 private def fresh (policy : CancellationPolicy) : IO Machine :=
@@ -123,16 +149,62 @@ private def expectResolutionHeader
       pure resolution.resolution
   | _ => fail s!"{detail}: wrong activation job variant"
 
+private def expectActivityWrapper
+    (failure : Failure) (expectedMessage : String)
+    (expectedScheduledEventId expectedStartedEventId : Int64)
+    (expectedIdentity : String) (expectedRetryState : RetryState)
+    (detail : String) : IO (Option Failure) := do
+  expect (failure.«message» == expectedMessage)
+    s!"{detail}: wrong Activity wrapper message"
+  expect (failure.source.isEmpty && failure.stack_trace.isEmpty &&
+      failure.encoded_attributes.isNone)
+    s!"{detail}: Activity wrapper invented diagnostic fields"
+  match failure.failure_info with
+  | some (.activity_failure_info info) =>
+      expect (info.scheduled_event_id == expectedScheduledEventId &&
+          info.started_event_id == expectedStartedEventId &&
+          info.identity == expectedIdentity &&
+          info.activity_type.map (·.name) == some "example.Activity" &&
+          info.activity_id == "activity-1" &&
+          info.retry_state == expectedRetryState)
+        s!"{detail}: ActivityFailureInfo fields changed"
+  | _ => fail s!"{detail}: wrapper omitted ActivityFailureInfo"
+  pure failure.cause
+
 private def expectCanceledJob
     (job : Activation.Job) (expectedSource : Option Int64)
+    (expectedScheduledEventId expectedStartedEventId : Int64)
+    (expectedIdentity : String) (expectedDetail : Option ByteArray)
     (detail : String) : IO Unit := do
   let resolution ← expectResolutionHeader job expectedSource detail
   match resolution with
   | .canceled failure =>
-      match failure.failure_info with
-      | some (.canceled_failure_info _) => pure ()
+      let cause ← expectActivityWrapper failure "Activity cancelled"
+        expectedScheduledEventId expectedStartedEventId expectedIdentity
+        .RETRY_STATE_CANCEL_REQUESTED detail
+      let some cause := cause
+        | fail s!"{detail}: cancellation wrapper omitted its cause"
+      expect (cause.«message».isEmpty && cause.source.isEmpty &&
+          cause.stack_trace.isEmpty && cause.encoded_attributes.isNone &&
+          cause.cause.isNone)
+        s!"{detail}: canceled cause invented diagnostic fields"
+      match cause.failure_info with
+      | some (.canceled_failure_info info) =>
+          expect info.identity.isEmpty
+            s!"{detail}: CanceledFailureInfo invented an identity"
+          match info.details, expectedDetail with
+          | none, none => pure ()
+          | some details, some expected =>
+              expect (details.payloads.size == 1)
+                s!"{detail}: cancellation details changed payload count"
+              let some payload := details.payloads[0]?
+                | fail s!"{detail}: cancellation details omitted its payload"
+              expect (payload.data == expected && payload.metadata.isEmpty &&
+                  payload.external_payloads.isEmpty)
+                s!"{detail}: cancellation detail payload changed"
+          | _, _ => fail s!"{detail}: cancellation details presence changed"
       | _ =>
-          fail s!"{detail}: cancellation failure lacked cancellation metadata"
+          fail s!"{detail}: cause omitted CanceledFailureInfo"
   | _ => fail s!"{detail}: wrong Activity resolution"
 
 private def testScheduleAndStableIdentity : IO Unit := do
@@ -185,7 +257,8 @@ private def testCancelBeforeSend : IO Unit := do
     expect (transition.commands.isEmpty && transition.jobs.size == 1)
       "cancel-before-send did not elide the schedule and resolve once"
     match transition.jobs[0]? with
-    | some job => expectCanceledJob job none "cancel-before-send"
+    | some job =>
+        expectCanceledJob job none 0 0 "" none "cancel-before-send"
     | none => fail "cancel-before-send omitted its resolution"
 
 private def testCancellationPolicies : IO Unit := do
@@ -231,8 +304,23 @@ private def testCancellationPolicies : IO Unit := do
       expect transition.machine.resolutionDelivered
         "immediate cancellation did not mark its resolution delivered"
       match transition.jobs[0]? with
-      | some job => expectCanceledJob job none "immediate cancellation"
+      | some job =>
+          expectCanceledJob job none 0 0 "" none "immediate cancellation"
       | none => fail "immediate cancellation omitted its resolution"
+
+  for policy in #[.tryCancel, .abandon] do
+    let running ← active policy
+    let details := cancellationDetails "synthetic cancellation"
+    let transition ← getOk "canceling a started Activity failed"
+      (running.requestCancellation (some details))
+    expect (transition.jobs.size == 1)
+      "started immediate cancellation did not resolve once"
+    match transition.jobs[0]? with
+    | some job =>
+        expectCanceledJob job none 0 0 ""
+          (some "synthetic cancellation".toUTF8)
+          "started immediate cancellation"
+    | none => fail "started immediate cancellation omitted its resolution"
 
   let waiting ← active .waitCancellationCompleted
   let requested ← getOk "requesting wait-policy cancellation failed"
@@ -241,13 +329,16 @@ private def testCancellationPolicies : IO Unit := do
     (requested.machine.applyCancelRequested 12 cancelRequestedAttributes)
   expect (recorded.jobs.isEmpty && recorded.commands.isEmpty)
     "cancel-request acknowledgement produced frontend effects"
+  let cancellationEvent := canceledAttributes
   let canceled ← getOk "recording Activity cancellation failed"
-    (recorded.machine.applyCanceled 13 canceledAttributes)
+    (recorded.machine.applyCanceled 13 cancellationEvent)
   expectState canceled.machine .terminal "confirmed Activity cancellation"
   expect (canceled.jobs.size == 1 && canceled.commands.isEmpty)
     "confirmed wait-policy cancellation did not resolve once"
   match canceled.jobs[0]? with
-  | some job => expectCanceledJob job (some 13) "confirmed cancellation"
+  | some job =>
+      expectCanceledJob job (some 13) 10 11 cancellationEvent.identity
+        (some "server cancellation".toUTF8) "confirmed cancellation"
   | none => fail "confirmed cancellation omitted its resolution"
 
 private inductive Race where
@@ -275,11 +366,37 @@ private def expectRaceResolution
   | .completion, .completed result =>
       expect result.isSome "late completion discarded its result"
   | .failure, .failed failure =>
-      expect (failure.«message» == "activity failed")
-        "late failure changed its failure"
+      let cause ← expectActivityWrapper failure "Activity task failed"
+        10 11 "failure-worker" .RETRY_STATE_NON_RETRYABLE_FAILURE
+        "late failure"
+      let some cause := cause
+        | fail "late failure omitted the event failure cause"
+      expect (cause.«message» == "activity failed" &&
+          cause.source == "activity-worker" && cause.stack_trace.isEmpty &&
+          cause.encoded_attributes.isNone && cause.cause.isNone)
+        "late failure changed the event failure cause"
+      match cause.failure_info with
+      | some (.application_failure_info info) =>
+          expect (info.«type» == "ExampleActivityFailure" &&
+              info.non_retryable && info.details.isNone &&
+              info.next_retry_delay.isNone)
+            "late failure changed its ApplicationFailureInfo cause"
+      | _ => fail "late failure changed the event failure-info cause"
   | .timeout, .timedOut failure =>
-      expect (failure.«message» == "activity timed out")
-        "late timeout changed its failure"
+      let cause ← expectActivityWrapper failure "Activity task timed out"
+        10 11 "" .RETRY_STATE_TIMEOUT "late timeout"
+      let some cause := cause
+        | fail "late timeout omitted the event failure cause"
+      expect (cause.«message» == "activity timed out" &&
+          cause.source == "temporal-server" && cause.stack_trace.isEmpty &&
+          cause.encoded_attributes.isNone && cause.cause.isNone)
+        "late timeout changed the event failure cause"
+      match cause.failure_info with
+      | some (.timeout_failure_info info) =>
+          expect (info.timeout_type == .TIMEOUT_TYPE_START_TO_CLOSE &&
+              info.last_heartbeat_details.isNone)
+            "late timeout changed its TimeoutFailureInfo cause"
+      | _ => fail "late timeout changed the event failure-info cause"
   | _, _ => fail s!"late {repr race}: wrong Activity resolution"
 
 private def testTerminalRacesAfterCancellation : IO Unit := do
@@ -418,13 +535,24 @@ private def testDuplicateAndIllegalTransitions : IO Unit := do
     })
     (.missingFailure .failed 21)
     "failure event without Failure"
-  expectError
-    (running.applyTimedOut 22 {
-      scheduled_event_id := 10
-      started_event_id := 11
-    })
-    (.missingFailure .timedOut 22)
-    "timeout event without Failure"
+  let noCauseTimeout ← getOk "timeout event without Failure was rejected"
+    (running.applyTimedOut 22
+      (timedOutAttributes (failure := none)))
+  expect (noCauseTimeout.jobs.size == 1)
+    "timeout event without Failure omitted its resolution"
+  match noCauseTimeout.jobs[0]? with
+  | some job =>
+      let resolution ← expectResolutionHeader job (some 22)
+        "timeout event without Failure"
+      match resolution with
+      | .timedOut failure =>
+          let cause ← expectActivityWrapper failure
+            "Activity task timed out" 10 11 "" .RETRY_STATE_TIMEOUT
+            "timeout event without Failure"
+          expect cause.isNone
+            "timeout event without Failure invented a cause"
+      | _ => fail "timeout event without Failure changed resolution kind"
+  | none => fail "timeout event without Failure omitted its resolution job"
 
   let requested ← getOk "preparing duplicate cancellation failed"
     running.requestCancellation

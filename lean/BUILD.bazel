@@ -8,6 +8,7 @@ lean_library(
     name = "temporal",
     srcs = ["Temporal.lean"],
     deps = [
+        "//lean/Temporal:activity",
         "//lean/Temporal:cancellation",
         "//lean/Temporal:failure",
         "//lean/Temporal:identifiers",

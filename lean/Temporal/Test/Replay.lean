@@ -122,6 +122,33 @@ private def testOrderedMatchingAndCompatibleDrift : IO Unit := do
       { commandIndex := 1, eventId := 7, kind := .startTimer }
     ]) "recorded command order or match IDs changed"
 
+private def testDuplicateActivityIdsMatchPositionally : IO Unit := do
+  let intents := #[
+    scheduleActivity "duplicate" "A",
+    scheduleActivity "duplicate" "B"
+  ]
+  let matched ← match matchRecordedCommands intents 4 #[
+      activityScheduled 5 4 "duplicate" "A",
+      activityScheduled 6 4 "duplicate" "B"
+    ] with
+    | .ok matched => pure matched
+    | .error error =>
+        fail s!"duplicate Activity IDs failed positional replay: {repr error}"
+  expect (matched == #[
+      { commandIndex := 0, eventId := 5, kind := .scheduleActivity },
+      { commandIndex := 1, eventId := 6, kind := .scheduleActivity }
+    ]) "duplicate Activity IDs were not matched in command order"
+
+  expectError (matchRecordedCommands intents 4 #[
+      activityScheduled 5 4 "duplicate" "B",
+      activityScheduled 6 4 "duplicate" "A"
+    ])
+    (fun
+      | .operationIdentityMismatch 5 0 .scheduleActivity "activity_type" =>
+          true
+      | _ => false)
+    "duplicate Activity IDs allowed Activity types to be reordered"
+
 private def testKindAndOrderMismatch : IO Unit := do
   expectError (matchRecordedCommands #[startTimer "t"] 4 #[
       activityScheduled 5 4 "a" "A"
@@ -564,6 +591,7 @@ private def testUpdateProtocolCorrelationAcrossTasks : IO Unit := do
 
 def run : IO Unit := do
   testOrderedMatchingAndCompatibleDrift
+  testDuplicateActivityIdsMatchPositionally
   testKindAndOrderMismatch
   testMissingUnexpectedAndIdentityMismatch
   testWorkflowTaskCorrelationAndTerminalFamily

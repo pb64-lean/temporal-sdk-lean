@@ -126,6 +126,8 @@ def build
     workflowId
     runId
     workflowType
+    workflowTaskQueue :=
+      task.workflow_execution_task_queue.map (fun queue => queue.name) |>.getD ""
     workflowTaskStartedEventId := some boundary.startedEventId
     timestamp := boundary.timestamp
     replaying := chunk.replayActivation
@@ -169,6 +171,8 @@ def buildQuerySnapshot
     workflowId
     runId
     workflowType
+    workflowTaskQueue :=
+      task.workflow_execution_task_queue.map (fun queue => queue.name) |>.getD ""
     workflowTaskStartedEventId := none
     timestamp := replayBoundary.timestamp
     -- An all-Query activation evaluates its Query job against the immutable

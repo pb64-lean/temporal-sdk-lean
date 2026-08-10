@@ -277,6 +277,8 @@ structure Metadata where
   workflowId : String
   runId : String
   workflowType : String
+  /-- Normal Workflow Task Queue which owns this execution. -/
+  workflowTaskQueue : String := ""
   workflowTaskStartedEventId : Option EventId
   timestamp : WorkflowTimestamp
   replaying : Bool

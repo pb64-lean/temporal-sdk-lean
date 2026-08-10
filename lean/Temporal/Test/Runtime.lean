@@ -6752,6 +6752,30 @@ private def echoEncode (value : String) : EnvelopePayloads :=
 private def echoInput (value : String) : EnvelopePayloads :=
   { payloads := #[Temporal.Payloads.stringPayload value] }
 
+private def taggedCodec
+    (tag context : String) : Temporal.Payloads.Codec String := {
+  encode := fun value => {
+    payloads := #[
+      Temporal.Payloads.stringPayload tag,
+      Temporal.Payloads.stringPayload value
+    ]
+  }
+  decode := fun payloads => do
+    if payloads.payloads.size != 2 then
+      throw (.payloadCount context 2 payloads.payloads.size)
+    let observedTag ← Temporal.Payloads.stringAt payloads.payloads 0 "tag"
+    if observedTag != tag then
+      throw (.invalidResult s!"{context} tag")
+    Temporal.Payloads.stringAt payloads.payloads 1 "value"
+}
+
+private def sharedActivityDefinition :
+    Temporal.Activity.Definition String String := {
+  name := "SharedContractActivity"
+  inputCodec := taggedCodec "shared-input" "shared Activity input"
+  outputCodec := taggedCodec "shared-output" "shared Activity output"
+}
+
 private def registryTask
     (activityName : String)
     (input : Option EnvelopePayloads := some (echoInput "abc")) :
@@ -6819,6 +6843,49 @@ private def testRegistryRegistrationIsUnambiguous : IO Unit := do
     | fail "a second distinct activity registration was rejected"
   expectEq both.names #[exampleActivityType, "SecondActivity"]
     "registration order or names changed"
+
+private def testRegistrySharedDefinitionUsesExactContract : IO Unit := do
+  let observedInputs ← IO.mkRef (#[] : Array String)
+  let handler : Temporal.Worker.Runtime.ActivityHandler String String :=
+    fun value _ _ => do
+      observedInputs.modify (·.push value)
+      pure (.ok (value ++ "-handled"))
+  let some registry :=
+      (Temporal.Worker.Runtime.Registry.empty).registerDefinition?
+        sharedActivityDefinition handler
+    | fail "a shared Activity definition was rejected"
+  expectEq registry.names #[sharedActivityDefinition.name]
+    "shared Activity registration changed the definition name"
+  expect ((registry.registerDefinition? sharedActivityDefinition handler).isNone)
+    "shared Activity registration bypassed duplicate-name rejection"
+  let unsafeDefinition := { sharedActivityDefinition with name := " " }
+  expect (((Temporal.Worker.Runtime.Registry.empty).registerDefinition?
+      unsafeDefinition handler).isNone)
+    "shared Activity registration bypassed name validation"
+
+  let shutdown ← Temporal.Cancellation.create
+  let heartbeats ← IO.mkRef (0 : Nat)
+  let encodedInput := sharedActivityDefinition.inputCodec.encode "contract-input"
+  let context ← registryContext
+    (registryTask sharedActivityDefinition.name (some encodedInput))
+    shutdown heartbeats
+  let reply ← match ← registry.dispatch context with
+    | .ok reply => pure reply
+    | .error detail => fail s!"shared Activity dispatch failed: {detail}"
+  match reply with
+  | .completed (some encodedOutput) =>
+      match sharedActivityDefinition.outputCodec.decode encodedOutput with
+      | .ok value =>
+          expectEq value "contract-input-handled"
+            "shared Activity output did not round-trip through its definition"
+      | .error error =>
+          fail s!"shared Activity output codec rejected its result: {repr error}"
+  | .completed none => fail "shared Activity dispatch omitted its encoded output"
+  | .failed failure =>
+      fail s!"shared Activity dispatch unexpectedly failed: {failure.«message»}"
+  | .canceled _ => fail "shared Activity dispatch unexpectedly canceled"
+  expectEq (← observedInputs.get) #["contract-input"]
+    "shared Activity dispatch did not use the definition input codec exactly once"
 
 private def testRegistryRoutesByActivityTypeWithDecodedInputs : IO Unit := do
   let echoInputs ← IO.mkRef (#[] : Array String)
@@ -7983,6 +8050,7 @@ def main : IO Unit := do
   testStartupGenerationFailureFailsStartSynchronously
   testConnectionAuthorityRebindsQueueAndIdentity
   testRegistryRegistrationIsUnambiguous
+  testRegistrySharedDefinitionUsesExactContract
   testRegistryRoutesByActivityTypeWithDecodedInputs
   testRegistryTaskLocalFailureShapes
   testRegistryPlainStringFailureStaysMessageOnly

@@ -1,4 +1,5 @@
 import Temporal.Json
+import Temporal.Activity
 import Temporal.Cancellation
 import Temporal.Failure
 import Temporal.Identifiers
@@ -69,6 +70,8 @@ replay foundation. The Worker supports bounded sticky execution with
 incremental replay and full-history cache-miss recovery, plus capacity-reserved
 same-queue eager Activity execution with exact response correlation and
 capability-gated, exact-size Workflow Task completion pagination.
+Server Activities share one typed name/input/output contract between Workflow
+invocation and Worker registration, with canonical result-failure envelopes.
 The Local Activity foundation provides Core-compatible durable markers, typed
 registration, bounded local retry execution, and retained streaming ownership
 across forced heartbeat Workflow Tasks, including durable pre-handoff and

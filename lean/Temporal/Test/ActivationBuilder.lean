@@ -43,6 +43,10 @@ private def task (events : Array Event) : WorkflowTask := {
     run_id := "run-1"
   }
   workflow_type := some { name := "BuilderWorkflow" }
+  workflow_execution_task_queue := some {
+    name := "workflow-queue"
+    kind := Temporal.Proto.taskQueueKindNormal
+  }
   history := some { events }
 }
 
@@ -69,6 +73,8 @@ private def testMetadataComesFromHistory : IO Unit := do
   expectEq activation.metadata.runId "run-1" "run ID was not copied"
   expectEq activation.metadata.workflowType "BuilderWorkflow"
     "Workflow type was not copied"
+  expectEq activation.metadata.workflowTaskQueue "workflow-queue"
+    "Workflow Task Queue was not copied"
   expectEq activation.metadata.workflowTaskAttempt 3
     "historical Workflow Task attempt was not used"
   expectEq activation.metadata.historyLength 2
@@ -77,6 +83,12 @@ private def testMetadataComesFromHistory : IO Unit := do
     "logical replay flag was not copied"
   expectEq activation.metadata.timestamp.seconds 1_700_000_000
     "host-independent Workflow time changed"
+  let queryActivation ← match buildQuerySnapshot "default" (task events)
+      chunk #[] with
+    | .ok activation => pure activation
+    | .error error => fail s!"valid Query activation failed: {repr error}"
+  expectEq queryActivation.metadata.workflowTaskQueue "workflow-queue"
+    "Query activation lost the Workflow Task Queue"
 
 private def expectError
     (actual : Except Temporal.Workflow.ActivationBuilder.Error

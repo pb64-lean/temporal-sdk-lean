@@ -307,6 +307,7 @@ lean_library(
         ":deterministic",
         ":proto_replay",
         ":side_effect",
+        "//lean/Temporal:activity",
         "//lean/Temporal:payloads",
     ],
     strip_module_prefix = "lean",

@@ -1,3 +1,4 @@
+import Temporal.Activity
 import Temporal.Identifiers
 import Temporal.Payloads
 import Temporal.Worker.Capabilities
@@ -583,6 +584,17 @@ def register?
                   pure (.failed (Temporal.Payloads.failureOfError error))
       })
       registry.livenessEffects)
+
+/--
+Register one shared typed Activity definition. Name validation, duplicate
+handling, codec dispatch, and result encoding are exactly those of `register?`.
+-/
+def registerDefinition?
+    (registry : Registry)
+    (definition : Temporal.Activity.Definition Input Output)
+    (handler : ActivityHandler Input Output) : Option Registry :=
+  registry.register? definition.name definition.inputCodec.decode
+    definition.outputCodec.encode handler
 
 /--
 Route one polled activity task.  This dispatcher is exception-total at the

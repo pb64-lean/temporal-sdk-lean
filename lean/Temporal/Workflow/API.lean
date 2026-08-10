@@ -1,3 +1,4 @@
+import Temporal.Activity
 import Temporal.Payloads
 import Temporal.Workflow.Deterministic
 import Temporal.Workflow.ProtoReplay
@@ -90,6 +91,22 @@ structure Context where
   replaying : Bool := false
   markers : Array Activation.SideEffectMarker := #[]
   provider : SideEffect.Provider := SideEffect.Provider.pure
+  workflowTaskQueue : String := ""
+
+private def inheritActivityTaskQueue
+    (workflowTaskQueue : String) : Action.Action → Action.Action
+  | .createActivity seq policy attributes =>
+      if attributes.task_queue.isNone && !workflowTaskQueue.isEmpty then
+        .createActivity seq policy {
+          attributes with
+          task_queue := some {
+            name := workflowTaskQueue
+            kind := Temporal.Proto.taskQueueKindNormal
+          }
+        }
+      else
+        .createActivity seq policy attributes
+  | action => action
 
 private def recordedMarker?
     (markers : Array Activation.SideEffectMarker)
@@ -158,7 +175,8 @@ def statefulDriver
     | .quiesce next => .quiesce next
     | .modifyState transition => .modifyState transition
     | .allocateOperation family resume => .allocateOperation family resume
-    | .emit action next => .emit action next
+    | .emit action next =>
+        .emit (inheritActivityTaskQueue context.workflowTaskQueue action) next
     | .spawn child resume => .spawn child resume
     | .join fiberId resume => .join fiberId resume
     | .waitSignal name resume => .waitSignal name resume
@@ -405,6 +423,35 @@ end Timer
 
 namespace Activity
 
+abbrev Duration := _root_.google.protobuf.Duration
+abbrev RetryPolicy := _root_.temporal.api.common.v1.RetryPolicy
+abbrev Priority := _root_.temporal.api.common.v1.Priority
+
+/--
+The required close-timeout portion of an Activity schedule. Temporal requires
+at least one of schedule-to-close and start-to-close; this type makes an
+invalid empty choice unrepresentable. Execution also rejects zero, negative,
+or non-canonical protobuf durations before allocating the operation.
+-/
+inductive CloseTimeouts where
+  | scheduleToClose (timeout : Duration)
+  | startToClose (timeout : Duration)
+  | both (scheduleToClose startToClose : Duration)
+
+/-- Workflow-side policy for one server Activity invocation. -/
+structure Options where
+  closeTimeouts : CloseTimeouts
+  activityId : String := ""
+  taskQueue : Option String := none
+  header : Option Activation.Header := none
+  scheduleToStartTimeout : Option Duration := none
+  heartbeatTimeout : Option Duration := none
+  retryPolicy : Option RetryPolicy := none
+  requestEagerExecution : Bool := true
+  useWorkflowBuildId : Bool := false
+  priority : Option Priority := none
+  cancellationPolicy : Machine.Activity.CancellationPolicy := .tryCancel
+
 structure Handle where
   private mk ::
   seq : Activation.OperationSeq
@@ -434,6 +481,134 @@ def execute
     StatefulWorkflow Shared Activation.ActivityResolution := do
   let handle ← start cancellationPolicy attributes
   await handle
+
+/-- A typed future for the successful result of one server Activity. -/
+structure TypedHandle (Output : Type) where
+  private mk ::
+  raw : Handle
+  activityName : String
+  outputCodec : Payloads.Codec Output
+
+/--
+The typed Activity result. Application, timeout, and cancellation failures
+remain values so a Workflow can choose whether to recover or propagate them.
+-/
+inductive Result (Output : Type) where
+  | completed (value : Output)
+  | failed (failure : Activation.Failure)
+  | timedOut (failure : Activation.Failure)
+  | canceled (failure : Activation.Failure)
+
+private def closeTimeoutValues :
+    CloseTimeouts → Option Duration × Option Duration
+  | .scheduleToClose timeout => (some timeout, none)
+  | .startToClose timeout => (none, some timeout)
+  | .both scheduleToClose startToClose =>
+      (some scheduleToClose, some startToClose)
+
+private def positiveCanonicalDuration (timeout : Duration) : Bool :=
+  timeout.seconds >= 0 && timeout.seconds <= 315_576_000_000 &&
+    timeout.nanos >= 0 && timeout.nanos < 1_000_000_000 &&
+    (timeout.seconds > 0 || timeout.nanos > 0)
+
+private def validCloseTimeouts : CloseTimeouts → Bool
+  | .scheduleToClose timeout | .startToClose timeout =>
+      positiveCanonicalDuration timeout
+  | .both scheduleToClose startToClose =>
+      positiveCanonicalDuration scheduleToClose &&
+        positiveCanonicalDuration startToClose
+
+private def typedAttributes
+    (definition : _root_.Temporal.Activity.Definition Input Output)
+    (input : Input) (options : Options)
+    (seq : Activation.OperationSeq) : Command.ScheduleActivityAttributes :=
+  let (scheduleToClose, startToClose) :=
+    closeTimeoutValues options.closeTimeouts
+  {
+    activity_id :=
+      if options.activityId.isEmpty then toString seq.value
+      else options.activityId
+    activity_type := some { name := definition.name }
+    task_queue := options.taskQueue.map fun name => {
+      name
+      kind := Temporal.Proto.taskQueueKindNormal
+    }
+    header := options.header
+    input := some (definition.inputCodec.encode input)
+    schedule_to_close_timeout := scheduleToClose
+    schedule_to_start_timeout := options.scheduleToStartTimeout
+    start_to_close_timeout := startToClose
+    heartbeat_timeout := options.heartbeatTimeout
+    retry_policy := options.retryPolicy
+    request_eager_execution := options.requestEagerExecution
+    use_workflow_build_id := options.useWorkflowBuildId
+    priority := options.priority
+  }
+
+/-- Schedule a typed server Activity in deterministic Workflow order. -/
+def startTyped
+    (definition : _root_.Temporal.Activity.Definition Input Output)
+    (input : Input) (options : Options) :
+    StatefulWorkflow Shared (TypedHandle Output) :=
+  if validCloseTimeouts options.closeTimeouts then
+    ⟨fun next =>
+      .allocateOperation .activity fun seq =>
+        let attributes := typedAttributes definition input options seq
+        .emit (.createActivity seq options.cancellationPolicy attributes)
+          (next ⟨⟨seq⟩, definition.name, definition.outputCodec⟩)⟩
+  else
+    ⟨fun _ => .abort (.handlerFailure
+      s!"Activity '{definition.name}' close timeouts must be positive canonical protobuf durations")⟩
+
+/-- Request cancellation of a typed Activity future. -/
+def cancelTyped
+    (handle : TypedHandle Output)
+    (details : Option Activation.Payloads := none) :
+    StatefulWorkflow Shared Unit :=
+  cancel handle.raw details
+
+private def malformedTypedResult
+    (handle : TypedHandle Output) (error : Payloads.Error) :
+    StatefulWorkflow Shared α :=
+  ⟨fun _ => .abort (.malformedData
+    s!"Activity '{handle.activityName}' result data is invalid: {repr error}")⟩
+
+/-- Await a typed Activity while preserving every server result family. -/
+def awaitTyped (handle : TypedHandle Output) :
+    StatefulWorkflow Shared (Result Output) := do
+  match ← await handle.raw with
+  | .completed result =>
+      let payloads := result.getD { payloads := #[] }
+      match handle.outputCodec.decode payloads with
+      | .ok value => pure (.completed value)
+      | .error error => malformedTypedResult handle error
+  | .failed failure => pure (.failed failure)
+  | .timedOut failure => pure (.timedOut failure)
+  | .canceled failure => pure (.canceled failure)
+
+/-- Schedule and await one typed Activity, retaining failures as values. -/
+def executeTyped
+    (definition : _root_.Temporal.Activity.Definition Input Output)
+    (input : Input) (options : Options) :
+    StatefulWorkflow Shared (Result Output) := do
+  let handle ← startTyped definition input options
+  awaitTyped handle
+
+/-- Await a typed Activity and propagate any non-success result. -/
+def awaitTypedOrFail (handle : TypedHandle Output) :
+    StatefulWorkflow Shared Output := do
+  match ← awaitTyped handle with
+  | .completed value => pure value
+  | .failed failure | .timedOut failure | .canceled failure =>
+      Workflow.fail failure
+
+/-- Schedule and await a typed Activity, propagating any non-success result. -/
+def executeTypedOrFail
+    (definition : _root_.Temporal.Activity.Definition Input Output)
+    (input : Input) (options : Options) :
+    StatefulWorkflow Shared Output := do
+  let handle ← startTyped definition input options
+  awaitTypedOrFail handle
 
 end Activity
 
@@ -759,6 +934,7 @@ def definition
     replaying := activation.metadata.replaying
     markers := activation.sideEffects
     provider := registered.sideEffectProvider
+    workflowTaskQueue := activation.metadata.workflowTaskQueue
   }
   terminal := fun
     | .value payloads =>
@@ -908,6 +1084,7 @@ def definition
     replaying := activation.metadata.replaying
     markers := activation.sideEffects
     provider := registered.sideEffectProvider
+    workflowTaskQueue := activation.metadata.workflowTaskQueue
   }
   terminal := fun
     | .value payloads =>

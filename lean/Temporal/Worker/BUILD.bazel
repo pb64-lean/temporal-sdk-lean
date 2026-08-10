@@ -115,6 +115,7 @@ lean_library(
         ":poller_groups",
         ":workflow_task_completion",
         ":workflow_cache",
+        "//lean/Temporal:activity",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:payloads",
         "//lean/Temporal/Workflow:query_boundary",

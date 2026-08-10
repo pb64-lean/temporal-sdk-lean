@@ -137,6 +137,58 @@ private def childInitiated
   })
 }
 
+private def typedActivityScheduled
+    (eventId workflowTaskCompletedEventId : Int64)
+    (activityId : String := "1") : Event := {
+  event eventId Temporal.Proto.eventActivityTaskScheduled with
+  attributes := some (.activity_task_scheduled_event_attributes {
+    activity_id := activityId
+    activity_type := some { name := "TypedActivity" }
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
+private def typedActivityStarted
+    (eventId scheduledEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventActivityTaskStarted with
+  attributes := some (.activity_task_started_event_attributes {
+    scheduled_event_id := scheduledEventId
+  })
+}
+
+private def typedActivityCompleted
+    (eventId scheduledEventId startedEventId : Int64)
+    (result : Option Activation.Payloads) : Event := {
+  event eventId Temporal.Proto.eventActivityTaskCompleted with
+  attributes := some (.activity_task_completed_event_attributes {
+    result
+    scheduled_event_id := scheduledEventId
+    started_event_id := startedEventId
+  })
+}
+
+private def typedActivityFailed
+    (eventId scheduledEventId startedEventId : Int64)
+    (detail : String) : Event := {
+  event eventId Temporal.Proto.eventActivityTaskFailed with
+  attributes := some (.activity_task_failed_event_attributes {
+    failure := some { «message» := detail }
+    scheduled_event_id := scheduledEventId
+    started_event_id := startedEventId
+  })
+}
+
+private def typedActivityTimedOut
+    (eventId scheduledEventId startedEventId : Int64)
+    (detail : String) : Event := {
+  event eventId Temporal.Proto.eventActivityTaskTimedOut with
+  attributes := some (.activity_task_timed_out_event_attributes {
+    failure := some { «message» := detail }
+    scheduled_event_id := scheduledEventId
+    started_event_id := startedEventId
+  })
+}
+
 private abbrev WireQuery := _root_.temporal.api.query.v1.WorkflowQuery
 
 private def task
@@ -170,6 +222,50 @@ private def timerAttributes : Command.StartTimerAttributes := {
 private def activityAttributes : Command.ScheduleActivityAttributes := {
   activity_id := "activity-1"
   activity_type := some { name := "ExampleActivity" }
+}
+
+private def typedActivityDefinition :
+    _root_.Temporal.Activity.Definition String String := {
+  name := "TypedActivity"
+  inputCodec := stringCodec
+  outputCodec := stringCodec
+}
+
+private def typedUnitActivityDefinition :
+    _root_.Temporal.Activity.Definition String Unit := {
+  name := "TypedActivity"
+  inputCodec := stringCodec
+  outputCodec := unitCodec
+}
+
+private def duration
+    (seconds : Int64) (nanos : Int32 := 0) :
+    _root_.google.protobuf.Duration := {
+  seconds
+  nanos
+}
+
+private def typedActivityHeader : Activation.Header := {
+  fields := (Std.HashMap.emptyWithCapacity 1).insert
+    "trace" (Payloads.stringPayload "trace-value")
+}
+
+private def typedActivityRetryPolicy : Activity.RetryPolicy := {
+  initial_interval := some (duration 1 2)
+  backoff_coefficient := 2.5
+  maximum_interval := some (duration 3 4)
+  maximum_attempts := 5
+  non_retryable_error_types := #["Fatal"]
+}
+
+private def typedActivityPriority : Activity.Priority := {
+  priority_key := 7
+  fairness_key := "tenant"
+  fairness_weight := 1.5
+}
+
+private def typedActivityOptions : Activity.Options := {
+  closeTimeouts := .startToClose (duration 30)
 }
 
 private def childAttributes : Command.StartChildWorkflowAttributes := {
@@ -1447,6 +1543,364 @@ private def testCodecsTimeAndEventWaits : IO Unit := do
   expect (result.completion.queryResults.size == 2)
     "one failed keyed query prevented a sibling answer"
 
+private def typedOptionsWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Activity.startTyped typedActivityDefinition "configured-input" {
+    closeTimeouts := .both (duration 10 1) (duration 11 2)
+    activityId := "configured-id"
+    taskQueue := some "activity-queue"
+    header := some typedActivityHeader
+    scheduleToStartTimeout := some (duration 12 3)
+    heartbeatTimeout := some (duration 13 4)
+    retryPolicy := some typedActivityRetryPolicy
+    requestEagerExecution := false
+    useWorkflowBuildId := true
+    priority := some typedActivityPriority
+    cancellationPolicy := .abandon
+  }
+  let _ ← Timer.start timerAttributes
+  let _ ← Activity.startTyped typedActivityDefinition "default-input" {
+    closeTimeouts := .startToClose (duration 20 5)
+  }
+  let _ ← Activity.startTyped typedActivityDefinition "wait-input" {
+    closeTimeouts := .scheduleToClose (duration 21 6)
+    activityId := "wait-id"
+    cancellationPolicy := .waitCancellationCompleted
+  }
+  Workflow.quiesce
+
+private def typedOptionsRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := typedOptionsWorkflow
+}
+
+private def explicitRawQueueWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Activity.start .tryCancel {
+    activity_id := "raw-id"
+    activity_type := some { name := "RawActivity" }
+    task_queue := some { name := "raw-activity-queue" }
+  }
+  Workflow.quiesce
+
+private def explicitRawQueueRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := explicitRawQueueWorkflow
+}
+
+private def durationValue
+    (value : Option _root_.google.protobuf.Duration) :
+    Option (Int64 × Int32) :=
+  value.map fun timeout => (timeout.seconds, timeout.nanos)
+
+private def decodedActivityInput
+    (attributes : Command.ScheduleActivityAttributes)
+    (detail : String) : IO String := do
+  let some input := attributes.input
+    | fail s!"{detail}: input was omitted"
+  match stringCodec.decode input with
+  | .ok value => pure value
+  | .error error => fail s!"{detail}: input was invalid: {repr error}"
+
+private def scheduledActivityAt
+    (intents : Array Command.Intent) (index : Nat)
+    (detail : String) : IO Command.ScheduleActivityAttributes := do
+  let some intent := intents[index]?
+    | fail s!"{detail}: command was omitted"
+  match intent with
+  | .scheduleActivity attributes => pure attributes
+  | _ => fail s!"{detail}: command family changed"
+
+private def testTypedActivityOptions : IO Unit := do
+  let parentQueueTask := {
+    firstTask with
+    workflow_execution_task_queue := some {
+      name := "workflow-queue"
+      kind := Temporal.Proto.taskQueueKindNormal
+    }
+  }
+  let result ← getOk "typed Activity option projection failed" <|
+    Engine.run "payments" typedOptionsRegistration.frontend parentQueueTask
+  expect (result.completion.intents.map commandKind == #[
+      .activity, .timer, .activity, .activity
+    ]) "typed Activity scheduling did not preserve interleaved operation order"
+
+  let configured ← scheduledActivityAt result.completion.intents 0
+    "configured typed Activity"
+  expect (configured.activity_id == "configured-id" &&
+      configured.activity_type.map (fun value => value.name) ==
+        some "TypedActivity" &&
+      configured.task_queue.map (fun value => value.name) ==
+        some "activity-queue" &&
+      configured.task_queue.map (fun value => value.kind) ==
+        some Temporal.Proto.taskQueueKindNormal)
+    "typed Activity changed its configured identities"
+  expect ((← decodedActivityInput configured "configured typed Activity") ==
+      "configured-input")
+    "typed Activity input codec changed its command payload"
+  expect (durationValue configured.schedule_to_close_timeout ==
+      some (10, 1) &&
+      durationValue configured.start_to_close_timeout == some (11, 2) &&
+      durationValue configured.schedule_to_start_timeout == some (12, 3) &&
+      durationValue configured.heartbeat_timeout == some (13, 4))
+    "typed Activity changed its four timeout fields"
+  expect (!configured.request_eager_execution &&
+      configured.use_workflow_build_id)
+    "typed Activity changed its eager/build-ID options"
+  let some header := configured.header
+    | fail "typed Activity omitted its Header"
+  let some trace := header.fields.get? "trace"
+    | fail "typed Activity Header omitted its field"
+  expect (header.fields.size == 1 &&
+      trace.data == (Payloads.stringPayload "trace-value").data)
+    "typed Activity changed its Header"
+  let some retryPolicy := configured.retry_policy
+    | fail "typed Activity omitted its RetryPolicy"
+  expect (durationValue retryPolicy.initial_interval == some (1, 2) &&
+      retryPolicy.backoff_coefficient == 2.5 &&
+      durationValue retryPolicy.maximum_interval == some (3, 4) &&
+      retryPolicy.maximum_attempts == 5 &&
+      retryPolicy.non_retryable_error_types == #["Fatal"])
+    "typed Activity changed its RetryPolicy"
+  let some priority := configured.priority
+    | fail "typed Activity omitted its Priority"
+  expect (priority.priority_key == 7 &&
+      priority.fairness_key == "tenant" &&
+      priority.fairness_weight == 1.5)
+    "typed Activity changed its Priority"
+
+  let defaults ← scheduledActivityAt result.completion.intents 2
+    "default typed Activity"
+  expect (defaults.activity_id == "3")
+    "blank Activity ID did not use the decimal shared operation sequence"
+  expect ((← decodedActivityInput defaults "default typed Activity") ==
+      "default-input")
+    "default typed Activity changed its encoded input"
+  expect (defaults.task_queue.map (fun value => value.name) ==
+      some "workflow-queue" &&
+      defaults.task_queue.map (fun value => value.kind) ==
+        some Temporal.Proto.taskQueueKindNormal && defaults.header.isNone &&
+      defaults.schedule_to_close_timeout.isNone &&
+      durationValue defaults.start_to_close_timeout == some (20, 5) &&
+      defaults.schedule_to_start_timeout.isNone &&
+      defaults.heartbeat_timeout.isNone && defaults.retry_policy.isNone &&
+      defaults.request_eager_execution &&
+      !defaults.use_workflow_build_id && defaults.priority.isNone)
+    "typed Activity defaults changed"
+
+  let waiting ← scheduledActivityAt result.completion.intents 3
+    "wait-cancellation typed Activity"
+  expect (durationValue waiting.schedule_to_close_timeout == some (21, 6) &&
+      waiting.start_to_close_timeout.isNone)
+    "schedule-to-close-only Activity emitted the wrong close timeout"
+  expect (result.finalStore.activities.size == 3)
+    "typed Activity scheduling retained the wrong number of machines"
+  let some configuredMachine := result.finalStore.activities[0]?
+    | fail "configured Activity machine was omitted"
+  let some defaultMachine := result.finalStore.activities[1]?
+    | fail "default Activity machine was omitted"
+  let some waitingMachine := result.finalStore.activities[2]?
+    | fail "wait-cancellation Activity machine was omitted"
+  expect (configuredMachine.machine.policy == .abandon &&
+      defaultMachine.machine.policy == .tryCancel &&
+      waitingMachine.machine.policy == .waitCancellationCompleted)
+    "typed Activity cancellation policies changed"
+
+  let raw ← getOk "explicit raw Activity queue projection failed" <|
+    Engine.run "payments" explicitRawQueueRegistration.frontend parentQueueTask
+  let rawAttributes ← scheduledActivityAt raw.completion.intents 0
+    "explicit raw Activity"
+  let some rawQueue := rawAttributes.task_queue
+    | fail "explicit raw Activity queue was omitted"
+  expect (rawQueue.name == "raw-activity-queue" &&
+      rawQueue.kind.toInt32 == 0)
+    "parent queue inheritance changed an explicit raw Activity queue"
+
+private def typedActivityResultTask (terminal : Event) : Engine.WorkflowTask :=
+  let current := task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 7,
+    workflowTaskCompleted 4 2 3,
+    typedActivityScheduled 5 4,
+    typedActivityStarted 6 5,
+    terminal,
+    workflowTaskScheduled 8,
+    workflowTaskStarted 9 8 1_700_000_100 8
+  ] 9
+  { current with previous_started_event_id := 3 }
+
+private def typedResultWorkflow (_ : Unit) : Workflow String := do
+  match ← Activity.executeTyped typedActivityDefinition
+      "request" typedActivityOptions with
+  | .completed value => pure s!"completed:{value}"
+  | .failed failure => pure s!"failed:{failure.«message»}"
+  | .timedOut failure => pure s!"timed-out:{failure.«message»}"
+  | .canceled failure => pure s!"canceled:{failure.«message»}"
+
+private def typedResultRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := typedResultWorkflow
+}
+
+private def terminalString
+    (intents : Array Command.Intent) (detail : String) : IO String := do
+  let some intent := intents[0]?
+    | fail s!"{detail}: terminal command was omitted"
+  match intent with
+  | .completeWorkflow attributes =>
+      let some result := attributes.result
+        | fail s!"{detail}: Workflow result was omitted"
+      match stringCodec.decode result with
+      | .ok value => pure value
+      | .error error =>
+          fail s!"{detail}: Workflow result was invalid: {repr error}"
+  | _ => fail s!"{detail}: Workflow did not complete successfully"
+
+private def expectTypedActivityResult
+    (label expected : String) (terminal : Event) : IO Unit := do
+  let result ← getOk s!"{label} typed Activity replay failed" <|
+    Engine.run "payments" typedResultRegistration.frontend
+      (typedActivityResultTask terminal)
+  expect (result.matchedCommands.size == 1)
+    s!"{label}: replay did not match the generated Activity schedule"
+  expect (result.completion.intents.size == 1)
+    s!"{label}: typed Activity result emitted extra commands"
+  let actual ← terminalString result.completion.intents label
+  expect (actual == expected)
+    s!"{label}: expected '{expected}', got '{actual}'"
+
+private def absentActivityResultWorkflow (_ : Unit) : Workflow String := do
+  match ← Activity.executeTyped typedUnitActivityDefinition
+      "request" typedActivityOptions with
+  | .completed () => pure "completed:empty"
+  | .failed failure => pure s!"failed:{failure.«message»}"
+  | .timedOut failure => pure s!"timed-out:{failure.«message»}"
+  | .canceled failure => pure s!"canceled:{failure.«message»}"
+
+private def absentActivityResultRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := absentActivityResultWorkflow
+}
+
+private def typedCancellationWorkflow (_ : Unit) : Workflow String := do
+  let handle ← Activity.startTyped typedActivityDefinition
+    "request" typedActivityOptions
+  Activity.cancelTyped handle (some (stringCodec.encode "cancel-detail"))
+  match ← Activity.awaitTyped handle with
+  | .canceled failure =>
+      match failure.failure_info, failure.cause with
+      | some (.activity_failure_info _), some cause =>
+        match cause.failure_info with
+        | some (.canceled_failure_info info) =>
+          if info.details.isSome then pure "canceled:details"
+          else Workflow.failMessage "typed Activity cancellation lost details"
+        | _ => Workflow.failMessage "typed Activity cancellation lost canceled_failure_info"
+      | _, _ => Workflow.failMessage "typed Activity cancellation lost ActivityFailureInfo"
+  | _ => Workflow.failMessage "typed Activity cancellation changed family"
+
+private def typedCancellationRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := typedCancellationWorkflow
+}
+
+private def typedOrFailWorkflow (_ : Unit) : Workflow String :=
+  Activity.executeTypedOrFail typedActivityDefinition
+    "request" typedActivityOptions
+
+private def typedOrFailRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := typedOrFailWorkflow
+}
+
+private def testTypedActivityResults : IO Unit := do
+  expectTypedActivityResult "completed" "completed:response" <|
+    typedActivityCompleted 7 5 6
+      (some (stringCodec.encode "response"))
+  expectTypedActivityResult "failed" "failed:Activity task failed" <|
+    typedActivityFailed 7 5 6 "activity failed"
+  expectTypedActivityResult "timed out" "timed-out:Activity task timed out" <|
+    typedActivityTimedOut 7 5 6 "activity timed out"
+
+  let absent ← getOk "absent typed Activity result failed" <|
+    Engine.run "payments" absentActivityResultRegistration.frontend
+      (typedActivityResultTask (typedActivityCompleted 7 5 6 none))
+  expect (absent.matchedCommands.size == 1 &&
+      (← terminalString absent.completion.intents "absent Activity result") ==
+        "completed:empty")
+    "absent Activity result did not decode as empty Payloads"
+
+  let canceled ← getOk "typed Activity local cancellation failed" <|
+    Engine.run "payments" typedCancellationRegistration.frontend firstTask
+  expect (canceled.completion.intents.size == 1 &&
+      (← terminalString canceled.completion.intents
+        "typed Activity cancellation") == "canceled:details")
+    "typed Activity cancellation did not preserve its result family"
+
+  let failedOrFail ← getOk "typed Activity OrFail replay failed" <|
+    Engine.run "payments" typedOrFailRegistration.frontend
+      (typedActivityResultTask
+        (typedActivityFailed 7 5 6 "propagated Activity failure"))
+  let some orFailIntent := failedOrFail.completion.intents[0]?
+    | fail "typed Activity OrFail omitted Workflow failure"
+  match orFailIntent with
+  | .failWorkflow attributes =>
+      let some failureValue := attributes.failure
+        | fail "typed Activity OrFail omitted failure details"
+      expect (failureValue.«message» == "Activity task failed" &&
+          failureValue.cause.map (fun cause => cause.«message») ==
+            some "propagated Activity failure")
+        "typed Activity OrFail changed failure details"
+  | _ => fail "typed Activity OrFail did not propagate its failure"
+
+private def testMalformedTypedActivityResult : IO Unit := do
+  match Engine.run "payments" typedResultRegistration.frontend
+      (typedActivityResultTask (typedActivityCompleted 7 5 6 none)) with
+  | .error (.frontendFailure 9
+      (.scheduler (.driverAbort (.malformedData detail)))) =>
+      expect (detail.contains "TypedActivity" &&
+          detail.contains "result data is invalid")
+        "malformed typed Activity diagnostic lost its context"
+  | .error error =>
+      fail s!"malformed typed Activity error changed: {repr error}"
+  | .ok _ =>
+      fail "malformed typed Activity result became an application result"
+
+private def invalidTypedTimeoutRegistration
+    (closeTimeouts : Activity.CloseTimeouts) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let _ ← Activity.startTyped typedActivityDefinition "request" {
+      closeTimeouts
+    }
+    Workflow.quiesce
+}
+
+private def testInvalidTypedActivityCloseTimeouts : IO Unit := do
+  let invalid : Array Activity.CloseTimeouts := #[
+    .scheduleToClose (duration 0),
+    .startToClose (duration (-1)),
+    .both (duration 10) (duration 0 1_000_000_000),
+    .scheduleToClose (duration 315_576_000_001)
+  ]
+  for closeTimeouts in invalid do
+    match Engine.run "payments"
+        (invalidTypedTimeoutRegistration closeTimeouts).frontend firstTask with
+    | .error (.frontendFailure 3
+        (.scheduler (.driverAbort (.handlerFailure detail)))) =>
+        expect (detail.contains "TypedActivity" &&
+            detail.contains "positive canonical protobuf durations")
+          "invalid typed Activity timeout diagnostic lost its context"
+    | .error error =>
+        fail s!"invalid typed Activity timeout error changed: {repr error}"
+    | .ok _ =>
+        fail "invalid typed Activity close timeout emitted a command"
+
 private def requireActivityCanceled :
     Activation.ActivityResolution → Workflow Unit
   | .canceled _ => pure ()
@@ -1837,6 +2291,10 @@ def runTests : IO Unit := do
   testStatefulNonStickyReplay
   testStatefulAsyncUpdateAcrossSuspension
   testCodecsTimeAndEventWaits
+  testTypedActivityOptions
+  testTypedActivityResults
+  testMalformedTypedActivityResult
+  testInvalidTypedActivityCloseTimeouts
   testTypedOperationWaits
   testChildStartAndResultWaits
   testExplicitFailureAndDecodeFailure

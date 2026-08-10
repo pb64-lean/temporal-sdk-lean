@@ -17,9 +17,10 @@ completion is finalized, allowing same-activation cancellation to remove a
 buffered Activity, Timer, Child Workflow, or external Signal without changing
 the order of any surviving command.
 
-History routing uses command identities for initiating events and durable
-scheduled/initiated references thereafter.  Machines remain retained after
-resolution so duplicate and late events are still checked.
+History routing binds initiating events in emitted command order and validates
+their command identities, then uses durable scheduled/initiated references.
+Machines remain retained after resolution so duplicate and late events are
+still checked.
 -/
 
 namespace Temporal.Workflow.Machine.Store
@@ -52,7 +53,6 @@ inductive PlannedCommand where
 
 structure ActivityEntry where
   machine : Activity.Machine
-  activityId : String
   scheduledEventId : Option Activation.EventId := none
 
 structure LocalActivityEntry where
@@ -596,9 +596,6 @@ def createActivity
     (store : Store) (policy : Activity.CancellationPolicy)
     (attributes : Command.ScheduleActivityAttributes) :
     Except Error Allocation := do
-  if store.activities.any (fun entry =>
-      entry.activityId == attributes.activity_id) then
-    throw (.duplicateStableId .activity attributes.activity_id)
   let (store, seq) := allocate store
   let machine ← match Activity.Machine.create seq policy attributes with
     | .ok machine => pure machine
@@ -608,7 +605,6 @@ def createActivity
       store with
       activities := store.activities.push {
         machine := machine
-        activityId := attributes.activity_id
       }
       commandPlan := store.commandPlan.push (.activityStart seq)
     }
@@ -1345,7 +1341,9 @@ private def routeActivity (store : Store) (event : Event) : Except Error Store :
         event.attributes
       | unroutable event
     let some index := findIndex? store.activities (fun entry =>
-        entry.activityId == attributes.activity_id)
+        match entry.machine.state with
+        | .scheduled none => true
+        | _ => false)
       | unroutable event
     let some entry := store.activities[index]? | unroutable event
     let step ← match entry.machine.applyScheduled event.event_id attributes with

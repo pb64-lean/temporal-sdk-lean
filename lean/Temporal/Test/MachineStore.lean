@@ -24,10 +24,11 @@ private def expectError
   | .ok _ => fail s!"{detail}: invalid store operation was accepted"
 
 private def activityAttributes
-    (activityId : String := "activity-1") :
+    (activityId : String := "activity-1")
+    (activityType : String := "ExampleActivity") :
     Command.ScheduleActivityAttributes := {
   activity_id := activityId
-  activity_type := some { name := "ExampleActivity" }
+  activity_type := some { name := activityType }
 }
 
 private def timerAttributes
@@ -76,11 +77,12 @@ private def workflowTaskCompleted (eventId : Int64) : Event := {
 
 private def activityScheduled
     (eventId : Int64) (activityId : String := "activity-1")
-    (workflowTaskCompletedEventId : Int64 := 4) : Event := {
+    (workflowTaskCompletedEventId : Int64 := 4)
+    (activityType : String := "ExampleActivity") : Event := {
   event eventId Temporal.Proto.eventActivityTaskScheduled with
   attributes := some (.activity_task_scheduled_event_attributes {
     activity_id := activityId
-    activity_type := some { name := "ExampleActivity" }
+    activity_type := some { name := activityType }
     workflow_task_completed_event_id := workflowTaskCompletedEventId
   })
 }
@@ -743,12 +745,60 @@ private def testTerminalOrderAndCorrelation : IO Unit := do
     "terminal correlation proceeded without a Workflow Task completion"
 
 private def testDuplicateIdsAndMissingRoutes : IO Unit := do
-  let activity ← getOk "first Activity allocation failed"
-    (createActivity empty .tryCancel activityAttributes)
+  let firstActivity ← getOk "first Activity allocation failed"
+    (createActivity empty .tryCancel
+      (activityAttributes "activity-1" "ActivityA"))
+  let secondActivity ← getOk "reused Activity ID allocation failed"
+    (createActivity firstActivity.store .tryCancel
+      (activityAttributes "activity-1" "ActivityB"))
+  let finalizedActivities ← getOk "reused Activity ID finalization failed"
+    (finalizeCommands secondActivity.store)
+  expect (finalizedActivities.commands.map commandKind ==
+      #[.scheduleActivity, .scheduleActivity])
+    "reused Activity IDs changed command order"
+  let completedActivities ← getOk "reused Activity ID routing failed"
+    (applyEvents finalizedActivities.store #[
+      activityScheduled 10 (activityType := "ActivityA"),
+      activityScheduled 11 (activityType := "ActivityB"),
+      activityStarted 12 10,
+      activityStarted 13 11,
+      activityCompleted 14 11 13,
+      activityCompleted 15 10 12
+    ])
+  let drained := drainJobs completedActivities
+  expect (drained.jobs.map jobSeq ==
+      #[secondActivity.seq, firstActivity.seq])
+    "reused Activity IDs did not route by their scheduled event IDs"
+
+  let thirdActivity ← getOk "terminal Activity ID reuse failed"
+    (createActivity drained.store .tryCancel
+      (activityAttributes "activity-1" "ActivityC"))
+  let finalizedThird ← getOk "terminal Activity ID reuse finalization failed"
+    (finalizeCommands thirdActivity.store)
+  let scheduledThird ← getOk "terminal Activity ID reuse routing failed"
+    (applyEvents finalizedThird.store #[
+      activityScheduled 16 (activityType := "ActivityC")
+    ])
+  expect (scheduledThird.activities.any fun entry =>
+      entry.machine.seq == thirdActivity.seq &&
+        entry.scheduledEventId.map Activation.EventId.toInt64 == some 16)
+    "terminal Activity ID reuse was routed to an older retained machine"
+
+  let orderedFirst ← getOk "ordered Activity allocation failed"
+    (createActivity empty .tryCancel
+      (activityAttributes "activity-a" "ActivityA"))
+  let orderedSecond ← getOk "second ordered Activity allocation failed"
+    (createActivity orderedFirst.store .tryCancel
+      (activityAttributes "activity-b" "ActivityB"))
+  let orderedFinalized ← getOk "ordered Activity finalization failed"
+    (finalizeCommands orderedSecond.store)
   expectError
-    (createActivity activity.store .tryCancel activityAttributes)
-    (.duplicateStableId .activity "activity-1")
-    "duplicate Activity ID"
+    (applyEvents orderedFinalized.store #[
+      activityScheduled 1 "activity-b" (activityType := "ActivityB")
+    ])
+    (.activity (.activityIdMismatch "activity-a" "activity-b"))
+    "reordered Activity schedule event bypassed positional matching"
+
   let timer ← getOk "first Timer allocation failed"
     (createTimer empty timerAttributes)
   expectError

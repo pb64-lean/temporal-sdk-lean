@@ -36,6 +36,10 @@ private def workflowStarted
   event 1 Temporal.Proto.eventWorkflowExecutionStarted with
   attributes := some (.workflow_execution_started_event_attributes {
     workflow_type := some { name := workflowType }
+    task_queue := some {
+      name := "closed-workflow-queue"
+      kind := Temporal.Proto.taskQueueKindNormal
+    }
     original_execution_run_id := "run-1"
     first_execution_run_id := "run-1"
     attempt := 1
@@ -143,6 +147,8 @@ private def timerFrontend : Frontend TimerState String := {
   activate := fun state store activation => do
     unless activation.metadata.replaying do
       throw "closed replay produced a current activation"
+    unless activation.metadata.workflowTaskQueue == "closed-workflow-queue" do
+      throw "closed replay lost the Workflow start Task Queue"
     let startedEventId :=
       activation.metadata.workflowTaskStartedEventId.map (·.toInt64) |>.getD 0
     let job ← onlyJob activation

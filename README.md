@@ -42,14 +42,26 @@ backpressure, user-driven heartbeat aggregation, cancellation settlement,
 registration and dispatch, graceful shutdown, and reconnect supervision. The
 first explicit heartbeat is sent immediately, rapid successors coalesce to the
 latest details, and a handler which never heartbeats receives no artificial
-liveness. Combined Workflow/Activity Workers also reserve shared Activity
-capacity before requesting same-queue eager execution. The per-Workflow-Task
+liveness. A `Temporal.Activity.Definition` gives Workflow callers and Worker
+registration one shared Activity name plus input/output codecs.
+`Workflow.Activity.startTyped` and `executeTyped` require a close-timeout
+choice, inherit the Workflow's original normal Task Queue when none is
+specified, encode the input through that definition, and expose completed,
+failed, timed-out, and canceled results without collapsing their Failure
+metadata. The `OrFail` variants propagate non-success results as Workflow
+failures. Generated Activity IDs are decimal global operation sequences;
+explicit IDs may be reused, as Temporal permits.
+
+Combined Workflow/Activity Workers also reserve shared Activity capacity
+before requesting same-queue eager execution. The per-Workflow-Task
 `maxEagerActivityReservationsPerWorkflowTask` limit defaults to three and can
 be set to zero to disable eager requests; unavailable capacity clears the
 request without delaying Workflow Task completion. Returned tasks execute only
 after their namespace, exact Workflow run, Workflow type, Activity ID, and
 Activity type match the reservation, while unused reservations and unexpected
-tokens are settled without leaking Worker ownership. Workflow Task polling
+tokens are settled without leaking Worker ownership. Duplicate Activity IDs
+remain valid but make that Workflow Task's matching eager requests ineligible.
+Workflow Task polling
 and execution support a configurable bounded set of task owners.  With multiple
 slots, one slow Workflow Task does not monopolize the worker; all accepted tasks
 are still joined before shutdown completes.

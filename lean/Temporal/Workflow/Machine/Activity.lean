@@ -27,6 +27,7 @@ abbrev EventId := Activation.EventId
 abbrev Failure := Activation.Failure
 abbrev Payloads := Activation.Payloads
 abbrev Job := Activation.Job
+abbrev RetryState := _root_.temporal.api.enums.v1.RetryState
 abbrev Intent := Command.Intent
 abbrev ScheduleAttributes := Command.ScheduleActivityAttributes
 abbrev ScheduledAttributes :=
@@ -194,9 +195,31 @@ private def resolutionJob
   variant := .resolveActivity { seq := machine.seq, resolution }
 }
 
-private def canceledFailure (details : Option Payloads) : Failure := {
+private def activityFailure
+    (machine : Machine) (detail : String)
+    (scheduledEventId startedEventId : Int64) (identity : String)
+    (retryState : RetryState) (cause : Option Failure) : Failure := {
+  «message» := detail
+  cause
+  failure_info := some (.activity_failure_info {
+    scheduled_event_id := scheduledEventId
+    started_event_id := startedEventId
+    identity
+    activity_type := machine.schedule.activity_type
+    activity_id := machine.schedule.activity_id
+    retry_state := retryState
+  })
+}
+
+private def canceledCause (details : Option Payloads) : Failure := {
   failure_info := some (.canceled_failure_info { details })
 }
+
+private def canceledFailure
+    (machine : Machine) (scheduledEventId startedEventId : Int64)
+    (identity : String) (details : Option Payloads) : Failure :=
+  activityFailure machine "Activity cancelled" scheduledEventId startedEventId
+    identity .RETRY_STATE_CANCEL_REQUESTED (some (canceledCause details))
 
 private def resolve
     (machine : Machine) (state : State)
@@ -236,7 +259,7 @@ def requestCancellation
   match machine.state with
   | .commandPending =>
       pure <| resolve machine (.terminal none) none
-        (.canceled (canceledFailure details))
+        (.canceled (canceledFailure machine 0 0 "" details))
   | .scheduled none => throw .scheduleEventNotRecorded
   | .scheduled (some scheduledEventId) =>
       beginCancellation machine scheduledEventId none details
@@ -270,7 +293,7 @@ where
       }
     else
       let step := resolve machine nextState none
-        (.canceled (canceledFailure details))
+        (.canceled (canceledFailure machine 0 0 "" details))
       pure { step with commands }
 
 /-- Match the durable schedule event against the exact stable command IDs. -/
@@ -368,16 +391,20 @@ def applyCompleted
 def applyFailed
     (machine : Machine) (sourceEventId : Int64)
     (attributes : FailedAttributes) : Except Error Step := do
-  let some failure := attributes.failure
+  let some cause := attributes.failure
     | throw (.missingFailure .failed sourceEventId)
+  let failure := activityFailure machine "Activity task failed"
+    attributes.scheduled_event_id attributes.started_event_id
+    attributes.identity attributes.retry_state (some cause)
   finish machine .failed sourceEventId attributes.scheduled_event_id
     attributes.started_event_id false (.failed failure)
 
 def applyTimedOut
     (machine : Machine) (sourceEventId : Int64)
-    (attributes : TimedOutAttributes) : Except Error Step := do
-  let some failure := attributes.failure
-    | throw (.missingFailure .timedOut sourceEventId)
+    (attributes : TimedOutAttributes) : Except Error Step :=
+  let failure := activityFailure machine "Activity task timed out"
+    attributes.scheduled_event_id attributes.started_event_id ""
+    attributes.retry_state attributes.failure
   finish machine .timedOut sourceEventId attributes.scheduled_event_id
     attributes.started_event_id true (.timedOut failure)
 
@@ -402,8 +429,10 @@ def applyCanceled
     throw (.latestCancelReferenceMismatch
       (Activation.EventId.toInt64 requestEventId)
       attributes.latest_cancel_requested_event_id)
+  let failure := canceledFailure machine attributes.scheduled_event_id
+    attributes.started_event_id attributes.identity attributes.details
   pure <| resolve machine (.terminal (some sourceEventId))
-    (some sourceEventId) (.canceled (canceledFailure attributes.details))
+    (some sourceEventId) (.canceled failure)
 
 end Machine
 

@@ -1327,6 +1327,12 @@ private def closedTask
     (closed : ClosedHistory) (previousStartedEventId : Int64) : WorkflowTask := {
   workflow_execution := some closed.execution
   workflow_type := some closed.workflowType
+  workflow_execution_task_queue :=
+    closed.history.events[0]?.bind fun event =>
+      match event.attributes with
+      | some (.workflow_execution_started_event_attributes attributes) =>
+          attributes.task_queue
+      | _ => none
   history := some closed.history
   previous_started_event_id := previousStartedEventId
   started_event_id := 0
