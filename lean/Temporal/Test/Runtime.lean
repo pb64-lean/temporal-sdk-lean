@@ -3152,6 +3152,22 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       _root_.temporal.api.command.v1.Command := {
     command_type := .«Unknown.Value» 999
   }
+  let mismatchedNexusScheduleCommand :
+      _root_.temporal.api.command.v1.Command := {
+    command_type := Temporal.Proto.commandRequestCancelNexusOperation
+    attributes := some (.schedule_nexus_operation_command_attributes {
+      endpoint := "billing"
+      service := "payments"
+      operation := "charge"
+    })
+  }
+  let mismatchedNexusCancelCommand :
+      _root_.temporal.api.command.v1.Command := {
+    command_type := Temporal.Proto.commandScheduleNexusOperation
+    attributes := some (.request_cancel_nexus_operation_command_attributes {
+      scheduled_event_id := 5
+    })
+  }
   let recordedAcceptance : _root_.temporal.api.history.v1.HistoryEvent := {
     event_id := 5
     event_type := .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
@@ -3513,6 +3529,26 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       }
       badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
         fun _ => pure (.ok { commands := #[invalidCommand] })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "Nexus schedule attributes with cancellation command type"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xb6, 0x00, 0xff, 0xb7]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok { commands := #[mismatchedNexusScheduleCommand] })
+      expectedHandlerCalls := 2
+    },
+    {
+      name := "Nexus cancellation attributes with schedule command type"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0xb8, 0x00, 0xff, 0xb9]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => pure (.ok { commands := #[mismatchedNexusCancelCommand] })
       expectedHandlerCalls := 2
     },
     {
@@ -7937,6 +7973,20 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
     {
       command_type := Temporal.Proto.commandModifyWorkflowProperties
       attributes := some (.modify_workflow_properties_command_attributes {})
+    },
+    {
+      command_type := Temporal.Proto.commandScheduleNexusOperation
+      attributes := some (.schedule_nexus_operation_command_attributes {
+        endpoint := "billing"
+        service := "payments"
+        operation := "charge"
+      })
+    },
+    {
+      command_type := Temporal.Proto.commandRequestCancelNexusOperation
+      attributes := some (.request_cancel_nexus_operation_command_attributes {
+        scheduled_event_id := 5
+      })
     }
   ]
   let workflowHandler :=
@@ -7975,8 +8025,23 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
     "Workflow completion advertised unsupported Core flags"
   expect metadata.lang_used_flags.isEmpty
     "Workflow completion advertised unsupported language flags"
-  expectEq requests[0]!.commands.size 3
+  expectEq requests[0]!.commands.size 5
     "the live Worker rejected a supported immediate command family"
+  let some scheduledCommand := requests[0]!.commands[3]?
+    | fail "the live Worker omitted the Nexus schedule command"
+  let some canceledCommand := requests[0]!.commands[4]?
+    | fail "the live Worker omitted the Nexus cancellation command"
+  match scheduledCommand.attributes with
+  | some (.schedule_nexus_operation_command_attributes scheduled) =>
+      match canceledCommand.attributes with
+      | some (.request_cancel_nexus_operation_command_attributes canceled) =>
+          expect (scheduled.endpoint == "billing" &&
+              scheduled.service == "payments" &&
+              scheduled.operation == "charge" &&
+              canceled.scheduled_event_id == 5)
+            "the live Worker changed canonical Nexus command attributes"
+      | _ => fail "the live Worker changed the Nexus cancellation variant"
+  | _ => fail "the live Worker changed the Nexus schedule variant"
 
 def main : IO Unit := do
   testActivitySupervisorSnapshotRejectsInvalidOwnership

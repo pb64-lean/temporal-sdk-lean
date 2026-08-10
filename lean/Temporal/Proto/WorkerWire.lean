@@ -104,6 +104,12 @@ abbrev commandProtocolMessage :=
 abbrev commandModifyWorkflowProperties :=
   _root_.temporal.api.enums.v1.CommandType.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES
 
+abbrev commandScheduleNexusOperation :=
+  _root_.temporal.api.enums.v1.CommandType.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION
+
+abbrev commandRequestCancelNexusOperation :=
+  _root_.temporal.api.enums.v1.CommandType.COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION
+
 abbrev queryResultTypeUnspecified :=
   _root_.temporal.api.enums.v1.QueryResultType.QUERY_RESULT_TYPE_UNSPECIFIED
 

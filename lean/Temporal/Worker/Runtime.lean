@@ -1990,6 +1990,10 @@ private def validCommand (command : Command) : Bool :=
         Temporal.Proto.commandUpsertWorkflowSearchAttributes
   | some (.modify_workflow_properties_command_attributes _) =>
       command.command_type == Temporal.Proto.commandModifyWorkflowProperties
+  | some (.schedule_nexus_operation_command_attributes _) =>
+      command.command_type == Temporal.Proto.commandScheduleNexusOperation
+  | some (.request_cancel_nexus_operation_command_attributes _) =>
+      command.command_type == Temporal.Proto.commandRequestCancelNexusOperation
   | some (.protocol_message_command_attributes attributes) =>
       command.command_type == Temporal.Proto.commandProtocolMessage &&
         safeProtocolIdentity attributes.message_id
