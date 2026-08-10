@@ -55,6 +55,7 @@ import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.Replay
 import Temporal.Workflow.Replayer
 import Temporal.Workflow.Scheduler
+import Temporal.Workflow.SdkMetadata
 import Temporal.Workflow.SemanticHistory
 import Temporal.Workflow.SideEffect
 import Temporal.Workflow.TaskChunk
@@ -74,6 +75,9 @@ replay foundation. The Worker supports bounded sticky execution with
 incremental replay and full-history cache-miss recovery, plus capacity-reserved
 same-queue eager Activity execution with exact response correlation and
 capability-gated, exact-size Workflow Task completion pagination.
+Persisted Workflow Task SDK metadata is validated before Workflow code runs;
+the replay engine accumulates the Core behaviors it implements and fails closed
+when History requires an unsupported Core or language behavior.
 The high-level Client owns atomic Signal-With-Start and Update-With-Start
 operations without decomposing them into weaker RPC sequences; successful
 compound updates return same-run Workflow and Update capabilities, while

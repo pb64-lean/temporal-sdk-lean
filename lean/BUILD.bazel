@@ -58,6 +58,7 @@ lean_library(
         "//lean/Temporal/Workflow:replay",
         "//lean/Temporal/Workflow:replayer",
         "//lean/Temporal/Workflow:scheduler",
+        "//lean/Temporal/Workflow:sdk_metadata",
         "//lean/Temporal/Workflow:semantic_history",
         "//lean/Temporal/Workflow:side_effect",
         "//lean/Temporal/Workflow:task_chunk",

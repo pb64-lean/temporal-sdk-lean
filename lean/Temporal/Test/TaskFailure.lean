@@ -69,6 +69,11 @@ private def testReplayClassification : IO Unit := do
     .malformedHistory
     Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     "MalformedWorkflowHistoryError"
+  let _ ← expectTask (ofReplayerError (.sdkMetadata
+      (.unsupportedCoreFlag 4 99)))
+    .unsupportedFeature
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "UnsupportedWorkflowFeatureError"
   let _ ← expectTask (ofReplayerError (.frontendFailure 3 "panic"))
     .handler Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     Temporal.Failure.handlerFailureType
@@ -115,6 +120,11 @@ private def testEngineClassification : IO Unit := do
     Temporal.Failure.handlerFailureType
   let _ ← expectTask (ofEngineError (FrontendError := String)
       .retainedLegacyQuery)
+    .unsupportedFeature
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "UnsupportedWorkflowFeatureError"
+  let _ ← expectTask (ofEngineError (FrontendError := String)
+      (.sdkMetadata (.unsupportedLangFlag 7 1)))
     .unsupportedFeature
     Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     "UnsupportedWorkflowFeatureError"

@@ -144,6 +144,7 @@ private def fromCommandReplayError
     Except Temporal.Failure.Error TaskFailure :=
   let detail := s!"Workflow command replay failed: {repr error}"
   match error with
+  | .sdkMetadata _ => unsupportedFeature detail
   | .unsupportedRecordedCommand _ _ => unsupportedFeature detail
   | .malformedRecordedCommand _ _
   | .workflowTaskCompletionMismatch _ _ _ _ => malformedHistory detail
@@ -158,6 +159,9 @@ def ofReplayerError
     Except Temporal.Failure.Error TaskFailure :=
   match error with
   | .commandReplay replayError => fromCommandReplayError replayError
+  | .sdkMetadata metadataError =>
+      unsupportedFeature
+        s!"Unsupported Workflow SDK metadata: {repr metadataError}"
   | .frontendFailure _ detail => handler detail
   | .semanticHistory semanticError =>
       malformedHistory s!"Malformed Workflow History: {repr semanticError}"
@@ -235,6 +239,9 @@ def ofEngineError [Repr FrontendError]
   let detail := s!"Workflow Engine failed: {repr error}"
   match error with
   | .commandReplay replayError => fromCommandReplayError replayError
+  | .sdkMetadata metadataError =>
+      unsupportedFeature
+        s!"Unsupported Workflow SDK metadata: {repr metadataError}"
   | .machineHistory machineError => fromMachineHistoryError machineError
   | .sideEffectLedger _
   | .patchLedger _

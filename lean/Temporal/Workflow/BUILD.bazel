@@ -19,6 +19,13 @@ lean_library(
 )
 
 lean_library(
+    name = "sdk_metadata",
+    srcs = ["SdkMetadata.lean"],
+    deps = [":history"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "task_chunk",
     srcs = ["TaskChunk.lean"],
     deps = [":history"],
@@ -134,6 +141,7 @@ lean_library(
         ":command",
         ":local_activity",
         ":patch",
+        ":sdk_metadata",
     ],
     strip_module_prefix = "lean",
 )
@@ -143,6 +151,7 @@ lean_library(
     srcs = ["Replayer.lean"],
     deps = [
         ":replay",
+        ":sdk_metadata",
         ":semantic_history",
         ":task_chunk",
     ],
@@ -254,6 +263,7 @@ lean_library(
         ":patch",
         ":query_boundary",
         ":replay",
+        ":sdk_metadata",
         ":semantic_history",
         ":side_effect",
         ":task_chunk",

@@ -4,6 +4,7 @@ import Temporal.Workflow.Machine.Store
 import Temporal.Workflow.Patch
 import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.Replay
+import Temporal.Workflow.SdkMetadata
 import Temporal.Workflow.SemanticHistory
 import Temporal.Workflow.SideEffect
 import Temporal.Workflow.TaskChunk
@@ -132,6 +133,7 @@ inductive Error (FrontendError : Type) where
   | missingWorkflowTaskCompletion
       (chunkFirstEventId previousStartedEventId : Int64)
   | commandReplay (error : Replay.Error)
+  | sdkMetadata (error : SdkMetadata.Error)
   | sideEffectLedger (error : SideEffect.Error)
   | patchLedger (error : Patch.Error)
   | missingReplayLookahead (startedEventId : Int64)
@@ -170,14 +172,15 @@ private structure Cursor (State : Type) where
   currentMessages : Option (Array Command.ProtocolMessage) := none
   forceCreateNewWorkflowTask : Bool := false
   nextRecordedSideEffectSequence : Nat := 1
+  sdkMetadata : SdkMetadata.Ledger := SdkMetadata.Ledger.empty
   patchUpsertsEnabled : Bool := false
   patchIds : Array String := #[]
   updateLedger : Replay.UpdateLedger := {}
   updateState : UpdateBoundary.State := UpdateBoundary.State.empty
   currentPatchBaseIds : Option (Array String) := none
   currentIntroducesPatchUpsertFlag : Bool := false
-  localActivityIdentityChecksEnabled : Bool := false
-  currentIntroducesLocalActivityIdentityFlag : Bool := false
+  idAndTypeChecksEnabled : Bool := false
+  currentIntroducesIdAndTypeChecksFlag : Bool := false
   pendingReplayLocalActivityMarkerEventIds : Array Int64 := #[]
   /-- Logical activation retained across physical Local Activity heartbeat tasks. -/
   localActivityContinuation : Option Activation.WorkflowActivation := none
@@ -365,7 +368,7 @@ private def Cursor.beginIncremental (cursor : Cursor State) : Cursor State := {
   forceCreateNewWorkflowTask := false
   currentPatchBaseIds := none
   currentIntroducesPatchUpsertFlag := false
-  currentIntroducesLocalActivityIdentityFlag := false
+  currentIntroducesIdAndTypeChecksFlag := false
 }
 
 private def firstEventId (chunk : TaskChunk.Chunk) : Int64 :=
@@ -391,6 +394,12 @@ private def firstWorkflowTaskCompletedIdIn?
       some event.event_id
     else
       none
+
+private def validateSdkMetadata
+    (events : Array History.Event) : Except (Error FrontendError) Unit :=
+  match SdkMetadata.validateEvents events with
+  | .ok () => pure ()
+  | .error error => throw (.sdkMetadata error)
 
 /-- Validate logical replay/current ownership before invoking Workflow code. -/
 private def validateChunks
@@ -419,15 +428,21 @@ private def validateChunks
 private def matchPending
     (cursor : Cursor State) (chunk : TaskChunk.Chunk) :
     Except (Error FrontendError) (Cursor State) := do
+  let patchUpsertsAlreadyEnabled := cursor.patchUpsertsEnabled
+  let idAndTypeChecksAlreadyEnabled := cursor.idAndTypeChecksEnabled
+  let sdkMetadata ← match cursor.sdkMetadata.observeEvents chunk.events with
+    | .ok ledger => pure ledger
+    | .error error => throw (.sdkMetadata error)
   let patchUpsertsEnabled := cursor.patchUpsertsEnabled ||
-    Replay.observesPatchUpsertFlag chunk.events
-  let localActivityIdentityChecksEnabled :=
-    cursor.localActivityIdentityChecksEnabled ||
-      Replay.observesCoreFlag 1 chunk.events
+    sdkMetadata.hasCoreFlag SdkMetadata.corePatchUpsert
+  let idAndTypeChecksEnabled :=
+    cursor.idAndTypeChecksEnabled ||
+      sdkMetadata.hasCoreFlag SdkMetadata.coreIdAndTypeChecks
   let cursor := {
     cursor with
+    sdkMetadata
     patchUpsertsEnabled
-    localActivityIdentityChecksEnabled
+    idAndTypeChecksEnabled
   }
   let some commands := cursor.pendingCommands
     | pure cursor
@@ -436,8 +451,10 @@ private def matchPending
         (firstEventId chunk) (startedEventId chunk))
   let matched ← match Replay.matchRecordedCommandsWithLedger
       cursor.updateLedger commands completedEventId chunk.events
-      patchUpsertsEnabled cursor.pendingReplayLocalActivityMarkerEventIds with
+      patchUpsertsAlreadyEnabled cursor.pendingReplayLocalActivityMarkerEventIds
+        idAndTypeChecksAlreadyEnabled with
     | .ok matched => pure matched
+    | .error (.sdkMetadata error) => throw (.sdkMetadata error)
     | .error error => throw (.commandReplay error)
   pure {
     cursor with
@@ -450,15 +467,21 @@ private def matchPending
 private def matchPendingTail
     (cursor : Cursor State) (events : Array History.Event) :
     Except (Error FrontendError) (Cursor State) := do
+  let patchUpsertsAlreadyEnabled := cursor.patchUpsertsEnabled
+  let idAndTypeChecksAlreadyEnabled := cursor.idAndTypeChecksEnabled
+  let sdkMetadata ← match cursor.sdkMetadata.observeEvents events with
+    | .ok ledger => pure ledger
+    | .error error => throw (.sdkMetadata error)
   let patchUpsertsEnabled := cursor.patchUpsertsEnabled ||
-    Replay.observesPatchUpsertFlag events
-  let localActivityIdentityChecksEnabled :=
-    cursor.localActivityIdentityChecksEnabled ||
-      Replay.observesCoreFlag 1 events
+    sdkMetadata.hasCoreFlag SdkMetadata.corePatchUpsert
+  let idAndTypeChecksEnabled :=
+    cursor.idAndTypeChecksEnabled ||
+      sdkMetadata.hasCoreFlag SdkMetadata.coreIdAndTypeChecks
   let cursor := {
     cursor with
+    sdkMetadata
     patchUpsertsEnabled
-    localActivityIdentityChecksEnabled
+    idAndTypeChecksEnabled
   }
   let some commands := cursor.pendingCommands
     | pure cursor
@@ -467,8 +490,10 @@ private def matchPendingTail
         (events[0]?.map (·.event_id) |>.getD 0) 0)
   let matched ← match Replay.matchRecordedCommandsWithLedger
       cursor.updateLedger commands completedEventId events
-      patchUpsertsEnabled cursor.pendingReplayLocalActivityMarkerEventIds with
+      patchUpsertsAlreadyEnabled cursor.pendingReplayLocalActivityMarkerEventIds
+        idAndTypeChecksAlreadyEnabled with
     | .ok matched => pure matched
+    | .error (.sdkMetadata error) => throw (.sdkMetadata error)
     | .error error => throw (.commandReplay error)
   pure {
     cursor with
@@ -520,6 +545,10 @@ private def isPatchMarkerIntent : Command.Intent → Bool
 
 private def isSearchAttributesIntent : Command.Intent → Bool
   | .upsertSearchAttributes _ => true
+  | _ => false
+
+private def usesIdAndTypeChecks : Command.Intent → Bool
+  | .scheduleActivity _ | .startChildWorkflow _ => true
   | _ => false
 
 private def liveSideEffectCount (commands : Array Command.Intent) : Nat :=
@@ -743,9 +772,10 @@ private def settleChunk
       cursor.nextRecordedSideEffectSequence + liveSideEffectCount commands
     else
       cursor.nextRecordedSideEffectSequence
-  let introducesLocalActivityIdentityFlag :=
-    progress.current && localFinish.created &&
-      !cursor.localActivityIdentityChecksEnabled
+  let usesIdAndTypeChecksNow := progress.current &&
+    (localFinish.created || commands.any usesIdAndTypeChecks)
+  let introducesIdAndTypeChecksFlag :=
+    usesIdAndTypeChecksNow && !cursor.idAndTypeChecksEnabled
   let outstandingLocalActivities :=
     Machine.Store.outstandingLocalActivityCount finalDrain.store
   pure {
@@ -769,12 +799,11 @@ private def settleChunk
     currentIntroducesPatchUpsertFlag :=
       if progress.current then patchCompatibilityActive && !cursor.patchUpsertsEnabled
       else cursor.currentIntroducesPatchUpsertFlag
-    localActivityIdentityChecksEnabled :=
-      cursor.localActivityIdentityChecksEnabled ||
-        (progress.current && localFinish.created)
-    currentIntroducesLocalActivityIdentityFlag :=
-      if progress.current then introducesLocalActivityIdentityFlag
-      else cursor.currentIntroducesLocalActivityIdentityFlag
+    idAndTypeChecksEnabled := cursor.idAndTypeChecksEnabled ||
+      usesIdAndTypeChecksNow
+    currentIntroducesIdAndTypeChecksFlag :=
+      if progress.current then introducesIdAndTypeChecksFlag
+      else cursor.currentIntroducesIdAndTypeChecksFlag
     updateState
     forceCreateNewWorkflowTask :=
       if progress.current then
@@ -883,7 +912,8 @@ private def applyChunk
     (checkLocalActivityIdentity : Bool := false) :
     Except (Error FrontendError) (Drive (Cursor State) FrontendError) := do
   let cursor ← matchPending cursor chunk
-  let store ← match Machine.Store.applyEvents cursor.store chunk.events with
+  let store ← match Machine.Store.applyEvents cursor.store chunk.events
+      cursor.idAndTypeChecksEnabled with
     | .ok store => pure store
     | .error error => throw (.machineHistory error)
   let store ← match Machine.Store.beginLocalActivityActivation store
@@ -922,7 +952,7 @@ private def applyChunk
   let cursor ← observeWorkflowStartLedger cursor activation.jobs
   let cursor :=
     if chunk.replayActivation && checkLocalActivityIdentity then
-      { cursor with localActivityIdentityChecksEnabled := true }
+      { cursor with idAndTypeChecksEnabled := true }
     else
       cursor
   match cursor.localActivityContinuation with
@@ -1100,10 +1130,14 @@ private def replayLocalActivities
         nextChunk.events with
       | .ok recorded => pure recorded
       | .error error => throw (.localActivityLedger error)
+    let completionChecksIdentity ← match SdkMetadata.coreFlagAt
+        SdkMetadata.coreIdAndTypeChecks completedEventId nextChunk.events with
+      | .ok enabled => pure enabled
+      | .error error => throw (.sdkMetadata error)
     pure {
       recorded
       checkIdentity := identityChecksEnabled ||
-        Replay.observesCoreFlagAt 1 completedEventId nextChunk.events
+        completionChecksIdentity
     }
 
 private def replayLocalActivitiesFromTail
@@ -1117,10 +1151,14 @@ private def replayLocalActivitiesFromTail
   let recorded ← match Workflow.LocalActivity.index completedEventId events with
     | .ok recorded => pure recorded
     | .error error => throw (.localActivityLedger error)
+  let completionChecksIdentity ← match SdkMetadata.coreFlagAt
+      SdkMetadata.coreIdAndTypeChecks completedEventId events with
+    | .ok enabled => pure enabled
+    | .error error => throw (.sdkMetadata error)
   pure {
     recorded
     checkIdentity := identityChecksEnabled ||
-      Replay.observesCoreFlagAt 1 completedEventId events
+      completionChecksIdentity
   }
 
 private def applyChunks
@@ -1140,7 +1178,7 @@ private def applyChunks
       }
       let patches ← replayPatches chunk following
       let localActivities ← replayLocalActivities
-        cursor.localActivityIdentityChecksEnabled chunk following
+        cursor.idAndTypeChecksEnabled chunk following
       let updateDelivery ←
         if chunk.replayActivation then
           let some nextChunk := following.head?
@@ -1189,9 +1227,12 @@ private def finishCurrent
     | .ok encoded => pure encoded
     | .error error => throw (.commandEncoding error)
   let coreUsedFlags :=
-    if cursor.currentIntroducesLocalActivityIdentityFlag then #[1] else #[]
+    if cursor.currentIntroducesIdAndTypeChecksFlag then
+      #[SdkMetadata.coreIdAndTypeChecks]
+    else #[]
   let coreUsedFlags :=
-    if cursor.currentIntroducesPatchUpsertFlag then coreUsedFlags.push 2
+    if cursor.currentIntroducesPatchUpsertFlag then
+      coreUsedFlags.push SdkMetadata.corePatchUpsert
     else coreUsedFlags
   pure {
     finalState := cursor.state
@@ -1259,7 +1300,7 @@ private partial def applyQueryReplayChunks
       }
       let patches ← replayPatchesFromTail chunk lookahead
       let localActivities ← replayLocalActivitiesFromTail
-        cursor.localActivityIdentityChecksEnabled chunk lookahead
+        cursor.idAndTypeChecksEnabled chunk lookahead
       let updateDelivery ← match UpdateBoundary.fromFollowingEvents lookahead
           chunk.events with
         | .ok delivery => pure delivery
@@ -1319,7 +1360,8 @@ private def applyQueryTail
     (cursor : Cursor State) (events : Array History.Event) :
     Except (Error FrontendError) (Cursor State) := do
   let cursor ← matchPendingTail cursor events
-  let store ← match Machine.Store.applyEvents cursor.store events with
+  let store ← match Machine.Store.applyEvents cursor.store events
+      cursor.idAndTypeChecksEnabled with
   | .ok store => pure store
   | .error error => throw (.machineHistory error)
   let drained := Machine.Store.drainJobs store
@@ -1336,7 +1378,8 @@ private def applyClosedTail
     (cursor : Cursor State) (events : Array History.Event) :
     Except (Error FrontendError) (Cursor State) := do
   let cursor ← matchPendingTail cursor events
-  let store ← match Machine.Store.applyEvents cursor.store events with
+  let store ← match Machine.Store.applyEvents cursor.store events
+      cursor.idAndTypeChecksEnabled with
   | .ok store => pure store
   | .error error => throw (.machineHistory error)
   let drained := Machine.Store.drainJobs store
@@ -1468,6 +1511,7 @@ def replayClosed
     (closed : ClosedHistory) :
     Except (Error FrontendError) (ClosedResult State) := do
   validateClosedIdentity temporalNamespace closed
+  validateSdkMetadata closed.history.events
   match SemanticHistory.validateEvents closed.history.events with
   | .ok () => pure ()
   | .error error => throw (.semanticHistory error)
@@ -1507,6 +1551,7 @@ private def prepareFullTask
     throw (.incompleteHistory task.next_page_token.size)
   let some history := task.history
     | throw (.history .missingHistory)
+  validateSdkMetadata history.events
   match SemanticHistory.validateEvents history.events with
   | .ok () => pure ()
   | .error error => throw (.semanticHistory error)
@@ -1593,13 +1638,14 @@ def querySession
     Except (Error FrontendError) (Result State) := do
   unless task.next_page_token.isEmpty do
     throw (.incompleteHistory task.next_page_token.size)
+  let incrementalEvents := task.history.map (·.events) |>.getD #[]
+  validateSdkMetadata incrementalEvents
   validateSessionIdentity temporalNamespace task session
   let delivery ← match QueryBoundary.extract task with
     | .ok delivery => pure delivery
     | .error error => throw (.queryDelivery error)
   unless delivery.legacy do
     throw .missingRetainedLegacyQuery
-  let incrementalEvents := task.history.map (·.events) |>.getD #[]
   unless incrementalEvents.isEmpty do
     match SemanticHistory.validateIncrementalQuery session.continuation
         incrementalEvents with
@@ -1645,6 +1691,7 @@ def advanceSessionDriven
     throw (.incompleteHistory task.next_page_token.size)
   let some history := task.history
     | throw (.history .missingHistory)
+  validateSdkMetadata history.events
   validateSessionIdentity temporalNamespace task session
   let delivery ← match QueryBoundary.extract task with
     | .ok delivery => pure delivery

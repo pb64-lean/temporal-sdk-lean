@@ -96,12 +96,12 @@ private def workflowTaskCompletedWithPatchUpserts : Event := {
   })
 }
 
-private def workflowTaskCompletedWithMixedCoreFlags : Event := {
+private def workflowTaskCompletedWithDuplicateKnownCoreFlags : Event := {
   event 4 Temporal.Proto.eventWorkflowTaskCompleted with
   attributes := some (.workflow_task_completed_event_attributes {
     scheduled_event_id := 2
     started_event_id := 3
-    sdk_metadata := some { core_used_flags := #[1, 2, 3, 99] }
+    sdk_metadata := some { core_used_flags := #[2, 1, 2] }
   })
 }
 
@@ -763,17 +763,17 @@ private def testCorePatchVisibilityCompatibility : IO Unit := do
   | .error error => fail s!"patch upsert ownership error changed: {repr error}"
   | .ok _ => fail "a foreign patch visibility upsert was ignored"
 
-  let mixedFlagHistory := replayTaskWithCompletion
-    workflowTaskCompletedWithMixedCoreFlags #[
+  let duplicateKnownFlagHistory := replayTaskWithCompletion
+    workflowTaskCompletedWithDuplicateKnownCoreFlags #[
       patchMarker 5 "change-1",
       patchVisibilityUpsert 6 4
     ] 7 8
-  let mixedFlags ← getOk "mixed Core flags patch replay failed" <|
+  let duplicateKnownFlags ← getOk "duplicate known Core flags replay failed" <|
     Engine.run "payments" (registration memoizedWorkflow).frontend
-      mixedFlagHistory
-  expect ((← resultString mixedFlags) == "true|true" &&
-      mixedFlags.matchedCommands.size == 1)
-    "known and future Core flags interfered with patch flag 2"
+      duplicateKnownFlagHistory
+  expect ((← resultString duplicateKnownFlags) == "true|true" &&
+      duplicateKnownFlags.matchedCommands.size == 1)
+    "duplicate or out-of-order known Core flags interfered with patch flag 2"
 
 private def testRetainedPatchSession : IO Unit := do
   let initialEvents := #[

@@ -219,6 +219,17 @@ lean_test(
 )
 
 lean_test(
+    name = "sdk_metadata_compatibility_test",
+    srcs = ["SdkMetadataCompatibility.lean"],
+    deps = [
+        "//lean/Temporal/Workflow:replayer",
+        "//lean/Temporal/Workflow:sdk_metadata",
+        "//lean/Temporal/Workflow:workflow_engine",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "task_failure_test",
     srcs = ["TaskFailure.lean"],
     deps = ["//lean/Temporal/Workflow:task_failure"],

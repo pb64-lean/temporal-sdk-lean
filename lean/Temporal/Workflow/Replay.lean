@@ -1,6 +1,7 @@
 import Temporal.Workflow.Command
 import Temporal.Workflow.LocalActivity
 import Temporal.Workflow.Patch
+import Temporal.Workflow.SdkMetadata
 
 /-!
 # Recorded command matching
@@ -108,6 +109,7 @@ def kindOfEvent? (eventType : Int32) : Option CommandKind :=
     none
 
 inductive Error where
+  | sdkMetadata (error : SdkMetadata.Error)
   | unexpectedRecordedCommand
       (eventId : Int64) (actual : CommandKind) (commandIndex : Nat)
   | missingRecordedCommand (commandIndex : Nat) (expected : CommandKind)
@@ -195,13 +197,17 @@ private def patchFromEvent?
   | _ => pure none
 
 private def identityFieldMismatch?
-    (intent : Intent) (event : Event) : Option String :=
+    (intent : Intent) (event : Event)
+    (checkIdAndTypeIdentity : Bool) : Option String :=
   match intent with
   | .scheduleActivity expected =>
       match event.attributes with
       | some (.activity_task_scheduled_event_attributes actual) =>
-          if expected.activity_id != actual.activity_id then some "activity_id"
-          else if activityTypeName expected.activity_type !=
+          if checkIdAndTypeIdentity &&
+              expected.activity_id != actual.activity_id then
+            some "activity_id"
+          else if checkIdAndTypeIdentity &&
+              activityTypeName expected.activity_type !=
               activityTypeName actual.activity_type then
             some "activity_type"
           else none
@@ -244,9 +250,11 @@ private def identityFieldMismatch?
       | some (.start_child_workflow_execution_initiated_event_attributes actual) =>
           if !optionalTextMatches expected.«namespace» actual.«namespace» then
             some "namespace"
-          else if expected.workflow_id != actual.workflow_id then
+          else if checkIdAndTypeIdentity &&
+              expected.workflow_id != actual.workflow_id then
             some "workflow_id"
-          else if workflowTypeName expected.workflow_type !=
+          else if checkIdAndTypeIdentity &&
+              workflowTypeName expected.workflow_type !=
               workflowTypeName actual.workflow_type then
             some "workflow_type"
           else if !optionalTextMatches expected.control actual.control then
@@ -430,7 +438,9 @@ private def observeCoreFlag
 
 /--
 Observe one Core compatibility flag on the exact `WorkflowTaskCompleted`
-event identified by `workflowTaskCompletedEventId`.
+event identified by `workflowTaskCompletedEventId`. This is an inspection-only
+compatibility helper and does not validate other recorded flags; replay entry
+points use `SdkMetadata`'s typed ledger.
 -/
 def observesCoreFlagAt
     (flag : UInt32)
@@ -441,15 +451,22 @@ def observesCoreFlagAt
 private def usesPatchUpsertFlag
     (workflowTaskCompletedEventId : Int64)
     (events : Array Event) : Bool :=
-  observesCoreFlagAt 2 workflowTaskCompletedEventId events
+  observesCoreFlagAt SdkMetadata.corePatchUpsert
+    workflowTaskCompletedEventId events
 
-/-- Observe one cumulative Core compatibility flag in Workflow completions. -/
+/--
+Inspect one Core flag across completions without validating other metadata.
+Full replay entry points use `SdkMetadata.Ledger.observeEvents` instead.
+-/
 def observesCoreFlag (flag : UInt32) (events : Array Event) : Bool :=
   observeCoreFlag flag none events
 
-/-- Observe Core's cumulative patch-visibility compatibility flag. -/
+/--
+Inspect Core's cumulative patch-visibility flag without validating metadata.
+Use only after typed SDK-metadata preflight.
+-/
 def observesPatchUpsertFlag (events : Array Event) : Bool :=
-  observesCoreFlag 2 events
+  observesCoreFlag SdkMetadata.corePatchUpsert events
 
 private def isLocalActivityMarker (event : Event) : Bool :=
   match event.attributes with
@@ -524,6 +541,7 @@ private partial def consumeEvent
     (workflowTaskCompletedEventId : Int64)
     (allowPatchUpserts : Bool)
     (ledgerOwnedLocalActivityMarkerEventIds : Array Int64)
+    (checkIdAndTypeIdentity : Bool)
     (cursor : Cursor) (event : Event) : Except Error Cursor := do
   let maySkipPatchUpsert := cursor.maySkipPatchUpsert
   let cursor := {
@@ -552,7 +570,7 @@ private partial def consumeEvent
     if expected?.any (fun expected => patchFromIntent? expected |>.isSome) &&
         patch.isNone then
       consumeEvent commands workflowTaskCompletedEventId allowPatchUpserts
-        ledgerOwnedLocalActivityMarkerEventIds
+        ledgerOwnedLocalActivityMarkerEventIds checkIdAndTypeIdentity
         { cursor with commandIndex := cursor.commandIndex + 1 } event
     else
       let ignoreDeprecatedPatch := match patch with
@@ -581,7 +599,8 @@ private partial def consumeEvent
         unless expectedKind == actualKind do
           throw (.commandKindMismatch event.event_id cursor.commandIndex
             expectedKind actualKind)
-        if let some field := identityFieldMismatch? expected event then
+        if let some field := identityFieldMismatch? expected event
+            checkIdAndTypeIdentity then
           if field == "attributes" then
             throw (.malformedRecordedCommand event.event_id actualKind)
           else
@@ -617,6 +636,11 @@ Match a completed activation's effective commands against every recorded
 command event in the following logical chunk while retaining Update protocol
 correlation from preceding Workflow Tasks. Non-command lifecycle and input
 events are ignored here and routed by operation machines instead.
+
+`idAndTypeChecksAlreadyEnabled` is trusted cumulative state from completions
+which precede this event window. The flag recorded on the exact producing
+completion is observed here; callers must not pre-enable it for later
+completions in `events`.
 -/
 def matchRecordedCommandsWithLedger
     (updateLedger : UpdateLedger)
@@ -624,13 +648,23 @@ def matchRecordedCommandsWithLedger
     (workflowTaskCompletedEventId : Int64)
     (events : Array Event)
     (patchUpsertsAlreadyEnabled : Bool := false)
-    (ledgerOwnedLocalActivityMarkerEventIds : Array Int64 := #[]) :
+    (ledgerOwnedLocalActivityMarkerEventIds : Array Int64 := #[])
+    (idAndTypeChecksAlreadyEnabled : Bool := false) :
     Except Error MatchResult := do
+  match SdkMetadata.validateEvents events with
+  | .ok () => pure ()
+  | .error error => throw (.sdkMetadata error)
+  let exactIdAndTypeChecks ← match SdkMetadata.coreFlagAt
+      SdkMetadata.coreIdAndTypeChecks workflowTaskCompletedEventId events with
+    | .ok enabled => pure enabled
+    | .error error => throw (.sdkMetadata error)
+  let checkIdAndTypeIdentity := idAndTypeChecksAlreadyEnabled ||
+    exactIdAndTypeChecks
   let allowPatchUpserts := patchUpsertsAlreadyEnabled ||
     usesPatchUpsertFlag workflowTaskCompletedEventId events
   let cursor ← events.foldlM
     (consumeEvent commands workflowTaskCompletedEventId allowPatchUpserts
-      ledgerOwnedLocalActivityMarkerEventIds)
+      ledgerOwnedLocalActivityMarkerEventIds checkIdAndTypeIdentity)
     { updateLedger := updateLedger }
   if let some (index, missing) :=
       firstRequiredCommand? commands cursor.commandIndex then
@@ -649,10 +683,12 @@ def matchRecordedCommands
     (workflowTaskCompletedEventId : Int64)
     (events : Array Event)
     (patchUpsertsAlreadyEnabled : Bool := false)
-    (ledgerOwnedLocalActivityMarkerEventIds : Array Int64 := #[]) :
+    (ledgerOwnedLocalActivityMarkerEventIds : Array Int64 := #[])
+    (idAndTypeChecksAlreadyEnabled : Bool := false) :
     Except Error (Array Match) := do
   pure (← matchRecordedCommandsWithLedger {} commands
-    workflowTaskCompletedEventId events patchUpsertsAlreadyEnabled
-      ledgerOwnedLocalActivityMarkerEventIds).matched
+      workflowTaskCompletedEventId events patchUpsertsAlreadyEnabled
+      ledgerOwnedLocalActivityMarkerEventIds
+        idAndTypeChecksAlreadyEnabled).matched
 
 end Temporal.Workflow.Replay

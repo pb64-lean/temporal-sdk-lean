@@ -1220,7 +1220,8 @@ private def assertAdvancedSessionShape
       result.completion.queryResults.isEmpty &&
       result.completion.legacyQueryResult.isNone &&
       result.completion.forceCreateNewWorkflowTask &&
-      result.completion.coreUsedFlags.isEmpty)
+      result.completion.coreUsedFlags ==
+        #[SdkMetadata.coreIdAndTypeChecks])
     "incremental current completion shape changed"
   let some outgoing := result.completion.intents[0]?
     | fail "incremental current completion lost its Activity"

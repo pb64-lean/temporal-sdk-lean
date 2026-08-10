@@ -178,6 +178,16 @@ the random stream from the canonical new-run seed before later jobs resume.
 Queries and Update validators receive read-only snapshots; accepted Update
 handlers and ordinary Workflow code can change the live state through
 deterministic instructions.
+
+Persisted `WorkflowTaskCompleted` SDK metadata is preflighted before any
+Workflow frontend runs or opaque handler is dispatched. Full-history,
+paginated Worker, sticky-session, direct-Query, production closed-history, and
+scripted replay paths accept Core flags 1 (ID/type determinism checks) and 2
+(patch visibility upserts) with cumulative set semantics, including duplicate
+or out-of-order occurrences. Unsupported Core flags and every language flag fail
+closed as unsupported Workflow Task features while retaining the completion
+Event ID and offending flag in the typed error.
+
 `Workflow.context` exposes the current namespace, execution and Workflow type,
 normal Task Queue, History frontier and size, and canonical Continue-As-New
 advisories. These replay-stable values refresh across sticky tasks, full

@@ -176,7 +176,7 @@ private def testDuplicateActivityIdsMatchPositionally : IO Unit := do
   expectError (matchRecordedCommands intents 4 #[
       activityScheduled 5 4 "duplicate" "B",
       activityScheduled 6 4 "duplicate" "A"
-    ])
+    ] (idAndTypeChecksAlreadyEnabled := true))
     (fun
       | .operationIdentityMismatch 5 0 .scheduleActivity "activity_type" =>
           true
@@ -212,7 +212,8 @@ private def testMissingUnexpectedAndIdentityMismatch : IO Unit := do
     "Timer identity drift was accepted"
   expectError (matchRecordedCommands #[
       scheduleActivity "a" "ExpectedType"
-    ] 4 #[activityScheduled 5 4 "a" "ActualType"])
+    ] 4 #[activityScheduled 5 4 "a" "ActualType"]
+      (idAndTypeChecksAlreadyEnabled := true))
     (fun
       | .operationIdentityMismatch 5 0 .scheduleActivity "activity_type" =>
           true

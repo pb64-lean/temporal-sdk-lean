@@ -151,6 +151,10 @@ structure Machine where
   temporalNamespace : String
   workflowId : String
   workflowType : String
+  /-- Durable identity recorded by the initiating History event. -/
+  historyIdentityRecorded : Bool := false
+  historyWorkflowId : String := ""
+  historyWorkflowType : Option String := none
   state : State := .created
   initiatedEventId : Option Activation.EventId := none
   startedEventId : Option Activation.EventId := none
@@ -219,18 +223,28 @@ private def requireWorkflowType
     (machine : Machine) (event : Event) (kind : EventKind)
     (actual : Option _root_.temporal.api.common.v1.WorkflowType) :
     Except Error Unit := do
-  let some actual := actual
-    | throw (.malformedEvent event.event_id kind .workflowType)
-  unless actual.name == machine.workflowType do
-    throw (.nondeterminism (.workflowTypeMismatch event.event_id
-      machine.workflowType actual.name))
+  if machine.historyIdentityRecorded then
+    let actual := actual.map (·.name)
+    unless actual == machine.historyWorkflowType do
+      throw (.nondeterminism (.workflowTypeMismatch event.event_id
+        (machine.historyWorkflowType.getD "") (actual.getD "")))
+  else
+    let some actual := actual
+      | throw (.malformedEvent event.event_id kind .workflowType)
+    unless actual.name == machine.workflowType do
+      throw (.nondeterminism (.workflowTypeMismatch event.event_id
+        machine.workflowType actual.name))
 
 private def requireWorkflowId
     (machine : Machine) (event : Event) (actual : String) :
     Except Error Unit := do
-  unless actual == machine.workflowId do
+  let expected := if machine.historyIdentityRecorded then
+    machine.historyWorkflowId
+  else
+    machine.workflowId
+  unless actual == expected do
     throw (.nondeterminism (.workflowIdMismatch event.event_id
-      machine.workflowId actual))
+      expected actual))
 
 private def requireInitiatingIdentity
     (machine : Machine) (event : Event)
@@ -469,7 +483,8 @@ private def requireStartedState
   pure (initiatedEventId, startedEventId)
 
 private def applyStartInitiated
-    (machine : Machine) (event : Event) : Except Error Transition := do
+    (machine : Machine) (event : Event)
+    (checkIdentity : Bool) : Except Error Transition := do
   unless machine.state == .startCommandPending do
     throw (.nondeterminism (.illegalEvent machine.state event.event_id
       .startInitiated))
@@ -477,10 +492,12 @@ private def applyStartInitiated
   let some (.start_child_workflow_execution_initiated_event_attributes
       attributes) := event.attributes
     | throw (.malformedEvent event.event_id .startInitiated .attributes)
-  requireWorkflowId machine event attributes.workflow_id
+  if checkIdentity then
+    requireWorkflowId machine event attributes.workflow_id
   requireInitiatingIdentity machine event attributes.«namespace»
     attributes.control
-  requireWorkflowType machine event .startInitiated attributes.workflow_type
+  if checkIdentity then
+    requireWorkflowType machine event .startInitiated attributes.workflow_type
   let completionEventId ← requirePositiveReference event
     .workflowTaskCompletedEventId attributes.workflow_task_completed_event_id
   pure {
@@ -489,6 +506,9 @@ private def applyStartInitiated
       state := .initiated
       initiatedEventId := some sourceEventId
       originatingWorkflowTaskCompletedEventId := some completionEventId
+      historyIdentityRecorded := true
+      historyWorkflowId := attributes.workflow_id
+      historyWorkflowType := attributes.workflow_type.map (·.name)
     }
   }
 
@@ -670,9 +690,12 @@ private def applyTerminated
     attributes.workflow_type (.failed { failure := some failure })
 
 /-- Apply one routed Child Workflow History Event. -/
-def applyEvent (machine : Machine) (event : Event) : Except Error Transition :=
+def applyEvent
+    (machine : Machine) (event : Event)
+    (checkInitiatedIdentity : Bool := true) : Except Error Transition :=
   match eventKind event.event_type.toInt32 with
-  | .startInitiated => applyStartInitiated machine event
+  | .startInitiated =>
+      applyStartInitiated machine event checkInitiatedIdentity
   | .startFailed => applyStartFailed machine event
   | .childStarted => applyChildStarted machine event
   | .completed => applyCompleted machine event

@@ -3198,7 +3198,64 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       outcome := some { value := some (.success {}) }
     })
   }
+  let unsupportedSdkMetadata := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x8c, 0x00, 0xff, 0x8d]
+    previous_started_event_id := 3
+    started_event_id := 6
+    history := some { events := #[
+      {
+        event_id := 1
+        event_type := Temporal.Proto.eventWorkflowExecutionStarted
+        attributes := some (.workflow_execution_started_event_attributes {
+          workflow_type := some { name := exampleWorkflowType }
+        })
+      },
+      {
+        event_id := 2
+        event_type := Temporal.Proto.eventWorkflowTaskScheduled
+        attributes := some (.workflow_task_scheduled_event_attributes {})
+      },
+      {
+        event_id := 3
+        event_type := Temporal.Proto.eventWorkflowTaskStarted
+        attributes := some (.workflow_task_started_event_attributes {
+          scheduled_event_id := 2
+        })
+      },
+      {
+        event_id := 4
+        event_type := Temporal.Proto.eventWorkflowTaskCompleted
+        attributes := some (.workflow_task_completed_event_attributes {
+          scheduled_event_id := 2
+          started_event_id := 3
+          sdk_metadata := some { core_used_flags := #[99] }
+        })
+      },
+      {
+        event_id := 5
+        event_type := Temporal.Proto.eventWorkflowTaskScheduled
+        attributes := some (.workflow_task_scheduled_event_attributes {})
+      },
+      {
+        event_id := 6
+        event_type := Temporal.Proto.eventWorkflowTaskStarted
+        attributes := some (.workflow_task_started_event_attributes {
+          scheduled_event_id := 5
+        })
+      }
+    ] }
+  }
   let scenarios : Array TaskLocalWorkflowFailureCase := #[
+    {
+      name := "unsupported inbound Workflow SDK metadata"
+      badTask := unsupportedSdkMetadata
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => fail "unsupported SDK metadata reached the raw handler"
+      expectedHandlerCalls := 1
+      expectedFailureType := some "UnsupportedWorkflowFeatureError"
+      expectedNonRetryable := some true
+    },
     {
       name := "Update request without admission response"
       badTask := {

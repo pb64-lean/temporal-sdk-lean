@@ -302,11 +302,13 @@ where
 /-- Match the durable schedule event against the exact stable command IDs. -/
 def applyScheduled
     (machine : Machine) (sourceEventId : Int64)
-    (attributes : ScheduledAttributes) : Except Error Step := do
+    (attributes : ScheduledAttributes)
+    (checkIdentity : Bool := true) : Except Error Step := do
   let sourceEventId ← eventId .scheduled sourceEventId
   match machine.state with
   | .scheduled none =>
-      checkScheduledIdentity machine attributes
+      if checkIdentity then
+        checkScheduledIdentity machine attributes
       pure { machine := {
         machine with state := .scheduled (some sourceEventId)
       } }

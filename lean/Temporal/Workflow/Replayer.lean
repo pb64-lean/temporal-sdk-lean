@@ -1,4 +1,5 @@
 import Temporal.Workflow.Replay
+import Temporal.Workflow.SdkMetadata
 import Temporal.Workflow.SemanticHistory
 import Temporal.Workflow.TaskChunk
 
@@ -34,6 +35,7 @@ inductive Error where
   | semanticHistory (error : SemanticHistory.Error)
   | taskChunk (error : TaskChunk.Error)
   | commandReplay (error : Replay.Error)
+  | sdkMetadata (error : SdkMetadata.Error)
   | noncontiguousEventId (expected actual : Int64)
   | missingWorkflowTaskCompletion (chunkFirstEventId : Int64)
   | frontendFailure (startedEventId : Int64) (detail : String)
@@ -72,14 +74,21 @@ private structure Cursor (State : Type) where
   activationCount : Nat := 0
   matchedCommands : Array Replay.Match := #[]
   terminalEventId : Option Int64 := none
+  sdkMetadata : SdkMetadata.Ledger := SdkMetadata.Ledger.empty
   patchUpsertsEnabled : Bool := false
   updateLedger : Replay.UpdateLedger := {}
 
 private def matchPending
     (cursor : Cursor State) (chunk : Chunk) : Except Error (Cursor State) := do
+  let patchUpsertsAlreadyEnabled := cursor.patchUpsertsEnabled
+  let idAndTypeChecksAlreadyEnabled :=
+    cursor.sdkMetadata.hasCoreFlag SdkMetadata.coreIdAndTypeChecks
+  let sdkMetadata ← match cursor.sdkMetadata.observeEvents chunk.events with
+    | .ok ledger => pure ledger
+    | .error error => throw (.sdkMetadata error)
   let patchUpsertsEnabled := cursor.patchUpsertsEnabled ||
-    Replay.observesPatchUpsertFlag chunk.events
-  let cursor := { cursor with patchUpsertsEnabled }
+    sdkMetadata.hasCoreFlag SdkMetadata.corePatchUpsert
+  let cursor := { cursor with sdkMetadata, patchUpsertsEnabled }
   let some commands := cursor.pendingCommands
     | pure cursor
   let some completedEventId := firstWorkflowTaskCompletedId? chunk
@@ -91,8 +100,9 @@ private def matchPending
         throw (.missingWorkflowTaskCompletion (firstEventId chunk))
   let replayMatch ← match Replay.matchRecordedCommandsWithLedger
       cursor.updateLedger commands completedEventId chunk.events
-      patchUpsertsEnabled with
+      patchUpsertsAlreadyEnabled #[] idAndTypeChecksAlreadyEnabled with
     | .ok result => pure result
+    | .error (.sdkMetadata error) => throw (.sdkMetadata error)
     | .error error => throw (.commandReplay error)
   pure {
     cursor with
@@ -175,6 +185,9 @@ def run
     (frontend : Frontend State)
     (events : Array Event)
     (mode : Mode := .closed) : Except Error (Result State) := do
+  match SdkMetadata.validateEvents events with
+  | .ok () => pure ()
+  | .error error => throw (.sdkMetadata error)
   match SemanticHistory.validateEvents events with
   | .ok () => pure ()
   | .error error => throw (.semanticHistory error)

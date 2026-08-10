@@ -1598,7 +1598,9 @@ private def absorbActivityEvent
   }
   enqueueJobs store step.jobs
 
-private def routeActivity (store : Store) (event : Event) : Except Error Store := do
+private def routeActivity
+    (store : Store) (event : Event)
+    (checkIdAndTypeIdentity : Bool) : Except Error Store := do
   if event.event_type == Temporal.Proto.eventActivityTaskScheduled then
     let some (.activity_task_scheduled_event_attributes attributes) :=
         event.attributes
@@ -1609,7 +1611,8 @@ private def routeActivity (store : Store) (event : Event) : Except Error Store :
         | _ => false)
       | unroutable event
     let some entry := store.activities[index]? | unroutable event
-    let step ← match entry.machine.applyScheduled event.event_id attributes with
+    let step ← match entry.machine.applyScheduled event.event_id attributes
+        checkIdAndTypeIdentity with
       | .ok step => pure step
       | .error error => throw (.activity error)
     let some sourceEventId := Activation.EventId.ofInt64? event.event_id
@@ -1734,13 +1737,15 @@ private def absorbChildEvent
   }
   enqueueJobs store step.jobs
 
-private def routeChild (store : Store) (event : Event) : Except Error Store := do
+private def routeChild
+    (store : Store) (event : Event)
+    (checkIdAndTypeIdentity : Bool) : Except Error Store := do
   let index? := match event.event_type, event.attributes with
     | .EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED,
         some (.start_child_workflow_execution_initiated_event_attributes
           attributes) =>
         findIndex? store.children (fun (entry : ChildEntry) =>
-          entry.workflowId == attributes.workflow_id)
+          entry.machine.state == Child.State.startCommandPending)
     | .EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED,
         some (.start_child_workflow_execution_failed_event_attributes
           attributes) =>
@@ -1780,7 +1785,8 @@ private def routeChild (store : Store) (event : Event) : Except Error Store := d
     | _, _ => none
   let some index := index? | unroutable event
   let some entry := store.children[index]? | unroutable event
-  let step ← match Child.applyEvent entry.machine event with
+  let step ← match Child.applyEvent entry.machine event
+      checkIdAndTypeIdentity with
     | .ok step => pure step
     | .error error => throw (.child error)
   pure (absorbChildEvent store index entry step)
@@ -2051,7 +2057,9 @@ private def routeImmediateCommand
       some (.workflow_properties_modified_event_attributes _) => pure store
   | _, _ => unroutable event
 
-private def applyOneEvent (store : Store) (event : Event) : Except Error Store := do
+private def applyOneEvent
+    (store : Store) (event : Event)
+    (checkIdAndTypeIdentity : Bool) : Except Error Store := do
   let store ← beginEvent store event
   let directJob? ← match EventJobs.fromEvent event with
     | .ok job => pure job
@@ -2063,11 +2071,11 @@ private def applyOneEvent (store : Store) (event : Event) : Except Error Store :
       | throw (.invalidHistoryEventId event.event_id)
     pure { store with lastWorkflowTaskCompletedEventId := some eventId }
   else if isActivityEvent event.event_type then
-    routeActivity store event
+    routeActivity store event checkIdAndTypeIdentity
   else if isTimerEvent event.event_type then
     routeTimer store event
   else if isChildEvent event.event_type then
-    routeChild store event
+    routeChild store event checkIdAndTypeIdentity
   else if isNexusEvent event.event_type then
     routeNexus store event
   else if isExternalSignalEvent event.event_type then
@@ -2087,14 +2095,18 @@ private def applyOneEvent (store : Store) (event : Event) : Except Error Store :
   else
     throw (.unsupportedSemanticEvent event.event_id event.event_type.toInt32)
 
-private def applyEventList (store : Store) : List Event → Except Error Store
+private def applyEventList
+    (checkIdAndTypeIdentity : Bool)
+    (store : Store) : List Event → Except Error Store
   | [] => pure store
   | event :: rest => do
-      let store ← applyOneEvent store event
-      applyEventList store rest
+      let store ← applyOneEvent store event checkIdAndTypeIdentity
+      applyEventList checkIdAndTypeIdentity store rest
 
 /-- Route an ordered History slice and enqueue its jobs in exact event order. -/
-def applyEvents (store : Store) (events : Array Event) : Except Error Store :=
-  applyEventList store events.toList
+def applyEvents
+    (store : Store) (events : Array Event)
+    (checkIdAndTypeIdentity : Bool := true) : Except Error Store :=
+  applyEventList checkIdAndTypeIdentity store events.toList
 
 end Temporal.Workflow.Machine.Store
