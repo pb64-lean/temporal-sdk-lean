@@ -126,6 +126,15 @@ private def completedResult (value : String) : ExecutionResult := {
   })
 }
 
+private def canceledResult : ExecutionResult := {
+  status := some (.cancelled {
+    failure := some {
+      «message» := "Activity cancelled"
+      failure_info := some (.canceled_failure_info {})
+    }
+  })
+}
+
 private def completion
     (request : Request) (value : String)
     (completeSeconds : Int64) (completeNanos : Int32 := 0) : Completion := {
@@ -138,6 +147,21 @@ private def completion
     original_schedule_time := some (timestamp 1_700_000_000 123)
   }
   result := completedResult value
+}
+
+private def canceledCompletion
+    (request : Request) (waitForConfirmation : Bool) : Completion := {
+  data := {
+    seq := request.seq
+    attempt := request.attempt
+    activity_id := request.activity_id
+    activity_type := request.activity_type
+    complete_time :=
+      if waitForConfirmation then some (timestamp 1_700_000_000 123)
+      else none
+    original_schedule_time := some (timestamp 1_700_000_001 456)
+  }
+  result := canceledResult
 }
 
 private def localStep (number : Nat) : Workflow Unit := do
@@ -158,6 +182,23 @@ private def registration : Registered Unit Unit := {
   workflow := stagedWorkflow
 }
 
+private def cancellationWorkflow
+    (policy : Workflow.LocalActivity.CancellationType)
+    (_ : Unit) : Workflow Unit := do
+  let handle ← LocalActivity.start {
+    request 10 with cancellation_type := policy
+  }
+  LocalActivity.cancel handle
+  let _ ← LocalActivity.await handle
+  Workflow.quiesce
+
+private def cancellationRegistration
+    (policy : Workflow.LocalActivity.CancellationType) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := cancellationWorkflow policy
+}
+
 private def initialTask : Engine.WorkflowTask :=
   task #[
     workflowStarted,
@@ -173,22 +214,31 @@ private def markerAttributesAt
   | some _ => fail s!"intent {index} was not a Local Activity marker"
   | none => fail s!"Local Activity marker intent {index} was missing"
 
+private def executableRequests
+    (work : Array Workflow.LocalActivity.Work) : IO (Array Request) :=
+  work.mapM fun item =>
+    match item with
+    | .execute request => pure request
+    | .cancelBeforeStart request =>
+        fail s!"unexpected queued cancellation for {request.activity_id}"
+
 private def testStagedLiveDriveAndReplay : IO Unit := do
   let initial ← getOk "initial Local Activity drive failed" <|
     Engine.runDriven "payments" registration.frontend initialTask
   let firstSuspension ← match initial.view with
     | .suspended suspension => pure suspension
     | .complete _ => fail "live execution completed without its first suspension"
-  expect (firstSuspension.requests.map (fun value => value.activity_id) ==
+  let firstRequests ← executableRequests firstSuspension.work
+  expect (firstRequests.map (fun value => value.activity_id) ==
       #["activity-1", "activity-2"] &&
-      firstSuspension.requests.map (fun value => value.seq) == #[1, 2])
+      firstRequests.map (fun value => value.seq) == #[1, 2])
     "first suspension changed deterministic request order or identity"
   expect (firstSuspension.workflowTime.seconds == 1_700_000_000 &&
       firstSuspension.workflowTime.nanos == 123)
     "first suspension did not expose Workflow Task time"
 
-  let firstRequest := firstSuspension.requests[0]!
-  let secondRequest := firstSuspension.requests[1]!
+  let firstRequest := firstRequests[0]!
+  let secondRequest := firstRequests[1]!
   let firstCompletion := completion firstRequest "one" 1_700_000_011 800
   let secondCompletion := completion secondRequest "two" 1_700_000_022 900
   match Engine.resumeLocalActivities firstSuspension #[firstCompletion] with
@@ -203,22 +253,23 @@ private def testStagedLiveDriveAndReplay : IO Unit := do
   let secondSuspension ← match afterFirstBatch.view with
     | .suspended suspension => pure suspension
     | .complete _ => fail "resumed execution omitted its second suspension"
-  expect (secondSuspension.requests.size == 1 &&
-      secondSuspension.requests[0]!.activity_id == "activity-3" &&
-      secondSuspension.requests[0]!.seq == 3)
+  let secondRequests ← executableRequests secondSuspension.work
+  expect (secondRequests.size == 1 &&
+      secondRequests[0]!.activity_id == "activity-3" &&
+      secondRequests[0]!.seq == 3)
     "second suspension changed its newly scheduled Local Activity"
   expect (secondSuspension.workflowTime.seconds == 1_700_000_022 &&
       secondSuspension.workflowTime.nanos == 900)
     "second suspension did not max-fold prior completion time"
 
-  let thirdCompletion := completion secondSuspension.requests[0]!
+  let thirdCompletion := completion secondRequests[0]!
     "three" 1_700_000_025 100
   let finishedDrive ← getOk "second Local Activity batch did not resume" <|
     Engine.resumeLocalActivities secondSuspension #[thirdCompletion]
   let finished ← match finishedDrive.view with
     | .complete result => pure result
     | .suspended suspension =>
-        fail s!"live execution unexpectedly requested {suspension.requests.size} more Local Activities"
+        fail s!"live execution unexpectedly requested {suspension.work.size} more Local Activities"
 
   expect (finished.activationCount == 1 &&
       finished.completion.forceCreateNewWorkflowTask)
@@ -259,7 +310,7 @@ private def testStagedLiveDriveAndReplay : IO Unit := do
   let replayed ← match replayDrive.view with
     | .complete result => pure result
     | .suspended suspension =>
-        fail s!"replay dispatched {suspension.requests.size} Local Activity bodies"
+        fail s!"replay dispatched {suspension.work.size} Local Activity bodies"
   expect (replayed.activationCount == 2 &&
       replayed.matchedCommands.isEmpty)
     "replay did not consume Local Activity markers in their owned ledger"
@@ -270,8 +321,85 @@ private def testStagedLiveDriveAndReplay : IO Unit := do
   | some (Command.Intent.completeWorkflow _) => pure ()
   | _ => fail "current activation did not resume past replay quiescence"
 
+private def testQueuedCancellationDriveAndReplay : IO Unit := do
+  let cases : Array (String × Workflow.LocalActivity.CancellationType × Bool) := #[
+    ("wait", .WAIT_CANCELLATION_COMPLETED, true),
+    ("try", .TRY_CANCEL, false),
+    ("abandon", .ABANDON, false)
+  ]
+  for (label, policy, waitForConfirmation) in cases do
+    let registration := cancellationRegistration policy
+    let initial ← getOk s!"{label} cancellation drive failed" <|
+      Engine.runDriven "payments" registration.frontend initialTask
+    let suspension ← match initial.view with
+      | .suspended suspension => pure suspension
+      | .complete _ =>
+          fail s!"{label} cancellation completed without Worker materialization"
+    expect (suspension.work.size == 1)
+      s!"{label} cancellation produced the wrong work count"
+    let canceledRequest ← match suspension.work[0]? with
+      | some (Workflow.LocalActivity.Work.cancelBeforeStart request) => pure request
+      | some (Workflow.LocalActivity.Work.execute request) =>
+          fail s!"{label} cancellation tried to execute {request.activity_id}"
+      | none => fail s!"{label} cancellation work was missing"
+    expect (canceledRequest.seq == 1 &&
+        canceledRequest.cancellation_type == policy)
+      s!"{label} cancellation changed request identity or policy"
+
+    let finishedDrive ← getOk s!"{label} cancellation did not resume" <|
+      Engine.resumeLocalActivities suspension #[
+        canceledCompletion canceledRequest waitForConfirmation
+      ]
+    let finished ← match finishedDrive.view with
+      | .complete result => pure result
+      | .suspended next =>
+          fail s!"{label} cancellation requested {next.work.size} extra work items"
+    expect (finished.completion.intents.size == 1 &&
+        finished.completion.commands.size == 1)
+      s!"{label} cancellation did not emit exactly one marker"
+    let marker ← markerAttributesAt finished.completion.intents 0
+    let indexed ← match Workflow.LocalActivity.index 4 #[
+        markerRecorded 5 4 marker
+      ] with
+      | .ok indexed => pure indexed
+      | .error error =>
+          fail s!"{label} cancellation marker was invalid: {repr error}"
+    let some recorded := indexed[0]?
+      | fail s!"{label} cancellation marker was not indexed"
+    expect (recorded.data.seq == 1 &&
+        recorded.data.complete_time.isSome == waitForConfirmation)
+      s!"{label} cancellation marker changed sequence or completion-time policy"
+    match recorded.result.status with
+    | some (.cancelled value) =>
+        match value.failure.bind (·.failure_info) with
+        | some (.canceled_failure_info _) => pure ()
+        | _ => fail s!"{label} marker omitted canceled failure info"
+    | _ => fail s!"{label} marker did not contain a canceled result"
+
+    let replayHistory := #[
+      workflowStarted,
+      workflowTaskScheduled 2,
+      workflowTaskStarted 3 2 1_700_000_000 123,
+      workflowTaskCompleted 4 2 3 #[1],
+      markerRecorded 5 4 marker,
+      workflowTaskScheduled 6,
+      workflowTaskStarted 7 6 1_700_000_100 456
+    ]
+    let replay ← getOk s!"{label} cancellation replay failed" <|
+      Engine.runDriven "payments" registration.frontend (task replayHistory 3 7)
+    let replayed ← match replay.view with
+      | .complete result => pure result
+      | .suspended unexpected =>
+          fail s!"{label} cancellation replay dispatched {unexpected.work.size} work items"
+    expect (replayed.completion.intents.size == 1)
+      s!"{label} cancellation replay leaked or duplicated its marker"
+    match replayed.completion.intents[0]? with
+    | some (Command.Intent.completeWorkflow _) => pure ()
+    | _ => fail s!"{label} cancellation replay did not resume the Workflow"
+
 def main : IO Unit := do
   testStagedLiveDriveAndReplay
+  testQueuedCancellationDriveAndReplay
   IO.println "Engine Local Activity drive tests passed"
 
 end Temporal.Test.EngineLocalActivityDrive

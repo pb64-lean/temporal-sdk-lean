@@ -45,6 +45,7 @@ inductive PlannedCommand where
   | childStart (seq : Activation.OperationSeq)
   | externalSignal (seq : Activation.OperationSeq)
   | externalCancel (seq : Activation.OperationSeq)
+  | reservedLocalActivityCancellation (seq : Activation.OperationSeq)
   | reservedUpdateAcceptance (protocolInstanceId : String)
   | reservedUpdateCompletion (protocolInstanceId : String)
   | ready (intent : Command.Intent)
@@ -100,6 +101,7 @@ structure Store where
   lastHistoryEventId : Option Activation.EventId
   lastWorkflowTaskCompletedEventId : Option Activation.EventId
   localActivityActivation : Option LocalActivityActivation
+  pendingLocalActivityCancellations : Array Activation.OperationSeq
 
 structure Allocation where
   store : Store
@@ -114,10 +116,10 @@ structure JobDrain where
   store : Store
   jobs : Array Activation.Job
 
-/-- Live requests transferred exactly once to a Worker execution owner. -/
+/-- Live work transferred exactly once to a Worker execution owner. -/
 structure LocalActivityDrain where
   store : Store
-  requests : Array Workflow.LocalActivity.Request
+  work : Array Workflow.LocalActivity.Work
 
 /-- Evidence returned when one Local Activity activation ledger is settled. -/
 structure LocalActivityFinish where
@@ -152,6 +154,8 @@ inductive Error where
       (seq : Activation.OperationSeq) (request : UInt32)
   | localActivityCompletionMissing (seq : UInt32)
   | localActivityOutstanding (count : Nat)
+  | unresolvedLocalActivityCancellationReservation
+      (seq : Activation.OperationSeq)
   | duplicateUpdateAcceptanceReservation (protocolInstanceId : String)
   | duplicateUpdateCompletionReservation (protocolInstanceId : String)
   | unresolvedUpdateAcceptanceReservation (protocolInstanceId : String)
@@ -178,6 +182,7 @@ def empty : Store := {
   lastHistoryEventId := none
   lastWorkflowTaskCompletedEventId := none
   localActivityActivation := none
+  pendingLocalActivityCancellations := #[]
 }
 
 /-- Number of positions currently reserved in the deferred command plan. -/
@@ -192,6 +197,11 @@ private def isReservedUpdateAcceptance
 private def isReservedUpdateCompletion
     (protocolInstanceId : String) : PlannedCommand → Bool
   | .reservedUpdateCompletion reserved => reserved == protocolInstanceId
+  | _ => false
+
+private def isReservedLocalActivityCancellation
+    (seq : Activation.OperationSeq) : PlannedCommand → Bool
+  | .reservedLocalActivityCancellation reserved => reserved == seq
   | _ => false
 
 private def validateUpdateReservationId
@@ -472,6 +482,40 @@ def createLocalActivity
       }
       seq
     }
+
+/--
+Request cancellation of one retained Local Activity. A live request that has
+not crossed the execution boundary is retained in cancellation-action order;
+its next drain produces synthetic-cancellation work ahead of ordinary body
+execution. Replay cancellation remains marker-driven and contributes no live
+work.
+-/
+def cancelLocalActivity
+    (store : Store) (seq : Activation.OperationSeq) : Except Error Store := do
+  let some index := localActivityIndexBySeq? store seq
+    | throw (.missingOperation .localActivity seq)
+  let some entry := store.localActivities[index]?
+    | throw (.missingOperation .localActivity seq)
+  let transition ← match Temporal.Workflow.Machine.LocalActivity.cancel
+      entry.machine with
+    | .ok transition => pure transition
+    | .error error => throw (.localActivity error)
+  pure {
+    store with
+    localActivities := store.localActivities.set! index {
+      entry with machine := transition.machine
+    }
+    pendingLocalActivityCancellations :=
+      if transition.cancellationQueued then
+        store.pendingLocalActivityCancellations.push seq
+      else
+        store.pendingLocalActivityCancellations
+    commandPlan :=
+      if transition.cancellationQueued then
+        store.commandPlan.push (.reservedLocalActivityCancellation seq)
+      else
+        store.commandPlan
+  }
 
 /-- Allocate an Activity and reserve its schedule position in API-call order. -/
 def createActivity
@@ -779,6 +823,13 @@ private def fillReservedUpdateCompletion?
     (isReservedUpdateCompletion protocolInstanceId)
   some (commandPlan.set! index planned)
 
+private def fillReservedLocalActivityCancellation?
+    (seq : Activation.OperationSeq) (planned : PlannedCommand)
+    (commandPlan : Array PlannedCommand) : Option (Array PlannedCommand) := do
+  let index ← findIndex? commandPlan
+    (isReservedLocalActivityCancellation seq)
+  some (commandPlan.set! index planned)
+
 private def emitProtocolUsing
     (insert : PlannedCommand → Array PlannedCommand →
       Except Error (Array PlannedCommand))
@@ -849,13 +900,37 @@ def outstandingLocalActivityCount (store : Store) : Nat :=
       count + 1) 0
 
 /--
-Transfer every newly queued live request to one external owner. Entries already
-executing are never returned again, and resolved entries remain retained for
-duplicate-completion diagnosis.
+Transfer every newly queued live operation to one external owner. Cancellations
+are returned first in cancellation-action order, followed by body executions
+in scheduling order. Entries already executing are never returned again, and
+resolved entries remain retained for duplicate-completion diagnosis.
 -/
-def drainLocalActivityRequests (store : Store) : Except Error LocalActivityDrain := do
-  let (store, requests) ← store.localActivities.foldlM
-    (fun (current : Store × Array Workflow.LocalActivity.Request) entry => do
+def drainLocalActivityWork (store : Store) : Except Error LocalActivityDrain := do
+  let pendingCancellations := store.pendingLocalActivityCancellations
+  let store := { store with pendingLocalActivityCancellations := #[] }
+  let (store, cancellationWork) ← pendingCancellations.foldlM
+    (fun (current : Store × Array Workflow.LocalActivity.Work) seq => do
+      let some index := localActivityIndexBySeq? current.1 seq
+        | throw (.missingOperation .localActivity seq)
+      let some entry := current.1.localActivities[index]?
+        | throw (.missingOperation .localActivity seq)
+      let transition ← match Temporal.Workflow.Machine.LocalActivity.drain
+          entry.machine with
+        | .ok transition => pure transition
+        | .error error => throw (.localActivity error)
+      let some work := transition.work
+        | throw (.planStateMismatch .localActivity entry.seq)
+      match work with
+      | .execute _ => throw (.planStateMismatch .localActivity entry.seq)
+      | .cancelBeforeStart _ =>
+          let updated := { current.1 with
+            localActivities := current.1.localActivities.set! index {
+              entry with machine := transition.machine
+            }
+          }
+          pure (updated, current.2.push work)) (store, #[])
+  let (store, work) ← store.localActivities.foldlM
+    (fun (current : Store × Array Workflow.LocalActivity.Work) entry => do
       if entry.machine.state != .queued then
         pure current
       else
@@ -863,17 +938,21 @@ def drainLocalActivityRequests (store : Store) : Except Error LocalActivityDrain
             entry.machine with
           | .ok transition => pure transition
           | .error error => throw (.localActivity error)
-        let some request := transition.executionRequest
+        let some work := transition.work
           | throw (.planStateMismatch .localActivity entry.seq)
-        let some index := localActivityIndexBySeq? current.1 entry.seq
-          | throw (.missingOperation .localActivity entry.seq)
-        let updated := { current.1 with
-          localActivities := current.1.localActivities.set! index {
-            entry with machine := transition.machine
-          }
-        }
-        pure (updated, current.2.push request)) (store, #[])
-  pure { store, requests }
+        match work with
+        | .cancelBeforeStart _ =>
+            throw (.planStateMismatch .localActivity entry.seq)
+        | .execute _ =>
+            let some index := localActivityIndexBySeq? current.1 entry.seq
+              | throw (.missingOperation .localActivity entry.seq)
+            let updated := { current.1 with
+              localActivities := current.1.localActivities.set! index {
+                entry with machine := transition.machine
+              }
+            }
+            pure (updated, current.2.push work)) (store, cancellationWork)
+  pure { store, work }
 
 private def completeOneLocalActivity
     (store : Store)
@@ -889,13 +968,21 @@ private def completeOneLocalActivity
   let some marker := transition.markerAttributes
     | throw (.planStateMismatch .localActivity entry.seq)
   let jobs ← localActivityJobs entry.seq transition
+  let planned := PlannedCommand.ready (.recordMarker marker)
+  let commandPlan ←
+    if transition.cancellationMarkerReserved then
+      match fillReservedLocalActivityCancellation? entry.seq planned
+          store.commandPlan with
+      | some commandPlan => pure commandPlan
+      | none => throw (.unresolvedLocalActivityCancellationReservation entry.seq)
+    else
+      pure <| insertBeforeTerminal planned store.commandPlan.toList |>.toArray
   let store := {
     store with
     localActivities := store.localActivities.set! index {
       entry with machine := transition.machine
     }
-    commandPlan := insertBeforeTerminal (.ready (.recordMarker marker))
-      store.commandPlan.toList |>.toArray
+    commandPlan
   }
   pure (enqueueJobs store jobs)
 
@@ -1050,6 +1137,8 @@ private def materializeOne
   | .childStart seq => materializeChild store seq
   | .externalSignal seq => materializeSignal store seq
   | .externalCancel seq => materializeCancel store seq
+  | .reservedLocalActivityCancellation seq =>
+      throw (.unresolvedLocalActivityCancellationReservation seq)
   | .reservedUpdateAcceptance protocolInstanceId =>
       throw (.unresolvedUpdateAcceptanceReservation protocolInstanceId)
   | .reservedUpdateCompletion protocolInstanceId =>

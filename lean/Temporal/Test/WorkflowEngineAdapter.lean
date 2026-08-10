@@ -109,6 +109,19 @@ private def localActivityRegistration
     Workflow.quiesce
 }
 
+private def queuedCancellationRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let handle ← LocalActivity.start {
+      localActivityRequest with
+      cancellation_type := .WAIT_CANCELLATION_COMPLETED
+    }
+    LocalActivity.cancel handle
+    let _ ← LocalActivity.await handle
+    Workflow.quiesce
+}
+
 private def retainedLocalActivityRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
@@ -151,6 +164,49 @@ private def localActivityMarker
   let some recorded := indexed[0]?
     | fail "Worker marker index was empty"
   pure recorded.completion
+
+private def queuedCancellationReplayTask
+    (marker : Temporal.Workflow.LocalActivity.RecordMarkerAttributes) :
+    History.WorkflowTask := {
+  currentTask with
+  previous_started_event_id := 3
+  started_event_id := 7
+  history := some { events :=
+    (currentTask.history.map (·.events) |>.getD #[]) ++ #[
+      {
+        event 4 Temporal.Proto.eventWorkflowTaskCompleted with
+        attributes := some (.workflow_task_completed_event_attributes {
+          scheduled_event_id := 2
+          started_event_id := 3
+          sdk_metadata := some { core_used_flags := #[1] }
+        })
+      },
+      {
+        event 5 Temporal.Proto.eventMarkerRecorded with
+        attributes := some (.marker_recorded_event_attributes {
+          marker_name := marker.marker_name
+          details := marker.details
+          workflow_task_completed_event_id := 4
+          header := marker.header
+          failure := marker.failure
+        })
+      },
+      {
+        event 6 Temporal.Proto.eventWorkflowTaskScheduled with
+        attributes := some (.workflow_task_scheduled_event_attributes {
+          attempt := 1
+        })
+      },
+      {
+        event 7 Temporal.Proto.eventWorkflowTaskStarted with
+        event_time := some { seconds := 1_700_000_007 }
+        attributes := some (.workflow_task_started_event_attributes {
+          scheduled_event_id := 6
+        })
+      }
+    ]
+  }
+}
 
 private def registeredTask
     (workflowType : String)
@@ -371,6 +427,77 @@ private def testDrivenLocalActivityAdaptation : IO Unit := do
       | .ok other => fail s!"Local Activity result changed to '{other}'"
       | .error error => fail s!"Local Activity result codec failed: {repr error}"
   | _ => fail "Local Activity success became a non-success marker"
+
+private def testQueuedCancellationLiveDriveAndReplay : IO Unit := do
+  let bodyCalls ← Std.Mutex.new (0 : Nat)
+  let beforeStartCalls ← Std.Mutex.new (0 : Nat)
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun input _ _ => do
+          bodyCalls.atomically do modify (· + 1)
+          pure (.ok input)) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (effects := {
+      nowMilliseconds := pure 0
+      wallTime := pure { seconds := 1_800_000_000 }
+      beforeStart := fun _ => beforeStartCalls.atomically do modify (· + 1)
+    })
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := queuedCancellationRegistration.frontend
+    localActivities := some executor
+  }
+  let liveReply ← match ← installed.handle currentTask with
+    | .ok reply => pure reply
+    | .error _ => fail "queued Local Activity cancellation failed live drive"
+  unless liveReply.commands.size == 1 &&
+      liveReply.commands[0]!.command_type == Temporal.Proto.commandRecordMarker &&
+      liveReply.coreUsedFlags == #[1] && liveReply.forceCreateNewWorkflowTask do
+    fail "queued cancellation changed live marker or capability metadata"
+  let completion ← localActivityMarker liveReply
+  unless completion.data.seq == 1 && completion.data.attempt == 1 &&
+      completion.data.activity_id == "adapter-local-activity" &&
+      completion.data.activity_type == "adapter.echo" do
+    fail "queued cancellation changed its Local Activity marker identity"
+  let some origin := completion.data.original_schedule_time
+    | fail "queued cancellation omitted its assigned original schedule time"
+  unless origin.seconds == 1_800_000_000 && origin.nanos == 0 do
+    fail "queued cancellation changed its Worker-assigned schedule origin"
+  let some completeTime := completion.data.complete_time
+    | fail "WAIT_CANCELLATION_COMPLETED omitted its completion time"
+  unless completeTime.seconds == 1_700_000_000 && completeTime.nanos == 0 do
+    fail "WAIT_CANCELLATION_COMPLETED did not use exact Workflow Task time"
+  match completion.result.status with
+  | some (.cancelled cancelled) =>
+      let some failure := cancelled.failure
+        | fail "queued cancellation omitted its raw Failure"
+      unless failure.«message» == "Activity cancelled" && failure.cause.isNone do
+        fail "queued cancellation changed or wrapped its raw Failure"
+      match failure.failure_info with
+      | some (.canceled_failure_info _) => pure ()
+      | _ => fail "queued cancellation omitted canceled_failure_info"
+  | _ => fail "queued cancellation marker was not cancelled"
+  unless (← bodyCalls.atomically get) == 0 &&
+      (← beforeStartCalls.atomically get) == 0 do
+    fail "queued cancellation crossed into Local Activity execution"
+
+  let marker ← localActivityMarkerAttributes liveReply
+  let replayReply ← match ← installed.handle
+      (queuedCancellationReplayTask marker) with
+    | .ok reply => pure reply
+    | .error _ => fail "queued Local Activity cancellation marker failed replay"
+  unless replayReply.commands.size == 1 &&
+      replayReply.commands[0]!.command_type ==
+        Temporal.Proto.commandCompleteWorkflowExecution &&
+      replayReply.coreUsedFlags.isEmpty &&
+      !replayReply.forceCreateNewWorkflowTask do
+    fail "queued cancellation replay leaked a marker or failed to resume Workflow"
+  unless (← bodyCalls.atomically get) == 0 &&
+      (← beforeStartCalls.atomically get) == 0 do
+    fail "queued cancellation replay dispatched Local Activity execution"
 
 private def testLocalActivityFailureBoundary : IO Unit := do
   let applicationExecutor :=
@@ -919,6 +1046,7 @@ private def testWorkflowRegistryExactInvocation : IO Unit := do
 def run : IO Unit := do
   testSuccessfulAdaptation
   testDrivenLocalActivityAdaptation
+  testQueuedCancellationLiveDriveAndReplay
   testLocalActivityFailureBoundary
   testLocalActivityObservesWorkerShutdown
   testRetainedAdaptationPublication

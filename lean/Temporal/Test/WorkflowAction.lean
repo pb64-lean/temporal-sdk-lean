@@ -15,6 +15,11 @@ private def getOk (detail : String) : Except Error α → IO α
   | .ok value => pure value
   | .error error => fail s!"{detail}: {repr error}"
 
+private def getStoreOk
+    (detail : String) : Except Machine.Store.Error α → IO α
+  | .ok value => pure value
+  | .error error => fail s!"{detail}: {repr error}"
+
 private def seq (value : Nat) : Activation.OperationSeq :=
   Activation.OperationSeq.ofNat value
 
@@ -43,6 +48,12 @@ private def signal : Command.SignalExternalWorkflowAttributes := {
 private def cancellation : Command.RequestCancelExternalWorkflowAttributes := {
   «namespace» := "payments"
   workflow_id := "external-2"
+}
+
+private def localActivity : Workflow.LocalActivity.Request := {
+  activity_id := "local-1"
+  activity_type := "example.Local"
+  cancellation_type := .WAIT_CANCELLATION_COMPLETED
 }
 
 private inductive Kind where
@@ -102,9 +113,30 @@ private def testSequenceMismatchFailsClosed : IO Unit := do
   | .error error => fail s!"sequence mismatch changed error: {repr error}"
   | .ok _ => fail "scheduler/store operation-sequence drift was accepted"
 
+private def testLocalActivityCancellationAction : IO Unit := do
+  let opened ← getStoreOk "open Local Activity activation" <|
+    Machine.Store.beginLocalActivityActivation Machine.Store.empty false
+  let store ← getOk "apply Local Activity cancellation actions" <|
+    applyAll opened #[
+      .createLocalActivity (seq 1) localActivity,
+      .cancelLocalActivity (seq 1),
+      .cancelLocalActivity (seq 1)
+    ]
+  let drained ← getStoreOk "drain Local Activity cancellation action" <|
+    Machine.Store.drainLocalActivityWork store
+  expect (drained.work.size == 1)
+    "Local Activity cancellation action queued duplicate work"
+  match drained.work[0]? with
+  | some (Workflow.LocalActivity.Work.cancelBeforeStart request) =>
+      expect (request.seq == 1 &&
+          request.cancellation_type == .WAIT_CANCELLATION_COMPLETED)
+        "Local Activity cancellation action changed its request policy"
+  | _ => fail "Local Activity cancellation action did not reach the Store"
+
 def run : IO Unit := do
   testOrderedInterpretationAndElision
   testSequenceMismatchFailsClosed
+  testLocalActivityCancellationAction
   IO.println "Temporal Workflow scheduler-action tests passed"
 
 end Temporal.Test.WorkflowAction

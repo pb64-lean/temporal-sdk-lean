@@ -455,6 +455,14 @@ def start (request : Request) : StatefulWorkflow Shared Handle :=
     .allocateOperation .localActivity fun seq =>
       .emit (.createLocalActivity seq request) (next ⟨seq⟩)⟩
 
+/--
+Request cancellation of a Local Activity through its Core policy. The current
+Worker implements this while the request is still owned by the deterministic
+queue; in-flight policy handling requires retained long-Workflow-Task work.
+-/
+def cancel (handle : Handle) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .emit (.cancelLocalActivity handle.seq) (next ())⟩
+
 def await (handle : Handle) :
     StatefulWorkflow Shared Activation.LocalActivityResolution :=
   ⟨fun next => .waitLocalActivity handle.seq next⟩

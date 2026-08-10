@@ -35,6 +35,24 @@ abbrev RecordMarkerAttributes :=
   _root_.temporal.api.command.v1.RecordMarkerCommandAttributes
 abbrev Event := History.Event
 
+/--
+One unit transferred from deterministic Workflow state to the Worker-owned
+Local Activity executor. A cancellation before admission retains the exact
+Core request, including its cancellation policy, so the execution boundary can
+produce the canonical synthetic completion without running the Activity body.
+-/
+inductive Work where
+  | execute (request : Request)
+  | cancelBeforeStart (request : Request)
+deriving Inhabited
+
+namespace Work
+
+def request : Work → Request
+  | .execute request | .cancelBeforeStart request => request
+
+end Work
+
 def markerName : String :=
   "core_local_activity"
 
@@ -44,7 +62,7 @@ def dataKey : String :=
 def resultKey : String :=
   "result"
 
-/-- The only Local Activity composite not already defined by SDK Core. -/
+/-- A Worker result paired with the marker metadata needed for replay. -/
 structure Completion where
   data : MarkerData
   result : ActivityExecutionResult
@@ -84,6 +102,7 @@ inductive Error where
   | missingExecutionStatus
   | missingSuccessResult
   | missingFailure
+  | cancellationFailureMissingCanceledInfo
   | willCompleteAsync
   | backoffWithoutFailure
   | missingAttributes (eventId : Int64)
@@ -267,6 +286,15 @@ private def validateIdentity
   unless sameTimestamp requestOrigin markerOrigin do
     throw .originalScheduleTimeMismatch
 
+private def hasCanceledInfo (failure : Failure) : Bool :=
+  match failure.failure_info with
+  | some (.canceled_failure_info _) => true
+  | _ => false
+
+/-- Core recognizes cancellation either at the top level or one cause deep. -/
+private def isCanceledFailure (failure : Failure) : Bool :=
+  hasCanceledInfo failure || (failure.cause.map hasCanceledInfo).getD false
+
 private def validateCompletion
     (request : Request) (completion : Completion) : Except Error Unit := do
   validateIdentity request completion.data
@@ -287,9 +315,11 @@ private def validateCompletion
       if failure.failure.isNone then
         throw .missingFailure
   | some (.cancelled cancellation) =>
-      if cancellation.failure.isNone then
-        throw .missingFailure
-      else if completion.data.backoff.isSome then
+      let some failure := cancellation.failure
+        | throw .missingFailure
+      unless isCanceledFailure failure do
+        throw .cancellationFailureMissingCanceledInfo
+      if completion.data.backoff.isSome then
         throw .backoffWithoutFailure
   | some (.will_complete_async _) => throw .willCompleteAsync
 
@@ -318,15 +348,6 @@ def markerAttributes
     header := none
     failure
   }
-
-private def hasCanceledInfo (failure : Failure) : Bool :=
-  match failure.failure_info with
-  | some (.canceled_failure_info _) => true
-  | _ => false
-
-/-- Core recognizes cancellation either at the top level or one cause deep. -/
-private def isCanceledFailure (failure : Failure) : Bool :=
-  hasCanceledInfo failure || (failure.cause.map hasCanceledInfo).getD false
 
 private def executionResultOf
     (details : Std.HashMap String Payloads)

@@ -127,6 +127,21 @@ private def completionFailure?
   | some (.cancelled result) => result.failure
   | _ => none
 
+private def expectRawCancellation
+    (completion : LocalActivity.Completion) (context : String) : IO Unit := do
+  match completion.result.status with
+  | some (.cancelled cancelled) =>
+      let some failure := cancelled.failure
+        | fail s!"{context} omitted its raw cancellation Failure"
+      expectEq failure.«message» "Activity cancelled"
+        s!"{context} raw cancellation message"
+      expect failure.cause.isNone
+        s!"{context} unexpectedly wrapped its raw cancellation Failure"
+      match failure.failure_info with
+      | some (.canceled_failure_info _) => pure ()
+      | _ => fail s!"{context} omitted canceled_failure_info"
+  | _ => fail s!"{context} did not return a cancelled execution result"
+
 private def applicationType?
     (completion : LocalActivity.Completion) : Option String := do
   let failure ← completionFailure? completion
@@ -1037,6 +1052,100 @@ private def testBatchRunsConcurrentlyInObservedOrder : IO Unit := do
       expectEq (completions.map (·.data.seq)) #[2, 1]
         "batch did not preserve observed completion order"
 
+private def testQueuedCancellationSkipsExecution : IO Unit := do
+  let bodyCalls ← Std.Mutex.new (0 : Nat)
+  let beforeStartCalls ← Std.Mutex.new (0 : Nat)
+  let registry ← register (handler := fun input _ _ => do
+    bodyCalls.atomically do modify (· + 1)
+    pure (.ok input))
+  let assignedOrigin := timestampMilliseconds 12_345
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry (effects := {
+    nowMilliseconds := pure 0
+    wallTime := pure assignedOrigin
+    beforeStart := fun _ => beforeStartCalls.atomically do modify (· + 1)
+  })
+  let admission ← createAdmission 1
+  let shutdown ← Temporal.Cancellation.create
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
+    | fail "test Workflow time was invalid"
+  let tryCancel := {
+    indexedRequest 0 "try-cancel" with
+    activity_type := "unregistered.cancelled"
+    cancellation_type := .TRY_CANCEL
+  }
+  let waitCancellationCompleted := {
+    indexedRequest 1 "wait-cancellation-completed" with
+    activity_type := "unregistered.cancelled"
+    cancellation_type := .WAIT_CANCELLATION_COMPLETED
+  }
+  let abandon := {
+    indexedRequest 2 "abandon" with
+    activity_type := "unregistered.cancelled"
+    cancellation_type := .ABANDON
+  }
+  let executable := indexedRequest 3 "execute"
+  let completions ← match ← executor.executeWithAdmissionWork admission
+      shutdown workflowTime #[
+        .cancelBeforeStart tryCancel,
+        .cancelBeforeStart waitCancellationCompleted,
+        .cancelBeforeStart abandon,
+        .execute executable
+      ] with
+    | .ok completions => pure completions
+    | .error error => fail s!"queued cancellation batch failed: {repr error}"
+  expectEq (completions.map (·.data.seq)) #[1, 2, 3, 4]
+    "queued cancellations did not retain Work order ahead of execution"
+  expectEq (completions.map (·.data.activity_id)) #[
+      "local-activity-1", "local-activity-2", "local-activity-3",
+      "local-activity-4"]
+    "queued cancellations changed Local Activity identity"
+  for (completion, index) in (completions.take 3).zipIdx do
+    expectEq completion.data.attempt 1
+      s!"queued cancellation {index} attempt normalization"
+    expect completion.data.backoff.isNone
+      s!"queued cancellation {index} fabricated retry backoff"
+    match completion.data.original_schedule_time with
+    | some origin =>
+        expectEq origin.seconds assignedOrigin.seconds
+          s!"queued cancellation {index} original schedule seconds"
+        expectEq origin.nanos assignedOrigin.nanos
+          s!"queued cancellation {index} original schedule nanos"
+    | none => fail s!"queued cancellation {index} omitted schedule origin"
+    expectRawCancellation completion s!"queued cancellation {index}"
+  let some tryCompletion := completions[0]?
+    | fail "TRY_CANCEL completion was missing"
+  expect tryCompletion.data.complete_time.isNone
+    "TRY_CANCEL unexpectedly recorded a completion time"
+  let some waitCompletion := completions[1]?
+    | fail "WAIT_CANCELLATION_COMPLETED completion was missing"
+  match waitCompletion.data.complete_time with
+  | some completeTime =>
+      expectEq completeTime.seconds workflowTime.seconds
+        "WAIT_CANCELLATION_COMPLETED completion seconds"
+      expectEq completeTime.nanos workflowTime.nanos
+        "WAIT_CANCELLATION_COMPLETED completion nanos"
+  | none => fail "WAIT_CANCELLATION_COMPLETED omitted Workflow completion time"
+  let some abandonCompletion := completions[2]?
+    | fail "ABANDON completion was missing"
+  expect abandonCompletion.data.complete_time.isNone
+    "ABANDON unexpectedly recorded a completion time"
+  let some executedCompletion := completions[3]?
+    | fail "mixed cancellation batch omitted its executable completion"
+  match executedCompletion.result.status with
+  | some (.completed _) => pure ()
+  | _ => fail "mixed cancellation batch did not run its executable item"
+  expectEq (← beforeStartCalls.atomically get) 1
+    "queued cancellation entered the post-admission start hook"
+  expectEq (← bodyCalls.atomically get) 1
+    "queued cancellation invoked a registered Local Activity body"
+  let snapshot ← admission.snapshot
+  expect (snapshot.valid && snapshot.nextLeaseId == 2 &&
+      snapshot.nextWaiterTicket == 1 && snapshot.activeLeaseIds.isEmpty &&
+      snapshot.waiterTickets.isEmpty)
+    "queued cancellation acquired or leaked an admission permit"
+  closeAdmission admission
+
 private def testBatchCompletionTimeUsesReportedAttemptRuntime : IO Unit := do
   let clock ← IO.mkRef (0 : Nat)
   let registry ← register (handler := fun input context _ => do
@@ -1350,6 +1459,7 @@ def run : IO Unit := do
   testRetryBackoffReleasesAdmission
   testRetryPreservesScheduleToStartOrigin
   testBatchRunsConcurrentlyInObservedOrder
+  testQueuedCancellationSkipsExecution
   testBatchCompletionTimeUsesReportedAttemptRuntime
   testBatchTimeoutFreezesRuntimeBeforeCleanup
   testBatchScheduleCloseRetryUsesZeroRuntime

@@ -109,7 +109,13 @@ to the Workflow Engine registry. `maxConcurrentLocalActivities` on
 `Runtime.ofConnection` bounds physical Local Activity attempts across every
 normal and sticky Workflow poller (default 100). Waiting for that Worker-wide
 permit counts toward Schedule-to-Start; local retry backoff releases the permit
-before a later attempt reacquires it.
+before a later attempt reacquires it. Workflow code can cancel a Local Activity
+handle before Worker handoff under all three Core cancellation policies; this
+records the canonical cancellation marker without registry lookup, admission,
+or body execution, and replay consumes that marker without redispatch.
+Cancellation after Worker handoff still depends on retained incremental Local
+Activity ownership and long-Workflow-Task heartbeating, which are not yet
+implemented.
 
 Set `maxConcurrentActivityPollers` on `Runtime.ofConnection` to own more than
 one Activity long poll. It must be positive and no greater than

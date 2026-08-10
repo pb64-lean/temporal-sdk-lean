@@ -68,6 +68,15 @@ private def failedResult : ExecutionResult := {
   status := some (.failed { failure := some applicationFailure })
 }
 
+private def canceledResult : ExecutionResult := {
+  status := some (.cancelled {
+    failure := some {
+      «message» := "Activity cancelled"
+      failure_info := some (.canceled_failure_info {})
+    }
+  })
+}
+
 private def completion
     (result : ExecutionResult := completedResult "done")
     (attempt : UInt32 := 1)
@@ -99,8 +108,11 @@ private def testLiveCompletion : IO Unit := do
   let admitted ← getOk "live drain" (drain machine)
   expect (admitted.machine.state == .executing)
     "drain did not enter executing"
-  expect (admitted.executionRequest.map (·.seq) == some request.seq)
-    "drain did not return the retained request"
+  match admitted.work with
+  | some (.execute admittedRequest) =>
+      expect (admittedRequest.seq == request.seq)
+        "drain did not return the retained request"
+  | _ => fail "live drain did not return body-execution work"
   expect (admitted.markerAttributes.isNone && admitted.resolution.isNone)
     "drain emitted completion effects"
 
@@ -108,6 +120,8 @@ private def testLiveCompletion : IO Unit := do
     complete admitted.machine (completion (completedResult "value"))
   expect (finished.machine.state == .resolved && isResolved finished.machine)
     "completion did not become resolved"
+  expect (!finished.cancellationMarkerReserved)
+    "ordinary completion claimed a cancellation marker reservation"
   expect (finished.recordedEventId.isNone)
     "live completion claimed a replay event"
   expect (finished.advanceTime.map (·.seconds) == some 1_700_000_005)
@@ -145,7 +159,7 @@ private def testReplay : IO Unit := do
   let finished ← getOk "replay marker" (replay machine recorded)
   expect (finished.machine.state == .resolved)
     "replay did not become resolved"
-  expect (finished.executionRequest.isNone)
+  expect finished.work.isNone
     "replay dispatched a live execution"
   expect (finished.recordedEventId == some 41)
     "replay did not retain the consumed marker event"
@@ -199,6 +213,93 @@ private def testDuplicateTransitions : IO Unit := do
     (.illegalTransition .replay .resolved)
     "duplicate replay"
 
+private def testCancellationBeforeStart : IO Unit := do
+  let policies : Array Workflow.LocalActivity.CancellationType := #[
+    .TRY_CANCEL,
+    .WAIT_CANCELLATION_COMPLETED,
+    .ABANDON
+  ]
+  for policy in policies do
+    let policyRequest := { request with cancellation_type := policy }
+    let machine ← getOk "cancellation machine creation" <|
+      createLive policyRequest
+    let requested ← getOk "cancellation before start" (cancel machine)
+    expect (requested.machine.state == .cancellationQueued &&
+        requested.cancellationQueued)
+      "pre-dispatch cancellation was not queued"
+    expect requested.work.isNone
+      "cancellation transition crossed the execution boundary"
+
+    let duplicate ← getOk "duplicate cancellation" <|
+      cancel requested.machine
+    expect (duplicate.machine.state == .cancellationQueued &&
+        !duplicate.cancellationQueued)
+      "duplicate cancellation queued duplicate work"
+
+    let drained ← getOk "drain queued cancellation" <|
+      drain duplicate.machine
+    expect (drained.machine.state == .cancellationExecuting)
+      "queued cancellation did not become execution-owned"
+    match drained.work with
+    | some (.cancelBeforeStart canceledRequest) =>
+        expect (canceledRequest.seq == policyRequest.seq &&
+            canceledRequest.cancellation_type == policy)
+          "cancellation work changed the Core request or policy"
+    | _ => fail "queued cancellation did not drain as cancellation work"
+    expectError
+      (cancel drained.machine)
+      (.illegalTransition .cancel .cancellationExecuting)
+      "cancellation after execution ownership"
+    expectError
+      (drain drained.machine)
+      (.illegalTransition .drain .cancellationExecuting)
+      "duplicate cancellation drain"
+    let completeTime :=
+      if policy == .WAIT_CANCELLATION_COMPLETED then
+        some (timestamp 1_700_000_005 123)
+      else
+        none
+    expectError
+      (complete drained.machine (completion (completedResult "wrong")))
+      .cancellationDidNotCancel
+      "queued cancellation accepted a successful completion"
+    expectError
+      (complete drained.machine (completion {
+        status := some (.cancelled { failure := some applicationFailure })
+      } (completeTime := completeTime)))
+      (.invalidCompletion .cancellationFailureMissingCanceledInfo)
+      "queued cancellation accepted a non-cancellation Failure"
+    let wrongCompleteTime :=
+      if policy == .WAIT_CANCELLATION_COMPLETED then
+        none
+      else
+        some (timestamp 1_700_000_005 123)
+    expectError
+      (complete drained.machine (completion canceledResult
+        (completeTime := wrongCompleteTime)))
+      .cancellationCompleteTimeMismatch
+      "queued cancellation accepted the wrong completion-time policy"
+    let finished ← getOk "complete queued cancellation" <|
+      complete drained.machine (completion canceledResult
+        (completeTime := completeTime))
+    expect (finished.machine.state == .resolved &&
+        finished.cancellationMarkerReserved)
+      "queued cancellation did not fill its marker reservation"
+
+  let replaying ← getOk "replay cancellation creation" <|
+    createReplay request
+  let replayCanceled ← getOk "replay cancellation" (cancel replaying)
+  expect (replayCanceled.machine.state == .replayWaiting &&
+      !replayCanceled.cancellationQueued && replayCanceled.work.isNone)
+    "replay cancellation escaped its marker-driven state"
+  let replayed ← getOk "replay after cancellation" <|
+    replay replayCanceled.machine (62, completion)
+  let resolvedCanceled ← getOk "resolved cancellation" <|
+    cancel replayed.machine
+  expect (resolvedCanceled.machine.state == .resolved &&
+      !resolvedCanceled.cancellationQueued && resolvedCanceled.work.isNone)
+    "resolved cancellation was not an idempotent no-op"
+
 private def testDurableBackoff : IO Unit := do
   let machine ← getOk "backoff machine creation" (createLive request)
   let admitted ← getOk "backoff drain" (drain machine)
@@ -244,6 +345,7 @@ def main : IO Unit := do
   testReplay
   testReplayIdentity
   testDuplicateTransitions
+  testCancellationBeforeStart
   testDurableBackoff
   testValidation
   IO.println "Local Activity machine tests passed"

@@ -23,6 +23,8 @@ run locally, while a longer retry is returned as a durable backoff for the
 Workflow layer. The Runtime supplies one FIFO admission owner shared by normal
 and sticky Workflow pollers; its permit is held only by a physical attempt, so
 queueing counts toward Schedule-to-Start and retry backoff releases capacity.
+Cancellation before Worker handoff is represented as distinct batch work and
+produces a Core-compatible marker without admitting or running a body.
 There is not yet a long-Workflow-Task heartbeat owner. Handlers must cooperate
 with the supplied cancellation token: Lean tasks cannot safely preempt
 arbitrary code, and timeout or shutdown ownership waits for the exact body
@@ -34,6 +36,7 @@ durations round upward so a deadline is never observed prematurely.
 namespace Temporal.Worker.LocalActivity
 
 abbrev Request := _root_.coresdk.workflow_commands.ScheduleLocalActivity
+abbrev Work := Temporal.Workflow.LocalActivity.Work
 abbrev Completion := Temporal.Workflow.LocalActivity.Completion
 abbrev ActivityExecutionResult :=
   _root_.coresdk.activity_result.ActivityExecutionResult
@@ -320,6 +323,15 @@ private def failedResult (failure : Failure) : ActivityExecutionResult := {
   status := some (.failed { failure := some failure })
 }
 
+private def canceledResult : ActivityExecutionResult := {
+  status := some (.cancelled {
+    failure := some {
+      «message» := "Activity cancelled"
+      failure_info := some (.canceled_failure_info {})
+    }
+  })
+}
+
 private def now (effects : Effects) : IO (Except Error Nat) :=
   try
     pure (.ok (← effects.nowMilliseconds))
@@ -416,6 +428,39 @@ private def complete
     })
   catch _ =>
     pure (.error .clockFailure)
+
+/--
+Resolve a Workflow-requested cancellation that still owns its request in the
+deterministic queue. The Worker supplies the one wall-clock origin needed by
+the durable marker, but deliberately performs no registry lookup, admission,
+or handler execution.
+
+Wait-for-completion cancellation is already confirmed at this boundary, so it
+uses the Workflow Task time. Try-cancel and abandon are Core-compatible
+no-wait resolutions and therefore do not advance Workflow time.
+-/
+private def cancelBeforeStart
+    (effects : Effects)
+    (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
+    (origin : ExecutionOrigin)
+    (request : Request) : IO (Except Error Completion) := do
+  let attempt := if request.attempt == 0 then 1 else request.attempt
+  let request := {
+    request with
+      attempt
+      original_schedule_time := match request.original_schedule_time with
+        | some value => some value
+        | none => some origin.wallTime
+  }
+  match validateRequest request with
+  | .error detail => pure (.error (.invalidRequest detail))
+  | .ok _ =>
+      let completionEffects :=
+        if request.cancellation_type == .WAIT_CANCELLATION_COMPLETED then
+          completionEffectsAt effects (some workflowTime) 0
+        else
+          { effects with completionTime := pure none }
+      complete completionEffects request attempt canceledResult
 
 private def elapsed (startedAt current : Nat) : Nat :=
   current - startedAt
@@ -919,7 +964,7 @@ structure BatchExecutor where
     Option Temporal.Worker.LocalActivityAdmission.Admission →
       Temporal.Cancellation →
       Temporal.Workflow.Activation.WorkflowTimestamp →
-      Array Request → IO (Except Error (Array Completion))
+      Array Work → IO (Except Error (Array Completion))
 
 namespace BatchExecutor
 
@@ -977,8 +1022,8 @@ private def executeOwnedBatch
       Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
-    (requests : Array Request) : IO (Except Error (Array Completion)) := do
-  if requests.isEmpty then
+    (work : Array Work) : IO (Except Error (Array Completion)) := do
+  if work.isEmpty then
     return Except.ok #[]
   if ← cancellationRequested shutdown none then
     return .error .shutdown
@@ -987,8 +1032,21 @@ private def executeOwnedBatch
   let origin ← match ← captureExecutionOrigin effects with
     | .ok origin => pure origin
     | .error error => return .error error
+  -- Pre-dispatch cancellations are already ordered deterministically before
+  -- this effect boundary. Materialize them in that action order before
+  -- launching any executable request, matching marker-command precedence.
+  let mut immediate : Array BatchOutcome := #[]
+  let mut requests : Array Request := #[]
+  for item in work do
+    match item with
+    | .execute request => requests := requests.push request
+    | .cancelBeforeStart request =>
+        match ← cancelBeforeStart effects workflowTime origin request with
+        | .ok completion =>
+            immediate := immediate.push (.completed completion)
+        | .error error => return .error error
   let batchAbort ← Temporal.Cancellation.create
-  let outcomes ← Std.Mutex.new (#[] : Array BatchOutcome)
+  let outcomes ← Std.Mutex.new immediate
   let tasks ← IO.mkRef (#[] : Array OwnedBatchTask)
   let mut allocationFailure := false
   try
@@ -1042,7 +1100,7 @@ private def executeOwnedBatch
       match outcome with
       | .completed completion => completions := completions.push completion
       | .failed error => return .error error
-    if completions.size != requests.size then
+    if completions.size != work.size then
       return .error .batchTaskFailure
     pure (.ok completions)
   finally
@@ -1065,13 +1123,34 @@ def ofRegistry
     (effects : Effects := {}) : BatchExecutor :=
   .mk (executeOwnedBatch registry config effects)
 
+/-- Execute Engine-owned Local Activity work, including queued cancellation. -/
+def executeWork
+    (executor : BatchExecutor)
+    (shutdown : Temporal.Cancellation)
+    (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
+    (work : Array Work) : IO (Except Error (Array Completion)) :=
+  executor.runBatch none shutdown workflowTime work
+
 /-- Execute one exact Engine suspension under the Worker's shutdown owner. -/
 def execute
     (executor : BatchExecutor)
     (shutdown : Temporal.Cancellation)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (requests : Array Request) : IO (Except Error (Array Completion)) :=
-  executor.runBatch none shutdown workflowTime requests
+  executeWork executor shutdown workflowTime
+    (requests.map Temporal.Workflow.LocalActivity.Work.execute)
+
+/--
+Execute Engine-owned Local Activity work through the Worker-lifetime admission
+owner. Cancellation-before-start items never acquire from that owner.
+-/
+def executeWithAdmissionWork
+    (executor : BatchExecutor)
+    (admission : Temporal.Worker.LocalActivityAdmission.Admission)
+    (shutdown : Temporal.Cancellation)
+    (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
+    (work : Array Work) : IO (Except Error (Array Completion)) :=
+  executor.runBatch (some admission) shutdown workflowTime work
 
 /--
 Execute one suspension through the Worker-lifetime Local Activity attempt
@@ -1083,7 +1162,8 @@ def executeWithAdmission
     (shutdown : Temporal.Cancellation)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (requests : Array Request) : IO (Except Error (Array Completion)) :=
-  executor.runBatch (some admission) shutdown workflowTime requests
+  executeWithAdmissionWork executor admission shutdown workflowTime
+    (requests.map Temporal.Workflow.LocalActivity.Work.execute)
 
 end BatchExecutor
 

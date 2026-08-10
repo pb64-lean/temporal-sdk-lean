@@ -206,27 +206,27 @@ structure SessionResult (State FrontendError : Type) extends Result State where
 private inductive DriveStep (Output FrontendError : Type) where
   | complete (output : Output)
   | suspended
-      (requests : Array Workflow.LocalActivity.Request)
+      (work : Array Workflow.LocalActivity.Work)
       (workflowTime : Activation.WorkflowTimestamp)
       (continueWith : Array Workflow.LocalActivity.Completion →
         Except (Error FrontendError) (DriveStep Output FrontendError))
 
 /--
-An opaque Local Activity suspension. Its request batch and deterministic
+An opaque Local Activity suspension. Its work batch and deterministic
 Workflow-time base are observable; only `resumeLocalActivities` can consume
 the retained continuation.
 -/
 structure Suspension (Output FrontendError : Type) where
   private mk ::
-  requests : Array Workflow.LocalActivity.Request
+  work : Array Workflow.LocalActivity.Work
   workflowTime : Activation.WorkflowTimestamp
   private continueWith : Array Workflow.LocalActivity.Completion →
     Except (Error FrontendError) (DriveStep Output FrontendError)
 
 /--
 Pure execution either completed or suspended on worker-owned Local Activity
-requests. The continuation retains the exact immutable replay/session
-candidate until all requests settle.
+work. The continuation retains the exact immutable replay/session candidate
+until every item settles.
 -/
 structure Drive (Output FrontendError : Type) where
   private mk ::
@@ -243,12 +243,12 @@ private def complete (output : Output) : Drive Output FrontendError :=
   ⟨DriveStep.complete output⟩
 
 private def suspend
-    (requests : Array Workflow.LocalActivity.Request)
+    (work : Array Workflow.LocalActivity.Work)
     (workflowTime : Activation.WorkflowTimestamp)
     (continueWith : Array Workflow.LocalActivity.Completion →
       Except (Error FrontendError) (Drive Output FrontendError)) :
     Drive Output FrontendError :=
-  ⟨DriveStep.suspended requests workflowTime fun completions => do
+  ⟨DriveStep.suspended work workflowTime fun completions => do
     pure (← continueWith completions).step⟩
 
 private partial def bindStep
@@ -258,8 +258,8 @@ private partial def bindStep
   match step with
   | .complete output => do
       pure (← next output).step
-  | .suspended requests workflowTime continueWith =>
-      pure (.suspended requests workflowTime fun completions => do
+  | .suspended work workflowTime continueWith =>
+      pure (.suspended work workflowTime fun completions => do
         bindStep (← continueWith completions) next)
 
 private def bind
@@ -272,8 +272,8 @@ private def bind
 def view (drive : Drive Output FrontendError) : View Output FrontendError :=
   match drive.step with
   | .complete output => .complete output
-  | .suspended requests workflowTime continueWith =>
-      .suspended ⟨requests, workflowTime, continueWith⟩
+  | .suspended work workflowTime continueWith =>
+      .suspended ⟨work, workflowTime, continueWith⟩
 
 end Drive
 
@@ -291,7 +291,7 @@ private def requireCompletedDrive
   match drive.view with
   | .complete output => pure output
   | .suspended suspension =>
-      throw (.localActivitiesRequireDriving suspension.requests.size)
+      throw (.localActivitiesRequireDriving suspension.work.size)
 
 private structure TaskIdentity where
   execution : Activation.WorkflowExecution
@@ -666,15 +666,15 @@ private partial def driveChunk
     throw (.undrainedFrontendJobs progress.startedEventId
       frontendDrain.jobs.size)
   let progress := { progress with store := frontendDrain.store }
-  let drained ← match Machine.Store.drainLocalActivityRequests progress.store with
+  let drained ← match Machine.Store.drainLocalActivityWork progress.store with
     | .ok drained => pure drained
     | .error error => throw (.machineFinalization error)
-  if drained.requests.isEmpty then
+  if drained.work.isEmpty then
     pure (Drive.complete (← finalizeChunk { progress with store := drained.store }))
   else
     let some resume := frontend.resumeLocal
       | throw (.missingLocalActivityResumer progress.startedEventId)
-    pure (Drive.suspend drained.requests progress.workflowTime
+    pure (Drive.suspend drained.work progress.workflowTime
       fun completions => do
         let store ← match
             Machine.Store.completeLocalActivities drained.store completions with

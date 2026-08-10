@@ -704,6 +704,11 @@ private def testEmissionStrictness : IO Unit := do
     "cancellation without Failure"
   expectError
     (Workflow.LocalActivity.markerAttributes request
+      (completion (cancelled (some applicationFailure))))
+    .cancellationFailureMissingCanceledInfo
+    "cancellation without canceled failure info"
+  expectError
+    (Workflow.LocalActivity.markerAttributes request
       (completion {}))
     .missingExecutionStatus
     "missing execution status"

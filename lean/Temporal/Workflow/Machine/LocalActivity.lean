@@ -21,6 +21,7 @@ namespace Temporal.Workflow.Machine.LocalActivity
 open Temporal.Workflow
 
 abbrev Request := Workflow.LocalActivity.Request
+abbrev Work := Workflow.LocalActivity.Work
 abbrev Completion := Workflow.LocalActivity.Completion
 abbrev Recorded := Workflow.LocalActivity.Recorded
 abbrev Timestamp := Workflow.LocalActivity.Timestamp
@@ -28,20 +29,25 @@ abbrev ActivityResolution := Workflow.LocalActivity.ActivityResolution
 abbrev RecordMarkerAttributes :=
   Workflow.LocalActivity.RecordMarkerAttributes
 
-/-- The four retained phases of one Local Activity operation. -/
+/-- The six retained phases of one Local Activity operation. -/
 inductive State where
   /-- Replay must consume the corresponding indexed marker. -/
   | replayWaiting
   /-- Live execution has not yet been admitted by the worker. -/
   | queued
+  /-- Live cancellation was requested before worker admission. -/
+  | cancellationQueued
   /-- The worker owns the one in-flight execution. -/
   | executing
+  /-- The worker owns synthetic completion of a pre-dispatch cancellation. -/
+  | cancellationExecuting
   /-- The frontend resolution has been delivered exactly once. -/
   | resolved
 deriving BEq, DecidableEq, Repr
 
 /-- State-sensitive operations accepted by the machine. -/
 inductive Operation where
+  | cancel
   | drain
   | complete
   | replay
@@ -55,6 +61,8 @@ inductive Error where
   | invalidRecordedEventId (value : Int64)
   | illegalTransition (operation : Operation) (state : State)
   | invalidCompletion (error : Workflow.LocalActivity.Error)
+  | cancellationDidNotCancel
+  | cancellationCompleteTimeMismatch
   | replayMismatch (error : Workflow.LocalActivity.Error)
 deriving BEq, DecidableEq, Repr
 
@@ -72,7 +80,9 @@ matching.
 -/
 structure Transition where
   machine : Machine
-  executionRequest : Option Request := none
+  work : Option Work := none
+  cancellationQueued : Bool := false
+  cancellationMarkerReserved : Bool := false
   markerAttributes : Option RecordMarkerAttributes := none
   recordedEventId : Option Int64 := none
   advanceTime : Option Timestamp := none
@@ -109,16 +119,43 @@ def isResolved (machine : Machine) : Bool :=
   machine.state == .resolved
 
 /--
-Transfer one live queued request to the execution owner. Repeated drains are
-rejected so Store integration cannot launch the same body twice.
+Request cancellation without manufacturing nondeterministic completion data.
+A live request still owned by the Workflow becomes cancellation work for the
+next drain. Replay remains marker-driven, and cancellation after resolution is
+an idempotent no-op. Cancellation of Worker-owned execution is deliberately
+outside this pre-dispatch transition.
+-/
+def cancel (machine : Machine) : Except Error Transition := do
+  match machine.state with
+  | .queued =>
+      pure {
+        machine := { machine with state := .cancellationQueued }
+        cancellationQueued := true
+      }
+  | .cancellationQueued | .replayWaiting | .resolved =>
+      pure { machine }
+  | .executing | .cancellationExecuting =>
+      throw (.illegalTransition .cancel machine.state)
+
+/--
+Transfer one live queued request to the execution owner. A request canceled
+before admission becomes synthetic-cancellation work instead of body-execution
+work. Repeated drains are rejected so Store integration cannot launch or
+cancel the same request twice.
 -/
 def drain (machine : Machine) : Except Error Transition := do
-  unless machine.state == .queued do
-    throw (.illegalTransition .drain machine.state)
-  pure {
-    machine := { machine with state := .executing }
-    executionRequest := some machine.request
-  }
+  match machine.state with
+  | .queued =>
+      pure {
+        machine := { machine with state := .executing }
+        work := some (.execute machine.request)
+      }
+  | .cancellationQueued =>
+      pure {
+        machine := { machine with state := .cancellationExecuting }
+        work := some (.cancelBeforeStart machine.request)
+      }
+  | state => throw (.illegalTransition .drain state)
 
 private def completionResolution
     (completion : Completion) : Except Error ActivityResolution :=
@@ -133,8 +170,18 @@ this machine's sequence and deterministic identity.
 -/
 def complete
     (machine : Machine) (completion : Completion) : Except Error Transition := do
-  unless machine.state == .executing do
-    throw (.illegalTransition .complete machine.state)
+  let cancellationMarkerReserved ← match machine.state with
+    | .executing => pure false
+    | .cancellationExecuting => pure true
+    | state => throw (.illegalTransition .complete state)
+  if cancellationMarkerReserved then
+    match completion.result.status with
+    | some (.cancelled _) => pure ()
+    | _ => throw .cancellationDidNotCancel
+  if cancellationMarkerReserved &&
+      completion.data.complete_time.isSome !=
+        (machine.request.cancellation_type == .WAIT_CANCELLATION_COMPLETED) then
+    throw .cancellationCompleteTimeMismatch
   -- The worker executor assigns the wall-clock origin at admission when the
   -- deterministic request did not already carry one. Adopt that one value
   -- before marker validation; a preassigned origin remains authoritative and
@@ -154,6 +201,7 @@ def complete
   pure {
     machine := { machine with request, state := .resolved }
     markerAttributes := some attributes
+    cancellationMarkerReserved
     advanceTime :=
       Workflow.LocalActivity.canonicalTimestamp? completion.data.complete_time
     resolution := some resolution

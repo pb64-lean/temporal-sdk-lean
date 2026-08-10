@@ -56,8 +56,27 @@ private def request (number : Nat) : Request := {
   start_to_close_timeout := some (duration 10)
 }
 
+private def requestWithPolicy
+    (number : Nat) (policy : Workflow.LocalActivity.CancellationType) : Request :=
+  { request number with cancellation_type := policy }
+
+private def executionRequest
+    (work : Workflow.LocalActivity.Work) (detail : String) : IO Request :=
+  match work with
+  | .execute request => pure request
+  | .cancelBeforeStart _ => fail s!"{detail}: expected body-execution work"
+
 private def completedResult (value : String) : ExecutionResult := {
   status := some (.completed { result := some (payload value) })
+}
+
+private def canceledResult : ExecutionResult := {
+  status := some (.cancelled {
+    failure := some {
+      «message» := "Activity cancelled"
+      failure_info := some (.canceled_failure_info {})
+    }
+  })
 }
 
 private def completion
@@ -72,6 +91,20 @@ private def completion
     original_schedule_time := some (timestamp 1_700_000_000)
   }
   result := completedResult value
+}
+
+private def cancellationCompletion
+    (request : Request) (completeTime : Option Workflow.LocalActivity.Timestamp) :
+    Completion := {
+  data := {
+    seq := request.seq
+    attempt := request.attempt
+    activity_id := request.activity_id
+    activity_type := request.activity_type
+    complete_time := completeTime
+    original_schedule_time := some (timestamp 1_700_000_000)
+  }
+  result := canceledResult
 }
 
 private def markerEvent
@@ -149,13 +182,18 @@ private def testLiveCanonicalCompletionOrder : IO Unit := do
   expect (firstSeq == .ofNat 1 && secondSeq == .ofNat 2)
     "Local Activities did not use the global operation sequence"
   let drained ← getOk "drain live Local Activities" <|
-    drainLocalActivityRequests store
-  expect (drained.requests.size == 2 &&
-      drained.requests[0]!.seq == 1 && drained.requests[1]!.seq == 2)
+    drainLocalActivityWork store
+  expect (drained.work.size == 2)
+    "live drain returned the wrong work count"
+  let firstRequest ← executionRequest drained.work[0]!
+    "first live drain"
+  let secondRequest ← executionRequest drained.work[1]!
+    "second live drain"
+  expect (firstRequest.seq == 1 && secondRequest.seq == 2)
     "live drain changed scheduling order"
 
-  let first := completion drained.requests[0]! "one" 1_700_000_011
-  let second := completion drained.requests[1]! "two" 1_700_000_022
+  let first := completion firstRequest "one" 1_700_000_011
+  let second := completion secondRequest "two" 1_700_000_022
   expectError
     (completeLocalActivities drained.store #[second])
     (.localActivityOutstanding 2)
@@ -235,11 +273,13 @@ private def testReverseOrderReplay : IO Unit := do
 
   let secondAllocation ← getOk "recreate second replay Local Activity" <|
     createLocalActivity beforeHead.store (request 2)
-  expect (outstandingLocalActivityCount secondAllocation.store == 0)
+  let replayCanceled ← getOk "cancel resolved replay Local Activity" <|
+    cancelLocalActivity secondAllocation.store firstAllocation.seq
+  expect (outstandingLocalActivityCount replayCanceled == 0)
     "reverse-order markers did not settle both waiting machines"
   let drainedRequests ← getOk "drain resolved replay Local Activities" <|
-    drainLocalActivityRequests secondAllocation.store
-  expect drainedRequests.requests.isEmpty
+    drainLocalActivityWork replayCanceled
+  expect drainedRequests.work.isEmpty
     "replay dispatched a Local Activity body"
   let jobs := drainJobs drainedRequests.store
   expect (jobs.jobs.size == 4)
@@ -305,11 +345,11 @@ private def testCompletionMarkerPrecedesTerminal : IO Unit := do
   let allocation ← getOk "create terminal-order Local Activity" <|
     createLocalActivity store (request 1)
   let drained ← getOk "drain terminal-order Local Activity" <|
-    drainLocalActivityRequests allocation.store
+    drainLocalActivityWork allocation.store
   let store ← getOk "select terminal before local completion" <|
     selectTerminal drained.store (.completeWorkflow {})
-  let localRequest ← arrayValue drained.requests 0
-    "terminal-order requests"
+  let localWork ← arrayValue drained.work 0 "terminal-order work"
+  let localRequest ← executionRequest localWork "terminal-order work"
   let store ← getOk "complete Local Activity after terminal selection" <|
     completeLocalActivities store #[
       completion localRequest "done" 1_700_000_050
@@ -330,11 +370,117 @@ private def testCompletionMarkerPrecedesTerminal : IO Unit := do
   | .completeWorkflow _ => pure ()
   | _ => fail "Local Activity completion moved the terminal command from last"
 
+private def testCancellationActionOrderAndPolicies : IO Unit := do
+  let store ← getOk "begin cancellation-order activation" <|
+    beginLocalActivityActivation empty false
+  let first ← getOk "create try-cancel Local Activity" <|
+    createLocalActivity store (requestWithPolicy 1 .TRY_CANCEL)
+  let second ← getOk "create wait-cancel Local Activity" <|
+    createLocalActivity first.store
+      (requestWithPolicy 2 .WAIT_CANCELLATION_COMPLETED)
+  let third ← getOk "create abandon Local Activity" <|
+    createLocalActivity second.store (requestWithPolicy 3 .ABANDON)
+  let fourth ← getOk "create uncancelled Local Activity" <|
+    createLocalActivity third.store (request 4)
+
+  let store ← getOk "cancel second Local Activity" <|
+    cancelLocalActivity fourth.store second.seq
+  let store ← getOk "cancel first Local Activity" <|
+    cancelLocalActivity store first.seq
+  let store ← getOk "cancel third Local Activity" <|
+    cancelLocalActivity store third.seq
+  let store ← getOk "repeat second Local Activity cancellation" <|
+    cancelLocalActivity store second.seq
+  let drained ← getOk "drain cancellation-order work" <|
+    drainLocalActivityWork store
+  expect (drained.work.size == 4)
+    "cancellation-order drain returned the wrong work count"
+  let expected : Array (UInt32 × Workflow.LocalActivity.CancellationType) := #[
+    (2, .WAIT_CANCELLATION_COMPLETED),
+    (1, .TRY_CANCEL),
+    (3, .ABANDON)
+  ]
+  for index in [:expected.size] do
+    let item ← arrayValue drained.work index "cancellation-order work"
+    let (expectedSeq, expectedPolicy) := expected[index]!
+    match item with
+    | .cancelBeforeStart canceledRequest =>
+        expect (canceledRequest.seq == expectedSeq &&
+            canceledRequest.cancellation_type == expectedPolicy)
+          "cancellation work changed action order or Core policy"
+    | .execute _ =>
+        fail "cancellation work was converted into body execution"
+  let finalItem ← arrayValue drained.work 3 "uncancelled work"
+  match finalItem with
+  | .execute request =>
+      expect (request.seq == 4)
+        "ordinary execution did not follow cancellation work"
+  | .cancelBeforeStart _ =>
+      fail "uncancelled Local Activity became cancellation work"
+
+  let repeated ← getOk "repeat work drain" <|
+    drainLocalActivityWork drained.store
+  expect repeated.work.isEmpty
+    "duplicate cancellation or body work escaped a repeated drain"
+
+  expectError
+    (cancelLocalActivity empty (.ofNat 99))
+    (.missingOperation .localActivity (.ofNat 99))
+    "unknown Local Activity cancellation"
+
+private def testCancellationMarkerKeepsActionPosition : IO Unit := do
+  let store ← getOk "begin cancellation command-order activation" <|
+    beginLocalActivityActivation empty false
+  let allocation ← getOk "create command-order Local Activity" <|
+    createLocalActivity store (requestWithPolicy 1 .TRY_CANCEL)
+  let store ← getOk "cancel command-order Local Activity" <|
+    cancelLocalActivity allocation.store allocation.seq
+  expectError
+    (finalizeCommands store)
+    (.unresolvedLocalActivityCancellationReservation allocation.seq)
+    "unmaterialized Local Activity cancellation reservation"
+  let timer ← getOk "create command after Local Activity cancellation" <|
+    createTimer store {
+      timer_id := "after-local-cancellation"
+      start_to_fire_timeout := some (duration 5)
+    }
+  let drained ← getOk "drain command-order cancellation" <|
+    drainLocalActivityWork timer.store
+  let item ← arrayValue drained.work 0 "command-order cancellation work"
+  let canceledRequest ← match item with
+    | .cancelBeforeStart request => pure request
+    | .execute _ => fail "command-order cancellation became body execution"
+  let completed ← getOk "complete command-order cancellation" <|
+    completeLocalActivities drained.store #[
+      cancellationCompletion canceledRequest none
+    ]
+  let jobs := drainJobs completed
+  let finished ← getOk "finish command-order cancellation" <|
+    finishLocalActivityActivation jobs.store
+  let finalized ← getOk "finalize command-order cancellation" <|
+    finalizeCommands finished.store
+  expect (finalized.commands.size == 2)
+    "cancellation command-order test emitted the wrong command count"
+  let first ← arrayValue finalized.commands 0
+    "cancellation command-order commands"
+  let second ← arrayValue finalized.commands 1
+    "cancellation command-order commands"
+  let marker ← markerAttributes first
+  expect ((← markerSeq 71 marker) == 1)
+    "cancellation marker lost its reserved action position"
+  match second with
+  | .startTimer attributes =>
+      expect (attributes.timer_id == "after-local-cancellation")
+        "later Timer command changed identity"
+  | _ => fail "later Timer moved ahead of the cancellation marker"
+
 def main : IO Unit := do
   testLiveCanonicalCompletionOrder
   testReverseOrderReplay
   testReplayLeftoverAndMismatch
   testCompletionMarkerPrecedesTerminal
+  testCancellationActionOrderAndPolicies
+  testCancellationMarkerKeepsActionPosition
   IO.println "Local Activity Store tests passed"
 
 end Temporal.Test.LocalActivityStore

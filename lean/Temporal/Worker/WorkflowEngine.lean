@@ -70,15 +70,15 @@ private partial def drive [Repr FrontendError]
   | .suspended suspension =>
       let some executor := executor
         | let error : Temporal.Workflow.Engine.Error FrontendError :=
-            .localActivitiesRequireDriving suspension.requests.size
+            .localActivitiesRequireDriving suspension.work.size
           return .error (.taskFailure (classify error))
       let executed ← match admission with
         | some admission =>
-            executor.executeWithAdmission admission shutdown
-              suspension.workflowTime suspension.requests
+            executor.executeWithAdmissionWork admission shutdown
+              suspension.workflowTime suspension.work
         | none =>
-            executor.execute shutdown suspension.workflowTime
-              suspension.requests
+            executor.executeWork shutdown suspension.workflowTime
+              suspension.work
       let completions ← match executed with
         | .ok completions => pure completions
         | .error error =>
