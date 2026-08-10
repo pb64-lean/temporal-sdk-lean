@@ -130,11 +130,14 @@ explicit state machines cover Activities, Timers, Child Workflows, external
 operations, markers, and terminal lifecycles; its canonical protocol boundary
 covers retained Workflow Update admission, rejection, acceptance, and
 completion across Workflow Tasks.  The public Workflow layer provides
-deterministic time, suspension, typed operation handles, Signals, Queries,
-synchronous and asynchronous Updates, and typed application state whose atomic
-transitions are scheduled and replayed with Workflow fibers. Queries and Update
-validators receive read-only snapshots; accepted Update handlers and ordinary
-Workflow code can change the live state through deterministic instructions.
+deterministic time, run-seeded `UInt64` randomness and UUIDv4 generation,
+suspension, typed operation handles, Signals, Queries, synchronous and
+asynchronous Updates, and typed application state whose atomic transitions are
+scheduled and replayed with Workflow fibers. Workflow reset histories replace
+the random stream from the canonical new-run seed before later jobs resume.
+Queries and Update validators receive read-only snapshots; accepted Update
+handlers and ordinary Workflow code can change the live state through
+deterministic instructions.
 `Workflow.context` exposes the current namespace, execution and Workflow type,
 normal Task Queue, History frontier and size, and canonical Continue-As-New
 advisories. These replay-stable values refresh across sticky tasks, full

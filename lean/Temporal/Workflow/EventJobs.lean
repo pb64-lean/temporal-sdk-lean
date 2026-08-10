@@ -1,5 +1,6 @@
 import Temporal.Workflow.Activation
 import Temporal.Workflow.History
+import Temporal.Workflow.Random
 
 /-!
 # Direct History jobs
@@ -18,6 +19,7 @@ abbrev Event := Temporal.Workflow.History.Event
 
 inductive EventKind where
   | workflowStarted
+  | workflowTaskFailed
   | workflowSignaled
   | workflowCancelRequested
 deriving BEq, DecidableEq, Repr
@@ -26,6 +28,7 @@ inductive Error where
   | invalidEventId (kind : EventKind) (value : Int64)
   | missingAttributes (kind : EventKind) (eventId : Int64)
   | invalidAttempt (eventId : Int64) (attempt : Int32)
+  | missingResetRunId (eventId : Int64)
 deriving BEq, DecidableEq, Repr
 
 private def sourceEventId
@@ -46,6 +49,8 @@ private def workflowStarted (event : Event) : Except Error Job := do
     variant := .startWorkflow {
       arguments := attributes.input
       headers := attributes.header
+      randomnessSeed :=
+        Temporal.Workflow.Random.seedOfRunId attributes.original_execution_run_id
       originalExecutionRunId := attributes.original_execution_run_id
       firstExecutionRunId := attributes.first_execution_run_id
       continuedExecutionRunId := attributes.continued_execution_run_id
@@ -57,6 +62,22 @@ private def workflowStarted (event : Event) : Except Error Job := do
       }
     }
   }
+
+private def workflowTaskFailed (event : Event) : Except Error (Option Job) := do
+  let some (.workflow_task_failed_event_attributes attributes) := event.attributes
+    | throw (.missingAttributes .workflowTaskFailed event.event_id)
+  if attributes.cause !=
+      .WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW then
+    pure none
+  else
+    let sourceEventId ← sourceEventId .workflowTaskFailed event
+    if attributes.new_run_id.isEmpty then
+      throw (.missingResetRunId event.event_id)
+    pure (some {
+      sourceEventId := some sourceEventId
+      variant := .updateRandomSeed <|
+        Temporal.Workflow.Random.seedOfRunId attributes.new_run_id
+    })
 
 private def workflowSignaled (event : Event) : Except Error Job := do
   let sourceEventId ← sourceEventId .workflowSignaled event
@@ -92,6 +113,8 @@ private def workflowCancelRequested (event : Event) : Except Error Job := do
 def fromEvent (event : Event) : Except Error (Option Job) :=
   if event.event_type == Temporal.Proto.eventWorkflowExecutionStarted then
     some <$> workflowStarted event
+  else if event.event_type == Temporal.Proto.eventWorkflowTaskFailed then
+    workflowTaskFailed event
   else if event.event_type == Temporal.Proto.eventWorkflowExecutionSignaled then
     some <$> workflowSignaled event
   else if event.event_type ==

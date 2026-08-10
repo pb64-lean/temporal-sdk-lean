@@ -50,6 +50,7 @@ inductive Program (Shared : Type := Unit) where
   | patch
       (id : String) (deprecated : Bool)
       (resume : Bool → Program Shared)
+  | randomUInt64 (resume : UInt64 → Program Shared)
   | context
       (resume : Temporal.Workflow.Context → Program Shared)
   | now (resume : Activation.WorkflowTimestamp → Program Shared)
@@ -206,6 +207,7 @@ def statefulDriver
             .emit (.emitImmediate (.setPatchMarker { id, deprecated })) next
           else
             next
+    | .randomUInt64 resume => .randomUInt64 resume
     | .context resume =>
         match context.workflowContext with
         | some value => .yieldNow (resume value)
@@ -280,6 +282,33 @@ instance (priority := high) : Monad Workflow where
 
 def now : StatefulWorkflow Shared Activation.WorkflowTimestamp :=
   ⟨fun next => .now next⟩
+
+/-- Draw one value from the run-scoped deterministic random stream. -/
+def randomUInt64 : StatefulWorkflow Shared UInt64 :=
+  ⟨fun next => .randomUInt64 next⟩
+
+private def uint64BigEndianBytes (value : UInt64) : Array UInt8 :=
+  (#[56, 48, 40, 32, 24, 16, 8, 0] : Array UInt64).map fun shift =>
+    UInt8.ofNat (((value >>> shift) &&& 0xff).toNat)
+
+/--
+Draw and format a deterministic lower-case RFC 4122 UUIDv4. The word ordering
+matches the pinned Rust `rand` `StandardUniform<u128>` implementation: the
+first draw forms the low 64 bits, the second draw forms the high 64 bits, and
+the resulting `u128` is formatted in big-endian byte order before UUID version
+and variant masking.
+-/
+def uuid4 : StatefulWorkflow Shared String := do
+  let low ← randomUInt64
+  let high ← randomUInt64
+  let bytes := ByteArray.mk
+    (uint64BigEndianBytes high ++ uint64BigEndianBytes low)
+  match Temporal.Identifiers.uuidV4OfBytes? bytes with
+  | some uuid => pure uuid
+  | none =>
+      ⟨fun _ => .fail {
+        «message» := "deterministic UUID formatter rejected sixteen bytes"
+      }⟩
 
 /--
 Read the immutable snapshot for the activation currently making progress as

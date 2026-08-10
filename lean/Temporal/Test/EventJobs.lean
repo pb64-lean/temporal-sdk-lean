@@ -93,19 +93,36 @@ private def cancelRequested (eventId : Int64 := 5) : Event := {
   })
 }
 
+private def workflowTaskFailed
+    (eventId : Int64)
+    (cause : _root_.temporal.api.enums.v1.WorkflowTaskFailedCause)
+    (newRunId : String := "") : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskFailed with
+  attributes := some (.workflow_task_failed_event_attributes {
+    cause
+    new_run_id := newRunId
+  })
+}
+
+private def reset (eventId : Int64 := 4) (newRunId : String := "reset-run") :
+    Event :=
+  workflowTaskFailed eventId
+    .WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW newRunId
+
 private def testOrderedProjection : IO Unit := do
   let jobs ← match collect #[
       start,
       event 2 Temporal.Proto.eventWorkflowTaskScheduled,
       event 3 Temporal.Proto.eventWorkflowTaskStarted,
-      signal,
-      cancelRequested
+      reset,
+      signal 5,
+      cancelRequested 6
     ] with
     | .ok jobs => pure jobs
     | .error error => fail s!"valid direct jobs failed: {repr error}"
-  expectEq jobs.size 3 "direct event projection changed its size"
+  expectEq jobs.size 4 "direct event projection changed its size"
   expectEq (jobs.map fun job => job.sourceEventId.map EventId.toInt64)
-    #[some 1, some 4, some 5]
+    #[some 1, some 4, some 5, some 6]
     "direct event projection changed History order"
   let some first := jobs[0]?
     | fail "direct jobs omitted Workflow start"
@@ -114,6 +131,9 @@ private def testOrderedProjection : IO Unit := do
       expectEq value.attempt 2 "start attempt was not copied"
       expectEq value.originalExecutionRunId "original-run"
         "original run ID was not copied"
+      expectEq value.randomnessSeed
+        (Temporal.Workflow.Random.seedOfRunId "original-run")
+        "initial randomness seed was not derived from the original run ID"
       expectEq value.continuedExecutionRunId "previous-run"
         "continued run ID was not copied"
       expectEq value.properties.memo.isNone true
@@ -124,15 +144,23 @@ private def testOrderedProjection : IO Unit := do
         "absent start Search Attributes became present"
   | _ => fail "Workflow start became another job family"
   let some second := jobs[1]?
-    | fail "direct jobs omitted Workflow signal"
+    | fail "direct jobs omitted Workflow reset"
   match second.variant with
+  | .updateRandomSeed randomnessSeed =>
+      expectEq randomnessSeed
+        (Temporal.Workflow.Random.seedOfRunId "reset-run")
+        "Workflow reset seed was not derived from the new run ID"
+  | _ => fail "Workflow reset became another job family"
+  let some third := jobs[2]?
+    | fail "direct jobs omitted Workflow signal"
+  match third.variant with
   | .signalWorkflow value =>
       expectEq value.name "ready" "signal name was not copied"
       expectEq value.identity "sender" "signal identity was not copied"
   | _ => fail "Workflow signal became another job family"
-  let some third := jobs[2]?
+  let some fourth := jobs[3]?
     | fail "direct jobs omitted Workflow cancellation"
-  match third.variant with
+  match fourth.variant with
   | .cancelWorkflow value =>
       expectEq value.reason "operator request"
         "cancellation cause was not copied"
@@ -191,6 +219,21 @@ private def testMalformedDirectEvents : IO Unit := do
       expectEq actual (.missingAttributes .workflowSignaled 4)
         "missing signal attributes produced the wrong error"
   | .ok _ => fail "signal without attributes was accepted"
+  match fromEvent (event 6 Temporal.Proto.eventWorkflowTaskFailed) with
+  | .error actual =>
+      expectEq actual (.missingAttributes .workflowTaskFailed 6)
+        "reset-capable failure without attributes produced the wrong error"
+  | .ok _ => fail "reset-capable failure without attributes was accepted"
+  match fromEvent (reset 7 "") with
+  | .error actual =>
+      expectEq actual (.missingResetRunId 7)
+        "Workflow reset without a new run ID produced the wrong error"
+  | .ok _ => fail "Workflow reset without a new run ID was accepted"
+  match fromEvent (workflowTaskFailed 8
+      .WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE
+      "ignored-run") with
+  | .ok none => pure ()
+  | _ => fail "non-reset Workflow Task failure produced a direct job"
   match fromEvent (event 8 Temporal.Proto.eventTimerFired) with
   | .ok none => pure ()
   | _ => fail "machine-owned event was treated as a direct job"

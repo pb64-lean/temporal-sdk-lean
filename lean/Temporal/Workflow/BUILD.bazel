@@ -47,6 +47,13 @@ lean_library(
 )
 
 lean_library(
+    name = "random",
+    srcs = ["Random.lean"],
+    deps = ["//lean/Temporal:identifiers"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "cancellation_scope",
     srcs = ["CancellationScope.lean"],
     strip_module_prefix = "lean",
@@ -55,7 +62,10 @@ lean_library(
 lean_library(
     name = "scheduler",
     srcs = ["Scheduler.lean"],
-    deps = [":activation"],
+    deps = [
+        ":activation",
+        ":random",
+    ],
     strip_module_prefix = "lean",
 )
 
@@ -65,6 +75,7 @@ lean_library(
     deps = [
         ":activation",
         ":history",
+        ":random",
     ],
     strip_module_prefix = "lean",
 )

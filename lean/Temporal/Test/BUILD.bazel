@@ -151,6 +151,13 @@ lean_test(
 )
 
 lean_test(
+    name = "workflow_random_test",
+    srcs = ["WorkflowRandom.lean"],
+    deps = ["//lean/Temporal/Workflow:random"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "event_jobs_test",
     srcs = ["EventJobs.lean"],
     deps = ["//lean/Temporal/Workflow:event_jobs"],

@@ -593,6 +593,36 @@ private def testImmediateCommandValidation : IO Unit := do
   | .error error => fail s!"marker-name validation error changed: {repr error}"
   | .ok _ => fail "an unnamed marker bypassed Engine command validation"
 
+private def deterministicRandomWorkflow : Workflow String := do
+  let first ← Workflow.randomUInt64
+  let second ← Workflow.randomUInt64
+  let uuid ← Workflow.uuid4
+  pure s!"{first}:{second}:{uuid}"
+
+private def testDeterministicRandomLanguageAPI : IO Unit := do
+  let seed : UInt64 := 0x0123456789abcdef
+  let generator := Random.Generator.seed seed
+  let (first, generator) := generator.nextUInt64
+  let (second, generator) := generator.nextUInt64
+  let (uuid, _) := generator.nextUuidV4
+  let root := deterministicRandomWorkflow.run fun value =>
+    .done (.value (stringCodec.encode value))
+  let result ← match
+      (Scheduler.Scheduler.create root seed).run (Internal.driver {}) with
+    | .ok value => pure value
+    | .error error => fail s!"deterministic random Workflow failed: {repr error}"
+  expect (result.steps == 5)
+    "public random draws did not each consume one scheduler step"
+  match result.outcome with
+  | .completed (.completed (.value payloads)) =>
+      match stringCodec.decode payloads with
+      | .ok actual =>
+          expect (actual == s!"{first}:{second}:{uuid}")
+            "public random values or UUID word ordering changed"
+      | .error error =>
+          fail s!"deterministic random Workflow result was invalid: {repr error}"
+  | _ => fail "deterministic random Workflow did not complete"
+
 private def timeWorkflow (inputValue : String) : Workflow String := do
   let timestamp ← Workflow.now
   Workflow.yieldNow
@@ -4603,6 +4633,7 @@ private def testFiberTaskProcessingErrors : IO Unit := do
 def runTests : IO Unit := do
   testOperationOrdering
   testImmediateCommandValidation
+  testDeterministicRandomLanguageAPI
   testSynchronousWorkflowUpdate
   testAsynchronousWorkflowUpdate
   testUpdateCompletionBeforeLaterAcceptance

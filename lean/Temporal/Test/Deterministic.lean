@@ -620,6 +620,239 @@ private def testStatefulEngineReplayReconstruction : IO Unit := do
   expect (answerValue == "111")
     "current query did not observe state reconstructed during replay"
 
+private structure RandomShared where
+  draws : Array UInt64 := #[]
+deriving BEq, Repr
+
+private inductive RandomProgram where
+  | draw
+  | record (value : UInt64)
+  | allocateTimer (value : UInt64)
+  | createTimer (value : UInt64) (seq : Activation.OperationSeq)
+  | waitTimer (seq : Activation.OperationSeq)
+  | failed
+
+private def randomTimerId (value : UInt64) : String :=
+  s!"random-{value}"
+
+private def randomTimerAttributes
+    (value : UInt64) : Command.StartTimerAttributes := {
+  timer_id := randomTimerId value
+  start_to_fire_timeout := some { seconds := 5 }
+}
+
+private def randomDriver :
+    Scheduler.StatefulDriver RandomProgram Action.Action Unit RandomShared :=
+  fun _ _ program => match program with
+  | .draw => .randomUInt64 .record
+  | .record value => .modifyState fun shared =>
+      ({ shared with draws := shared.draws.push value }, .allocateTimer value)
+  | .allocateTimer value =>
+      .allocateOperation .timer fun seq => .createTimer value seq
+  | .createTimer value seq =>
+      .emit (.createTimer seq (randomTimerAttributes value)) (.waitTimer seq)
+  | .waitTimer seq => .waitTimer seq fun resolution =>
+      match resolution with
+      | .fired => .draw
+      | .canceled => .failed
+  | .failed => .fail { «message» := "random replay Timer was canceled" }
+
+private def randomDefinition :
+    StatefulDefinition RandomProgram Unit RandomShared DefinitionError := {
+  start := fun _ => pure { program := .draw, shared := {} }
+  driver := randomDriver
+  terminal := fun _ => pure (.completeWorkflow {})
+  update := some fun _ shared _ =>
+    pure (shared, .completeSuccess {})
+}
+
+private def randomValuesForRun (runId : String) : UInt64 × UInt64 :=
+  let generator := Temporal.Workflow.Random.Generator.seed <|
+    Temporal.Workflow.Random.seedOfRunId runId
+  let (first, generator) := generator.nextUInt64
+  let (second, _) := generator.nextUInt64
+  (first, second)
+
+private def workflowTaskCompletedAt
+    (eventId scheduledEventId startedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskCompleted with
+  attributes := some (.workflow_task_completed_event_attributes {
+    scheduled_event_id := scheduledEventId
+    started_event_id := startedEventId
+  })
+}
+
+private def workflowTaskResetAt
+    (eventId scheduledEventId startedEventId : Int64)
+    (newRunId : String) : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskFailed with
+  attributes := some (.workflow_task_failed_event_attributes {
+    scheduled_event_id := scheduledEventId
+    started_event_id := startedEventId
+    cause := .WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW
+    base_run_id := "run-1"
+    new_run_id := newRunId
+  })
+}
+
+private def timerStartedAt
+    (eventId workflowTaskCompletedEventId : Int64)
+    (timerId : String) : Event := {
+  event eventId Temporal.Proto.eventTimerStarted with
+  attributes := some (.timer_started_event_attributes {
+    timer_id := timerId
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
+private def timerFiredAt
+    (eventId startedEventId : Int64) (timerId : String) : Event := {
+  event eventId Temporal.Proto.eventTimerFired with
+  attributes := some (.timer_fired_event_attributes {
+    timer_id := timerId
+    started_event_id := startedEventId
+  })
+}
+
+private def resetRunId : String :=
+  "reset-run"
+
+private def randomResetHistory : Array Event :=
+  let initialValue := (randomValuesForRun "run-1").1
+  #[
+    workflowStarted,
+    workflowTaskScheduled,
+    workflowTaskStarted,
+    workflowTaskCompletedAt 4 2 3,
+    timerStartedAt 5 4 (randomTimerId initialValue),
+    timerFiredAt 6 5 (randomTimerId initialValue),
+    workflowTaskScheduledAt 7,
+    workflowTaskStartedAt 8 7,
+    workflowTaskResetAt 9 7 8 resetRunId,
+    workflowTaskScheduledAt 10,
+    workflowTaskStartedAt 11 10
+  ]
+
+private def randomAdvanceHistory : Array Event :=
+  let resetValue := (randomValuesForRun resetRunId).1
+  #[
+    workflowTaskCompletedAt 12 10 11,
+    timerStartedAt 13 12 (randomTimerId resetValue),
+    timerFiredAt 14 13 (randomTimerId resetValue),
+    workflowTaskScheduledAt 15,
+    workflowTaskStartedAt 16 15
+  ]
+
+private def randomTask
+    (events : Array Event) (previousStartedEventId startedEventId : Int64) :
+    Engine.WorkflowTask := {
+  currentTask with
+  workflow_execution := some {
+    workflow_id := "workflow-1"
+    run_id := resetRunId
+  }
+  previous_started_event_id := previousStartedEventId
+  started_event_id := startedEventId
+  history := some { events }
+  queries := {}
+}
+
+private def encodeWireCommand
+    (detail : String) (command : Engine.WireCommand) : IO ByteArray :=
+  match _root_.temporal.api.command.v1.Command.encode command with
+  | .ok encoded => pure encoded
+  | .error _ => fail detail
+
+private def testRandomResetPrecedesUpdateSettlement : IO Unit := do
+  let initialSeed := Temporal.Workflow.Random.seedOfRunId "run-1"
+  let replacementSeed := Temporal.Workflow.Random.seedOfRunId resetRunId
+  let initialActivation ← getActivation "random reset ordering start" <|
+    statefulActivation 1 #[{
+      sourceEventId := some (activationEventId 1)
+      variant := .startWorkflow {
+        randomnessSeed := initialSeed
+        originalExecutionRunId := "run-1"
+        firstExecutionRunId := "run-1"
+        attempt := 1
+      }
+    }]
+  let frontend := randomDefinition.frontend
+  let initialized ← getFrontendOk "random reset ordering start failed" <|
+    frontend.activate frontend.initial Machine.Store.empty initialActivation
+  let orderedActivation ← getActivation "random reset ordering activation" <|
+    statefulActivation 5 #[
+      {
+        sourceEventId := some (activationEventId 2)
+        variant := .resolveTimer {
+          seq := Activation.OperationSeq.ofNat 1
+          resolution := .fired
+        }
+      },
+      statefulUpdateJob 3 "before-reset" "noop",
+      {
+        sourceEventId := some (activationEventId 4)
+        variant := .updateRandomSeed replacementSeed
+      }
+    ]
+  let settled ← getFrontendOk "random reset ordering activation failed" <|
+    frontend.activate initialized.state initialized.store orderedActivation
+  let some shared := settled.state.shared
+    | fail "random reset ordering activation omitted shared state"
+  let initialValue := (randomValuesForRun "run-1").1
+  let replacementValue := (randomValuesForRun resetRunId).1
+  expect (shared.draws == #[initialValue, replacementValue])
+    "Update settlement consumed randomness before activation-wide reset reseeding"
+
+private def testRandomResetRetainedReplayEquivalence : IO Unit := do
+  let initialValue := (randomValuesForRun "run-1").1
+  let (resetFirst, resetSecond) := randomValuesForRun resetRunId
+  let started ← getOk "reset randomness retained-session start failed" <|
+    Engine.startSession "payments" randomDefinition.frontend <|
+      randomTask randomResetHistory 8 11
+  let some startedShared := started.finalState.shared
+    | fail "reset randomness start omitted shared state"
+  expect (startedShared.draws == #[initialValue, resetFirst])
+    "reset did not replace the initial random stream before Timer resumption"
+  let some startedIntent := started.completion.intents[0]?
+    | fail "reset randomness start omitted its current Timer"
+  match startedIntent with
+  | .startTimer attributes =>
+      expect (attributes.timer_id == randomTimerId resetFirst)
+        "reset randomness selected the wrong current Timer"
+  | _ => fail "reset randomness start emitted the wrong command family"
+
+  let advanced ← getOk "retained randomness advance failed" <|
+    Engine.advanceSession "payments" started.session <|
+      randomTask randomAdvanceHistory 11 16
+  let some advancedShared := advanced.finalState.shared
+    | fail "retained randomness advance omitted shared state"
+  expect (advancedShared.draws == #[initialValue, resetFirst, resetSecond])
+    "retained random stream did not continue from the reset seed"
+
+  let replayed ← getOk "full randomness replay failed" <|
+    Engine.run "payments" randomDefinition.frontend <|
+      randomTask (randomResetHistory ++ randomAdvanceHistory) 11 16
+  let some replayedShared := replayed.finalState.shared
+    | fail "full randomness replay omitted shared state"
+  expect (replayedShared == advancedShared)
+    "retained random state diverged from full replay"
+  expect (advanced.completion.commands.size == 1 &&
+      replayed.completion.commands.size == 1)
+    "random replay comparison produced the wrong current command count"
+  let incrementalBytes ← encodeWireCommand
+    "retained random Timer did not encode" advanced.completion.commands[0]!
+  let replayBytes ← encodeWireCommand
+    "full-replay random Timer did not encode" replayed.completion.commands[0]!
+  expect (incrementalBytes == replayBytes)
+    "retained randomness did not produce byte-identical replay output"
+  let some replayIntent := replayed.completion.intents[0]?
+    | fail "full randomness replay omitted its current Timer"
+  match replayIntent with
+  | .startTimer attributes =>
+      expect (attributes.timer_id == randomTimerId resetSecond)
+        "full randomness replay advanced the wrong stream"
+  | _ => fail "full randomness replay emitted the wrong command family"
+
 def runTests : IO Unit := do
   testLocalResolutionReachesOneTerminal
   testLocalTurnBound
@@ -632,6 +865,8 @@ def runTests : IO Unit := do
   testStatefulInitializationUpdatesAndQueries
   testInconsistentStatefulInvariant
   testStatefulEngineReplayReconstruction
+  testRandomResetPrecedesUpdateSettlement
+  testRandomResetRetainedReplayEquivalence
   IO.println "Temporal deterministic Workflow frontend tests passed"
 
 end Temporal.Test.Deterministic

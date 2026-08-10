@@ -1330,6 +1330,22 @@ private def workflowCancelRequested (eventId : Int64) : Event := {
   })
 }
 
+private def workflowTaskFailed
+    (eventId : Int64)
+    (cause : _root_.temporal.api.enums.v1.WorkflowTaskFailedCause)
+    (newRunId : String := "") : Event := {
+  event eventId Temporal.Proto.eventWorkflowTaskFailed with
+  attributes := some (.workflow_task_failed_event_attributes {
+    cause
+    new_run_id := newRunId
+  })
+}
+
+private def workflowReset
+    (eventId : Int64) (newRunId : String := "reset-run") : Event :=
+  workflowTaskFailed eventId
+    .WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW newRunId
+
 private def testMergedHistoryJobOrder : IO Unit := do
   let timer ← getOk "Timer allocation failed" (createTimer empty timerAttributes)
   let finalized ← getOk "Timer finalization failed"
@@ -1339,20 +1355,39 @@ private def testMergedHistoryJobOrder : IO Unit := do
       workflowStarted 1,
       timerStarted 2,
       workflowSignal 3,
-      timerFired 4 2,
-      workflowCancelRequested 5
+      workflowReset 4,
+      timerFired 5 2,
+      workflowCancelRequested 6
     ])
   let drained := drainJobs routed
-  expect (sourceIds drained.jobs == #[some 1, some 3, some 4, some 5])
+  expect (sourceIds drained.jobs == #[some 1, some 3, some 4, some 5, some 6])
     "direct and machine jobs did not retain History order"
   match drained.jobs[0]?, drained.jobs[1]?, drained.jobs[2]?,
-      drained.jobs[3]? with
-  | some first, some second, some third, some fourth =>
-      match first.variant, second.variant, third.variant, fourth.variant with
-      | .startWorkflow _, .signalWorkflow _, .resolveTimer _,
-          .cancelWorkflow _ => pure ()
-      | _, _, _, _ => fail "merged History jobs used wrong variants"
-  | _, _, _, _ => fail "merged History routing omitted jobs"
+      drained.jobs[3]?, drained.jobs[4]? with
+  | some first, some second, some third, some fourth, some fifth =>
+      match first.variant, second.variant, third.variant, fourth.variant,
+          fifth.variant with
+      | .startWorkflow _, .signalWorkflow _, .updateRandomSeed seed,
+          .resolveTimer _, .cancelWorkflow _ =>
+          expect (seed == Temporal.Workflow.Random.seedOfRunId "reset-run")
+            "merged reset job used the wrong randomness seed"
+      | _, _, _, _, _ => fail "merged History jobs used wrong variants"
+  | _, _, _, _, _ => fail "merged History routing omitted jobs"
+
+  let structural ← getOk "non-reset Workflow Task failure was rejected" <|
+    applyEvents empty #[workflowTaskFailed 1
+      .WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE
+      "ignored-run"]
+  expect (drainJobs structural).jobs.isEmpty
+    "non-reset Workflow Task failure emitted a job"
+  expectError
+    (applyEvents empty #[event 1 Temporal.Proto.eventWorkflowTaskFailed])
+    (.eventJobs (.missingAttributes .workflowTaskFailed 1))
+    "Workflow Task failure without attributes"
+  expectError
+    (applyEvents empty #[workflowReset 1 ""])
+    (.eventJobs (.missingResetRunId 1))
+    "Workflow reset without its new run ID"
 
 def run : IO Unit := do
   testGlobalSequenceAndCommandOrder

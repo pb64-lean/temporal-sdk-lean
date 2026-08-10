@@ -213,6 +213,13 @@ private def classifyJobs
     Except (Error DefinitionError) ClassifiedJobs :=
   jobs.foldlM classifyOne {}
 
+/-- Core applies reset reseeding before dispatching any activation job. -/
+private def activationRandomnessSeed?
+    (jobs : Array Activation.Job) : Option UInt64 :=
+  jobs.findSome? fun job => match job.variant with
+    | .updateRandomSeed randomnessSeed => some randomnessSeed
+    | _ => none
+
 private def initializeScheduler
     (definition : StatefulDefinition Program Result Shared DefinitionError)
     (state : StatefulState Program Result Shared)
@@ -227,7 +234,8 @@ private def initializeScheduler
       let initialized ← match definition.start start with
         | .ok initialized => pure initialized
         | .error error => throw (.definition error)
-      pure (Scheduler.Scheduler.create initialized.program, initialized.shared)
+      pure (Scheduler.Scheduler.create initialized.program start.randomnessSeed,
+        initialized.shared)
   | _, _, _ => throw .inconsistentWorkflowState
 
 private structure Settled (Program Result Shared : Type) where
@@ -548,7 +556,8 @@ private def processOrderedJobs
   | [], state => pure state
   | job :: rest, state => do
       let state ← match job.variant with
-        | .startWorkflow _ | .queryWorkflow _ => pure state
+        | .startWorkflow _ | .updateRandomSeed _ | .queryWorkflow _ =>
+            pure state
         | .updateWorkflow update => do
             let state ← settleProcessing definition driver state
             addUpdate definition state update
@@ -633,6 +642,10 @@ private def activate
     }
   let (scheduler, shared) ←
     initializeScheduler definition state classified.start
+  let scheduler := match activationRandomnessSeed? activation.jobs with
+    | some randomnessSeed =>
+        scheduler.replaceRandomnessSeed randomnessSeed
+    | none => scheduler
   let scheduler := scheduler.observePatches activation.patches
   let boundary ← match scheduler.beginActivationAt
       activation.metadata.timestamp with

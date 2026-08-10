@@ -1,4 +1,5 @@
 import Temporal.Workflow.Activation
+import Temporal.Workflow.Random
 
 /-!
 # Deterministic Workflow fiber scheduler
@@ -6,8 +7,9 @@ import Temporal.Workflow.Activation
 This module is the pure scheduling boundary between a language frontend and
 Workflow activations.  A frontend supplies one instruction for one fiber at a
 time; the scheduler owns fiber identifiers, FIFO ordering, typed wait routing,
-and Workflow time validation.  It deliberately has no host clock, randomness,
-threads, I/O, Worker state, or command-machine store.
+and Workflow time validation.  It deliberately has no host clock, threads,
+I/O, Worker state, or command-machine store; deterministic randomness is owned
+as explicit scheduler state.
 -/
 
 namespace Temporal.Workflow.Scheduler
@@ -199,6 +201,8 @@ inductive StatefulStep (Program Action Result Shared : Type) where
       (family : OperationFamily) (resume : OperationSeq → Program)
   /-- Allocate one deterministic side-effect call-site sequence. -/
   | allocateSideEffect (resume : Nat → Program)
+  /-- Consume one value from the run-scoped deterministic random stream. -/
+  | randomUInt64 (resume : UInt64 → Program)
   /-- Memoize one code-evolution decision for the lifetime of this run. -/
   | resolvePatch
       (id : String) (candidate : Bool)
@@ -258,6 +262,7 @@ inductive Step (Program Action Result : Type) where
   | allocateOperation
       (family : OperationFamily) (resume : OperationSeq → Program)
   | allocateSideEffect (resume : Nat → Program)
+  | randomUInt64 (resume : UInt64 → Program)
   | resolvePatch
       (id : String) (candidate : Bool)
       (resume : PatchResolution → Program)
@@ -315,6 +320,7 @@ def toStateful
   | .emit action next => .emit action next
   | .allocateOperation family resume => .allocateOperation family resume
   | .allocateSideEffect resume => .allocateSideEffect resume
+  | .randomUInt64 resume => .randomUInt64 resume
   | .resolvePatch id candidate resume => .resolvePatch id candidate resume
   | .trackOperation kind seq next => .trackOperation kind seq next
   | .spawn child resume => .spawn child resume
@@ -348,6 +354,7 @@ def toStateless :
   | .emit action next => .emit action next
   | .allocateOperation family resume => .allocateOperation family resume
   | .allocateSideEffect resume => .allocateSideEffect resume
+  | .randomUInt64 resume => .randomUInt64 resume
   | .resolvePatch id candidate resume => .resolvePatch id candidate resume
   | .trackOperation kind seq next => .trackOperation kind seq next
   | .spawn child resume => .spawn child resume
@@ -566,6 +573,7 @@ structure Scheduler (Program Result : Type) where
   nextFiberValue : Nat
   nextOperationValue : Nat
   nextSideEffectValue : Nat
+  randomGenerator : Random.Generator
   notifiedPatches : List String
   patchDecisions : List PatchDecision
   workflowTime : Option WorkflowTimestamp
@@ -603,13 +611,16 @@ structure StatefulRunResult
 
 namespace Scheduler
 
-def create (root : Program) : Scheduler Program Result :=
+def create
+    (root : Program) (randomnessSeed : UInt64 := 0) :
+    Scheduler Program Result :=
   {
     ready := [{ id := FiberId.root, program := root }]
     quiescent := []
     nextFiberValue := 1
     nextOperationValue := 1
     nextSideEffectValue := 1
+    randomGenerator := Random.Generator.seed randomnessSeed
     notifiedPatches := []
     patchDecisions := []
     workflowTime := none
@@ -630,6 +641,13 @@ def create (root : Program) : Scheduler Program Result :=
     resolutions := []
     rootExit := none
   }
+
+/-- Replace the run-scoped random stream at a Workflow reset boundary. -/
+def replaceRandomnessSeed
+    (scheduler : Scheduler Program Result) (randomnessSeed : UInt64) :
+    Scheduler Program Result := {
+  scheduler with randomGenerator := Random.Generator.seed randomnessSeed
+}
 
 def readyCount (scheduler : Scheduler Program Result) : Nat :=
   scheduler.ready.length
@@ -1240,6 +1258,11 @@ private def applyStatefulStep
       }
       pure (enqueue scheduler { fiber with program := resume sequence }, shared,
         actions)
+  | .randomUInt64 resume =>
+      let (value, randomGenerator) := scheduler.randomGenerator.nextUInt64
+      let scheduler := { scheduler with randomGenerator }
+      pure (enqueue scheduler { fiber with program := resume value }, shared,
+        actions)
   | .resolvePatch id candidate resume =>
       let notified := scheduler.notifiedPatches.any fun current => current == id
       match findWhere (fun decision : PatchDecision => decision.id == id)
@@ -1527,6 +1550,8 @@ private def ingestOne
     Except Error (Scheduler Program Result) :=
   match job.variant with
   | .startWorkflow _ => throw (.unsupportedJob .startWorkflow)
+  | .updateRandomSeed randomnessSeed =>
+      pure (scheduler.replaceRandomnessSeed randomnessSeed)
   | .queryWorkflow _ => throw (.unsupportedJob .queryWorkflow)
   | .updateWorkflow _ => throw (.unsupportedJob .updateWorkflow)
   | .advanceWorkflowTime timestamp =>

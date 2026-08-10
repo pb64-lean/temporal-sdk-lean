@@ -181,6 +181,8 @@ structure WorkflowStartProperties where
 structure WorkflowStart where
   arguments : Option Payloads := none
   headers : Option Header := none
+  /-- Deterministic random seed derived from the run recorded at event 1. -/
+  randomnessSeed : UInt64 := 0
   originalExecutionRunId : String
   firstExecutionRunId : String
   continuedExecutionRunId : String := ""
@@ -266,6 +268,8 @@ structure ResolveExternalCancellation where
 
 inductive JobVariant where
   | startWorkflow (start : WorkflowStart)
+  /-- A Workflow reset changes the run-scoped deterministic random stream. -/
+  | updateRandomSeed (randomnessSeed : UInt64)
   | signalWorkflow (signal : WorkflowSignal)
   | cancelWorkflow (cancellation : WorkflowCancellation)
   | queryWorkflow (query : WorkflowQuery)

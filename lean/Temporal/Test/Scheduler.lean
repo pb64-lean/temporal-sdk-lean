@@ -113,6 +113,7 @@ private inductive Program where
   | allocate
       (family : OperationFamily)
       (resume : Activation.OperationSeq → Program)
+  | randomUInt64 (resume : UInt64 → Program)
   | track
       (kind : OperationKind) (seq : Activation.OperationSeq) (next : Program)
   | spawn (child : Program) (resume : FiberId → Program)
@@ -150,6 +151,7 @@ private def driver
   Program → Step Program String String
   | .emit action next => .emit action next
   | .allocate family resume => .allocateOperation family resume
+  | .randomUInt64 resume => .randomUInt64 resume
   | .track kind operationSeq next =>
       .trackOperation kind operationSeq next
   | .spawn child resume => .spawn child resume
@@ -175,6 +177,7 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .emit _ _
   | .allocateOperation _ _
   | .allocateSideEffect _
+  | .randomUInt64 _
   | .resolvePatch _ _ _
   | .trackOperation _ _ _
   | .spawn _ _
@@ -270,6 +273,57 @@ private def testFifoFibersAndJoin : IO Unit := do
   expect (second.actions == first.actions && second.steps == first.steps)
     "repeating the same interleaving changed the schedule"
   expectCompleted first "root" "FIFO run"
+
+private def randomPairProgram : Program :=
+  .randomUInt64 fun first =>
+    .randomUInt64 fun second =>
+      .complete s!"{first}:{second}"
+
+private def testDeterministicRandomSteps : IO Unit := do
+  let seed : UInt64 := 0x0123456789abcdef
+  let generator := Random.Generator.seed seed
+  let (firstValue, generator) := generator.nextUInt64
+  let (secondValue, _) := generator.nextUInt64
+  let expected := s!"{firstValue}:{secondValue}"
+  let result ← runOk "deterministic random run failed"
+    (Scheduler.create randomPairProgram seed)
+  expectCompleted result expected "deterministic random run"
+  expect (result.steps == 3)
+    "random draws did not each consume one scheduler step"
+
+  let defaultGenerator := Random.Generator.seed 0
+  let (defaultFirst, defaultGenerator) := defaultGenerator.nextUInt64
+  let (defaultSecond, _) := defaultGenerator.nextUInt64
+  let defaultResult ← runOk "default random seed run failed"
+    (Scheduler.create randomPairProgram)
+  expectCompleted defaultResult s!"{defaultFirst}:{defaultSecond}"
+    "default random seed run"
+
+private def testActivationRandomSeedReplacement : IO Unit := do
+  let initialSeed : UInt64 := 0x1111222233334444
+  let replacementSeed : UInt64 := 0xaaaabbbbccccdddd
+  let root : Program :=
+    .randomUInt64 fun first =>
+      .quiesce <| .randomUInt64 fun second =>
+        .complete s!"{first}:{second}"
+  let initialGenerator := Random.Generator.seed initialSeed
+  let (expectedFirst, _) := initialGenerator.nextUInt64
+  let firstTurn ← runOk "initial random turn failed"
+    (Scheduler.create root initialSeed)
+  match firstTurn.outcome with
+  | .quiescent => pure ()
+  | _ => fail "random replacement test did not quiesce"
+
+  let replacementGenerator := Random.Generator.seed replacementSeed
+  let (expectedSecond, _) := replacementGenerator.nextUInt64
+  let resumedScheduler ← getOk "random seed replacement ingestion failed" <|
+    firstTurn.scheduler.ingestAt (timestamp 3) #[{
+      sourceEventId := none
+      variant := .updateRandomSeed replacementSeed
+    }]
+  let resumed ← runOk "random seed replacement run failed" resumedScheduler
+  expectCompleted resumed s!"{expectedFirst}:{expectedSecond}"
+    "random seed replacement run"
 
 private def testAtomicFifoState : IO Unit := do
   let child (label : String) : StatefulProgram :=
@@ -1295,6 +1349,8 @@ private def testTypedRejections : IO Unit := do
 
 def run : IO Unit := do
   testFifoFibersAndJoin
+  testDeterministicRandomSteps
+  testActivationRandomSeedReplacement
   testAtomicFifoState
   testStateAcrossBlockedRun
   testSignalBuffering
