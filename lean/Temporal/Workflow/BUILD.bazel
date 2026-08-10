@@ -110,6 +110,7 @@ lean_library(
     deps = [
         ":patch",
         "//lean/Temporal:identifiers",
+        "//lean/Temporal/Proto:sdk_core_workflow_commands_lean_proto",
         "//lean/Temporal/Proto:worker_wire",
     ],
     strip_module_prefix = "lean",

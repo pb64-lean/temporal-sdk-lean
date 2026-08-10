@@ -3709,6 +3709,740 @@ private def testRootTerminalOperations : IO Unit := do
   expectTerminalReplay continued.completion.intents
     (recordedContinueAsNew 5 4) "Workflow.continueAsNew replay failed"
 
+private def continueAsNewInputCodec : Payloads.Codec String := {
+  encode := fun value => stringCodec.encode s!"next:{value}"
+  decode := fun payloads => do
+    let value ← stringCodec.decode payloads
+    unless value.startsWith "next:" do
+      throw (.invalidResult "typed Continue-As-New input")
+    pure (value.drop 5 |>.toString)
+}
+
+private def continueAsNewDefinition :
+    _root_.Temporal.Workflow.Definition String Unit := {
+  name := "NextTypedWorkflow"
+  inputCodec := continueAsNewInputCodec
+  resultCodec := unitCodec
+}
+
+private def continueAsNewStartMemo : ContinueAsNew.Memo := {
+  fields := (Std.HashMap.emptyWithCapacity 1).insert
+    "start-note" (Payloads.stringPayload "start-memo")
+}
+
+private def continueAsNewStartRetryPolicy : ContinueAsNew.RetryPolicy := {
+  initial_interval := some (duration 4 5)
+  backoff_coefficient := 2.25
+  maximum_interval := some (duration 40 50)
+  maximum_attempts := 8
+  non_retryable_error_types := #["StartFatal"]
+}
+
+private def continueAsNewStartSearchAttributes :
+    ContinueAsNew.SearchAttributes := {
+  indexed_fields := (Std.HashMap.emptyWithCapacity 2)
+    |>.insert "Tenant" (Payloads.stringPayload "start-tenant")
+    |>.insert "Region" (Payloads.stringPayload "start-region")
+}
+
+private def continueAsNewWorkflowStarted : Event := {
+  event 1 Temporal.Proto.eventWorkflowExecutionStarted with
+  attributes := some (.workflow_execution_started_event_attributes {
+    workflow_type := some { name := "PublicWorkflow" }
+    original_execution_run_id := "run-1"
+    first_execution_run_id := "run-1"
+    retry_policy := some continueAsNewStartRetryPolicy
+    memo := some continueAsNewStartMemo
+    search_attributes := some continueAsNewStartSearchAttributes
+    attempt := 1
+  })
+}
+
+private def continueAsNewFirstTask : Engine.WorkflowTask :=
+  task #[
+    continueAsNewWorkflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_001_000 7
+  ] 3
+
+private def onContinueAsNewTaskQueue
+    (value : Engine.WorkflowTask)
+    (name : String := "current-queue") : Engine.WorkflowTask := {
+  value with
+  workflow_execution_task_queue := some {
+    name
+    kind := Temporal.Proto.taskQueueKindNormal
+  }
+}
+
+private def continueAsNewQueuedFirstTask : Engine.WorkflowTask :=
+  onContinueAsNewTaskQueue continueAsNewFirstTask
+
+private def typedContinuingWorkflow
+    (options : ContinueAsNew.Options) (_ : Unit) : Workflow String := do
+  Workflow.continueAsNewTyped continueAsNewDefinition "typed-input" options
+  -- Invalid if reached, making the root-terminal continuation observable.
+  Workflow.recordMarker {}
+  pure "unreachable"
+
+private def typedContinuingRegistration
+    (options : ContinueAsNew.Options := {}) : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := typedContinuingWorkflow options
+}
+
+private def continuedAttributes
+    (intents : Array Command.Intent) (detail : String) :
+    IO Command.ContinueAsNewAttributes := do
+  let some intent := intents[0]?
+    | fail s!"{detail}: terminal intent was omitted"
+  match intent with
+  | .continueAsNew attributes => pure attributes
+  | _ => fail s!"{detail}: terminal intent changed family"
+
+private def testRawContinueAsNewIgnoresTypedDefaults : IO Unit := do
+  let result ← getOk "raw Continue-As-New on rich start failed" <|
+    Engine.run "payments" continuingRegistration.frontend
+      continueAsNewFirstTask
+  expect (result.completion.intents.size == 1 &&
+      result.completion.commands.size == 1)
+    "raw Continue-As-New on rich start changed its command count"
+  let attributes ← continuedAttributes result.completion.intents
+    "raw Continue-As-New on rich start"
+  expect (attributes.workflow_type.map (·.name) == some "NextWorkflow" &&
+      attributes.task_queue.isNone &&
+      attributes.workflow_run_timeout.isNone &&
+      attributes.workflow_task_timeout.isNone &&
+      attributes.backoff_start_interval.isNone &&
+      attributes.retry_policy.isNone && attributes.header.isNone &&
+      attributes.memo.isNone && attributes.search_attributes.isNone &&
+      attributes.initiator == .CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED &&
+      attributes.failure.isNone && attributes.last_completion_result.isNone &&
+      attributes.cron_schedule.isEmpty && !attributes.inherit_build_id &&
+      attributes.initial_versioning_behavior ==
+        .CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_UNSPECIFIED)
+    "raw Continue-As-New received typed defaults from the start ledger"
+  let some input := attributes.input
+    | fail "raw Continue-As-New on rich start omitted its input"
+  let decoded ← match stringCodec.decode input with
+    | .ok value => pure value
+    | .error error =>
+        fail s!"raw Continue-As-New on rich start input failed: {repr error}"
+  expect (decoded == "next input")
+    "raw Continue-As-New on rich start changed its input"
+  let expectedWire ← match Command.toProto (.continueAsNew continueAttributes) with
+    | .ok command => pure command
+    | .error error =>
+        fail s!"raw Continue-As-New expected command failed: {repr error}"
+  let actualBytes ← encodeWireCommand
+    "raw Continue-As-New on rich start command did not encode"
+    result.completion.commands[0]!
+  let expectedBytes ← encodeWireCommand
+    "raw Continue-As-New expected command did not encode" expectedWire
+  expect (actualBytes == expectedBytes)
+    "raw Continue-As-New on rich start was not byte-exact"
+
+private def expectStartRetryPolicy
+    (policy : Option ContinueAsNew.RetryPolicy) (detail : String) : IO Unit := do
+  let some policy := policy
+    | fail s!"{detail}: inherited Retry Policy was omitted"
+  expect (durationValue policy.initial_interval == some (4, 5) &&
+      policy.backoff_coefficient == 2.25 &&
+      durationValue policy.maximum_interval == some (40, 50) &&
+      policy.maximum_attempts == 8 &&
+      policy.non_retryable_error_types == #["StartFatal"])
+    s!"{detail}: inherited Retry Policy changed"
+
+private def expectStartMemo
+    (memo : Option ContinueAsNew.Memo) (detail : String) : IO Unit := do
+  let some memo := memo
+    | fail s!"{detail}: inherited Memo was omitted"
+  let some note := memo.fields.get? "start-note"
+    | fail s!"{detail}: inherited Memo lost its field"
+  expect (memo.fields.size == 1 &&
+      note.data == (Payloads.stringPayload "start-memo").data)
+    s!"{detail}: inherited Memo changed"
+
+private def expectStartSearchAttributes
+    (search : Option ContinueAsNew.SearchAttributes)
+    (detail : String) : IO Unit := do
+  let some search := search
+    | fail s!"{detail}: inherited Search Attributes were omitted"
+  let some tenant := search.indexed_fields.get? "Tenant"
+    | fail s!"{detail}: inherited Search Attributes lost Tenant"
+  let some region := search.indexed_fields.get? "Region"
+    | fail s!"{detail}: inherited Search Attributes lost Region"
+  expect (search.indexed_fields.size == 2 &&
+      tenant.data == (Payloads.stringPayload "start-tenant").data &&
+      region.data == (Payloads.stringPayload "start-region").data)
+    s!"{detail}: inherited Search Attributes changed"
+
+private def expectTypedContinueInput
+    (attributes : Command.ContinueAsNewAttributes)
+    (expected : String) (detail : String) : IO Unit := do
+  let some input := attributes.input
+    | fail s!"{detail}: target input was omitted"
+  let decoded ← match continueAsNewInputCodec.decode input with
+    | .ok value => pure value
+    | .error error => fail s!"{detail}: target input was invalid: {repr error}"
+  let wireValue ← match stringCodec.decode input with
+    | .ok value => pure value
+    | .error error => fail s!"{detail}: target wire input was invalid: {repr error}"
+  expect (decoded == expected && wireValue == s!"next:{expected}")
+    s!"{detail}: target Definition input codec was not used"
+
+private def testTypedContinueAsNewStartDefaults : IO Unit := do
+  let result ← getOk "typed Continue-As-New defaults failed" <|
+    Engine.run "payments" (typedContinuingRegistration).frontend
+      continueAsNewQueuedFirstTask
+  expect (result.completion.intents.size == 1)
+    "typed Continue-As-New resumed after its root-terminal operation"
+  let attributes ← continuedAttributes result.completion.intents
+    "typed Continue-As-New defaults"
+  expect (attributes.workflow_type.map (·.name) ==
+      some "NextTypedWorkflow" &&
+      attributes.task_queue.map (·.name) == some "" &&
+      attributes.task_queue.map (·.kind) ==
+        some Temporal.Proto.taskQueueKindNormal &&
+      attributes.inherit_build_id)
+    "typed Continue-As-New changed its target definition or queue default"
+  expectTypedContinueInput attributes "typed-input"
+    "typed Continue-As-New defaults"
+  expectStartRetryPolicy attributes.retry_policy
+    "typed Continue-As-New defaults"
+  expectStartMemo attributes.memo "typed Continue-As-New defaults"
+  expectStartSearchAttributes attributes.search_attributes
+    "typed Continue-As-New defaults"
+  expect (attributes.workflow_run_timeout.isNone &&
+      attributes.workflow_task_timeout.isNone &&
+      attributes.backoff_start_interval.isNone && attributes.header.isNone &&
+      attributes.initial_versioning_behavior ==
+        .CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_UNSPECIFIED)
+    "typed Continue-As-New changed an omitted non-inherited option"
+  expectTerminalReplay result.completion.intents
+    (recordedContinueAsNew 5 4) "typed Continue-As-New replay failed"
+
+private def continueAsNewOverrideHeader : ContinueAsNew.Header := {
+  fields := (Std.HashMap.emptyWithCapacity 1).insert
+    "trace" (Payloads.stringPayload "override-trace")
+}
+
+private def continueAsNewOverrideMemo : ContinueAsNew.Memo := {
+  fields := (Std.HashMap.emptyWithCapacity 1).insert
+    "override-note" (Payloads.stringPayload "override-memo")
+}
+
+private def continueAsNewOverrideSearchAttributes :
+    ContinueAsNew.SearchAttributes := {
+  indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
+    "Override" (Payloads.stringPayload "override-search")
+}
+
+private def continueAsNewOverrideRetryPolicy : ContinueAsNew.RetryPolicy := {
+  initial_interval := some (duration 6 7)
+  backoff_coefficient := 3.5
+  maximum_interval := some (duration 60 70)
+  maximum_attempts := 9
+  non_retryable_error_types := #["OverrideFatal"]
+}
+
+private def continueAsNewOverrideOptions : ContinueAsNew.Options := {
+  taskQueue := some "next-queue"
+  workflowRunTimeout := some (duration 101 1)
+  workflowTaskTimeout := some (duration 102 2)
+  backoffStartInterval := some (duration 3 4)
+  retryPolicy := some continueAsNewOverrideRetryPolicy
+  header := some continueAsNewOverrideHeader
+  memo := some continueAsNewOverrideMemo
+  searchAttributes := some continueAsNewOverrideSearchAttributes
+  initialVersioningBehavior :=
+    .CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_AUTO_UPGRADE
+}
+
+private def testTypedContinueAsNewOverrides : IO Unit := do
+  let result ← getOk "typed Continue-As-New overrides failed" <|
+    Engine.run "payments"
+      (typedContinuingRegistration continueAsNewOverrideOptions).frontend
+      continueAsNewQueuedFirstTask
+  let attributes ← continuedAttributes result.completion.intents
+    "typed Continue-As-New overrides"
+  expect (attributes.workflow_type.map (·.name) ==
+      some "NextTypedWorkflow" &&
+      attributes.task_queue.map (·.name) == some "next-queue" &&
+      attributes.task_queue.map (·.kind) ==
+        some Temporal.Proto.taskQueueKindNormal &&
+      durationValue attributes.workflow_run_timeout == some (101, 1) &&
+      durationValue attributes.workflow_task_timeout == some (102, 2) &&
+      durationValue attributes.backoff_start_interval == some (3, 4) &&
+      !attributes.inherit_build_id &&
+      attributes.initial_versioning_behavior ==
+        .CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_AUTO_UPGRADE)
+    "typed Continue-As-New changed an explicit scalar override"
+  let some retryPolicy := attributes.retry_policy
+    | fail "typed Continue-As-New omitted its Retry Policy override"
+  expect (durationValue retryPolicy.initial_interval == some (6, 7) &&
+      retryPolicy.backoff_coefficient == 3.5 &&
+      durationValue retryPolicy.maximum_interval == some (60, 70) &&
+      retryPolicy.maximum_attempts == 9 &&
+      retryPolicy.non_retryable_error_types == #["OverrideFatal"])
+    "typed Continue-As-New changed its Retry Policy override"
+  let some header := attributes.header
+    | fail "typed Continue-As-New omitted its Header override"
+  let some trace := header.fields.get? "trace"
+    | fail "typed Continue-As-New Header omitted its field"
+  expect (header.fields.size == 1 &&
+      trace.data == (Payloads.stringPayload "override-trace").data)
+    "typed Continue-As-New changed its Header override"
+  let some memo := attributes.memo
+    | fail "typed Continue-As-New omitted its Memo override"
+  let some note := memo.fields.get? "override-note"
+    | fail "typed Continue-As-New Memo omitted its field"
+  expect (memo.fields.size == 1 &&
+      note.data == (Payloads.stringPayload "override-memo").data)
+    "typed Continue-As-New changed its Memo override"
+  let some search := attributes.search_attributes
+    | fail "typed Continue-As-New omitted its Search Attributes override"
+  let some override := search.indexed_fields.get? "Override"
+    | fail "typed Continue-As-New Search Attributes omitted their field"
+  expect (search.indexed_fields.size == 1 &&
+      override.data == (Payloads.stringPayload "override-search").data)
+    "typed Continue-As-New changed its Search Attributes override"
+
+  let emptyCollections ← getOk
+      "typed Continue-As-New empty collection semantics failed" <|
+    Engine.run "payments" (typedContinuingRegistration {
+      memo := some {}
+      searchAttributes := some {}
+    }).frontend continueAsNewFirstTask
+  let emptyAttributes ← continuedAttributes emptyCollections.completion.intents
+    "typed Continue-As-New empty collections"
+  expectStartMemo emptyAttributes.memo
+    "typed Continue-As-New explicit empty Memo"
+  let some emptySearch := emptyAttributes.search_attributes
+    | fail "typed Continue-As-New explicit empty Search Attributes were absent"
+  expect emptySearch.indexed_fields.isEmpty
+    "typed Continue-As-New explicit empty Search Attributes inherited values"
+
+private def invalidTypedContinueRegistration
+    (definition : _root_.Temporal.Workflow.Definition String Unit)
+    (options : ContinueAsNew.Options) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ =>
+    Workflow.continueAsNewTyped definition "invalid-input" options
+}
+
+private def expectInvalidTypedContinue
+    (label expectedDetail : String)
+    (definition : _root_.Temporal.Workflow.Definition String Unit :=
+      continueAsNewDefinition)
+    (options : ContinueAsNew.Options := {}) : IO Unit := do
+  match Engine.run "payments"
+      (invalidTypedContinueRegistration definition options).frontend
+      continueAsNewFirstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.driverAbort (.handlerFailure detail)))) =>
+      expect (detail.contains expectedDetail)
+        s!"{label}: validation diagnostic changed: {detail}"
+  | .error error => fail s!"{label}: validation error changed: {repr error}"
+  | .ok _ => fail s!"{label}: malformed typed Continue-As-New emitted a command"
+
+private def testInvalidTypedContinueAsNewOptions : IO Unit := do
+  expectInvalidTypedContinue "blank Continue-As-New Workflow type"
+    "safe nonblank identity" { continueAsNewDefinition with name := " " }
+  expectInvalidTypedContinue "blank Continue-As-New task queue"
+    "safe nonblank identity" (options := { taskQueue := some " " })
+  let invalidDurations : Array ContinueAsNew.Options := #[
+    { workflowRunTimeout := some (duration 0) },
+    { workflowTaskTimeout := some (duration (-1)) },
+    { workflowTaskTimeout := some (duration 1 1_000_000_000) },
+    { workflowRunTimeout := some (duration 315_576_000_001) }
+  ]
+  for options in invalidDurations do
+    expectInvalidTypedContinue "invalid Continue-As-New timeout"
+      "positive canonical protobuf durations" (options := options)
+  expectInvalidTypedContinue "negative Continue-As-New backoff"
+    "nonnegative canonical protobuf duration"
+    (options := { backoffStartInterval := some (duration (-1)) })
+  expectInvalidTypedContinue "invalid Continue-As-New Retry Policy duration"
+    "RetryPolicy durations"
+    (options := { retryPolicy := some {
+      initial_interval := some (duration 0)
+    } })
+  expectInvalidTypedContinue "small Continue-As-New Retry Policy coefficient"
+    "finite backoff coefficient"
+    (options := { retryPolicy := some { backoff_coefficient := 0.5 } })
+  expectInvalidTypedContinue "negative Continue-As-New Retry Policy attempts"
+    "nonnegative maximum attempts"
+    (options := { retryPolicy := some { maximum_attempts := -1 } })
+  expectInvalidTypedContinue "unknown Continue-As-New versioning behavior"
+    "initial versioning behavior is unknown"
+    (options := { initialVersioningBehavior := .«Unknown.Value» 99 })
+
+private def expectContinueAsNewVersioningFlag
+    (label : String) (options : ContinueAsNew.Options)
+    (expected : Bool) : IO Unit := do
+  let result ← getOk s!"{label} failed" <|
+    Engine.run "payments" (typedContinuingRegistration options).frontend
+      continueAsNewQueuedFirstTask
+  let attributes ← continuedAttributes result.completion.intents label
+  expect (attributes.inherit_build_id == expected)
+    s!"{label}: compatible-build routing changed"
+
+private def testTypedContinueAsNewVersioningIntent : IO Unit := do
+  expectContinueAsNewVersioningFlag
+    "unspecified intent with inherited queue" {} true
+  expectContinueAsNewVersioningFlag
+    "unspecified intent with same queue" {
+      taskQueue := some "current-queue"
+    } true
+  expectContinueAsNewVersioningFlag
+    "unspecified intent with different queue" {
+      taskQueue := some "different-queue"
+    } false
+  expectContinueAsNewVersioningFlag
+    "compatible intent with different queue" {
+      taskQueue := some "different-queue"
+      versioningIntent := .COMPATIBLE
+    } true
+  expectContinueAsNewVersioningFlag
+    "default intent with inherited queue" {
+      versioningIntent := .DEFAULT
+    } false
+  expectContinueAsNewVersioningFlag
+    "default intent with same queue" {
+      taskQueue := some "current-queue"
+      versioningIntent := .DEFAULT
+    } false
+  expectInvalidTypedContinue "unknown Continue-As-New versioning intent"
+    "versioning intent is unknown"
+    (options := { versioningIntent := .«Unknown.Value» 99 })
+
+private def continueAsNewReservedSearchUpsert :
+    Command.UpsertSearchAttributes := {
+  search_attributes := some {
+    indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
+      Patch.versionSearchAttributeKey
+      (Payloads.stringPayload "direct-reserved-value")
+  }
+}
+
+private def continueAsNewReservedUpsertRecorded : Event := {
+  event 5 Temporal.Proto.eventUpsertWorkflowSearchAttributes with
+  attributes := some (.upsert_workflow_search_attributes_event_attributes {
+    workflow_task_completed_event_id := 4
+    search_attributes := some { indexed_fields := {} }
+  })
+}
+
+private def continueAsNewReservedWorkflowTaskCompleted : Event := {
+  event 4 Temporal.Proto.eventWorkflowTaskCompleted with
+  attributes := some (.workflow_task_completed_event_attributes {
+    scheduled_event_id := 2
+    started_event_id := 3
+    sdk_metadata := some { core_used_flags := #[2] }
+  })
+}
+
+private def reservedSearchTypedContinuingWorkflow
+    (_ : Unit) : Workflow String := do
+  Workflow.upsertSearchAttributes continueAsNewReservedSearchUpsert
+  let resolution ← Timer.sleep timerAttributes
+  unless resolution == .fired do
+    Workflow.failMessage "reserved Search Attribute Timer did not fire"
+  Workflow.continueAsNewTyped continueAsNewDefinition "reserved-after-timer"
+
+private def reservedSearchTypedContinuingRegistration :
+    Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := reservedSearchTypedContinuingWorkflow
+}
+
+private def continueAsNewReservedInitialHistory : Array Event := #[
+  continueAsNewWorkflowStarted,
+  workflowTaskScheduled 2,
+  workflowTaskStarted 3 2 1_700_001_200 7
+]
+
+private def continueAsNewReservedDeltaHistory : Array Event := #[
+  continueAsNewReservedWorkflowTaskCompleted,
+  continueAsNewReservedUpsertRecorded,
+  timerStarted 6 4,
+  timerFired 7 6,
+  workflowTaskScheduled 8,
+  workflowTaskStarted 9 8 1_700_001_300 8
+]
+
+private def continueAsNewReservedInitialTask : Engine.WorkflowTask :=
+  onContinueAsNewTaskQueue (task continueAsNewReservedInitialHistory 3)
+
+private def continueAsNewReservedDeltaTask : Engine.WorkflowTask :=
+  let current := task continueAsNewReservedDeltaHistory 9
+  onContinueAsNewTaskQueue { current with previous_started_event_id := 3 }
+
+private def continueAsNewReservedFullTask : Engine.WorkflowTask :=
+  let current := task
+    (continueAsNewReservedInitialHistory ++
+      continueAsNewReservedDeltaHistory) 9
+  onContinueAsNewTaskQueue { current with previous_started_event_id := 3 }
+
+private def expectReservedSearchAttributeInherited
+    (attributes : Command.ContinueAsNewAttributes)
+    (detail : String) : IO Unit := do
+  let some search := attributes.search_attributes
+    | fail s!"{detail}: inherited Search Attributes were omitted"
+  let some reserved :=
+      search.indexed_fields.get? Patch.versionSearchAttributeKey
+    | fail s!"{detail}: reserved Search Attribute was lost"
+  let some tenant := search.indexed_fields.get? "Tenant"
+    | fail s!"{detail}: start Search Attributes lost Tenant"
+  let some region := search.indexed_fields.get? "Region"
+    | fail s!"{detail}: start Search Attributes lost Region"
+  expect (search.indexed_fields.size == 3 &&
+      reserved.data ==
+        (Payloads.stringPayload "direct-reserved-value").data &&
+      tenant.data == (Payloads.stringPayload "start-tenant").data &&
+      region.data == (Payloads.stringPayload "start-region").data)
+    s!"{detail}: inherited reserved Search Attribute changed"
+
+private def testTypedContinueAsNewReservedSearchAttributeLedger : IO Unit := do
+  let started ← getOk "reserved Search Attribute session start failed" <|
+    Registered.startSession reservedSearchTypedContinuingRegistration
+      "payments" continueAsNewReservedInitialTask
+  expect (started.completion.coreUsedFlags == #[2] &&
+      started.completion.intents.map commandKind ==
+        #[.searchAttributes, .timer])
+    "reserved Search Attribute did not activate patch compatibility"
+  let some upsert := started.completion.intents[0]?
+    | fail "reserved Search Attribute outbound upsert was omitted"
+  match upsert with
+  | .upsertSearchAttributes attributes =>
+      expect (attributes.search_attributes.any
+          (fun value => value.indexed_fields.isEmpty))
+        "reserved Search Attribute outbound upsert was not sanitized"
+  | _ => fail "reserved Search Attribute outbound command changed family"
+
+  let sticky ← getOk "reserved Search Attribute sticky advance failed" <|
+    Registered.advanceSession "payments" started.session
+      continueAsNewReservedDeltaTask
+  let replayed ← getOk "reserved Search Attribute full replay failed" <|
+    Engine.run "payments" reservedSearchTypedContinuingRegistration.frontend
+      continueAsNewReservedFullTask
+  expect (sticky.completion.intents.map commandKind == #[.terminal] &&
+      replayed.completion.intents.map commandKind == #[.terminal] &&
+      sticky.matchedCommands.map (·.eventId) == #[5, 6] &&
+      replayed.matchedCommands.map (·.eventId) == #[5, 6])
+    "reserved Search Attribute replay did not match sanitized history"
+  let stickyAttributes ← continuedAttributes sticky.completion.intents
+    "sticky reserved Search Attribute Continue-As-New"
+  let replayedAttributes ← continuedAttributes replayed.completion.intents
+    "full-replay reserved Search Attribute Continue-As-New"
+  expectTypedContinueInput stickyAttributes "reserved-after-timer"
+    "sticky reserved Search Attribute Continue-As-New"
+  expectTypedContinueInput replayedAttributes "reserved-after-timer"
+    "full-replay reserved Search Attribute Continue-As-New"
+  expectReservedSearchAttributeInherited stickyAttributes
+    "sticky reserved Search Attribute Continue-As-New"
+  expectReservedSearchAttributeInherited replayedAttributes
+    "full-replay reserved Search Attribute Continue-As-New"
+  let stickyBytes ← encodedCommands
+    "sticky reserved Search Attribute Continue-As-New did not encode"
+    sticky.completion.commands
+  let replayedBytes ← encodedCommands
+    "replayed reserved Search Attribute Continue-As-New did not encode"
+    replayed.completion.commands
+  expect (stickyBytes == replayedBytes)
+    "reserved Search Attribute Continue-As-New diverged across replay modes"
+
+private def continueAsNewCurrentSearchUpsert :
+    Command.UpsertSearchAttributes := {
+  search_attributes := some {
+    indexed_fields := (Std.HashMap.emptyWithCapacity 2)
+      |>.insert "Tenant" (Payloads.stringPayload "current-tenant")
+      |>.insert "Added" (Payloads.stringPayload "current-added")
+  }
+}
+
+private def continueAsNewUpsertRecorded
+    (eventId workflowTaskCompletedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventUpsertWorkflowSearchAttributes with
+  attributes := some (.upsert_workflow_search_attributes_event_attributes {
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+    search_attributes := continueAsNewCurrentSearchUpsert.search_attributes
+  })
+}
+
+private def continueAsNewWorkflowTaskCompleted : Event := {
+  event 4 Temporal.Proto.eventWorkflowTaskCompleted with
+  attributes := some (.workflow_task_completed_event_attributes {
+    scheduled_event_id := 2
+    started_event_id := 3
+    sdk_metadata := some { core_used_flags := #[2] }
+  })
+}
+
+private def delayedTypedContinuingWorkflow (_ : Unit) : Workflow String := do
+  Workflow.upsertSearchAttributes continueAsNewCurrentSearchUpsert
+  let resolution ← Timer.sleep timerAttributes
+  unless resolution == .fired do
+    Workflow.failMessage "Continue-As-New Timer did not fire"
+  Workflow.continueAsNewTyped continueAsNewDefinition "after-timer"
+
+private def delayedTypedContinuingRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := delayedTypedContinuingWorkflow
+}
+
+private def continueAsNewInitialHistory : Array Event := #[
+  continueAsNewWorkflowStarted,
+  workflowTaskScheduled 2,
+  workflowTaskStarted 3 2 1_700_001_000 7
+]
+
+private def continueAsNewDeltaHistory : Array Event := #[
+  continueAsNewWorkflowTaskCompleted,
+  continueAsNewUpsertRecorded 5 4,
+  timerStarted 6 4,
+  timerFired 7 6,
+  workflowTaskScheduled 8,
+  workflowTaskStarted 9 8 1_700_001_100 8
+]
+
+private def continueAsNewInitialTask : Engine.WorkflowTask :=
+  onContinueAsNewTaskQueue (task continueAsNewInitialHistory 3)
+
+private def continueAsNewDeltaTask : Engine.WorkflowTask :=
+  let current := task continueAsNewDeltaHistory 9
+  onContinueAsNewTaskQueue { current with previous_started_event_id := 3 }
+
+private def continueAsNewFullTask : Engine.WorkflowTask :=
+  let current := task
+    (continueAsNewInitialHistory ++ continueAsNewDeltaHistory) 9
+  onContinueAsNewTaskQueue { current with previous_started_event_id := 3 }
+
+private def expectCurrentSearchAttributes
+    (attributes : Command.ContinueAsNewAttributes)
+    (detail : String) : IO Unit := do
+  let some search := attributes.search_attributes
+    | fail s!"{detail}: current Search Attributes were omitted"
+  let some tenant := search.indexed_fields.get? "Tenant"
+    | fail s!"{detail}: merged Search Attributes omitted Tenant"
+  let some region := search.indexed_fields.get? "Region"
+    | fail s!"{detail}: merged Search Attributes omitted Region"
+  let some added := search.indexed_fields.get? "Added"
+    | fail s!"{detail}: merged Search Attributes omitted Added"
+  expect (search.indexed_fields.size == 3 &&
+      tenant.data == (Payloads.stringPayload "current-tenant").data &&
+      region.data == (Payloads.stringPayload "start-region").data &&
+      added.data == (Payloads.stringPayload "current-added").data)
+    s!"{detail}: current Search Attributes were not merged exactly"
+
+private def expectDelayedContinueAttributes
+    (attributes : Command.ContinueAsNewAttributes)
+    (detail : String) : IO Unit := do
+  expect (attributes.workflow_type.map (·.name) ==
+      some "NextTypedWorkflow" &&
+      attributes.task_queue.map (·.name) == some "" &&
+      attributes.task_queue.map (·.kind) ==
+        some Temporal.Proto.taskQueueKindNormal &&
+      attributes.workflow_run_timeout.isNone &&
+      attributes.workflow_task_timeout.isNone &&
+      attributes.backoff_start_interval.isNone && attributes.header.isNone &&
+      attributes.initiator == .CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED &&
+      attributes.failure.isNone && attributes.last_completion_result.isNone &&
+      attributes.cron_schedule.isEmpty && attributes.inherit_build_id &&
+      attributes.initial_versioning_behavior ==
+        .CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_UNSPECIFIED)
+    s!"{detail}: non-inherited Continue-As-New attributes changed"
+  expectTypedContinueInput attributes "after-timer" detail
+  expectStartRetryPolicy attributes.retry_policy detail
+  expectStartMemo attributes.memo detail
+  expectCurrentSearchAttributes attributes detail
+
+private def testTypedContinueAsNewCurrentSearchAttributes : IO Unit := do
+  let started ← getOk "typed Continue-As-New session start failed" <|
+    Registered.startSession delayedTypedContinuingRegistration "payments"
+      continueAsNewInitialTask
+  expect (started.completion.intents.map commandKind ==
+      #[.searchAttributes, .timer])
+    "typed Continue-As-New setup did not emit its upsert before its Timer"
+  let sticky ← getOk "typed Continue-As-New sticky advance failed" <|
+    Registered.advanceSession "payments" started.session continueAsNewDeltaTask
+  let replayed ← getOk "typed Continue-As-New full replay failed" <|
+    Engine.run "payments" delayedTypedContinuingRegistration.frontend
+      continueAsNewFullTask
+  expect (sticky.completion.intents.map commandKind == #[.terminal] &&
+      replayed.completion.intents.map commandKind == #[.terminal] &&
+      sticky.matchedCommands.map (·.eventId) == #[5, 6] &&
+      replayed.matchedCommands.map (·.eventId) == #[5, 6])
+    "typed Continue-As-New diverged across sticky and full replay"
+  let stickyAttributes ← continuedAttributes sticky.completion.intents
+    "sticky typed Continue-As-New"
+  let replayedAttributes ← continuedAttributes replayed.completion.intents
+    "full-replay typed Continue-As-New"
+  expectDelayedContinueAttributes stickyAttributes
+    "sticky typed Continue-As-New"
+  expectDelayedContinueAttributes replayedAttributes
+    "full-replay typed Continue-As-New"
+  let stickyBytes ← encodedCommands
+    "sticky typed Continue-As-New command did not encode"
+    sticky.completion.commands
+  let replayedBytes ← encodedCommands
+    "full-replay typed Continue-As-New command did not encode"
+    replayed.completion.commands
+  expect (stickyBytes == replayedBytes)
+    "sticky and full replay produced different complete Continue-As-New attributes"
+
+private def immediateUpsertTypedContinuingWorkflow
+    (_ : Unit) : Workflow String := do
+  Workflow.upsertSearchAttributes continueAsNewCurrentSearchUpsert
+  Workflow.continueAsNewTyped continueAsNewDefinition
+    "same-activation-upsert"
+
+private def immediateUpsertTypedContinuingRegistration :
+    Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := immediateUpsertTypedContinuingWorkflow
+}
+
+private def testTypedContinueAsNewImmediateSearchAttributeUpsert : IO Unit := do
+  let result ← getOk
+      "same-activation upsert and typed Continue-As-New failed" <|
+    Engine.run "payments"
+      immediateUpsertTypedContinuingRegistration.frontend
+      continueAsNewQueuedFirstTask
+  expect (result.completion.intents.map commandKind ==
+      #[.searchAttributes, .terminal] &&
+      result.completion.commands.size == 2)
+    "same-activation upsert did not remain before typed Continue-As-New"
+  let some first := result.completion.intents[0]?
+    | fail "same-activation Search Attribute upsert was omitted"
+  match first with
+  | .upsertSearchAttributes attributes =>
+      let some search := attributes.search_attributes
+        | fail "same-activation Search Attribute upsert lost its fields"
+      expect (search.indexed_fields.contains "Tenant" &&
+          search.indexed_fields.contains "Added")
+        "same-activation Search Attribute upsert changed its fields"
+  | _ => fail "same-activation Search Attribute upsert changed family"
+  let some second := result.completion.intents[1]?
+    | fail "same-activation typed Continue-As-New was omitted"
+  let attributes ← match second with
+    | .continueAsNew attributes => pure attributes
+    | _ => fail "same-activation typed Continue-As-New changed family"
+  expectTypedContinueInput attributes "same-activation-upsert"
+    "same-activation typed Continue-As-New"
+  expectStartRetryPolicy attributes.retry_policy
+    "same-activation typed Continue-As-New"
+  expectStartMemo attributes.memo
+    "same-activation typed Continue-As-New"
+  expectCurrentSearchAttributes attributes
+    "same-activation typed Continue-As-New"
+
 private def childFiber
     (markerName value : String) : Workflow String := do
   Workflow.recordMarker { marker_name := markerName }
@@ -3899,6 +4633,14 @@ def runTests : IO Unit := do
   testChildCancellationPolicies
   testExplicitFailureAndDecodeFailure
   testRootTerminalOperations
+  testRawContinueAsNewIgnoresTypedDefaults
+  testTypedContinueAsNewStartDefaults
+  testTypedContinueAsNewOverrides
+  testInvalidTypedContinueAsNewOptions
+  testTypedContinueAsNewVersioningIntent
+  testTypedContinueAsNewReservedSearchAttributeLedger
+  testTypedContinueAsNewCurrentSearchAttributes
+  testTypedContinueAsNewImmediateSearchAttributeUpsert
   testTypedFibers
   testFiberFailureValues
   testFiberTaskProcessingErrors

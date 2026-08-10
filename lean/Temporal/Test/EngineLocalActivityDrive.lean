@@ -32,6 +32,20 @@ private def unitCodec : Payloads.Codec Unit := {
       throw (.payloadCount "workflow input" 0 payloads.payloads.size)
 }
 
+private def stringCodec : Payloads.Codec String := {
+  encode := fun value => { payloads := #[Payloads.stringPayload value] }
+  decode := fun payloads => do
+    unless payloads.payloads.size == 1 do
+      throw (.payloadCount "workflow input" 1 payloads.payloads.size)
+    Payloads.stringAt payloads.payloads 0 "workflow input"
+}
+
+private def wireBytes
+    (detail : String) (command : Engine.WireCommand) : IO ByteArray :=
+  match _root_.temporal.api.command.v1.Command.encode command with
+  | .ok encoded => pure encoded
+  | .error _ => fail detail
+
 private def event
     (eventId : Int64) (eventType : History.EventType) : Event := {
   event_id := eventId
@@ -237,6 +251,124 @@ private def contextRefreshRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
   workflow := contextRefreshWorkflow
+}
+
+private def checkpointContinueMemo : ContinueAsNew.Memo := {
+  fields := (Std.HashMap.emptyWithCapacity 1).insert
+    "start-note" (Payloads.stringPayload "start-memo")
+}
+
+private def checkpointContinueRetryPolicy : ContinueAsNew.RetryPolicy := {
+  initial_interval := some (duration 4)
+  backoff_coefficient := 2.5
+  maximum_interval := some (duration 40)
+  maximum_attempts := 7
+  non_retryable_error_types := #["StartFatal"]
+}
+
+private def checkpointStartSearchFields :=
+  (Std.HashMap.emptyWithCapacity 2)
+    |>.insert "Tenant" (Payloads.stringPayload "start-tenant")
+    |>.insert "Retained" (Payloads.stringPayload "start-retained")
+
+private def checkpointCurrentSearchFields :=
+  (Std.HashMap.emptyWithCapacity 2)
+    |>.insert "Tenant" (Payloads.stringPayload "current-tenant")
+    |>.insert "Added" (Payloads.stringPayload "current-added")
+
+private def checkpointMergedSearchFields :=
+  checkpointCurrentSearchFields.toList.foldl
+    (fun fields (key, value) => fields.insert key value)
+    checkpointStartSearchFields
+
+private def checkpointSearchUpsert : Command.UpsertSearchAttributes := {
+  search_attributes := some {
+    indexed_fields := checkpointCurrentSearchFields
+  }
+}
+
+private def checkpointContinueDefinition :
+    _root_.Temporal.Workflow.Definition String Unit := {
+  name := "CheckpointContinuedWorkflow"
+  inputCodec := stringCodec
+  resultCodec := unitCodec
+}
+
+private def checkpointContinueWorkflow (_ : Unit) : Workflow Unit := do
+  Workflow.upsertSearchAttributes checkpointSearchUpsert
+  let _ ← LocalActivity.executeOnce (request 30)
+  Workflow.continueAsNewTyped checkpointContinueDefinition
+    "checkpoint-input" {
+      taskQueue := some "next-queue"
+      versioningIntent := .COMPATIBLE
+    }
+
+private def checkpointContinueRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := checkpointContinueWorkflow
+}
+
+private def checkpointContinueWorkflowStarted : Event := {
+  event 1 Temporal.Proto.eventWorkflowExecutionStarted with
+  attributes := some (.workflow_execution_started_event_attributes {
+    workflow_type := some { name := "LocalActivityWorkflow" }
+    task_queue := some {
+      name := "current-queue"
+      kind := Temporal.Proto.taskQueueKindNormal
+    }
+    original_execution_run_id := "run-1"
+    first_execution_run_id := "run-1"
+    retry_policy := some checkpointContinueRetryPolicy
+    memo := some checkpointContinueMemo
+    search_attributes := some {
+      indexed_fields := checkpointStartSearchFields
+    }
+    attempt := 1
+  })
+}
+
+private def checkpointContinueTaskQueue
+    (value : Engine.WorkflowTask) : Engine.WorkflowTask := {
+  value with
+  workflow_execution_task_queue := some {
+    name := "current-queue"
+    kind := Temporal.Proto.taskQueueKindNormal
+  }
+}
+
+private def checkpointContinueInitialTask : Engine.WorkflowTask :=
+  checkpointContinueTaskQueue <| task #[
+    checkpointContinueWorkflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 123
+  ] 0 3
+
+private def checkpointSearchAttributesUpserted
+    (eventId workflowTaskCompletedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventUpsertWorkflowSearchAttributes with
+  attributes := some (.upsert_workflow_search_attributes_event_attributes {
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+    search_attributes := checkpointSearchUpsert.search_attributes
+  })
+}
+
+private def expectedCheckpointContinueAttributes :
+    Command.ContinueAsNewAttributes := {
+  workflow_type := some { name := "CheckpointContinuedWorkflow" }
+  task_queue := some {
+    name := "next-queue"
+    kind := Temporal.Proto.taskQueueKindNormal
+  }
+  input := some {
+    payloads := #[Payloads.stringPayload "checkpoint-input"]
+  }
+  retry_policy := some checkpointContinueRetryPolicy
+  memo := some checkpointContinueMemo
+  search_attributes := some {
+    indexed_fields := checkpointMergedSearchFields
+  }
+  inherit_build_id := true
 }
 
 private def registration : Registered Unit Unit := {
@@ -549,6 +681,176 @@ private def testCommandBearingHeartbeatCheckpoint : IO Unit := do
   let _ ← markerAttributesAt resumed.completion.intents 0
   pure ()
 
+private def terminalContinueAttributes
+    (intents : Array Command.Intent) (detail : String) :
+    IO Command.ContinueAsNewAttributes :=
+  match intents.back? with
+  | some (.continueAsNew attributes) => pure attributes
+  | some _ => fail s!"{detail}: terminal intent was not Continue-As-New"
+  | none => fail s!"{detail}: terminal intent was missing"
+
+private def expectCheckpointContinueLedgers
+    (attributes : Command.ContinueAsNewAttributes)
+    (detail : String) : IO Unit := do
+  expect (attributes.workflow_type.map (fun value => value.name) ==
+      some "CheckpointContinuedWorkflow" &&
+      attributes.task_queue.map (fun value => value.name) ==
+        some "next-queue" &&
+      attributes.task_queue.map (fun value => value.kind) ==
+        some Temporal.Proto.taskQueueKindNormal &&
+      attributes.inherit_build_id)
+    s!"{detail}: target queue or compatible VersioningIntent changed"
+  let some input := attributes.input
+    | fail s!"{detail}: typed input was omitted"
+  expect (input.payloads.size == 1 &&
+      input.payloads[0]!.data ==
+        (Payloads.stringPayload "checkpoint-input").data)
+    s!"{detail}: typed input codec changed"
+  let some retryPolicy := attributes.retry_policy
+    | fail s!"{detail}: start Retry Policy was omitted"
+  expect (retryPolicy.initial_interval.map
+        (fun value => (value.seconds, value.nanos)) == some (4, 0) &&
+      retryPolicy.backoff_coefficient == 2.5 &&
+      retryPolicy.maximum_interval.map
+        (fun value => (value.seconds, value.nanos)) == some (40, 0) &&
+      retryPolicy.maximum_attempts == 7 &&
+      retryPolicy.non_retryable_error_types == #["StartFatal"])
+    s!"{detail}: start Retry Policy changed"
+  let some memo := attributes.memo
+    | fail s!"{detail}: start Memo was omitted"
+  let some note := memo.fields.get? "start-note"
+    | fail s!"{detail}: start Memo field was omitted"
+  expect (memo.fields.size == 1 &&
+      note.data == (Payloads.stringPayload "start-memo").data)
+    s!"{detail}: start Memo changed"
+  let some search := attributes.search_attributes
+    | fail s!"{detail}: current Search Attributes were omitted"
+  let some tenant := search.indexed_fields.get? "Tenant"
+    | fail s!"{detail}: current Tenant Search Attribute was omitted"
+  let some retained := search.indexed_fields.get? "Retained"
+    | fail s!"{detail}: retained Search Attribute was omitted"
+  let some added := search.indexed_fields.get? "Added"
+    | fail s!"{detail}: current Added Search Attribute was omitted"
+  expect (search.indexed_fields.size == 3 &&
+      tenant.data == (Payloads.stringPayload "current-tenant").data &&
+      retained.data == (Payloads.stringPayload "start-retained").data &&
+      added.data == (Payloads.stringPayload "current-added").data)
+    s!"{detail}: current Search Attribute ledger changed"
+  expect (attributes.workflow_run_timeout.isNone &&
+      attributes.workflow_task_timeout.isNone &&
+      attributes.backoff_start_interval.isNone && attributes.header.isNone &&
+      attributes.initiator == .CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED &&
+      attributes.failure.isNone &&
+      attributes.last_completion_result.isNone &&
+      attributes.cron_schedule.isEmpty &&
+      attributes.initial_versioning_behavior ==
+        .CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_UNSPECIFIED)
+    s!"{detail}: non-inherited Continue-As-New fields changed"
+
+private def testTypedContinueAsNewHeartbeatCheckpointLedgers : IO Unit := do
+  let driven ← getOk "typed Continue-As-New checkpoint start failed" <|
+    Engine.startSessionDriven "payments"
+      checkpointContinueRegistration.frontend checkpointContinueInitialTask
+  let suspension ← match driven.view with
+    | .suspended suspension => pure suspension
+    | .complete _ =>
+        fail "typed Continue-As-New checkpoint start did not suspend"
+  let requests ← executableRequests suspension.work
+  expect (requests.size == 1 &&
+      requests[0]!.activity_id == "activity-30")
+    "typed Continue-As-New checkpoint changed its Local Activity work"
+  let some checkpoint := suspension.heartbeatCheckpoint
+    | fail "typed Continue-As-New suspension omitted its checkpoint"
+  expect (checkpoint.completion.forceCreateNewWorkflowTask &&
+      checkpoint.completion.intents.size == 1 &&
+      checkpoint.completion.commands.size == 1 &&
+      Machine.Store.outstandingLocalActivityCount checkpoint.finalStore == 1)
+    "typed Continue-As-New checkpoint lost its upsert or Local Activity"
+  match checkpoint.completion.intents[0]? with
+  | some (Command.Intent.upsertSearchAttributes attributes) => do
+      let some search := attributes.search_attributes
+        | fail "typed Continue-As-New checkpoint omitted its Search Attributes"
+      let some tenant := search.indexed_fields.get? "Tenant"
+        | fail "typed Continue-As-New checkpoint omitted its Tenant upsert"
+      let some added := search.indexed_fields.get? "Added"
+        | fail "typed Continue-As-New checkpoint omitted its Added upsert"
+      expect (search.indexed_fields.size == 2 &&
+          tenant.data == (Payloads.stringPayload "current-tenant").data &&
+          added.data == (Payloads.stringPayload "current-added").data)
+        "typed Continue-As-New checkpoint changed its Search Attribute upsert"
+  | _ => fail "typed Continue-As-New checkpoint omitted its Search Attribute upsert"
+
+  let localCompletion := completion requests[0]!
+    "checkpoint-complete" 1_700_000_040
+  let uninterruptedDrive ← getOk
+      "uninterrupted typed Continue-As-New Local Activity failed" <|
+    Engine.resumeLocalActivities suspension #[localCompletion]
+  let uninterrupted ← match uninterruptedDrive.view with
+    | .complete result => pure result
+    | .suspended next =>
+        fail s!"uninterrupted typed Continue-As-New requested {next.work.size} extra activities"
+  expect (uninterrupted.completion.intents.size == 3 &&
+      uninterrupted.completion.commands.size == 3)
+    "uninterrupted typed Continue-As-New changed its upsert/marker/terminal plan"
+  let uninterruptedAttributes ← terminalContinueAttributes
+    uninterrupted.completion.intents "uninterrupted typed Continue-As-New"
+
+  let replacementTask := checkpointContinueTaskQueue <| task #[
+    workflowTaskCompleted 4 2 3 checkpoint.completion.coreUsedFlags,
+    checkpointSearchAttributesUpserted 5 4,
+    workflowTaskScheduled 6,
+    workflowTaskStarted 7 6 1_700_000_030
+  ] 3 7
+  let advanced ← getOk "typed Continue-As-New checkpoint advance failed" <|
+    Engine.advanceSessionDriven "payments" checkpoint.session replacementTask
+  let replacementSuspension ← match advanced.view with
+    | .suspended suspension => pure suspension
+    | .complete _ =>
+        fail "typed Continue-As-New checkpoint advance lost its Local Activity"
+  expect (replacementSuspension.work.isEmpty &&
+      replacementSuspension.heartbeatCheckpoint.isSome)
+    "typed Continue-As-New checkpoint retransferred or lost Local Activity state"
+
+  let resumedDrive ← getOk
+      "checkpointed typed Continue-As-New Local Activity failed" <|
+    Engine.resumeLocalActivities replacementSuspension #[localCompletion]
+  let resumed ← match resumedDrive.view with
+    | .complete result => pure result
+    | .suspended next =>
+        fail s!"checkpointed typed Continue-As-New requested {next.work.size} extra activities"
+  expect (resumed.activationCount == 0 &&
+      resumed.matchedCommands.map (fun matched => matched.eventId) == #[5] &&
+      resumed.completion.intents.size == 2 &&
+      resumed.completion.commands.size == 2)
+    "checkpointed typed Continue-As-New changed activation or command ownership"
+  let _ ← markerAttributesAt resumed.completion.intents 0
+  let resumedAttributes ← terminalContinueAttributes
+    resumed.completion.intents "checkpointed typed Continue-As-New"
+
+  expectCheckpointContinueLedgers uninterruptedAttributes
+    "uninterrupted typed Continue-As-New"
+  expectCheckpointContinueLedgers resumedAttributes
+    "checkpointed typed Continue-As-New"
+
+  let expectedCommand ← match
+      Command.toProto (.continueAsNew expectedCheckpointContinueAttributes) with
+    | .ok command => pure command
+    | .error error =>
+        fail s!"expected typed Continue-As-New command was invalid: {repr error}"
+  let some uninterruptedCommand := uninterrupted.completion.commands.back?
+    | fail "uninterrupted typed Continue-As-New wire command was missing"
+  let some resumedCommand := resumed.completion.commands.back?
+    | fail "checkpointed typed Continue-As-New wire command was missing"
+  let expectedBytes ← wireBytes
+    "expected typed Continue-As-New command did not encode" expectedCommand
+  let uninterruptedBytes ← wireBytes
+    "uninterrupted typed Continue-As-New command did not encode"
+    uninterruptedCommand
+  let resumedBytes ← wireBytes
+    "checkpointed typed Continue-As-New command did not encode" resumedCommand
+  expect (uninterruptedBytes == expectedBytes && resumedBytes == expectedBytes)
+    "typed Continue-As-New terminal wire command changed across checkpoint resume"
+
 private def testHeartbeatReplayChain : IO Unit := do
   let assignedRequest := {
     request 1 with
@@ -828,6 +1130,7 @@ def main : IO Unit := do
   testTerminalDrivesReservedCancellationMarker
   testStagedLiveDriveAndReplay
   testCommandBearingHeartbeatCheckpoint
+  testTypedContinueAsNewHeartbeatCheckpointLedgers
   testHeartbeatReplayChain
   testHeartbeatRefreshesWorkflowContext
   testHeartbeatCrashRedispatch

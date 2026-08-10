@@ -27,6 +27,7 @@ the public `Fiber` API restores the child result type through its codec.
 inductive RootTerminal where
   | cancel (attributes : Command.CancelWorkflowAttributes)
   | continueAsNew (attributes : Command.ContinueAsNewAttributes)
+  | continueAsNewRequest (request : Command.ContinueAsNewRequest)
 
 inductive ResultEnvelope where
   | value (payloads : Activation.Payloads)
@@ -365,6 +366,149 @@ def modifyProperties
     StatefulWorkflow Shared Unit :=
   ⟨fun next =>
     .emit (.emitImmediate (.modifyWorkflowProperties attributes)) (next ())⟩
+
+end Workflow
+
+/-!
+Typed Continue-As-New uses the canonical SDK Core request shape so omitted
+properties retain their Core meanings until the engine has the run ledger
+needed to resolve them.
+-/
+namespace ContinueAsNew
+
+abbrev Duration := _root_.google.protobuf.Duration
+abbrev RetryPolicy := _root_.temporal.api.common.v1.RetryPolicy
+abbrev Header := _root_.temporal.api.common.v1.Header
+abbrev Memo := _root_.temporal.api.common.v1.Memo
+abbrev SearchAttributes := _root_.temporal.api.common.v1.SearchAttributes
+abbrev VersioningIntent := _root_.coresdk.common.VersioningIntent
+abbrev InitialVersioningBehavior :=
+  _root_.temporal.api.enums.v1.ContinueAsNewVersioningBehavior
+
+/-- Typed overrides for the next run in the same Workflow execution chain. -/
+structure Options where
+  /-- `none` keeps the current normal Task Queue. -/
+  taskQueue : Option String := none
+  /-- Optional timeout for the new run; absence does not copy this run's value. -/
+  workflowRunTimeout : Option Duration := none
+  /-- Optional timeout for each Workflow Task in the new run. -/
+  workflowTaskTimeout : Option Duration := none
+  /-- Delay before scheduling the new run's first Workflow Task. -/
+  backoffStartInterval : Option Duration := none
+  /-- `none` inherits the RetryPolicy captured at this run's start. -/
+  retryPolicy : Option RetryPolicy := none
+  /-- Headers are never inherited from this run. -/
+  header : Option Header := none
+  /--
+  `none` inherits the start Memo. As in SDK Core, an explicitly empty Memo is
+  also treated as inheritance because the canonical Core request is a map.
+  -/
+  memo : Option Memo := none
+  /-- `none` inherits current Search Attributes; `some {}` explicitly clears. -/
+  searchAttributes : Option SearchAttributes := none
+  /-- Select compatible-build or target-queue-default routing for the new run. -/
+  versioningIntent : VersioningIntent := .UNSPECIFIED
+  initialVersioningBehavior : InitialVersioningBehavior :=
+    .CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_UNSPECIFIED
+
+private def positiveCanonicalDuration (value : Duration) : Bool :=
+  value.seconds >= 0 && value.seconds <= 315_576_000_000 &&
+    value.nanos >= 0 && value.nanos < 1_000_000_000 &&
+    (value.seconds > 0 || value.nanos > 0)
+
+private def nonnegativeCanonicalDuration (value : Duration) : Bool :=
+  value.seconds >= 0 && value.seconds <= 315_576_000_000 &&
+    value.nanos >= 0 && value.nanos < 1_000_000_000
+
+private def validOptionalPositiveDuration : Option Duration → Bool
+  | none => true
+  | some value => positiveCanonicalDuration value
+
+private def validOptionalNonnegativeDuration : Option Duration → Bool
+  | none => true
+  | some value => nonnegativeCanonicalDuration value
+
+private def validRetryPolicyDurations : Option RetryPolicy → Bool
+  | none => true
+  | some policy =>
+      validOptionalPositiveDuration policy.initial_interval &&
+        validOptionalPositiveDuration policy.maximum_interval
+
+private def validRetryPolicyScalars : Option RetryPolicy → Bool
+  | none => true
+  | some policy =>
+      let coefficient := policy.backoff_coefficient
+      (coefficient == 0.0 ||
+        (coefficient.isFinite && coefficient >= 1.0)) &&
+        policy.maximum_attempts >= 0
+
+/-- Build the canonical Core request whose omitted fields still mean inherit. -/
+def Options.toRequest
+    (options : Options)
+    (definition : _root_.Temporal.Workflow.Definition Input Output)
+    (input : Input) : Command.ContinueAsNewRequest := {
+  workflow_type := definition.name
+  task_queue := options.taskQueue.getD ""
+  arguments := (definition.inputCodec.encode input).payloads
+  workflow_run_timeout := options.workflowRunTimeout
+  workflow_task_timeout := options.workflowTaskTimeout
+  backoff_start_interval := options.backoffStartInterval
+  retry_policy := options.retryPolicy
+  headers := options.header.map (·.fields) |>.getD {}
+  memo := options.memo.map (·.fields) |>.getD {}
+  search_attributes := options.searchAttributes
+  versioning_intent := options.versioningIntent
+  initial_versioning_behavior := options.initialVersioningBehavior
+}
+
+/-- Validate typed values before selecting the root terminal operation. -/
+def Options.validate
+    (options : Options)
+    (definition : _root_.Temporal.Workflow.Definition Input Output)
+    (request : Command.ContinueAsNewRequest) : Except String Unit := do
+  unless _root_.Temporal.Identifiers.isSafeNonBlank definition.name do
+    throw s!"Continue-As-New Workflow type '{definition.name}' is not a safe nonblank identity"
+  if let some taskQueue := options.taskQueue then
+    unless _root_.Temporal.Identifiers.isSafeNonBlank taskQueue do
+      throw s!"Continue-As-New task queue '{taskQueue}' is not a safe nonblank identity"
+  unless validOptionalPositiveDuration options.workflowRunTimeout &&
+      validOptionalPositiveDuration options.workflowTaskTimeout do
+    throw s!"Continue-As-New Workflow timeouts must be positive canonical protobuf durations"
+  unless validOptionalNonnegativeDuration options.backoffStartInterval do
+    throw s!"Continue-As-New backoff must be a nonnegative canonical protobuf duration"
+  unless validRetryPolicyDurations options.retryPolicy do
+    throw s!"Continue-As-New RetryPolicy durations must be positive canonical protobuf durations"
+  unless validRetryPolicyScalars options.retryPolicy do
+    throw "Continue-As-New RetryPolicy requires a finite backoff coefficient of zero or at least one and nonnegative maximum attempts"
+  unless options.versioningIntent.isKnown do
+    throw "Continue-As-New versioning intent is unknown"
+  unless options.initialVersioningBehavior.isKnown do
+    throw "Continue-As-New initial versioning behavior is unknown"
+  match Command.validate (.continueAsNewRequest request) with
+  | .ok () => pure ()
+  | .error error =>
+      throw s!"Continue-As-New request is invalid: {repr error}"
+
+end ContinueAsNew
+
+namespace Workflow
+
+/--
+Continue as the supplied typed Workflow definition with freshly encoded input.
+This root-terminal operation never resumes. Omitted Memo, RetryPolicy, and
+Search Attributes are resolved with SDK Core-compatible run defaults by the
+engine; the raw `continueAsNew` helper remains free of implicit default
+resolution.
+-/
+def continueAsNewTyped
+    (definition : _root_.Temporal.Workflow.Definition Input Output)
+    (input : Input) (options : ContinueAsNew.Options := {}) :
+    StatefulWorkflow Shared α :=
+  let request := options.toRequest definition input
+  match options.validate definition request with
+  | .error detail => ⟨fun _ => .abort (.handlerFailure detail)⟩
+  | .ok () =>
+      ⟨fun _next => .rootTerminal (.continueAsNewRequest request)⟩
 
 end Workflow
 
@@ -1801,6 +1945,8 @@ def definition
         pure (.cancelWorkflow attributes)
     | .terminal (.continueAsNew attributes) =>
         pure (.continueAsNew attributes)
+    | .terminal (.continueAsNewRequest request) =>
+        pure (.continueAsNewRequest request)
   query := registered.query.map fun handler scheduler query =>
     handler scheduler query |>.mapError RegistrationError.query
   update := registered.update.map fun handler scheduler update =>
@@ -1959,6 +2105,8 @@ def definition
         pure (.cancelWorkflow attributes)
     | .terminal (.continueAsNew attributes) =>
         pure (.continueAsNew attributes)
+    | .terminal (.continueAsNewRequest request) =>
+        pure (.continueAsNewRequest request)
   query := registered.query.map fun handler scheduler shared query =>
     handler scheduler shared query |>.mapError RegistrationError.query
   update := registered.update.map fun handler scheduler shared update =>

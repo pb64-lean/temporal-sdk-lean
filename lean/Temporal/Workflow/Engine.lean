@@ -153,6 +153,8 @@ inductive Error (FrontendError : Type) where
   | updateDelivery (error : UpdateBoundary.Error)
   | updateCompletion (error : UpdateBoundary.Error)
   | commandEncoding (error : Command.Error)
+  | duplicateWorkflowStartLedger
+  | missingWorkflowStartLedger
 deriving Repr
 
 private instance : Inhabited (Error FrontendError) :=
@@ -179,6 +181,11 @@ private structure Cursor (State : Type) where
   pendingReplayLocalActivityMarkerEventIds : Array Int64 := #[]
   /-- Logical activation retained across physical Local Activity heartbeat tasks. -/
   localActivityContinuation : Option Activation.WorkflowActivation := none
+  /-- Immutable Core defaults captured from this run's start event. -/
+  workflowStartProperties : Option Activation.WorkflowStartProperties := none
+  /-- Initial Search Attributes plus every deterministic language upsert. -/
+  currentSearchAttributes :
+    Std.HashMap String _root_.temporal.api.common.v1.Payload := {}
 
 /--
 Opaque deterministic state retained after an open Workflow Task. A session is
@@ -489,6 +496,24 @@ private def mergeUpdateJobs
   updates.foldl
     (fun jobs update => (insertUpdateJob update jobs.toList).toArray) jobs
 
+private def observeWorkflowStartLedger
+    (cursor : Cursor State) (jobs : Array Activation.Job) :
+    Except (Error FrontendError) (Cursor State) := do
+  let starts := jobs.foldl (fun starts job => match job.variant with
+    | .startWorkflow start => starts.push start
+    | _ => starts) #[]
+  if starts.size > 1 then
+    throw .duplicateWorkflowStartLedger
+  let some start := starts[0]? | return cursor
+  if cursor.workflowStartProperties.isSome then
+    throw .duplicateWorkflowStartLedger
+  pure {
+    cursor with
+    workflowStartProperties := some start.properties
+    currentSearchAttributes :=
+      start.properties.searchAttributes.map (·.indexed_fields) |>.getD {}
+  }
+
 private def isPatchMarkerIntent : Command.Intent → Bool
   | .setPatchMarker _ => true
   | _ => false
@@ -508,6 +533,74 @@ private def sanitizeReservedPatchUpsert : Command.Intent → Command.Intent
   | .upsertSearchAttributes attributes =>
       .upsertSearchAttributes (Patch.sanitizeVersionSearchAttribute attributes)
   | intent => intent
+
+private def mergeSearchAttributeFields
+    (current update :
+      Std.HashMap String _root_.temporal.api.common.v1.Payload) :
+    Std.HashMap String _root_.temporal.api.common.v1.Payload :=
+  update.toList.foldl (fun fields (key, value) => fields.insert key value)
+    current
+
+/-- Update Core's language Search Attribute view before command machines apply
+wire-only sanitation such as the reserved patch visibility key. -/
+private def observeSearchAttributeCommands
+    (current : Std.HashMap String _root_.temporal.api.common.v1.Payload)
+    (commands : Array Command.Intent) :
+    Std.HashMap String _root_.temporal.api.common.v1.Payload :=
+  commands.foldl (fun current command => match command with
+    | .upsertSearchAttributes attributes =>
+        match attributes.search_attributes with
+        | none => current
+        | some update => mergeSearchAttributeFields current update.indexed_fields
+    | _ => current) current
+
+private structure ContinueAsNewMaterialization where
+  commands : Array Command.Intent := #[]
+  currentSearchAttributes :
+    Std.HashMap String _root_.temporal.api.common.v1.Payload
+
+private def materializeContinueAsNewDefaults
+    (properties : Option Activation.WorkflowStartProperties)
+    (currentSearchAttributes :
+      Std.HashMap String _root_.temporal.api.common.v1.Payload)
+    (currentTaskQueue : String)
+    (commands : Array Command.Intent) :
+    Except (Error FrontendError) ContinueAsNewMaterialization :=
+  commands.foldlM (fun state command => match command with
+    | .upsertSearchAttributes _ =>
+        pure {
+          state with
+          commands := state.commands.push command
+        }
+    | .continueAsNewRequest request => do
+        let some properties := properties
+          | throw .missingWorkflowStartLedger
+        let memo := if request.memo.isEmpty then
+          properties.memo.map (·.fields) |>.getD {}
+        else
+          request.memo
+        let retryPolicy := request.retry_policy.orElse fun _ =>
+          properties.retryPolicy
+        let searchAttributes := request.search_attributes.orElse fun _ =>
+          if state.currentSearchAttributes.isEmpty then none else some {
+            indexed_fields := state.currentSearchAttributes
+          }
+        let request := {
+          request with
+          memo
+          retry_policy := retryPolicy
+          search_attributes := searchAttributes
+        }
+        pure {
+          state with
+          commands := state.commands.push
+            (.continueAsNew
+              (Command.ContinueAsNewRequest.toAttributes request
+                currentTaskQueue))
+        }
+    | _ => pure { state with commands := state.commands.push command }) {
+      currentSearchAttributes
+    }
 
 private def recordPatchIds
     (ids : Array String) (commands : Array Command.Intent) : Array String :=
@@ -633,10 +726,16 @@ private def settleChunk
   let patchCompatibilityActive := cursor.patchUpsertsEnabled ||
     (progress.current && (deduplicated.any isPatchMarkerIntent ||
       deduplicated.any isSearchAttributesIntent))
+  let currentSearchAttributes := observeSearchAttributeCommands
+    cursor.currentSearchAttributes deduplicated
   let commands := if patchCompatibilityActive then
     deduplicated.map sanitizeReservedPatchUpsert
   else
     deduplicated
+  let materialized ← materializeContinueAsNewDefaults
+    cursor.workflowStartProperties currentSearchAttributes
+    progress.activation.metadata.workflowTaskQueue commands
+  let commands := materialized.commands
   let patchBaseIds := cursor.patchIds
   let patchIds := recordPatchIds patchBaseIds commands
   let nextRecordedSideEffectSequence :=
@@ -688,6 +787,7 @@ private def settleChunk
         some progress.activation
       else
         cursor.localActivityContinuation.orElse (fun _ => some progress.activation)
+    currentSearchAttributes := materialized.currentSearchAttributes
   }
 
 private def finalizeChunk
@@ -819,6 +919,7 @@ private def applyChunk
       match activation.appendJobs? continuedLocalJobs with
       | some activation => pure activation
       | none => throw (.activationBuilder .unorderedJobs)
+  let cursor ← observeWorkflowStartLedger cursor activation.jobs
   let cursor :=
     if chunk.replayActivation && checkLocalActivityIdentity then
       { cursor with localActivityIdentityChecksEnabled := true }

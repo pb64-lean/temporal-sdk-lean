@@ -134,6 +134,14 @@ normal Task Queue, History frontier and size, and canonical Continue-As-New
 advisories. These replay-stable values refresh across sticky tasks, full
 replay, and Local Activity heartbeat continuations. Its `isReplaying` field is
 diagnostic only and must not control durable Workflow decisions.
+`Workflow.continueAsNewTyped` takes the next `Workflow.Definition`, encodes its
+fresh input with that definition's codec, and accepts typed Task Queue, timeout,
+backoff, Header, Memo, Search Attribute, RetryPolicy, and initial-versioning
+overrides, including SDK Core-compatible build-routing intent. Omitted Memo and
+RetryPolicy values inherit this run's canonical start properties; omitted
+Search Attributes inherit the current set after
+deterministic upserts. The raw `Workflow.continueAsNew` command API remains an
+exact advanced escape hatch without implicit defaulting.
 A shared `Workflow.Definition` supplies one authoritative Workflow type name and
 input/result codecs to Client starts, Worker registration, and typed Child
 invocation. Codec-backed `Registered` and `StatefulRegistered` Workflow

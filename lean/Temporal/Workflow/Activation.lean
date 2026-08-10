@@ -21,6 +21,9 @@ namespace Temporal.Workflow.Activation
 abbrev Payloads := _root_.temporal.api.common.v1.Payloads
 abbrev Header := _root_.temporal.api.common.v1.Header
 abbrev Failure := _root_.temporal.api.failure.v1.Failure
+abbrev Memo := _root_.temporal.api.common.v1.Memo
+abbrev RetryPolicy := _root_.temporal.api.common.v1.RetryPolicy
+abbrev SearchAttributes := _root_.temporal.api.common.v1.SearchAttributes
 abbrev WorkflowExecution :=
   _root_.temporal.api.common.v1.WorkflowExecution
 abbrev SuggestContinueAsNewReason :=
@@ -166,6 +169,15 @@ end WorkflowTimestamp
 ## History- and task-originated jobs
 -/
 
+/--
+Canonical start properties retained for defaults which may be inherited by
+commands later in the Workflow run.
+-/
+structure WorkflowStartProperties where
+  memo : Option Memo := none
+  retryPolicy : Option RetryPolicy := none
+  searchAttributes : Option SearchAttributes := none
+
 structure WorkflowStart where
   arguments : Option Payloads := none
   headers : Option Header := none
@@ -173,6 +185,7 @@ structure WorkflowStart where
   firstExecutionRunId : String
   continuedExecutionRunId : String := ""
   attempt : Nat
+  properties : WorkflowStartProperties := {}
 
 structure WorkflowSignal where
   name : String

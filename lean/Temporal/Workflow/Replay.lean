@@ -47,6 +47,7 @@ def kindOfIntent : Intent → CommandKind
   | .failWorkflow _ => .failWorkflow
   | .cancelWorkflow _ => .cancelWorkflow
   | .continueAsNew _ => .continueAsNew
+  | .continueAsNewRequest _ => .continueAsNew
   | .startChildWorkflow _ => .startChildWorkflow
   | .signalExternalWorkflow _ => .signalExternalWorkflow
   | .requestCancelExternalWorkflow _ => .requestCancelExternalWorkflow
@@ -234,7 +235,7 @@ private def identityFieldMismatch?
       match event.attributes with
       | some (.workflow_execution_canceled_event_attributes _) => none
       | _ => some "attributes"
-  | .continueAsNew _ =>
+  | .continueAsNew _ | .continueAsNewRequest _ =>
       match event.attributes with
       | some (.workflow_execution_continued_as_new_event_attributes _) => none
       | _ => some "attributes"

@@ -1,3 +1,4 @@
+import Coresdk.WorkflowCommands.workflow_commands
 import Temporal.Identifiers
 import Temporal.Proto.WorkerWire
 import Temporal.Workflow.Patch
@@ -34,6 +35,9 @@ abbrev CancelWorkflowAttributes :=
   _root_.temporal.api.command.v1.CancelWorkflowExecutionCommandAttributes
 abbrev ContinueAsNewAttributes :=
   _root_.temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes
+/-- Canonical SDK Core request used before Core-compatible default resolution. -/
+abbrev ContinueAsNewRequest :=
+  _root_.coresdk.workflow_commands.ContinueAsNewWorkflowExecution
 abbrev StartChildWorkflowAttributes :=
   _root_.temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes
 abbrev SignalExternalWorkflowAttributes :=
@@ -105,6 +109,7 @@ inductive Error where
   | invalidScheduledEventId (value : Int64)
   | invalidProtocolSequencingEventId (value : Int64)
   | missingFailure
+  | unmaterializedContinueAsNew
   | wireEncoding
 deriving BEq, DecidableEq, Repr
 
@@ -122,6 +127,9 @@ inductive Intent where
   | failWorkflow (attributes : FailWorkflowAttributes)
   | cancelWorkflow (attributes : CancelWorkflowAttributes)
   | continueAsNew (attributes : ContinueAsNewAttributes)
+  /-- A canonical SDK Core request whose inherited fields are materialized by
+  the Workflow engine before replay matching or wire encoding. -/
+  | continueAsNewRequest (request : ContinueAsNewRequest)
   | startChildWorkflow (attributes : StartChildWorkflowAttributes)
   | signalExternalWorkflow (attributes : SignalExternalWorkflowAttributes)
   | requestCancelExternalWorkflow
@@ -182,7 +190,59 @@ private def validateCancelTimer
 private def validateContinueAsNew
     (attributes : ContinueAsNewAttributes) : Except Error Unit := do
   optionalNamed .workflowType attributes.workflow_type (·.name)
-  optionalNamed .taskQueue attributes.task_queue (·.name)
+  if let some taskQueue := attributes.task_queue then
+    -- A present normal Task Queue with an empty name is Core's canonical
+    -- sentinel for retaining the current queue.
+    unless taskQueue.name.isEmpty &&
+        taskQueue.kind == Temporal.Proto.taskQueueKindNormal do
+      requireIdentity .taskQueue taskQueue.name
+
+private def validateContinueAsNewRequest
+    (request : ContinueAsNewRequest) : Except Error Unit := do
+  requireIdentity .workflowType request.workflow_type
+  if !request.task_queue.isEmpty then
+    requireIdentity .taskQueue request.task_queue
+
+/-- Resolve SDK Core's compatibility routing decision against the normal Task
+Queue of the worker which is executing the current Workflow Task. -/
+def ContinueAsNewRequest.inheritBuildId
+    (request : ContinueAsNewRequest) (currentTaskQueue : String) : Bool :=
+  if request.versioning_intent ==
+      _root_.coresdk.common.VersioningIntent.COMPATIBLE then
+    true
+  else if request.versioning_intent ==
+      _root_.coresdk.common.VersioningIntent.DEFAULT then
+    false
+  else
+    request.task_queue.isEmpty || request.task_queue == currentTaskQueue
+
+/-- Convert one already-defaulted SDK Core Continue-As-New request exactly as
+SDK Core converts its language command before sending it to the server. -/
+def ContinueAsNewRequest.toAttributes
+    (request : ContinueAsNewRequest)
+    (currentTaskQueue : String) : ContinueAsNewAttributes := {
+  workflow_type := some { name := request.workflow_type }
+  task_queue := some {
+    name := request.task_queue
+    kind := Temporal.Proto.taskQueueKindNormal
+  }
+  input := if request.arguments.isEmpty then none else some {
+    payloads := request.arguments
+  }
+  workflow_run_timeout := request.workflow_run_timeout
+  workflow_task_timeout := request.workflow_task_timeout
+  backoff_start_interval := request.backoff_start_interval
+  retry_policy := request.retry_policy
+  header := if request.headers.isEmpty then none else some {
+    fields := request.headers
+  }
+  memo := if request.memo.isEmpty then none else some {
+    fields := request.memo
+  }
+  search_attributes := request.search_attributes
+  inherit_build_id := request.inheritBuildId currentTaskQueue
+  initial_versioning_behavior := request.initial_versioning_behavior
+}
 
 private def validateStartChildWorkflow
     (attributes : StartChildWorkflowAttributes) : Except Error Unit := do
@@ -235,6 +295,7 @@ def validate : Intent → Except Error Unit
       if attributes.failure.isSome then pure () else throw .missingFailure
   | .cancelWorkflow _ => pure ()
   | .continueAsNew attributes => validateContinueAsNew attributes
+  | .continueAsNewRequest request => validateContinueAsNewRequest request
   | .startChildWorkflow attributes =>
       validateStartChildWorkflow attributes
   | .signalExternalWorkflow attributes =>
@@ -269,6 +330,8 @@ result has the matching `command_type` and exactly one populated attribute.
 -/
 def toProto (intent : Intent) : Except Error WireCommand := do
   validate intent
+  if let .continueAsNewRequest _ := intent then
+    throw .unmaterializedContinueAsNew
   pure <| match intent with
     | .scheduleActivity attributes => {
         command_type := Temporal.Proto.commandScheduleActivityTask
@@ -306,6 +369,8 @@ def toProto (intent : Intent) : Except Error WireCommand := do
         attributes := some
           (.continue_as_new_workflow_execution_command_attributes attributes)
       }
+    | .continueAsNewRequest _ =>
+        panic! "unmaterialized Continue-As-New request passed wire guard"
     | .startChildWorkflow attributes => {
         command_type := Temporal.Proto.commandStartChildWorkflowExecution
         attributes := some

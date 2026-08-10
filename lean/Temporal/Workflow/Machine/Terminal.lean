@@ -55,12 +55,14 @@ inductive TerminalIntent where
   | fail (attributes : FailWorkflowAttributes)
   | cancel (attributes : CancelWorkflowAttributes)
   | continueAsNew (attributes : ContinueAsNewAttributes)
+  | continueAsNewRequest (request : ContinueAsNewRequest)
 
 def TerminalIntent.family : TerminalIntent → LanguageFamily
   | .complete _ => .complete
   | .fail _ => .fail
   | .cancel _ => .cancel
   | .continueAsNew _ => .continueAsNew
+  | .continueAsNewRequest _ => .continueAsNew
 
 /-- Project a general Workflow command into the terminal command vocabulary. -/
 def TerminalIntent.ofCommand? : Intent → Option TerminalIntent
@@ -68,6 +70,8 @@ def TerminalIntent.ofCommand? : Intent → Option TerminalIntent
   | .failWorkflow attributes => some (.fail attributes)
   | .cancelWorkflow attributes => some (.cancel attributes)
   | .continueAsNew attributes => some (.continueAsNew attributes)
+  | .continueAsNewRequest request =>
+      some (.continueAsNewRequest request)
   | _ => none
 
 /-- The single terminal intent selected by one effective command sequence. -/

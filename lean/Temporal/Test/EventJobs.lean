@@ -8,6 +8,9 @@ open Temporal.Workflow.EventJobs
 private def fail (detail : String) : IO α :=
   throw (IO.userError detail)
 
+private def expect (condition : Bool) (detail : String) : IO Unit :=
+  unless condition do fail detail
+
 private def expectEq [BEq α] [Repr α]
     (actual expected : α) (detail : String) : IO Unit :=
   unless actual == expected do
@@ -29,6 +32,42 @@ private def start (eventId : Int64 := 1) (attempt : Int32 := 2) : Event := {
     first_execution_run_id := "first-run"
     continued_execution_run_id := "previous-run"
     attempt
+  })
+}
+
+private def richMemo : Memo := {
+  fields := ({} : Std.HashMap String
+    _root_.temporal.api.common.v1.Payload).insert "memo-key" {
+      data := "memo-value".toUTF8
+    }
+}
+
+private def richRetryPolicy : RetryPolicy := {
+  initial_interval := some { seconds := 2, nanos := 3 }
+  backoff_coefficient := 2.5
+  maximum_interval := some { seconds := 20, nanos := 30 }
+  maximum_attempts := 7
+  non_retryable_error_types := #["Fatal"]
+}
+
+private def richSearchAttributes : SearchAttributes := {
+  indexed_fields := ({} : Std.HashMap String
+    _root_.temporal.api.common.v1.Payload).insert "Tenant" {
+      metadata := ({} : Std.HashMap String ByteArray).insert
+        "type" "Keyword".toUTF8
+      data := "tenant-a".toUTF8
+    }
+}
+
+private def richStart : Event := {
+  event 7 Temporal.Proto.eventWorkflowExecutionStarted with
+  attributes := some (.workflow_execution_started_event_attributes {
+    original_execution_run_id := "rich-original-run"
+    first_execution_run_id := "rich-first-run"
+    attempt := 3
+    memo := some richMemo
+    retry_policy := some richRetryPolicy
+    search_attributes := some richSearchAttributes
   })
 }
 
@@ -77,6 +116,12 @@ private def testOrderedProjection : IO Unit := do
         "original run ID was not copied"
       expectEq value.continuedExecutionRunId "previous-run"
         "continued run ID was not copied"
+      expectEq value.properties.memo.isNone true
+        "absent start memo became present"
+      expectEq value.properties.retryPolicy.isNone true
+        "absent start Retry Policy became present"
+      expectEq value.properties.searchAttributes.isNone true
+        "absent start Search Attributes became present"
   | _ => fail "Workflow start became another job family"
   let some second := jobs[1]?
     | fail "direct jobs omitted Workflow signal"
@@ -92,6 +137,43 @@ private def testOrderedProjection : IO Unit := do
       expectEq value.reason "operator request"
         "cancellation cause was not copied"
   | _ => fail "Workflow cancellation became another job family"
+
+private def testRichStartPropertiesProjection : IO Unit := do
+  let job ← match fromEvent richStart with
+    | .ok (some job) => pure job
+    | .ok none => fail "rich Workflow start was ignored"
+    | .error error => fail s!"rich Workflow start failed: {repr error}"
+  match job.variant with
+  | .startWorkflow value =>
+      let some memo := value.properties.memo
+        | fail "start memo was not preserved"
+      let some memoValue := memo.fields.get? "memo-key"
+        | fail "projected start memo omitted its field"
+      expect (memoValue.data == "memo-value".toUTF8)
+        "projected start memo changed its payload"
+      let some retryPolicy := value.properties.retryPolicy
+        | fail "start Retry Policy was not preserved"
+      let some initialInterval := retryPolicy.initial_interval
+        | fail "projected start Retry Policy omitted its initial interval"
+      expectEq initialInterval.seconds 2
+        "projected start Retry Policy changed its initial interval"
+      expectEq initialInterval.nanos 3
+        "projected start Retry Policy changed initial-interval nanoseconds"
+      expectEq retryPolicy.backoff_coefficient 2.5
+        "projected start Retry Policy changed its coefficient"
+      expectEq retryPolicy.maximum_attempts 7
+        "projected start Retry Policy changed its maximum attempts"
+      expectEq retryPolicy.non_retryable_error_types #["Fatal"]
+        "projected start Retry Policy changed non-retryable errors"
+      let some searchAttributes := value.properties.searchAttributes
+        | fail "start Search Attributes were not preserved"
+      let some tenant := searchAttributes.indexed_fields.get? "Tenant"
+        | fail "projected start Search Attributes omitted their field"
+      expect (tenant.data == "tenant-a".toUTF8)
+        "projected start Search Attributes changed their payload"
+      expect (tenant.metadata.get? "type" == some "Keyword".toUTF8)
+        "projected start Search Attributes changed payload metadata"
+  | _ => fail "rich Workflow start became another job family"
 
 private def testMalformedDirectEvents : IO Unit := do
   match fromEvent (start 0) with
@@ -115,6 +197,7 @@ private def testMalformedDirectEvents : IO Unit := do
 
 def run : IO Unit := do
   testOrderedProjection
+  testRichStartPropertiesProjection
   testMalformedDirectEvents
   IO.println "Temporal direct History job tests passed"
 

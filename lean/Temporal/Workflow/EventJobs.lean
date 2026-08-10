@@ -50,6 +50,11 @@ private def workflowStarted (event : Event) : Except Error Job := do
       firstExecutionRunId := attributes.first_execution_run_id
       continuedExecutionRunId := attributes.continued_execution_run_id
       attempt := attributes.attempt.toNatClampNeg
+      properties := {
+        memo := attributes.memo
+        retryPolicy := attributes.retry_policy
+        searchAttributes := attributes.search_attributes
+      }
     }
   }
 

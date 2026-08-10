@@ -256,6 +256,34 @@ private def testStableIdentityValidation : IO Unit := do
     (.missingIdentity .workflowType)
     "continue-as-new workflow type"
   expectError
+    (toProto (.continueAsNew {
+      workflow_type := some { name := "W" }
+      task_queue := some {}
+    }))
+    (.missingIdentity .taskQueue)
+    "non-normal empty Continue-As-New task queue"
+  let inheritedQueue ← match toProto (.continueAsNew {
+      workflow_type := some { name := "W" }
+      task_queue := some {
+        name := ""
+        kind := Temporal.Proto.taskQueueKindNormal
+      }
+    }) with
+    | .ok command => pure command
+    | .error error =>
+        fail s!"Continue-As-New inherited queue sentinel failed: {repr error}"
+  match inheritedQueue.attributes with
+  | some (.continue_as_new_workflow_execution_command_attributes attributes) =>
+      expect (attributes.task_queue.map (·.name) == some "" &&
+          attributes.task_queue.map (·.kind) ==
+            some Temporal.Proto.taskQueueKindNormal)
+        "Continue-As-New changed its inherited queue sentinel"
+  | _ => fail "Continue-As-New inherited queue changed command family"
+  expectError
+    (toProto (.continueAsNewRequest { workflow_type := "W" }))
+    .unmaterializedContinueAsNew
+    "unmaterialized typed Continue-As-New request"
+  expectError
     (toProto (.startChildWorkflow {
       workflow_type := some { name := "C" }
     }))

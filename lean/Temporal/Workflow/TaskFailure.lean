@@ -251,7 +251,9 @@ def ofEngineError [Repr FrontendError]
   | .invalidLogicalFrontier _ _ _ _
   | .missingWorkflowTaskCompletion _ _
   | .activationBuilder _
-  | .queryDelivery _ => malformedHistory detail
+  | .queryDelivery _
+  | .duplicateWorkflowStartLedger
+  | .missingWorkflowStartLedger => malformedHistory detail
   | .retainedLegacyQuery => unsupportedFeature detail
   | .updateDelivery updateError => fromUpdateDeliveryError updateError
   | .frontendFailure _ frontendError =>
