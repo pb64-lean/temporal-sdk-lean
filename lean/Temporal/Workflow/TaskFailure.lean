@@ -21,6 +21,8 @@ abbrev WireCause := _root_.temporal.api.enums.v1.WorkflowTaskFailedCause
 inductive Kind where
   | nondeterminism
   | handler
+  /-- Deterministic execution exhausted an explicit progress budget. -/
+  | cooperativeStall
   | malformedHistory
   | unsupportedFeature
 deriving BEq, DecidableEq, Repr
@@ -38,6 +40,8 @@ instance : FrontendErrorClassification
     | .scheduler (.driverAbort (.nondeterminism _)) => some .nondeterminism
     | .scheduler (.driverAbort (.malformedData _)) => some .malformedHistory
     | .scheduler (.driverAbort (.handlerFailure _)) => some .handler
+    | .scheduler (.stepLimitExceeded _) => some .cooperativeStall
+    | .localTurnLimitExceeded _ => some .cooperativeStall
     | .action (.store (.localActivity (.replayMismatch _))) =>
         some .nondeterminism
     | .sideEffectLedgerSequenceMismatch _ _ => some .nondeterminism
@@ -53,7 +57,7 @@ structure TaskFailure where
 def TaskFailure.cause (failure : TaskFailure) : WireCause :=
   match failure.kind with
   | .nondeterminism => Temporal.Proto.workflowTaskFailedCauseNonDeterministic
-  | .handler | .malformedHistory | .unsupportedFeature =>
+  | .handler | .cooperativeStall | .malformedHistory | .unsupportedFeature =>
       Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
 
 def maximumDetailBytes : Nat := 16 * 1024
@@ -105,12 +109,23 @@ def unsupportedFeature
     Except Temporal.Failure.Error TaskFailure :=
   application .unsupportedFeature "UnsupportedWorkflowFeatureError" detail cause
 
+/--
+Classify exhaustion of a deterministic scheduler progress budget. This is a
+cooperative instruction/local-turn bound, not wall-clock deadlock detection or
+preemption of arbitrary Lean code.
+-/
+def cooperativeStall
+    (detail : String) (cause : Option Temporal.Failure.View := none) :
+    Except Temporal.Failure.Error TaskFailure :=
+  application .cooperativeStall "WorkflowCooperativeStallError" detail cause
+
 private def classified
     (kind : Kind) (detail : String) :
     Except Temporal.Failure.Error TaskFailure :=
   match kind with
   | .nondeterminism => nondeterminism detail
   | .handler => handler detail
+  | .cooperativeStall => cooperativeStall detail
   | .malformedHistory => malformedHistory detail
   | .unsupportedFeature => unsupportedFeature detail
 

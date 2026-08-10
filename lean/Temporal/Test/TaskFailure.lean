@@ -39,6 +39,10 @@ private def testKindsAndCauses : IO Unit := do
   let _ ← expectTask (nondeterminism "command mismatch") .nondeterminism
     Temporal.Proto.workflowTaskFailedCauseNonDeterministic
     Temporal.Failure.nondeterminismFailureType
+  let _ ← expectTask (cooperativeStall "instruction budget exhausted")
+    .cooperativeStall
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "WorkflowCooperativeStallError"
   let _ ← expectTask (malformedHistory "bad references") .malformedHistory
     Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     "MalformedWorkflowHistoryError"
@@ -139,6 +143,26 @@ private def testEngineClassification : IO Unit := do
   let _ ← expectTask (ofEngineError providerAbort)
     .handler Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     Temporal.Failure.handlerFailureType
+
+  let schedulerStall : Temporal.Workflow.Engine.Error
+      (Temporal.Workflow.Deterministic.Error String) :=
+    .frontendFailure 3 (.scheduler (.stepLimitExceeded 4))
+  let schedulerTask ← expectTask (ofEngineError schedulerStall)
+    .cooperativeStall
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "WorkflowCooperativeStallError"
+  unless schedulerTask.detail.contains "stepLimitExceeded" do
+    fail "scheduler stall classification lost its exact progress-limit evidence"
+
+  let localTurnStall : Temporal.Workflow.Engine.Error
+      (Temporal.Workflow.Deterministic.Error String) :=
+    .frontendFailure 3 (.localTurnLimitExceeded 2)
+  let localTurnTask ← expectTask (ofEngineError localTurnStall)
+    .cooperativeStall
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "WorkflowCooperativeStallError"
+  unless localTurnTask.detail.contains "localTurnLimitExceeded" do
+    fail "local-turn stall classification lost its exact progress-limit evidence"
 
   let malformedLedger : Temporal.Workflow.Engine.Error String :=
     .sideEffectLedger (.malformedDetails 5)

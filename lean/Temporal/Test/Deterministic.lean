@@ -123,6 +123,7 @@ private inductive Program where
   | queryCheckpoint
   | completeAfterQuery
   | completeAfterLocalResolution
+  | spin
 
 private def timerAttributes : Command.StartTimerAttributes := {
   timer_id := "local-timer"
@@ -162,6 +163,7 @@ private def driver :
   | .queryCheckpoint => .quiesce .completeAfterQuery
   | .completeAfterQuery => .complete 2
   | .completeAfterLocalResolution => .complete 3
+  | .spin => .yieldNow .spin
 
 private def workflowDefinition :
     Definition Program Nat DefinitionError := {
@@ -218,6 +220,18 @@ private def testLocalTurnBound : IO Unit := do
   | .error (.frontendFailure 3 (.localTurnLimitExceeded 1)) => pure ()
   | .error error => fail s!"local-turn bound error changed: {repr error}"
   | .ok _ => fail "local action/resolution work escaped its turn bound"
+
+private def testSchedulerStepBound : IO Unit := do
+  let bounded := {
+    workflowDefinition with
+    start := fun _ => pure Program.spin
+    schedulerConfig := { maxSteps := 4 }
+    query := none
+  }
+  match Engine.run "payments" bounded.frontend currentTask with
+  | .error (.frontendFailure 3 (.scheduler (.stepLimitExceeded 4))) => pure ()
+  | .error error => fail s!"scheduler-step bound error changed: {repr error}"
+  | .ok _ => fail "endless deterministic yields escaped the scheduler-step bound"
 
 private def testRootClosureDiscardsUnobservableLocalJobs : IO Unit := do
   let detached := {
@@ -609,6 +623,7 @@ private def testStatefulEngineReplayReconstruction : IO Unit := do
 def runTests : IO Unit := do
   testLocalResolutionReachesOneTerminal
   testLocalTurnBound
+  testSchedulerStepBound
   testRootClosureDiscardsUnobservableLocalJobs
   testLocalResolutionDoesNotResumeQuiescence
   testStartErrorsAndPerQueryFailures
