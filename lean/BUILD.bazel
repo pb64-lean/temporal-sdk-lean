@@ -20,6 +20,7 @@ lean_library(
         "//lean/Temporal/Net:trust_anchors",
         "//lean/Temporal/Client:exact_start",
         "//lean/Temporal/Client:client",
+        "//lean/Temporal/Client:connection",
         "//lean/Temporal/Client:workflow_client",
         "//lean/Temporal/Client:workflow_handle",
         "//lean/Temporal/Proto:wire",

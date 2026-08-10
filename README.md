@@ -33,7 +33,10 @@ recursive Failure conversion, and typed clients with exact-start ownership.  The
 high-level Client and exact-run Workflow handles cover start, result polling
 across linked runs, Signals, Queries, Workflow Update start/poll/execute,
 cancellation, termination, describe, and cancellable Workflow visibility
-listing/counting. Typed Start options carry execution/run/task timeouts, retry
+listing/counting. `Temporal.Client.Connection` acquires and exactly owns the
+single reconnecting transport beneath an ordinary high-level Client, including
+the initial namespace-identity probe and compensating cleanup if that probe
+fails. Typed Start options carry execution/run/task timeouts, retry
 policy, cron or start delay, Header, Memo, Search Attributes, completion
 callbacks, user metadata, Links, versioning override, and Priority into the
 immutable exact-start request. Exact ownership deliberately pins Workflow-ID
@@ -265,10 +268,33 @@ state-aware Query and Update callbacks receive the settled typed snapshot.
 Install the definition with `WorkflowEngine.Registry.registerStateful?`.
 Ordinary `Registered` definitions remain the stateless `Unit` specialization.
 
+## Standalone Client connections
+
+Use `Temporal.Client.Connection.create` when a process needs the high-level
+Client without running a Worker. Its `AccessProvider` is consulted once per
+acquisition for the endpoint, namespace, default Task Queue, Client identity,
+deadline, credentials, and message ceilings. Rotating credentials belong in a
+`Temporal.Transport.CallCredentials.ofProvider` value supplied through
+`Access.credentials`; that provider is consulted for calls, while connection
+identity remains pinned.
+
+The returned owner exposes `owner.client` for Workflow operations and owns the
+one reconnecting channel underneath it. Call `owner.close` to join every
+admitted call and transport generation. `closeWithin` and `closeBounded` are
+bounded observations only: `stillClosing` and `needsDriver` leave exact custody
+with the same owner, so the process must keep it and eventually call `close`.
+If the namespace probe fails and compensating close cannot settle,
+`Connection.Error.initializationCleanup` similarly returns the exact
+`InitializationCleanupOwner`; do not begin a replacement acquisition until
+that capability has closed.
+
 ## Error taxonomy
 
-Each layer surfaces its own error type, named for where it sits in one worker
-start.  Acquiring the connection returns `Temporal.Worker.Connection.Error`
+Each layer surfaces its own error type, named for where it sits in acquisition
+or execution. Standalone high-level Client acquisition returns
+`Temporal.Client.Connection.Error`; its `failedAcquisitionOwnership` method
+distinguishes owner-free failures from retained cleanup custody. Acquiring a
+Worker connection returns `Temporal.Worker.Connection.Error`
 (provider/validation/initialization failures); closing it settles a
 `Temporal.Worker.Connection.ConnectionCloseError`, which wraps the
 lower-level `Temporal.Transport.CloseError` of whichever shared channel

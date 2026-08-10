@@ -401,7 +401,36 @@ def ofService
     requestIds)
 
 /--
-Create a production façade over an existing low-level client.  The namespace
+Create a façade over one exact low-level client while delegating only the
+initial namespace-identity probe. The probe cannot substitute another Client
+or service owner: the returned façade and every later exact-start generation
+remain backed by `client`. Production callers should use `create`.
+-/
+def createWithNamespaceProbe
+    (client : WireClient)
+    (config : Config)
+    (requestIds : RequestIdGenerator)
+    (probe : String → IO (Except ClientError String))
+    (startEffects : Temporal.ExactStart.Effects := defaultStartEffects) :
+    IO (Except Error Client) := do
+  match config.validate with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let namespaceIdentity ← match ← probe config.temporalNamespace with
+    | .ok identity => pure identity
+    | .error error => return .error (.exactStart error)
+  if namespaceIdentity.isEmpty ||
+      256 < namespaceIdentity.toUTF8.size then
+    return .error (.exactStart .invalidNamespaceResponse)
+  let scope :=
+    productionScope client config.temporalNamespace namespaceIdentity
+  pure (.ok (.mk config client.service
+    (fun request => Temporal.ExactStart.startWithOwnership
+      scope startEffects .plain request)
+    requestIds))
+
+/--
+Create a production façade over an existing low-level client. The namespace
 is probed once, then every exact-start generation must observe the same
 immutable namespace identity before it may issue an RPC.
 -/
@@ -410,20 +439,9 @@ def create
     (config : Config)
     (requestIds : RequestIdGenerator)
     (startEffects : Temporal.ExactStart.Effects := defaultStartEffects) :
-    IO (Except Error Client) := do
-  match config.validate with
-  | .error error => return .error error
-  | .ok () => pure ()
-  let namespaceIdentity ← match ←
-      client.service.namespaceIdentity config.temporalNamespace with
-    | .ok identity => pure identity
-    | .error error => return .error (.exactStart error)
-  let scope :=
-    productionScope client config.temporalNamespace namespaceIdentity
-  pure (.ok (.mk config client.service
-    (fun request => Temporal.ExactStart.startWithOwnership
-      scope startEffects .plain request)
-    requestIds))
+    IO (Except Error Client) :=
+  createWithNamespaceProbe client config requestIds (fun temporalNamespace => do
+    client.service.namespaceIdentity temporalNamespace) startEffects
 
 private def validateStart
     (client : Client)
