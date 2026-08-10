@@ -11,11 +11,11 @@ exact waiter ticket, and later callers cannot bypass that ticket.  A successful
 acquisition returns an opaque lease which is the sole authority for releasing
 its counted slot.
 
-The owner contains no Local Activity protocol or execution machinery.  Waiting
-callers supply the Worker's shutdown signal and may also supply a narrower
-batch-abort signal.  Cancellation removes the exact queued ticket before
-returning; closing wakes all waiters, rejects new admission, and becomes drained
-only after every issued lease and queued waiter has settled.
+The owner contains no Local Activity protocol or execution machinery. Waiting
+callers supply the Worker's shutdown signal and may also supply narrower
+owner-abort and exact-request signals. Cancellation removes the exact queued
+ticket before returning; closing wakes all waiters, rejects new admission, and
+becomes drained only after every issued lease and queued waiter has settled.
 -/
 
 namespace Temporal.Worker.LocalActivityAdmission
@@ -106,13 +106,23 @@ structure Lease where
 
 private def cancellationRequested
     (shutdown : Temporal.Cancellation)
-    (abort : Option Temporal.Cancellation) : IO Bool := do
+    (abort : Option Temporal.Cancellation)
+    (requestCancel : Option Temporal.Cancellation := none) : IO Bool := do
   if ← shutdown.isCancelled then
     pure true
   else
     match abort with
-    | some cancellation => cancellation.isCancelled
-    | none => pure false
+    | some cancellation =>
+        if ← cancellation.isCancelled then
+          pure true
+        else
+          match requestCancel with
+          | some cancellation => cancellation.isCancelled
+          | none => pure false
+    | none =>
+        match requestCancel with
+        | some cancellation => cancellation.isCancelled
+        | none => pure false
 
 private inductive WaitEvent where
   | notified
@@ -125,7 +135,9 @@ private def taskCancellationPollMilliseconds : Nat := 25
 private def waitForNotification
     (wake : Temporal.Cancellation)
     (shutdown : Temporal.Cancellation)
-    (abort : Option Temporal.Cancellation) : IO (Except Error Unit) := do
+    (abort : Option Temporal.Cancellation)
+    (requestCancel : Option Temporal.Cancellation := none) :
+    IO (Except Error Unit) := do
   let selected : Except IO.Error WaitEvent ← try
     let poll ← (Sleep.mk (Std.Time.Millisecond.Offset.ofNat
       taskCancellationPollMilliseconds)).block
@@ -138,6 +150,11 @@ private def waitForNotification
       | none => base
       | some cancellation =>
           base.push <| Selectable.case cancellation.selector fun _ =>
+            pure WaitEvent.cancelled
+    let choices := match requestCancel with
+      | none => choices
+      | some cancellation =>
+          choices.push <| Selectable.case cancellation.selector fun _ =>
             pure WaitEvent.cancelled
     pure (Except.ok (← (Selectable.one choices).block))
   catch error =>
@@ -327,8 +344,10 @@ private partial def awaitTicket
     (admission : Admission)
     (shutdown : Temporal.Cancellation)
     (abort : Option Temporal.Cancellation)
+    (requestCancel : Option Temporal.Cancellation)
     (ticket : Nat) : IO TicketResult := do
-  if (← IO.checkCanceled) || (← cancellationRequested shutdown abort) then
+  if (← IO.checkCanceled) ||
+      (← cancellationRequested shutdown abort requestCancel) then
     return .failed .cancelled true
   match ← admission.tryClaim ticket with
   | .failed error =>
@@ -337,13 +356,14 @@ private partial def awaitTicket
         | _ => true))
   | .closed => pure (.failed .closed true)
   | .wait wake =>
-      match ← waitForNotification wake shutdown abort with
+      match ← waitForNotification wake shutdown abort requestCancel with
       | .error error => pure (.failed error true)
-      | .ok () => admission.awaitTicket shutdown abort ticket
+      | .ok () => admission.awaitTicket shutdown abort requestCancel ticket
   | .acquired leaseId wakeNext =>
       wakeNext.forM (·.cancel)
       let lease := Lease.mk admission leaseId
-      if (← IO.checkCanceled) || (← cancellationRequested shutdown abort) then
+      if (← IO.checkCanceled) ||
+          (← cancellationRequested shutdown abort requestCancel) then
         match ← releaseLease lease with
         | .ok () => pure (.failed .cancelled false)
         | .error error => pure (.failed error false)
@@ -351,30 +371,34 @@ private partial def awaitTicket
         pure (.acquired lease)
 
 /--
-Acquire one FIFO capacity lease, observing the exact Worker shutdown signal and
-an optional narrower abort. Cancellation wins any simultaneous notification;
+Acquire one FIFO capacity lease, observing the exact Worker shutdown signal,
+an optional owner abort, and an optional exact-request cancellation.
+Cancellation wins any simultaneous notification;
 the queued ticket is removed before this operation returns without a lease.
 -/
 def acquire
     (admission : Admission)
     (shutdown : Temporal.Cancellation)
-    (abort : Option Temporal.Cancellation := none) :
+    (abort : Option Temporal.Cancellation := none)
+    (requestCancel : Option Temporal.Cancellation := none) :
     IO (Except Error Lease) := do
-  if (← IO.checkCanceled) || (← cancellationRequested shutdown abort) then
+  if (← IO.checkCanceled) ||
+      (← cancellationRequested shutdown abort requestCancel) then
     return .error .cancelled
   match ← admission.begin with
   | .failed error => pure (.error error)
   | .closed => pure (.error .closed)
   | .acquired leaseId =>
       let lease := Lease.mk admission leaseId
-      if (← IO.checkCanceled) || (← cancellationRequested shutdown abort) then
+      if (← IO.checkCanceled) ||
+          (← cancellationRequested shutdown abort requestCancel) then
         match ← releaseLease lease with
         | .ok () => pure (.error .cancelled)
         | .error error => pure (.error error)
       else
         pure (.ok lease)
   | .queued waiter =>
-      let result ← admission.awaitTicket shutdown abort waiter.ticket
+      let result ← admission.awaitTicket shutdown abort requestCancel waiter.ticket
       match result with
       | .acquired lease => pure (.ok lease)
       | .failed error false => pure (.error error)

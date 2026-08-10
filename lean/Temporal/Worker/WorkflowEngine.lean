@@ -142,15 +142,88 @@ private def closeAfterEngineFailure [Repr FrontendError]
   owner.dispose
   pure (.error (.taskFailure (classify error)))
 
+private def retainedHeartbeatDeadline
+    (owner : RetainedLocalActivityOwner)
+    (stream : Temporal.Worker.LocalActivity.StreamingOwner)
+    (workflowTaskTimeout : Except String Nat)
+    (ingestionTimeMilliseconds : Nat)
+    (deadlineMilliseconds : Option Nat) :
+    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError Nat) := do
+  match deadlineMilliseconds with
+  | some deadline => pure (.ok deadline)
+  | none =>
+      let timeout ← match workflowTaskTimeout with
+        | .ok timeout => pure timeout
+        | .error detail =>
+            owner.dispose
+            return .error (.taskFailure
+              (malformedWorkflowTaskFailure detail))
+      let startedAt ←
+        if ingestionTimeMilliseconds != 0 then
+          pure ingestionTimeMilliseconds
+        else
+          match ← stream.nowMilliseconds with
+          | .ok current => pure current
+          | .error error =>
+              return ← closeAfterLocalActivityFailure owner error
+      pure (.ok (startedAt + heartbeatDelayMilliseconds timeout))
+
+private def forceRetainedWorkflowTask
+    (result : Temporal.Workflow.Engine.SessionResult State FrontendError) :
+    Temporal.Workflow.Engine.SessionResult State FrontendError := {
+  result with
+  completion := {
+    result.completion with forceCreateNewWorkflowTask := true
+  }
+}
+
+private def settleRetainedTracking [Repr FrontendError]
+    (owner : RetainedLocalActivityOwner)
+    (workflowTaskTimeout : Except String Nat)
+    (ingestionTimeMilliseconds : Nat)
+    (deadlineMilliseconds : Option Nat)
+    (result : Temporal.Workflow.Engine.SessionResult State FrontendError) :
+    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
+      (Temporal.Workflow.Engine.SessionResult State FrontendError)) := do
+  -- An accepted terminal reply causes Runtime to drop and dispose the retained
+  -- owner. Signal every accepted Local Activity now, matching Core's
+  -- terminating-run cancellation, but leave exact joining to disposal.
+  if Temporal.Workflow.Machine.Store.isTerminating result.finalStore then
+    if let some stream ← owner.stream.get then
+      stream.requestCancellationOfAll
+    return .ok result
+  let some stream ← owner.stream.get | return .ok result
+  let snapshot ← stream.snapshot
+  if let some error := snapshot.firstError then
+    return ← closeAfterLocalActivityFailure owner error
+  if snapshot.closing || snapshot.closed then
+    return ← closeAfterLocalActivityFailure owner .shutdown
+  if snapshot.heartbeatSequences.isEmpty then
+    return .ok result
+  let deadline ← match ← retainedHeartbeatDeadline owner stream
+      workflowTaskTimeout ingestionTimeMilliseconds deadlineMilliseconds with
+    | .ok deadline => pure deadline
+    | .error error => return .error error
+  match ← stream.waitForTrackingUntil deadline with
+  | .error error => closeAfterLocalActivityFailure owner error
+  | .ok .closed => closeAfterLocalActivityFailure owner .shutdown
+  | .ok .settled => pure (.ok result)
+  | .ok .deadline => pure (.ok (forceRetainedWorkflowTask result))
+
 private partial def driveRetained [Repr FrontendError]
     (owner : RetainedLocalActivityOwner)
     (workflowTaskTimeout : Except String Nat)
     (ingestionTimeMilliseconds : Nat)
-    (driven : Temporal.Workflow.Engine.Drive Output FrontendError)
+    (driven : Temporal.Workflow.Engine.Drive
+      (Temporal.Workflow.Engine.SessionResult State FrontendError)
+      FrontendError)
     (deadlineMilliseconds : Option Nat := none) :
-    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError Output) := do
+    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
+      (Temporal.Workflow.Engine.SessionResult State FrontendError)) := do
   match driven.view with
-  | .complete output => pure (.ok output)
+  | .complete output =>
+      settleRetainedTracking owner workflowTaskTimeout
+        ingestionTimeMilliseconds deadlineMilliseconds output
   | .suspended suspension =>
       let stream ← match ← owner.getOrOpen with
         | .ok (some stream) => pure stream
@@ -164,24 +237,11 @@ private partial def driveRetained [Repr FrontendError]
       | .error error =>
           return ← closeAfterLocalActivityFailure owner error
       | .ok () => pure ()
-      let deadlineMilliseconds ← match deadlineMilliseconds with
-        | some deadline => pure deadline
-        | none =>
-            let timeout ← match workflowTaskTimeout with
-              | .ok timeout => pure timeout
-              | .error detail =>
-                  owner.dispose
-                  return .error (.taskFailure
-                    (malformedWorkflowTaskFailure detail))
-            let startedAt ←
-              if ingestionTimeMilliseconds != 0 then
-                pure ingestionTimeMilliseconds
-              else
-                match ← stream.nowMilliseconds with
-                | .ok current => pure current
-                | .error error =>
-                    return ← closeAfterLocalActivityFailure owner error
-            pure (startedAt + heartbeatDelayMilliseconds timeout)
+      let deadlineMilliseconds ← match ← retainedHeartbeatDeadline owner
+          stream workflowTaskTimeout ingestionTimeMilliseconds
+            deadlineMilliseconds with
+        | .ok deadline => pure deadline
+        | .error error => return .error error
       if suspension.heartbeatCheckpoint.isNone then
         -- Pre-dispatch cancellation reserves its exact marker position, so no
         -- checkpoint is safe until the stream's synchronous synthetic

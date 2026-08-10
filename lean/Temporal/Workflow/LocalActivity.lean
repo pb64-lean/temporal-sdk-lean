@@ -40,16 +40,20 @@ One unit transferred from deterministic Workflow state to the Worker-owned
 Local Activity executor. A cancellation before admission retains the exact
 Core request, including its cancellation policy, so the execution boundary can
 produce the canonical synthetic completion without running the Activity body.
+Cancellation after admission addresses the already accepted execution by the
+same deterministic sequence.
 -/
 inductive Work where
   | execute (request : Request)
   | cancelBeforeStart (request : Request)
+  | cancelAfterStart (request : Request)
 deriving Inhabited
 
 namespace Work
 
 def request : Work → Request
-  | .execute request | .cancelBeforeStart request => request
+  | .execute request | .cancelBeforeStart request | .cancelAfterStart request =>
+      request
 
 end Work
 

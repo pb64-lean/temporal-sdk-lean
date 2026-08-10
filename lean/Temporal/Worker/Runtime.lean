@@ -397,7 +397,9 @@ One registered activity handler: decoded input, the runtime context, and the
 fresh liveness-owned cancellation for exactly this body.  The error channel
 accepts a plain `String` (message-only failure) or a structured
 `Temporal.Payloads.ActivityFailure` carrying failure type, non-retryability,
-details, and an optional next-retry delay.
+details, and an optional next-retry delay. An explicit `.canceled` error carries
+canceled failure metadata; the liveness supervisor separately ensures that a
+server-canceled reply is sent only after Temporal requested cancellation.
 -/
 abbrev ActivityHandler (Input Output : Type) :=
   Input → ActivityContext → Temporal.Cancellation →

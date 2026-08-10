@@ -126,9 +126,13 @@ checkpoint is installed only after Temporal accepts that completion.
 Workflow code can cancel a Local Activity handle before Worker handoff under
 all three Core cancellation policies; this records the canonical cancellation
 marker without registry lookup, admission, or body execution, and replay
-consumes that marker without redispatch. Cancellation requested after Worker
-handoff is not yet propagated to queued or executing work owned by the retained
-stream.
+consumes that marker without redispatch. After Worker handoff,
+`WAIT_CANCELLATION_COMPLETED` signals the exact execution and waits for its
+actual physical terminal result (completion, failure, confirmed cancellation,
+or timeout), `TRY_CANCEL` signals it and resolves the Workflow handle
+immediately, and `ABANDON` resolves immediately without signaling the body.
+Late TRY/ABANDON results remain under exact Worker custody but cannot produce a
+second marker or resolution.
 
 Set `maxConcurrentActivityPollers` on `Runtime.ofConnection` to own more than
 one Activity long poll. It must be positive and no greater than

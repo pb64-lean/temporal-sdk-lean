@@ -403,6 +403,15 @@ private def testFailureConversion : IO Unit := do
         "structured activity failure changed its canonical oneof"
   | _ => fail "structured activity failure omitted ApplicationFailureInfo"
 
+  let canceled := failureOfError <| ActivityError.canceled
+    (some { payloads := #[stringPayload "cleanup-complete"] })
+  match canceled.failure_info with
+  | some (.canceled_failure_info info) =>
+      expect (canceled.«message» == "Activity cancelled" &&
+          info.details.map (·.payloads.size) == some 1)
+        "activity cancellation changed its canonical oneof or details"
+  | _ => fail "activity cancellation omitted CanceledFailureInfo"
+
 def run : IO Unit := do
   testExactInputEnvelope
   testRoundTrip

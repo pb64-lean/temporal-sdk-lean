@@ -121,10 +121,8 @@ private def queuedCancellationRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
   workflow := fun _ => do
-    let handle ← LocalActivity.start {
-      localActivityRequest with
-      cancellation_type := .WAIT_CANCELLATION_COMPLETED
-    }
+    let handle ← LocalActivity.start localActivityRequest
+      .WAIT_CANCELLATION_COMPLETED
     LocalActivity.cancel handle
     let _ ← LocalActivity.await handle
     Workflow.quiesce
@@ -141,6 +139,55 @@ private def heartbeatLocalActivityRegistration : Registered Unit Unit := {
     let _ ← LocalActivity.executeOnce (localActivityRequest
       (activityId := "heartbeat-local-activity"))
     Workflow.quiesce
+}
+
+private def postHandoffCancellationRegistration
+    (policy : Workflow.LocalActivity.CancellationType) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let handle ← LocalActivity.start
+      (localActivityRequest (activityId := "post-handoff-local-activity")) policy
+    let _ ← Timer.sleep {
+      timer_id := "cancel-post-handoff-local-activity"
+      start_to_fire_timeout := some { seconds := 1 }
+    }
+    LocalActivity.cancel handle
+    let _ ← LocalActivity.await handle
+    let _ ← Timer.sleep {
+      timer_id := "keep-tracking-workflow-open"
+      start_to_fire_timeout := some { seconds := 30 }
+    }
+    Workflow.quiesce
+}
+
+private def postHandoffTerminalCancellationRegistration :
+    Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let handle ← LocalActivity.start
+      (localActivityRequest (activityId := "post-handoff-local-activity"))
+      .TRY_CANCEL
+    let _ ← Timer.sleep {
+      timer_id := "cancel-post-handoff-local-activity"
+      start_to_fire_timeout := some { seconds := 1 }
+    }
+    LocalActivity.cancel handle
+    pure ()
+}
+
+private def postHandoffTerminalRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let _ ← LocalActivity.start
+      (localActivityRequest (activityId := "terminal-local-activity"))
+    let _ ← Timer.sleep {
+      timer_id := "cancel-post-handoff-local-activity"
+      start_to_fire_timeout := some { seconds := 1 }
+    }
+    pure ()
 }
 
 private def heartbeatInitialTask : History.WorkflowTask := {
@@ -291,6 +338,158 @@ private def queuedCancellationReplayTask
       }
     ]
   }
+}
+
+private def postHandoffCancellationTask : History.WorkflowTask := {
+  heartbeatInitialTask with
+  task_token := ByteArray.mk #[0x03]
+  previous_started_event_id := 3
+  started_event_id := 8
+  history := some { events := #[
+    {
+      event 4 Temporal.Proto.eventWorkflowTaskCompleted with
+      attributes := some (.workflow_task_completed_event_attributes {
+        scheduled_event_id := 2
+        started_event_id := 3
+        sdk_metadata := some { core_used_flags := #[1] }
+      })
+    },
+    {
+      event 5 Temporal.Proto.eventTimerStarted with
+      attributes := some (.timer_started_event_attributes {
+        timer_id := "cancel-post-handoff-local-activity"
+        start_to_fire_timeout := some { seconds := 1 }
+        workflow_task_completed_event_id := 4
+      })
+    },
+    {
+      event 6 Temporal.Proto.eventTimerFired with
+      attributes := some (.timer_fired_event_attributes {
+        timer_id := "cancel-post-handoff-local-activity"
+        started_event_id := 5
+      })
+    },
+    {
+      event 7 Temporal.Proto.eventWorkflowTaskScheduled with
+      attributes := some (.workflow_task_scheduled_event_attributes {
+        attempt := 1
+      })
+    },
+    {
+      event 8 Temporal.Proto.eventWorkflowTaskStarted with
+      event_time := some { seconds := 1_700_000_008 }
+      attributes := some (.workflow_task_started_event_attributes {
+        scheduled_event_id := 7
+      })
+    }
+  ] }
+}
+
+private def postHandoffTrackingTask
+    (marker : Temporal.Workflow.LocalActivity.RecordMarkerAttributes) :
+    History.WorkflowTask := {
+  heartbeatInitialTask with
+  task_token := ByteArray.mk #[0x04]
+  previous_started_event_id := 8
+  started_event_id := 13
+  history := some { events := #[
+    {
+      event 9 Temporal.Proto.eventWorkflowTaskCompleted with
+      attributes := some (.workflow_task_completed_event_attributes {
+        scheduled_event_id := 7
+        started_event_id := 8
+      })
+    },
+    {
+      event 10 Temporal.Proto.eventMarkerRecorded with
+      attributes := some (.marker_recorded_event_attributes {
+        marker_name := marker.marker_name
+        details := marker.details
+        workflow_task_completed_event_id := 9
+        header := marker.header
+        failure := marker.failure
+      })
+    },
+    {
+      event 11 Temporal.Proto.eventTimerStarted with
+      attributes := some (.timer_started_event_attributes {
+        timer_id := "keep-tracking-workflow-open"
+        start_to_fire_timeout := some { seconds := 30 }
+        workflow_task_completed_event_id := 9
+      })
+    },
+    {
+      event 12 Temporal.Proto.eventWorkflowTaskScheduled with
+      attributes := some (.workflow_task_scheduled_event_attributes {
+        attempt := 1
+      })
+    },
+    {
+      event 13 Temporal.Proto.eventWorkflowTaskStarted with
+      event_time := some { seconds := 1_700_000_013 }
+      attributes := some (.workflow_task_started_event_attributes {
+        scheduled_event_id := 12
+      })
+    }
+  ] }
+}
+
+private def postHandoffRepeatedTrackingTask : History.WorkflowTask := {
+  heartbeatInitialTask with
+  task_token := ByteArray.mk #[0x05]
+  previous_started_event_id := 13
+  started_event_id := 16
+  history := some { events := #[
+    {
+      event 14 Temporal.Proto.eventWorkflowTaskCompleted with
+      attributes := some (.workflow_task_completed_event_attributes {
+        scheduled_event_id := 12
+        started_event_id := 13
+      })
+    },
+    {
+      event 15 Temporal.Proto.eventWorkflowTaskScheduled with
+      attributes := some (.workflow_task_scheduled_event_attributes {
+        attempt := 1
+      })
+    },
+    {
+      event 16 Temporal.Proto.eventWorkflowTaskStarted with
+      event_time := some { seconds := 1_700_000_016 }
+      attributes := some (.workflow_task_started_event_attributes {
+        scheduled_event_id := 15
+      })
+    }
+  ] }
+}
+
+private def postHandoffWaitCompletionTask : History.WorkflowTask := {
+  heartbeatInitialTask with
+  task_token := ByteArray.mk #[0x06]
+  previous_started_event_id := 8
+  started_event_id := 11
+  history := some { events := #[
+    {
+      event 9 Temporal.Proto.eventWorkflowTaskCompleted with
+      attributes := some (.workflow_task_completed_event_attributes {
+        scheduled_event_id := 7
+        started_event_id := 8
+      })
+    },
+    {
+      event 10 Temporal.Proto.eventWorkflowTaskScheduled with
+      attributes := some (.workflow_task_scheduled_event_attributes {
+        attempt := 1
+      })
+    },
+    {
+      event 11 Temporal.Proto.eventWorkflowTaskStarted with
+      event_time := some { seconds := 1_700_000_011 }
+      attributes := some (.workflow_task_started_event_attributes {
+        scheduled_event_id := 10
+      })
+    }
+  ] }
 }
 
 private def registeredTask
@@ -872,6 +1071,408 @@ private def testRetainedLocalActivityHeartbeat : IO Unit := do
   finished.publish
   started.retained.dispose
 
+private def testTryCancelPhysicalTrackingHeartbeats : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let cancellationSeen : IO.Promise (Option Unit) ← IO.Promise.new
+  let release : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyReturned : IO.Promise (Option Unit) ← IO.Promise.new
+  let calls ← IO.mkRef (0 : Nat)
+  let clock ← IO.mkRef (100 : Nat)
+  let clockReads ← IO.mkRef (0 : Nat)
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun input _ cancellation => do
+          calls.modify (· + 1)
+          entered.resolve (some ())
+          while !(← release.isResolved) do
+            if ← cancellation.isCancelled then
+              unless ← cancellationSeen.isResolved do
+                cancellationSeen.resolve (some ())
+            IO.sleep 0
+          bodyReturned.resolve (some ())
+          pure (.ok input)) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (config := { pollIntervalMilliseconds := 1 }) (effects := {
+      nowMilliseconds := do
+        clockReads.modify (· + 1)
+        clock.get
+      wallTime := pure { seconds := 1_800_000_000 }
+    })
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend :=
+      (postHandoffCancellationRegistration .TRY_CANCEL).frontend
+    localActivities := some executor
+  }
+  let some start := installed.startRetainedWithContext?
+    | fail "TRY_CANCEL fixture omitted retained execution"
+  let shutdown ← Temporal.Cancellation.create
+  let started ← match ← start {
+      task := heartbeatInitialTask
+      shutdown
+      ingestionTimeMilliseconds := 1
+    } with
+    | .ok started => pure started
+    | .error _ => fail "TRY_CANCEL initial heartbeat failed"
+  awaitSignal entered
+  unless started.reply.forceCreateNewWorkflowTask &&
+      started.reply.commands.size == 1 &&
+      started.reply.commands[0]!.command_type ==
+        Temporal.Proto.commandStartTimer do
+    fail "TRY_CANCEL initial heartbeat changed its Timer checkpoint"
+  started.publish
+
+  let some advance := started.retained.advanceWithContext?
+    | fail "TRY_CANCEL session omitted contextual advance"
+  clock.set 300
+  clockReads.set 0
+  let canceled ← match ← advance {
+      task := postHandoffCancellationTask
+      shutdown
+      ingestionTimeMilliseconds := 200
+    } with
+    | .ok attempt => pure attempt
+    | .error _ => fail "TRY_CANCEL cancellation Workflow Task failed"
+  unless canceled.reply.forceCreateNewWorkflowTask &&
+      canceled.reply.commands.size == 2 &&
+      canceled.reply.commands[0]!.command_type ==
+        Temporal.Proto.commandRecordMarker &&
+      canceled.reply.commands[1]!.command_type ==
+        Temporal.Proto.commandStartTimer do
+    fail "TRY_CANCEL tracking deadline was not a publishable forced reply"
+  unless (← clockReads.get) == 1 do
+    fail "TRY_CANCEL cancellation deadline was not derived from ingestion time"
+  awaitSignal cancellationSeen
+  let marker ← localActivityMarkerAttributes canceled.reply
+  canceled.publish
+
+  clock.set 500
+  clockReads.set 0
+  let repeated ← match ← advance {
+      task := postHandoffTrackingTask marker
+      shutdown
+      ingestionTimeMilliseconds := 400
+    } with
+    | .ok attempt => pure attempt
+    | .error _ => fail "TRY_CANCEL replacement tracking heartbeat failed"
+  unless repeated.reply.forceCreateNewWorkflowTask &&
+      repeated.reply.commands.isEmpty do
+    fail "TRY_CANCEL physical custody did not repeat across replacement tasks"
+  unless (← clockReads.get) == 1 do
+    fail "TRY_CANCEL replacement deadline ignored its ingestion timestamp"
+  repeated.publish
+
+  release.resolve (some ())
+  awaitSignal bodyReturned
+  clock.set 500
+  let settled ← match ← advance {
+      task := postHandoffRepeatedTrackingTask
+      shutdown
+      ingestionTimeMilliseconds := 600
+    } with
+    | .ok attempt => pure attempt
+    | .error _ => fail "TRY_CANCEL settled replacement Workflow Task failed"
+  unless !settled.reply.forceCreateNewWorkflowTask &&
+      settled.reply.commands.isEmpty do
+    fail "TRY_CANCEL settlement did not stop forced replacement tasks"
+  settled.publish
+  unless (← calls.get) == 1 do
+    fail "TRY_CANCEL replacement tasks redispatched physical execution"
+  started.retained.dispose
+
+private def testTerminalReplyDoesNotWaitForTryTracking : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let cancellationSeen : IO.Promise (Option Unit) ← IO.Promise.new
+  let release : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyReturned : IO.Promise (Option Unit) ← IO.Promise.new
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun input _ cancellation => do
+          try
+            entered.resolve (some ())
+            while !(← release.isResolved) do
+              if ← cancellation.isCancelled then
+                unless ← cancellationSeen.isResolved do
+                  cancellationSeen.resolve (some ())
+              IO.sleep 0
+            pure (.ok input)
+          finally
+            bodyReturned.resolve (some ())) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (config := { pollIntervalMilliseconds := 1 }) (effects := {
+      nowMilliseconds := pure 300
+      wallTime := pure { seconds := 1_800_000_000 }
+    })
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := postHandoffTerminalCancellationRegistration.frontend
+    localActivities := some executor
+  }
+  let some start := installed.startRetainedWithContext?
+    | fail "terminal TRY fixture omitted retained execution"
+  let shutdown ← Temporal.Cancellation.create
+  let started ← match ← start {
+      task := heartbeatInitialTask
+      shutdown
+      ingestionTimeMilliseconds := 1
+    } with
+    | .ok started => pure started
+    | .error _ => fail "terminal TRY initial heartbeat failed"
+  awaitSignal entered
+  started.publish
+  let some advance := started.retained.advanceWithContext?
+    | fail "terminal TRY session omitted contextual advance"
+  let terminal ← match ← advance {
+      task := postHandoffCancellationTask
+      shutdown
+      ingestionTimeMilliseconds := 200
+    } with
+    | .ok attempt => pure attempt
+    | .error _ => fail "terminal TRY cancellation task failed"
+  unless !terminal.reply.forceCreateNewWorkflowTask &&
+      terminal.reply.commands.size == 2 &&
+      terminal.reply.commands[0]!.command_type ==
+        Temporal.Proto.commandRecordMarker &&
+      terminal.reply.commands[1]!.command_type ==
+        Temporal.Proto.commandCompleteWorkflowExecution do
+    fail "terminal reply waited for TRY physical tracking or changed command order"
+  awaitSignal cancellationSeen
+  if ← bodyReturned.isResolved then
+    fail "terminal TRY fixture settled physically before its terminal reply"
+  terminal.publish
+  release.resolve (some ())
+  awaitSignal bodyReturned
+  started.retained.dispose
+
+private def testTerminalPromptlyCancelsAcceptedExecution : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let cancellationSeen : IO.Promise (Option Unit) ← IO.Promise.new
+  let release : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyReturned : IO.Promise (Option Unit) ← IO.Promise.new
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun _ _ cancellation => do
+          entered.resolve (some ())
+          while !(← cancellation.isCancelled) do IO.sleep 0
+          cancellationSeen.resolve (some ())
+          awaitSignal release
+          bodyReturned.resolve (some ())
+          pure (.error (.canceled none))) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (config := { pollIntervalMilliseconds := 1 }) (effects := {
+      nowMilliseconds := pure 300
+      wallTime := pure { seconds := 1_800_000_000 }
+    })
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := postHandoffTerminalRegistration.frontend
+    localActivities := some executor
+  }
+  let some start := installed.startRetainedWithContext?
+    | fail "terminal accepted-execution fixture omitted retained execution"
+  let shutdown ← Temporal.Cancellation.create
+  let started ← match ← start {
+      task := heartbeatInitialTask
+      shutdown
+      ingestionTimeMilliseconds := 1
+    } with
+    | .ok started => pure started
+    | .error _ => fail "terminal accepted-execution initial task failed"
+  awaitSignal entered
+  started.publish
+  let some advance := started.retained.advanceWithContext?
+    | fail "terminal accepted-execution session omitted contextual advance"
+  let terminal ← match ← advance {
+      task := postHandoffCancellationTask
+      shutdown
+      ingestionTimeMilliseconds := 200
+    } with
+    | .ok attempt => pure attempt
+    | .error _ => fail "terminal accepted-execution task failed"
+  unless !terminal.reply.forceCreateNewWorkflowTask &&
+      terminal.reply.commands.size == 1 &&
+      terminal.reply.commands[0]!.command_type ==
+        Temporal.Proto.commandCompleteWorkflowExecution do
+    fail "terminal accepted-execution reply waited for Local Activity custody"
+  awaitSignal cancellationSeen
+  if ← bodyReturned.isResolved then
+    fail "terminal reply waited for accepted Local Activity settlement"
+  terminal.publish
+  release.resolve (some ())
+  awaitSignal bodyReturned
+  started.retained.dispose
+
+private def testAbandonDoesNotTrackPhysically : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let release : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyReturned : IO.Promise (Option Unit) ← IO.Promise.new
+  let cancellationSeen ← IO.mkRef false
+  let clock ← IO.mkRef (100 : Nat)
+  let clockReads ← IO.mkRef (0 : Nat)
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun input _ cancellation => do
+          entered.resolve (some ())
+          while !(← release.isResolved) do
+            if ← cancellation.isCancelled then cancellationSeen.set true
+            IO.sleep 0
+          bodyReturned.resolve (some ())
+          pure (.ok input)) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (config := { pollIntervalMilliseconds := 1 }) (effects := {
+      nowMilliseconds := do
+        clockReads.modify (· + 1)
+        clock.get
+      wallTime := pure { seconds := 1_800_000_000 }
+    })
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := (postHandoffCancellationRegistration .ABANDON).frontend
+    localActivities := some executor
+  }
+  let some start := installed.startRetainedWithContext?
+    | fail "ABANDON fixture omitted retained execution"
+  let shutdown ← Temporal.Cancellation.create
+  let started ← match ← start {
+      task := heartbeatInitialTask
+      shutdown
+      ingestionTimeMilliseconds := 1
+    } with
+    | .ok started => pure started
+    | .error _ => fail "ABANDON initial heartbeat failed"
+  awaitSignal entered
+  started.publish
+  let some advance := started.retained.advanceWithContext?
+    | fail "ABANDON session omitted contextual advance"
+  clock.set 300
+  clockReads.set 0
+  let canceled ← match ← advance {
+      task := postHandoffCancellationTask
+      shutdown
+      ingestionTimeMilliseconds := 200
+    } with
+    | .ok attempt => pure attempt
+    | .error _ => fail "ABANDON cancellation Workflow Task failed"
+  unless !canceled.reply.forceCreateNewWorkflowTask &&
+      canceled.reply.commands.size == 2 &&
+      canceled.reply.commands[0]!.command_type ==
+        Temporal.Proto.commandRecordMarker &&
+      canceled.reply.commands[1]!.command_type ==
+        Temporal.Proto.commandStartTimer do
+    fail "ABANDON waited for physical custody or changed its reply"
+  unless (← clockReads.get) == 0 do
+    fail "ABANDON consulted a physical tracking deadline"
+  IO.sleep 0
+  if ← cancellationSeen.get then
+    fail "ABANDON signaled the accepted Local Activity body"
+  canceled.publish
+  release.resolve (some ())
+  awaitSignal bodyReturned
+  started.retained.dispose
+
+private def testWaitCancellationRemainsEngineSuspended : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let cancellationSeen : IO.Promise (Option Unit) ← IO.Promise.new
+  let release : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyReturned : IO.Promise (Option Unit) ← IO.Promise.new
+  let clock ← IO.mkRef (100 : Nat)
+  let clockReads ← IO.mkRef (0 : Nat)
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun _ _ cancellation => do
+          entered.resolve (some ())
+          while !(← release.isResolved) do
+            if ← cancellation.isCancelled then
+              unless ← cancellationSeen.isResolved do
+                cancellationSeen.resolve (some ())
+            IO.sleep 0
+          bodyReturned.resolve (some ())
+          pure (.error (.canceled none))) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (config := { pollIntervalMilliseconds := 1 }) (effects := {
+      nowMilliseconds := do
+        clockReads.modify (· + 1)
+        clock.get
+      wallTime := pure { seconds := 1_800_000_000 }
+    })
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := (postHandoffCancellationRegistration
+      .WAIT_CANCELLATION_COMPLETED).frontend
+    localActivities := some executor
+  }
+  let some start := installed.startRetainedWithContext?
+    | fail "WAIT fixture omitted retained execution"
+  let shutdown ← Temporal.Cancellation.create
+  let started ← match ← start {
+      task := heartbeatInitialTask
+      shutdown
+      ingestionTimeMilliseconds := 1
+    } with
+    | .ok started => pure started
+    | .error _ => fail "WAIT initial heartbeat failed"
+  awaitSignal entered
+  started.publish
+  let some advance := started.retained.advanceWithContext?
+    | fail "WAIT session omitted contextual advance"
+  clock.set 300
+  clockReads.set 0
+  let waiting ← match ← advance {
+      task := postHandoffCancellationTask
+      shutdown
+      ingestionTimeMilliseconds := 200
+    } with
+    | .ok attempt => pure attempt
+    | .error _ => fail "WAIT cancellation heartbeat failed"
+  unless waiting.reply.forceCreateNewWorkflowTask &&
+      waiting.reply.commands.isEmpty do
+    fail "WAIT cancellation escaped Engine suspension semantics"
+  unless (← clockReads.get) == 1 do
+    fail "WAIT suspension ignored its ingestion-based heartbeat deadline"
+  awaitSignal cancellationSeen
+  waiting.publish
+
+  release.resolve (some ())
+  awaitSignal bodyReturned
+  clock.set 300
+  let completed ← match ← advance {
+      task := postHandoffWaitCompletionTask
+      shutdown
+      ingestionTimeMilliseconds := 400
+    } with
+    | .ok attempt => pure attempt
+    | .error _ => fail "WAIT physical completion Workflow Task failed"
+  unless !completed.reply.forceCreateNewWorkflowTask &&
+      completed.reply.commands.size == 2 &&
+      completed.reply.commands[0]!.command_type ==
+        Temporal.Proto.commandRecordMarker &&
+      completed.reply.commands[1]!.command_type ==
+        Temporal.Proto.commandStartTimer do
+    fail "WAIT actual terminal result changed its deferred marker reply"
+  let completion ← localActivityMarker completed.reply
+  unless completion.data.complete_time.isSome do
+    fail "WAIT physical completion omitted its completion time"
+  match completion.result.status with
+  | some (.cancelled _) => pure ()
+  | _ => fail "WAIT physical cancellation did not produce a terminal marker"
+  completed.publish
+  started.retained.dispose
+
 private def testRuntimeRetainsHeartbeatOwnerAcrossStickyPoll : IO Unit := do
   let entered : IO.Promise (Option Unit) ← IO.Promise.new
   let release : IO.Promise (Option Unit) ← IO.Promise.new
@@ -1381,6 +1982,11 @@ def run : IO Unit := do
   testLocalActivityObservesWorkerShutdown
   testRetainedAdaptationPublication
   testRetainedLocalActivityHeartbeat
+  testTryCancelPhysicalTrackingHeartbeats
+  testTerminalReplyDoesNotWaitForTryTracking
+  testTerminalPromptlyCancelsAcceptedExecution
+  testAbandonDoesNotTrackPhysically
+  testWaitCancellationRemainsEngineSuspended
   testRuntimeRetainsHeartbeatOwnerAcrossStickyPoll
   testDrivenRetainedLocalActivityTransactionality
   testProtocolMessageAdaptation

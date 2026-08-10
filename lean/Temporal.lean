@@ -68,8 +68,8 @@ replay foundation. The Worker supports bounded sticky execution with
 incremental replay and full-history cache-miss recovery.
 The Local Activity foundation provides Core-compatible durable markers, typed
 registration, bounded local retry execution, and retained streaming ownership
-across forced heartbeat Workflow Tasks. Pre-handoff cancellation is durable;
-propagating cancellation after Worker handoff remains unfinished.
+across forced heartbeat Workflow Tasks, including durable pre-handoff and
+policy-correct retained in-flight cancellation.
 The Workflow boundary includes canonical protocol-message Update delivery and
 synchronous acceptance, rejection, and completion handling, plus durable
 patch/deprecation decisions for replay-compatible Workflow code evolution.

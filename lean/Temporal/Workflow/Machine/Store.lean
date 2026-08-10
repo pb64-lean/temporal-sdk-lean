@@ -102,6 +102,8 @@ structure Store where
   lastWorkflowTaskCompletedEventId : Option Activation.EventId
   localActivityActivation : Option LocalActivityActivation
   pendingLocalActivityCancellations : Array Activation.OperationSeq
+  /-- Replay cancellation actions retained in their original action order. -/
+  replayLocalActivityCancellations : Array Activation.OperationSeq
 
 structure Allocation where
   store : Store
@@ -184,6 +186,7 @@ def empty : Store := {
   lastWorkflowTaskCompletedEventId := none
   localActivityActivation := none
   pendingLocalActivityCancellations := #[]
+  replayLocalActivityCancellations := #[]
 }
 
 /-- Number of positions currently reserved in the deferred command plan. -/
@@ -329,6 +332,17 @@ private def terminalIsOpen (store : Store) : Bool :=
   | .open => true
   | _ => false
 
+private def isPlannedTerminal : PlannedCommand → Bool
+  | .ready intent => (Terminal.TerminalIntent.ofCommand? intent).isSome
+  | _ => false
+
+/--
+Whether Workflow code has selected a terminal command, or History has already
+advanced the terminal machine beyond its open state.
+-/
+def isTerminating (store : Store) : Bool :=
+  !terminalIsOpen store || store.commandPlan.any isPlannedTerminal
+
 private def localActivityJobs
     (seq : Activation.OperationSeq)
     (transition : Temporal.Workflow.Machine.LocalActivity.Transition) :
@@ -374,7 +388,8 @@ private def projectReplayLocalActivityHead
   let some recorded := activation.recorded[activation.nextRecorded]?
     | return none
   let some index := findIndex? store.localActivities fun entry =>
-      entry.machine.state == .replayWaiting &&
+      (entry.machine.state == .replayWaiting ||
+        entry.machine.state == .replayCancellationWaiting) &&
         entry.machine.request.seq == recorded.data.seq
     | return none
   let some entry := store.localActivities[index]?
@@ -392,6 +407,8 @@ private def projectReplayLocalActivityHead
     localActivityActivation := some {
       activation with nextRecorded := activation.nextRecorded + 1
     }
+    replayLocalActivityCancellations :=
+      store.replayLocalActivityCancellations.filter (· != entry.seq)
   }
   pure (some (enqueueJobs projected jobs))
 
@@ -406,9 +423,10 @@ private def projectReplayLocalActivitiesLoop :
 
 /--
 Project the maximal recorded-order prefix whose Local Activity requests have
-already been recreated. The ledger length is an explicit recursion bound, so
-each successful step consumes exactly one marker and malformed input cannot
-turn projection into an unbounded search.
+already been recreated, including requests with remembered replay cancellation.
+The ledger length is an explicit recursion bound, so each successful step
+consumes exactly one marker and malformed input cannot turn projection into an
+unbounded search.
 -/
 private def projectReplayLocalActivities
     (store : Store) : Except Error Store := do
@@ -419,15 +437,45 @@ private def projectReplayLocalActivities
 
 private def queueUnresolvedReplayLocalActivities
     (store : Store) : Except Error Store := do
+  let remembered := store.replayLocalActivityCancellations
+  let store := { store with replayLocalActivityCancellations := #[] }
+  let store ← remembered.foldlM (fun current seq => do
+    let some index := localActivityIndexBySeq? current seq
+      | throw (.missingOperation .localActivity seq)
+    let some entry := current.localActivities[index]?
+      | throw (.missingOperation .localActivity seq)
+    match entry.machine.state with
+    | .resolved => pure current
+    | .replayCancellationWaiting =>
+        let transition ← match
+            Temporal.Workflow.Machine.LocalActivity.reachLive entry.machine with
+          | .ok transition => pure transition
+          | .error error => throw (.localActivity error)
+        unless transition.cancellationQueued &&
+            transition.cancellationMarkerReserved do
+          throw (.planStateMismatch .localActivity seq)
+        pure {
+          current with
+          localActivities := current.localActivities.set! index {
+            entry with machine := transition.machine
+          }
+          pendingLocalActivityCancellations :=
+            current.pendingLocalActivityCancellations.push seq
+          commandPlan :=
+            current.commandPlan.push (.reservedLocalActivityCancellation seq)
+        }
+    | _ => throw (.planStateMismatch .localActivity seq)) store
   let localActivities ← store.localActivities.mapM fun entry => do
-    if entry.machine.state != .replayWaiting then
-      pure entry
-    else
-      let transition ← match
-          Temporal.Workflow.Machine.LocalActivity.reachLive entry.machine with
-        | .ok transition => pure transition
-        | .error error => throw (.localActivity error)
-      pure { entry with machine := transition.machine }
+    match entry.machine.state with
+    | .replayWaiting =>
+        let transition ← match
+            Temporal.Workflow.Machine.LocalActivity.reachLive entry.machine with
+          | .ok transition => pure transition
+          | .error error => throw (.localActivity error)
+        pure { entry with machine := transition.machine }
+    | .replayCancellationWaiting =>
+        throw (.planStateMismatch .localActivity entry.seq)
+    | _ => pure entry
   pure { store with localActivities }
 
 /--
@@ -504,10 +552,12 @@ def createLocalActivity
 
 /--
 Request cancellation of one retained Local Activity. A live request that has
-not crossed the execution boundary is retained in cancellation-action order;
-its next drain produces synthetic-cancellation work ahead of ordinary body
-execution. Replay cancellation remains marker-driven and contributes no live
-work.
+not crossed the execution boundary produces synthetic-cancellation work. A
+request already owned by the Worker produces one exact-sequence cancellation
+control, with marker reservation determined by its cancellation policy. Replay
+remembers cancellation action order without producing live work; a recorded
+marker still wins, while a markerless request is canceled before redispatch at
+the live frontier.
 -/
 def cancelLocalActivity
     (store : Store) (seq : Activation.OperationSeq) : Except Error Store := do
@@ -529,8 +579,13 @@ def cancelLocalActivity
         store.pendingLocalActivityCancellations.push seq
       else
         store.pendingLocalActivityCancellations
+    replayLocalActivityCancellations :=
+      if transition.replayCancellationRemembered then
+        store.replayLocalActivityCancellations.push seq
+      else
+        store.replayLocalActivityCancellations
     commandPlan :=
-      if transition.cancellationQueued then
+      if transition.cancellationMarkerReserved then
         store.commandPlan.push (.reservedLocalActivityCancellation seq)
       else
         store.commandPlan
@@ -910,10 +965,17 @@ def emitProtocol
 ## Local Activity execution boundary
 -/
 
-/-- Number of live or replayed Local Activities not yet resolved. -/
+/--
+Number of Local Activities which still block Workflow Task completion. Once a
+terminal command is selected, only a synthetic cancellation whose marker has
+already reserved a command-plan position remains blocking; ordinary queued or
+worker-owned execution is abandoned with the Workflow execution.
+-/
 def outstandingLocalActivityCount (store : Store) : Nat :=
   store.localActivities.foldl (fun count entry =>
-    if Temporal.Workflow.Machine.LocalActivity.isResolved entry.machine then
+    if Temporal.Workflow.Machine.LocalActivity.isResolved entry.machine ||
+        (isTerminating store && !store.commandPlan.any
+          (isReservedLocalActivityCancellation entry.seq)) then
       count
     else
       count + 1) 0
@@ -922,13 +984,20 @@ def outstandingLocalActivityCount (store : Store) : Nat :=
 Transfer every newly queued live operation to one external owner. Cancellations
 are returned first in cancellation-action order, followed by body executions
 in scheduling order. Entries already executing are never returned again, and
-resolved entries remain retained for duplicate-completion diagnosis.
+resolved entries remain retained for duplicate-completion diagnosis. Once a
+terminal command is selected, only cancellation work backed by an existing
+marker reservation is transferred; ordinary bodies and unreserved controls no
+longer affect the closing execution.
 -/
 def drainLocalActivityWork (store : Store) : Except Error LocalActivityDrain := do
+  let terminating := isTerminating store
   let pendingCancellations := store.pendingLocalActivityCancellations
   let store := { store with pendingLocalActivityCancellations := #[] }
   let (store, cancellationWork) ← pendingCancellations.foldlM
     (fun (current : Store × Array Workflow.LocalActivity.Work) seq => do
+      if terminating && !current.1.commandPlan.any
+          (isReservedLocalActivityCancellation seq) then
+        return current
       let some index := localActivityIndexBySeq? current.1 seq
         | throw (.missingOperation .localActivity seq)
       let some entry := current.1.localActivities[index]?
@@ -941,7 +1010,7 @@ def drainLocalActivityWork (store : Store) : Except Error LocalActivityDrain := 
         | throw (.planStateMismatch .localActivity entry.seq)
       match work with
       | .execute _ => throw (.planStateMismatch .localActivity entry.seq)
-      | .cancelBeforeStart _ =>
+      | .cancelBeforeStart _ | .cancelAfterStart _ =>
           let updated := { current.1 with
             localActivities := current.1.localActivities.set! index {
               entry with machine := transition.machine
@@ -950,7 +1019,7 @@ def drainLocalActivityWork (store : Store) : Except Error LocalActivityDrain := 
           pure (updated, current.2.push work)) (store, #[])
   let (store, work) ← store.localActivities.foldlM
     (fun (current : Store × Array Workflow.LocalActivity.Work) entry => do
-      if entry.machine.state != .queued then
+      if terminating || entry.machine.state != .queued then
         pure current
       else
         let transition ← match Temporal.Workflow.Machine.LocalActivity.drain
@@ -960,7 +1029,7 @@ def drainLocalActivityWork (store : Store) : Except Error LocalActivityDrain := 
         let some work := transition.work
           | throw (.planStateMismatch .localActivity entry.seq)
         match work with
-        | .cancelBeforeStart _ =>
+        | .cancelBeforeStart _ | .cancelAfterStart _ =>
             throw (.planStateMismatch .localActivity entry.seq)
         | .execute _ =>
             let some index := localActivityIndexBySeq? current.1 entry.seq
@@ -1064,8 +1133,10 @@ def checkpointLocalActivityActivation
   }
 
 /--
-Close the current ledger after Workflow code and all live executions settle.
-Every replay marker must have been consumed and no execution may remain owned.
+Close the current ledger after Workflow code and all required live executions
+settle. Every replay marker must have been consumed. A terminal selection may
+abandon unresolved Local Activities, except that a previously reserved
+synthetic cancellation marker must be filled before closure.
 -/
 def finishLocalActivityActivation
     (store : Store) : Except Error LocalActivityFinish := do
@@ -1074,9 +1145,10 @@ def finishLocalActivityActivation
   let remaining := activation.recorded.size - activation.nextRecorded
   unless remaining == 0 do
     throw (.localActivityReplayMarkersRemaining remaining)
-  if activation.replaying then
+  if activation.replaying && !isTerminating store then
     if let some entry := store.localActivities.find? fun entry =>
-        entry.machine.state == .replayWaiting then
+        entry.machine.state == .replayWaiting ||
+          entry.machine.state == .replayCancellationWaiting then
       throw (.localActivityReplayMarkerMissing entry.seq)
   let outstanding := outstandingLocalActivityCount store
   unless outstanding == 0 do

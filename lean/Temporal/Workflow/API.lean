@@ -447,18 +447,25 @@ deriving BEq, Repr
 
 /--
 Queue one generated SDK Core Local Activity request. The operation sequence is
-owned by the Workflow scheduler; callers should leave the generated `seq`
-field at zero.
+owned by the Workflow scheduler, and the SDK-owned cancellation argument
+deliberately defaults to `WAIT_CANCELLATION_COMPLETED` rather than protobuf's
+zero-valued `TRY_CANCEL`. Callers should leave the generated `seq` and
+`cancellation_type` fields at zero and select non-default policy here.
 -/
-def start (request : Request) : StatefulWorkflow Shared Handle :=
+def start
+    (request : Request)
+    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
+    StatefulWorkflow Shared Handle :=
+  let request := { request with cancellation_type := cancellationType }
   ⟨fun next =>
     .allocateOperation .localActivity fun seq =>
       .emit (.createLocalActivity seq request) (next ⟨seq⟩)⟩
 
 /--
-Request cancellation of a Local Activity through its Core policy. The current
-Worker implements this while the request is still owned by the deterministic
-queue; in-flight policy handling requires retained long-Workflow-Task work.
+Request cancellation of a Local Activity through its Core policy. The Worker
+applies the policy both before and after execution handoff. In-flight WAIT and
+TRY signal the exact body, while ABANDON detaches the Workflow result without
+signaling it.
 -/
 def cancel (handle : Handle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelLocalActivity handle.seq) (next ())⟩
@@ -468,9 +475,11 @@ def await (handle : Handle) :
   ⟨fun next => .waitLocalActivity handle.seq next⟩
 
 /-- Execute one attempt group, exposing a durable-backoff resolution directly. -/
-def executeOnce (request : Request) :
+def executeOnce
+    (request : Request)
+    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
     StatefulWorkflow Shared Activation.LocalActivityResolution := do
-  let handle ← start request
+  let handle ← start request cancellationType
   await handle
 
 private def malformedResolution (detail : String) :
@@ -492,9 +501,11 @@ Execute a Local Activity through any durable backoff requested by SDK Core.
 Each durable wait is an ordinary Temporal Timer, followed by a fresh global
 operation sequence carrying Core's next attempt and original schedule time.
 -/
-partial def execute (request : Request) :
+partial def execute
+    (request : Request)
+    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
     StatefulWorkflow Shared Activation.LocalActivityResolution := do
-  let handle ← start request
+  let handle ← start request cancellationType
   let resolution ← await handle
   match resolution.status with
   | some (.backoff backoff) =>
@@ -508,11 +519,11 @@ partial def execute (request : Request) :
         match timer with
         | .fired =>
             execute {
-              request with
-              seq := 0
-              attempt := backoff.attempt
-              original_schedule_time := backoff.original_schedule_time
-            }
+                request with
+                seq := 0
+                attempt := backoff.attempt
+                original_schedule_time := backoff.original_schedule_time
+              } cancellationType
         | .canceled =>
             malformedResolution "private durable-backoff timer was canceled"
   | some (.completed _) | some (.failed _) | some (.cancelled _) =>

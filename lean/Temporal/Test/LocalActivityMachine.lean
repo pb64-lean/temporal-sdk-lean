@@ -238,7 +238,7 @@ private def testCancellationBeforeStart : IO Unit := do
       createLive policyRequest
     let requested ← getOk "cancellation before start" (cancel machine)
     expect (requested.machine.state == .cancellationQueued &&
-        requested.cancellationQueued)
+        requested.cancellationQueued && requested.cancellationMarkerReserved)
       "pre-dispatch cancellation was not queued"
     expect requested.work.isNone
       "cancellation transition crossed the execution boundary"
@@ -246,7 +246,8 @@ private def testCancellationBeforeStart : IO Unit := do
     let duplicate ← getOk "duplicate cancellation" <|
       cancel requested.machine
     expect (duplicate.machine.state == .cancellationQueued &&
-        !duplicate.cancellationQueued)
+        !duplicate.cancellationQueued &&
+        !duplicate.cancellationMarkerReserved)
       "duplicate cancellation queued duplicate work"
 
     let drained ← getOk "drain queued cancellation" <|
@@ -259,10 +260,11 @@ private def testCancellationBeforeStart : IO Unit := do
             canceledRequest.cancellation_type == policy)
           "cancellation work changed the Core request or policy"
     | _ => fail "queued cancellation did not drain as cancellation work"
-    expectError
-      (cancel drained.machine)
-      (.illegalTransition .cancel .cancellationExecuting)
-      "cancellation after execution ownership"
+    let duplicate ← getOk "duplicate executing cancellation" <|
+      cancel drained.machine
+    expect (duplicate.machine.state == .cancellationExecuting &&
+        !duplicate.cancellationQueued && duplicate.work.isNone)
+      "duplicate executing cancellation was not idempotent"
     expectError
       (drain drained.machine)
       (.illegalTransition .drain .cancellationExecuting)
@@ -302,16 +304,117 @@ private def testCancellationBeforeStart : IO Unit := do
   let replaying ← getOk "replay cancellation creation" <|
     createReplay request
   let replayCanceled ← getOk "replay cancellation" (cancel replaying)
-  expect (replayCanceled.machine.state == .replayWaiting &&
+  expect (replayCanceled.machine.state == .replayCancellationWaiting &&
+      replayCanceled.replayCancellationRemembered &&
       !replayCanceled.cancellationQueued && replayCanceled.work.isNone)
-    "replay cancellation escaped its marker-driven state"
+    "replay cancellation was not remembered without live work"
+  let replayDuplicate ← getOk "duplicate replay cancellation" <|
+    cancel replayCanceled.machine
+  expect (replayDuplicate.machine.state == .replayCancellationWaiting &&
+      !replayDuplicate.replayCancellationRemembered)
+    "duplicate replay cancellation was remembered twice"
   let replayed ← getOk "replay after cancellation" <|
-    replay replayCanceled.machine (62, completion)
+    replay replayDuplicate.machine (62, completion)
   let resolvedCanceled ← getOk "resolved cancellation" <|
     cancel replayed.machine
   expect (resolvedCanceled.machine.state == .resolved &&
       !resolvedCanceled.cancellationQueued && resolvedCanceled.work.isNone)
     "resolved cancellation was not an idempotent no-op"
+
+  let redispatchedReplay ← getOk "replay cancellation redispatch creation" <|
+    createReplay request
+  let redispatchedReplay ← getOk "remember redispatch cancellation" <|
+    cancel redispatchedReplay
+  let live ← getOk "canceled replay reaches live frontier" <|
+    reachLive redispatchedReplay.machine
+  expect (live.machine.state == .cancellationQueued &&
+      live.cancellationQueued && live.cancellationMarkerReserved)
+    "markerless replay cancellation did not become reserved live work"
+  let live ← getOk "drain canceled replay at live frontier" <|
+    drain live.machine
+  match live.work with
+  | some (.cancelBeforeStart canceledRequest) =>
+      expect (canceledRequest.seq == request.seq)
+        "canceled replay redispatch changed its sequence"
+  | _ => fail "canceled replay redispatch attempted body execution"
+
+private def testCancellationAfterStart : IO Unit := do
+  let policies : Array Workflow.LocalActivity.CancellationType := #[
+    .TRY_CANCEL,
+    .WAIT_CANCELLATION_COMPLETED,
+    .ABANDON
+  ]
+  for policy in policies do
+    let policyRequest := { request with cancellation_type := policy }
+    let machine ← getOk "post-handoff cancellation machine creation" <|
+      createLive policyRequest
+    let admitted ← getOk "post-handoff execution drain" <| drain machine
+    let requested ← getOk "post-handoff cancellation request" <|
+      cancel admitted.machine
+    let reservesMarker := policy != .WAIT_CANCELLATION_COMPLETED
+    expect (requested.machine.state == .cancellationRequested &&
+        requested.cancellationQueued &&
+        requested.cancellationMarkerReserved == reservesMarker)
+      "post-handoff cancellation did not retain its policy reservation"
+
+    let duplicate ← getOk "duplicate post-handoff cancellation" <|
+      cancel requested.machine
+    expect (duplicate.machine.state == .cancellationRequested &&
+        !duplicate.cancellationQueued &&
+        !duplicate.cancellationMarkerReserved)
+      "duplicate post-handoff cancellation queued duplicate control"
+
+    let transferred ← getOk "post-handoff cancellation control drain" <|
+      drain duplicate.machine
+    expect (transferred.machine.state == .cancellationWaiting)
+      "post-handoff cancellation did not cross the control boundary"
+    match transferred.work with
+    | some (.cancelAfterStart canceledRequest) =>
+        expect (canceledRequest.seq == policyRequest.seq &&
+            canceledRequest.cancellation_type == policy)
+          "post-handoff cancellation changed request identity or policy"
+    | _ => fail "post-handoff cancellation did not emit exact-sequence control"
+    let waitingDuplicate ← getOk "duplicate waiting cancellation" <|
+      cancel transferred.machine
+    expect (waitingDuplicate.machine.state == .cancellationWaiting &&
+        waitingDuplicate.work.isNone && !waitingDuplicate.cancellationQueued)
+      "duplicate waiting cancellation was not idempotent"
+    expectError
+      (drain waitingDuplicate.machine)
+      (.illegalTransition .drain .cancellationWaiting)
+      "duplicate post-handoff cancellation control drain"
+
+    if policy == .WAIT_CANCELLATION_COMPLETED then
+      expectError
+        (complete waitingDuplicate.machine
+          (completion (completedResult "missing-time") (completeTime := none)))
+        .cancellationCompleteTimeMismatch
+        "wait cancellation accepted a completion without completion time"
+      let finished ← getOk "wait-cancellation actual completion" <|
+        complete waitingDuplicate.machine (completion (completedResult "won-race"))
+      expect (finished.machine.state == .resolved &&
+          !finished.cancellationMarkerReserved)
+        "wait cancellation did not accept an actual terminal result"
+      match finished.resolution.bind (·.status) with
+      | some (.completed value) =>
+          expect (value.result.map (·.data) == some (payload "won-race").data)
+            "wait cancellation changed the actual terminal result"
+      | _ => fail "wait cancellation did not preserve successful completion"
+    else
+      expectError
+        (complete waitingDuplicate.machine (completion (completedResult "wrong")))
+        .cancellationDidNotCancel
+        "no-wait post-handoff cancellation accepted ordinary completion"
+      expectError
+        (complete waitingDuplicate.machine (completion canceledResult))
+        .cancellationCompleteTimeMismatch
+        "no-wait post-handoff cancellation accepted a completion time"
+      let finished ← getOk "no-wait post-handoff cancellation completion" <|
+        complete waitingDuplicate.machine
+          (completion canceledResult (completeTime := none))
+      expect (finished.machine.state == .resolved &&
+          finished.cancellationMarkerReserved)
+        "no-wait cancellation did not fill its marker reservation"
 
 private def testDurableBackoff : IO Unit := do
   let machine ← getOk "backoff machine creation" (createLive request)
@@ -360,6 +463,7 @@ def main : IO Unit := do
   testReplayIdentity
   testDuplicateTransitions
   testCancellationBeforeStart
+  testCancellationAfterStart
   testDurableBackoff
   testValidation
   IO.println "Local Activity machine tests passed"

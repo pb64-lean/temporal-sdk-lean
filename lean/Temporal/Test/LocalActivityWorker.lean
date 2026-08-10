@@ -1037,6 +1037,18 @@ private def awaitStreamingBuffered
     IO.sleep 1
   fail s!"Local Activity stream buffer did not reach {expected} completions"
 
+private def awaitStreamingSnapshot
+    (owner : LocalActivity.StreamingOwner)
+    (predicate : LocalActivity.StreamingSnapshot → Bool)
+    (context : String) : IO LocalActivity.StreamingSnapshot := do
+  let mut attempts := 0
+  while attempts < 10_000 do
+    let snapshot ← owner.snapshot
+    if predicate snapshot then return snapshot
+    attempts := attempts + 1
+    IO.sleep 1
+  fail s!"{context} did not reach its expected stream snapshot"
+
 private def awaitStreamingClosing
     (owner : LocalActivity.StreamingOwner) : IO Unit := do
   let mut attempts := 0
@@ -1257,6 +1269,857 @@ private def testStreamingOwnerQueuedCancellationAndAdmission : IO Unit := do
     discard <| owner.cancelAndJoin
     discard <| admission.close
     discard <| admission.awaitDrained
+
+private def testStreamingTryCancelAfterHandoff : IO Unit := do
+  let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let cancellationObserved : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseBody : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let registry ← register (handler := fun input _ cancellation => do
+    bodyEntered.resolve (some ())
+    while !(← cancellation.isCancelled) do IO.sleep 0
+    cancellationObserved.resolve (some ())
+    -- TRY_CANCEL publishes before a handler which ignores cancellation settles.
+    awaitSignal releaseBody
+    bodyExited.resolve (some ())
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (config := { pollIntervalMilliseconds := 1 })
+    (effects := fixedWallEffects)
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
+    | fail "test Workflow time was invalid"
+  let item := {
+    indexedRequest 0 "try-cancel" with
+    cancellation_type := .TRY_CANCEL
+  }
+  try
+    match ← owner.submit workflowTime #[.execute item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"TRY_CANCEL stream execution submission failed: {repr error}"
+    awaitSignal bodyEntered
+    match ← owner.submit workflowTime #[.cancelAfterStart item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"TRY_CANCEL stream control submission failed: {repr error}"
+    expect (!(← IO.hasFinished bodyExited.result?))
+      "TRY_CANCEL body settled before its synthetic publication was observable"
+    let published ← owner.snapshot
+    expect (published.valid && published.acceptedSequences == #[1] &&
+        published.bufferedSequences == #[1] &&
+        published.cancellationSequences == #[1] &&
+        published.suppressedSequences == #[1] &&
+        published.heartbeatSequences == #[1] && published.taskCount == 1 &&
+        published.inFlight == 1)
+      "TRY_CANCEL did not retain exact post-handoff publication custody"
+    let completion ← match ← owner.poll with
+      | .ok (.completion completion) => pure completion
+      | .ok _ => fail "TRY_CANCEL did not publish its synthetic result immediately"
+      | .error error => fail s!"TRY_CANCEL stream poll failed: {repr error}"
+    expectEq completion.data.seq item.seq
+      "TRY_CANCEL synthetic completion changed its target sequence"
+    expectRawCancellation completion "post-handoff TRY_CANCEL"
+    expect completion.data.complete_time.isNone
+      "post-handoff TRY_CANCEL recorded a completion time"
+    awaitSignal cancellationObserved
+    let tracking ← IO.asTask
+      (owner.waitForTrackingUntil (← streamingDeadline owner))
+      Task.Priority.default
+    IO.sleep 5
+    expect (!(← IO.hasFinished tracking))
+      "TRY_CANCEL tracking settled while the cancelled body remained live"
+    let held ← owner.snapshot
+    expect (held.valid && held.bufferedSequences.isEmpty &&
+        held.heartbeatSequences == #[1] && held.taskCount == 1 &&
+        held.inFlight == 1)
+      "TRY_CANCEL lost heartbeat custody before physical settlement"
+    releaseBody.resolve (some ())
+    awaitSignal bodyExited
+    match ← IO.wait tracking with
+    | .ok (.ok .settled) => pure ()
+    | .ok (.ok _) => fail "TRY_CANCEL tracking did not settle with its body"
+    | .ok (.error error) =>
+        fail s!"TRY_CANCEL tracking failed: {repr error}"
+    | .error _ => fail "TRY_CANCEL tracking waiter raised"
+    let settled ← awaitStreamingSnapshot owner
+      (fun snapshot => snapshot.taskCount == 0 && snapshot.inFlight == 0 &&
+        snapshot.heartbeatSequences.isEmpty)
+      "TRY_CANCEL physical cleanup"
+    expect (settled.valid && settled.acceptedSequences == #[1] &&
+        settled.cancellationSequences == #[1] &&
+        settled.suppressedSequences == #[1] &&
+        settled.bufferedSequences.isEmpty)
+      "TRY_CANCEL physical cleanup changed exact ownership evidence"
+    match ← owner.poll with
+    | .ok .pending => pure ()
+    | .ok _ => fail "TRY_CANCEL published a late physical result"
+    | .error error => fail s!"TRY_CANCEL cleanup poll failed: {repr error}"
+    match ← owner.cancelAndJoin with
+    | .ok () => pure ()
+    | .error error => fail s!"TRY_CANCEL stream cleanup failed: {repr error}"
+    let closed ← owner.snapshot
+    expect (closed.valid && closed.closed && closed.taskCount == 0 &&
+        closed.inFlight == 0 && closed.heartbeatSequences.isEmpty)
+      "closed TRY_CANCEL stream snapshot was invalid"
+  finally
+    releaseBody.resolve (some ())
+    discard <| owner.cancelAndJoin
+
+private def testStreamingWaitCancellationCompletedAfterHandoff : IO Unit := do
+  let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let cancellationObserved : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseBody : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let registry ← register (handler := fun _ _ cancellation => do
+    bodyEntered.resolve (some ())
+    while !(← cancellation.isCancelled) do IO.sleep 0
+    cancellationObserved.resolve (some ())
+    awaitSignal releaseBody
+    bodyExited.resolve (some ())
+    pure (.error (.canceled none)))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (config := { pollIntervalMilliseconds := 1 })
+    (effects := fixedWallEffects)
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
+    | fail "test Workflow time was invalid"
+  let item := {
+    indexedRequest 0 "wait-cancellation-completed" with
+    cancellation_type := .WAIT_CANCELLATION_COMPLETED
+  }
+  try
+    match ← owner.submit workflowTime #[.execute item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"WAIT_CANCELLATION_COMPLETED execution submission failed: {repr error}"
+    awaitSignal bodyEntered
+    match ← owner.submit workflowTime #[.cancelAfterStart item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"WAIT_CANCELLATION_COMPLETED control submission failed: {repr error}"
+    let waiting ← owner.snapshot
+    expect (waiting.valid && waiting.acceptedSequences == #[1] &&
+        waiting.bufferedSequences.isEmpty &&
+        waiting.cancellationSequences == #[1] &&
+        waiting.suppressedSequences.isEmpty &&
+        waiting.heartbeatSequences.isEmpty && waiting.taskCount == 1 &&
+        waiting.inFlight == 1)
+      "WAIT_CANCELLATION_COMPLETED published before cooperative settlement"
+    match ← owner.poll with
+    | .ok .pending => pure ()
+    | .ok _ =>
+        fail "WAIT_CANCELLATION_COMPLETED produced an immediate stream result"
+    | .error error =>
+        fail s!"WAIT_CANCELLATION_COMPLETED pre-settlement poll failed: {repr error}"
+    awaitSignal cancellationObserved
+    expect (!(← IO.hasFinished bodyExited.result?))
+      "WAIT_CANCELLATION_COMPLETED did not wait for the cooperative body"
+    match ← owner.poll with
+    | .ok .pending => pure ()
+    | .ok _ =>
+        fail "WAIT_CANCELLATION_COMPLETED published while its body was held"
+    | .error error =>
+        fail s!"WAIT_CANCELLATION_COMPLETED held-body poll failed: {repr error}"
+    releaseBody.resolve (some ())
+    awaitSignal bodyExited
+    let completion ← awaitPolledStreamingCompletion owner
+      "WAIT_CANCELLATION_COMPLETED physical completion"
+    expectEq completion.data.seq item.seq
+      "WAIT_CANCELLATION_COMPLETED changed its target sequence"
+    expectRawCancellation completion "post-handoff WAIT_CANCELLATION_COMPLETED"
+    expect completion.data.complete_time.isSome
+      "post-handoff WAIT_CANCELLATION_COMPLETED omitted completion time"
+    let settled ← owner.snapshot
+    expect (settled.valid && settled.acceptedSequences == #[1] &&
+        settled.cancellationSequences == #[1] &&
+        settled.suppressedSequences.isEmpty &&
+        settled.heartbeatSequences.isEmpty &&
+        settled.bufferedSequences.isEmpty && settled.taskCount == 0 &&
+        settled.inFlight == 0)
+      "WAIT_CANCELLATION_COMPLETED retained settled stream custody"
+    match ← owner.poll with
+    | .ok .pending => pure ()
+    | .ok _ => fail "WAIT_CANCELLATION_COMPLETED published twice"
+    | .error error =>
+        fail s!"WAIT_CANCELLATION_COMPLETED cleanup poll failed: {repr error}"
+    match ← owner.cancelAndJoin with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"WAIT_CANCELLATION_COMPLETED cleanup failed: {repr error}"
+    let closed ← owner.snapshot
+    expect (closed.valid && closed.closed && closed.taskCount == 0 &&
+        closed.inFlight == 0 && closed.bufferedSequences.isEmpty)
+      "closed WAIT_CANCELLATION_COMPLETED stream snapshot was invalid"
+  finally
+    releaseBody.resolve (some ())
+    discard <| owner.cancelAndJoin
+
+private def testStreamingWaitCancellationPreservesActualResult : IO Unit := do
+  for (label, succeeds) in #[
+      ("success", true),
+      ("failure", false)
+    ] do
+    let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
+    let cancellationObserved : IO.Promise (Option Unit) ← IO.Promise.new
+    let releaseBody : IO.Promise (Option Unit) ← IO.Promise.new
+    let clock ← IO.mkRef (100 : Nat)
+    let registry ← register (handler := fun input _ cancellation => do
+      bodyEntered.resolve (some ())
+      while !(← cancellation.isCancelled) do IO.sleep 0
+      cancellationObserved.resolve (some ())
+      awaitSignal releaseBody
+      if succeeds then
+        pure (.ok input)
+      else
+        pure (.error (.application {
+          «type» := "PostCancellationFailure"
+          «message» := "body rejected cancellation"
+        })))
+    let executor := LocalActivity.BatchExecutor.ofRegistry registry
+      (config := { pollIntervalMilliseconds := 1 })
+      (effects := {
+        nowMilliseconds := clock.get
+        wallTime := pure (timestampMilliseconds 0)
+        sleepMilliseconds := fun _ => IO.sleep 0
+        beforeStart := fun _ => clock.set 140
+      })
+    let shutdown ← Temporal.Cancellation.create
+    let owner ← openStreamingOk executor shutdown
+    let some workflowTime :=
+        Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
+      | fail "test Workflow time was invalid"
+    let item := {
+      indexedRequest 0 s!"wait-{label}" with
+      cancellation_type := .WAIT_CANCELLATION_COMPLETED
+    }
+    try
+      match ← owner.submit workflowTime #[.execute item] with
+      | .ok () => pure ()
+      | .error error => fail s!"WAIT {label} execution failed: {repr error}"
+      awaitSignal bodyEntered
+      match ← owner.submit workflowTime #[.cancelAfterStart item] with
+      | .ok () => pure ()
+      | .error error => fail s!"WAIT {label} cancellation failed: {repr error}"
+      awaitSignal cancellationObserved
+      clock.set 150
+      releaseBody.resolve (some ())
+      let completion ← awaitPolledStreamingCompletion owner
+        s!"WAIT post-cancellation {label}"
+      if succeeds then
+        expect ((completedPayload? completion).map (·.data) ==
+            some (Payloads.stringPayload s!"wait-{label}").data)
+          "WAIT cancellation overwrote the successful body result"
+      else
+        expectEq (applicationType? completion)
+          (some "PostCancellationFailure")
+          "WAIT cancellation overwrote the failed body result"
+      let some completeTime := completion.data.complete_time
+        | fail s!"WAIT {label} completion omitted Workflow time"
+      expect (completeTime.seconds == 100 &&
+          completeTime.nanos == 133_000_000)
+        "WAIT cancellation used schedule age instead of attempt runtime"
+      let settled ← owner.snapshot
+      expect (settled.valid && settled.taskCount == 0 && settled.inFlight == 0)
+        s!"WAIT {label} retained settled task ownership"
+    finally
+      releaseBody.resolve (some ())
+      discard <| owner.cancelAndJoin
+
+private def testStreamingWaitCancellationPreservesFinishedFailure : IO Unit := do
+  let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseBody : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyReturning : IO.Promise (Option Unit) ← IO.Promise.new
+  let sleepEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let resumeSleep : IO.Promise (Option Unit) ← IO.Promise.new
+  let attempts ← IO.mkRef (0 : Nat)
+  let registry ← register (handler := fun _ _ _ => do
+    attempts.modify (· + 1)
+    bodyEntered.resolve (some ())
+    awaitSignal releaseBody
+    bodyReturning.resolve (some ())
+    pure (.error (.application {
+      «type» := "FinishedBeforeCancellation"
+      «message» := "retryable body failure"
+    })))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (config := { pollIntervalMilliseconds := 1 })
+    (effects := {
+      nowMilliseconds := pure 100
+      wallTime := pure (timestampMilliseconds 0)
+      sleepMilliseconds := fun _ => do
+        sleepEntered.resolve (some ())
+        awaitSignal resumeSleep
+    })
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let item := {
+    indexedRequest 0 "finished-before-wait-cancellation" with
+    cancellation_type := .WAIT_CANCELLATION_COMPLETED
+    retry_policy := some (retryPolicy (initial := 1) (maximumAttempts := 3))
+  }
+  try
+    match ← owner.submit workflowTime #[.execute item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"finished-body WAIT execution failed: {repr error}"
+    awaitSignal bodyEntered
+    awaitSignal sleepEntered
+    releaseBody.resolve (some ())
+    awaitSignal bodyReturning
+    -- Keep the retained controller inside its polling sleep until the body
+    -- task is terminal and the cancellation control has linearized.
+    IO.sleep 10
+    match ← owner.submit workflowTime #[.cancelAfterStart item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"finished-body WAIT cancellation failed: {repr error}"
+    resumeSleep.resolve (some ())
+    let completion ← awaitPolledStreamingCompletion owner
+      "finished-body WAIT cancellation"
+    expectEq (applicationType? completion)
+      (some "FinishedBeforeCancellation")
+      "WAIT cancellation overwrote a physically finished retryable failure"
+    expectEq (← attempts.get) 1
+      "WAIT cancellation retried a physically finished failure"
+  finally
+    releaseBody.resolve (some ())
+    resumeSleep.resolve (some ())
+    discard <| owner.cancelAndJoin
+
+private def testStreamingAbandonAfterHandoff : IO Unit := do
+  let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseBody : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let cancellationObserved ← Std.Mutex.new false
+  let registry ← register (handler := fun input _ cancellation => do
+    bodyEntered.resolve (some ())
+    while !(← IO.hasFinished releaseBody.result?) do
+      if ← cancellation.isCancelled then
+        cancellationObserved.atomically do set true
+      IO.sleep 1
+    awaitSignal releaseBody
+    if ← cancellation.isCancelled then
+      cancellationObserved.atomically do set true
+    bodyExited.resolve (some ())
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (config := { pollIntervalMilliseconds := 1 })
+    (effects := fixedWallEffects)
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
+    | fail "test Workflow time was invalid"
+  let item := {
+    indexedRequest 0 "abandon" with
+    cancellation_type := .ABANDON
+  }
+  try
+    match ← owner.submit workflowTime #[.execute item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"ABANDON stream execution submission failed: {repr error}"
+    awaitSignal bodyEntered
+    match ← owner.submit workflowTime #[.cancelAfterStart item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"ABANDON stream control submission failed: {repr error}"
+    expect (!(← IO.hasFinished bodyExited.result?))
+      "ABANDON body settled before its synthetic publication was observable"
+    let published ← owner.snapshot
+    expect (published.valid && published.acceptedSequences == #[1] &&
+        published.bufferedSequences == #[1] &&
+        published.cancellationSequences == #[1] &&
+        published.suppressedSequences == #[1] &&
+        published.heartbeatSequences.isEmpty && published.taskCount == 1 &&
+        published.inFlight == 1)
+      "ABANDON did not retain exact post-handoff publication custody"
+    let completion ← match ← owner.poll with
+      | .ok (.completion completion) => pure completion
+      | .ok _ => fail "ABANDON did not publish its synthetic result immediately"
+      | .error error => fail s!"ABANDON stream poll failed: {repr error}"
+    expectEq completion.data.seq item.seq
+      "ABANDON synthetic completion changed its target sequence"
+    expectRawCancellation completion "post-handoff ABANDON"
+    expect completion.data.complete_time.isNone
+      "post-handoff ABANDON recorded a completion time"
+    match ← owner.waitForTrackingUntil (← streamingDeadline owner) with
+    | .ok .settled => pure ()
+    | .ok _ => fail "ABANDON incorrectly required TRY_CANCEL heartbeat tracking"
+    | .error error => fail s!"ABANDON tracking check failed: {repr error}"
+    IO.sleep 5
+    expect (!(← cancellationObserved.atomically get))
+      "ABANDON signaled the Local Activity handler cancellation token"
+    expect (!(← IO.hasFinished bodyExited.result?))
+      "ABANDON did not leave the Local Activity body running"
+    let held ← owner.snapshot
+    expect (held.valid && held.taskCount == 1 && held.inFlight == 1 &&
+        held.bufferedSequences.isEmpty && held.heartbeatSequences.isEmpty)
+      "ABANDON lost exact custody while its body continued"
+    releaseBody.resolve (some ())
+    awaitSignal bodyExited
+    let settled ← awaitStreamingSnapshot owner
+      (fun snapshot => snapshot.taskCount == 0 && snapshot.inFlight == 0)
+      "ABANDON physical cleanup"
+    expect (settled.valid && settled.acceptedSequences == #[1] &&
+        settled.cancellationSequences == #[1] &&
+        settled.suppressedSequences == #[1] &&
+        settled.heartbeatSequences.isEmpty &&
+        settled.bufferedSequences.isEmpty)
+      "ABANDON physical cleanup changed exact ownership evidence"
+    expect (!(← cancellationObserved.atomically get))
+      "ABANDON signaled cancellation before the late body result"
+    match ← owner.poll with
+    | .ok .pending => pure ()
+    | .ok _ => fail "ABANDON published its late physical result"
+    | .error error => fail s!"ABANDON late-result poll failed: {repr error}"
+    match ← owner.cancelAndJoin with
+    | .ok () => pure ()
+    | .error error => fail s!"ABANDON stream cleanup failed: {repr error}"
+    let closed ← owner.snapshot
+    expect (closed.valid && closed.closed && closed.taskCount == 0 &&
+        closed.inFlight == 0 && closed.heartbeatSequences.isEmpty)
+      "closed ABANDON stream snapshot was invalid"
+  finally
+    releaseBody.resolve (some ())
+    discard <| owner.cancelAndJoin
+
+private def testStreamingWaitCancellationDuringAdmission : IO Unit := do
+  let blockerEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseBlocker : IO.Promise (Option Unit) ← IO.Promise.new
+  let targetBodyCalls ← Std.Mutex.new (0 : Nat)
+  let registry ← register (handler := fun input _ _ => do
+    if input == "blocker" then
+      blockerEntered.resolve (some ())
+      awaitSignal releaseBlocker
+    else
+      targetBodyCalls.atomically do modify (· + 1)
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (config := { pollIntervalMilliseconds := 1 })
+    (effects := fixedWallEffects)
+  let admission ← createAdmission 1
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← match ← executor.openStreamWithAdmission admission shutdown with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"opening admission-cancellation stream failed: {repr error}"
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
+    | fail "test Workflow time was invalid"
+  let target := {
+    indexedRequest 0 "queued-wait-cancellation" with
+    cancellation_type := .WAIT_CANCELLATION_COMPLETED
+  }
+  let blockerTask ← IO.asTask
+    (executor.executeWithAdmission admission shutdown workflowTime
+      #[indexedRequest 1 "blocker"]) Task.Priority.default
+  try
+    awaitSignal blockerEntered
+    match ← owner.submit workflowTime #[.execute target] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"admission-cancellation execution submission failed: {repr error}"
+    let queued ← awaitAdmissionWaiters admission 1
+    expect (queued.valid && queued.activeLeaseIds == #[1] &&
+        queued.waiterTickets == #[1] && queued.nextWaiterTicket == 2)
+      "WAIT cancellation did not own the exact queued admission ticket"
+    expectEq (← targetBodyCalls.atomically get) 0
+      "admission-queued WAIT target ran before cancellation"
+    match ← owner.submit workflowTime #[.cancelAfterStart target] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"admission-queued WAIT control submission failed: {repr error}"
+    let removed ← awaitAdmissionWaiters admission 0
+    expect (removed.valid && removed.activeLeaseIds == #[1] &&
+        removed.waiterTickets.isEmpty && removed.nextWaiterTicket == 2)
+      "WAIT cancellation did not remove its exact admission waiter"
+    let completion ← awaitPolledStreamingCompletion owner
+      "admission-queued WAIT cancellation"
+    expectEq completion.data.seq target.seq
+      "admission-queued WAIT cancellation changed its sequence"
+    expectRawCancellation completion "admission-queued WAIT cancellation"
+    expect completion.data.complete_time.isSome
+      "admission-queued WAIT cancellation omitted completion time"
+    match ← owner.poll with
+    | .ok .pending => pure ()
+    | .ok _ => fail "admission-queued WAIT cancellation published twice"
+    | .error error =>
+        fail s!"admission-queued WAIT final poll failed: {repr error}"
+    expectEq (← targetBodyCalls.atomically get) 0
+      "admission-queued WAIT cancellation invoked its body"
+    let settled ← owner.snapshot
+    expect (settled.valid && settled.acceptedSequences == #[1] &&
+        settled.cancellationSequences == #[1] &&
+        settled.suppressedSequences.isEmpty &&
+        settled.heartbeatSequences.isEmpty &&
+        settled.bufferedSequences.isEmpty && settled.taskCount == 0 &&
+        settled.inFlight == 0)
+      "admission-queued WAIT cancellation retained stream ownership"
+    releaseBlocker.resolve (some ())
+    match ← IO.wait blockerTask with
+    | .ok (.ok completions) =>
+        expectEq completions.size 1 "admission blocker completion count"
+    | .ok (.error error) =>
+        fail s!"admission blocker failed after WAIT cancellation: {repr error}"
+    | .error _ => fail "admission blocker task raised"
+    expectEq (← targetBodyCalls.atomically get) 0
+      "released admission capacity revived a cancelled WAIT target"
+    let drained ← admission.snapshot
+    expect (drained.valid && drained.activeLeaseIds.isEmpty &&
+        drained.waiterTickets.isEmpty)
+      "admission-queued WAIT cancellation leaked admission ownership"
+    match ← owner.cancelAndJoin with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"admission-queued WAIT stream cleanup failed: {repr error}"
+    closeAdmission admission
+  finally
+    releaseBlocker.resolve (some ())
+    discard <| IO.wait blockerTask
+    discard <| owner.cancelAndJoin
+    discard <| admission.close
+    discard <| admission.awaitDrained
+
+private def testStreamingWaitCancellationDuringRetryBackoff : IO Unit := do
+  let retrySleeping : IO.Promise (Option Unit) ← IO.Promise.new
+  let resumeRetry : IO.Promise (Option Unit) ← IO.Promise.new
+  let attempts ← Std.Mutex.new (#[] : Array UInt32)
+  let registry ← register (handler := fun input context _ => do
+    attempts.atomically do modify (·.push context.attempt)
+    if context.attempt == 1 then
+      pure (.error (retryingFailureAfter "CancelledBackoff" 50))
+    else
+      pure (.ok input))
+  let effects : LocalActivity.Effects := {
+    nowMilliseconds := pure 0
+    wallTime := pure (timestampMilliseconds 0)
+    sleepMilliseconds := fun milliseconds => do
+      if milliseconds == 50 then
+        retrySleeping.resolve (some ())
+        awaitSignal resumeRetry
+      else
+        IO.sleep 0
+  }
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (config := { pollIntervalMilliseconds := 100 }) (effects := effects)
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
+    | fail "test Workflow time was invalid"
+  let item := {
+    indexedRequest 0 "retry-backoff-cancellation" with
+    retry_policy := some (retryPolicy (initial := 50))
+    cancellation_type := .WAIT_CANCELLATION_COMPLETED
+  }
+  try
+    match ← owner.submit workflowTime #[.execute item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"retry-backoff execution submission failed: {repr error}"
+    awaitSignal retrySleeping
+    expectEq (← attempts.atomically get) #[1]
+      "retry-backoff cancellation initial attempts"
+    match ← owner.submit workflowTime #[.cancelAfterStart item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"retry-backoff WAIT control submission failed: {repr error}"
+    match ← owner.poll with
+    | .ok .pending => pure ()
+    | .ok _ =>
+        fail "retry-backoff WAIT cancellation published before backoff settled"
+    | .error error =>
+        fail s!"retry-backoff WAIT pre-settlement poll failed: {repr error}"
+    let waiting ← owner.snapshot
+    expect (waiting.valid && waiting.acceptedSequences == #[1] &&
+        waiting.cancellationSequences == #[1] &&
+        waiting.bufferedSequences.isEmpty &&
+        waiting.suppressedSequences.isEmpty &&
+        waiting.heartbeatSequences.isEmpty && waiting.taskCount == 1 &&
+        waiting.inFlight == 1)
+      "retry-backoff WAIT cancellation lost exact stream custody"
+    resumeRetry.resolve (some ())
+    let completion ← awaitPolledStreamingCompletion owner
+      "retry-backoff WAIT cancellation"
+    expectEq completion.data.seq item.seq
+      "retry-backoff WAIT cancellation changed its sequence"
+    expectRawCancellation completion "retry-backoff WAIT cancellation"
+    expect completion.data.complete_time.isSome
+      "retry-backoff WAIT cancellation omitted completion time"
+    expectEq (← attempts.atomically get) #[1]
+      "retry-backoff cancellation invoked another body attempt"
+    match ← owner.poll with
+    | .ok .pending => pure ()
+    | .ok _ => fail "retry-backoff WAIT cancellation published twice"
+    | .error error =>
+        fail s!"retry-backoff WAIT final poll failed: {repr error}"
+    let settled ← owner.snapshot
+    expect (settled.valid && settled.acceptedSequences == #[1] &&
+        settled.cancellationSequences == #[1] &&
+        settled.suppressedSequences.isEmpty &&
+        settled.heartbeatSequences.isEmpty &&
+        settled.bufferedSequences.isEmpty && settled.taskCount == 0 &&
+        settled.inFlight == 0)
+      "retry-backoff WAIT cancellation retained stream ownership"
+    match ← owner.cancelAndJoin with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"retry-backoff WAIT stream cleanup failed: {repr error}"
+  finally
+    resumeRetry.resolve (some ())
+    discard <| owner.cancelAndJoin
+
+private def testStreamingCancellationRetainsCloseTimeouts : IO Unit := do
+  let cases : Array
+      (String × Temporal.Workflow.LocalActivity.CancellationType × Bool) := #[
+    ("wait", .WAIT_CANCELLATION_COMPLETED, true),
+    ("try", .TRY_CANCEL, false)
+  ]
+  for (label, policy, waitsForPhysicalResult) in cases do
+    let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
+    let cancellationSeen ← IO.mkRef false
+    let joined ← IO.mkRef false
+    let registry ← register (handler := fun input _ cancellation => do
+      bodyEntered.resolve (some ())
+      try
+        while !(← cancellation.isCancelled) do IO.sleep 0
+        cancellationSeen.set true
+        -- Ignore Workflow cancellation while remaining cooperative with the
+        -- executor's task cancellation when the close timeout expires.
+        while !(← IO.checkCanceled) do IO.sleep 0
+      finally
+        joined.set true
+      pure (.ok input))
+    let executor := LocalActivity.BatchExecutor.ofRegistry registry
+      (config := { pollIntervalMilliseconds := 1 })
+      (effects := {
+        nowMilliseconds := do
+          let seen ← cancellationSeen.get
+          pure (if seen then 5 else 0)
+        wallTime := pure (timestampMilliseconds 0)
+        sleepMilliseconds := fun _ => IO.sleep 0
+      })
+    let shutdown ← Temporal.Cancellation.create
+    let owner ← openStreamingOk executor shutdown
+    let some workflowTime :=
+        Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+      | fail "test Workflow time was invalid"
+    let item := {
+      indexedRequest 0 s!"{label}-cancellation-timeout" with
+      cancellation_type := policy
+      start_to_close_timeout := some (durationMilliseconds 5)
+    }
+    try
+      match ← owner.submit workflowTime #[.execute item] with
+      | .ok () => pure ()
+      | .error error =>
+          fail s!"{label} timeout execution submission failed: {repr error}"
+      awaitSignal bodyEntered
+      match ← owner.submit workflowTime #[.cancelAfterStart item] with
+      | .ok () => pure ()
+      | .error error =>
+          fail s!"{label} timeout cancellation submission failed: {repr error}"
+      let completion ← awaitPolledStreamingCompletion owner
+        s!"{label} cancellation timeout"
+      if waitsForPhysicalResult then
+        unless (timeoutType? completion).map (·.toInt32) == some (1 : Int32) do
+          fail "WAIT cancellation overwrote the physical Start-to-Close timeout"
+        expect completion.data.complete_time.isSome
+          "WAIT cancellation timeout omitted completion time"
+      else
+        expectRawCancellation completion "TRY cancellation timeout"
+        expect completion.data.complete_time.isNone
+          "TRY cancellation timeout changed its synthetic completion"
+        match ← owner.waitForTrackingUntil
+            (← streamingDeadline owner (afterMilliseconds := 1000)) with
+        | .ok .settled => pure ()
+        | .ok _ => fail "TRY cancellation timeout retained heartbeat tracking"
+        | .error error =>
+            fail s!"TRY cancellation timeout tracking failed: {repr error}"
+      expect (← joined.get)
+        s!"{label} cancellation timeout returned before joining its body"
+      let settled ← owner.snapshot
+      expect (settled.valid && settled.taskCount == 0 &&
+          settled.inFlight == 0 && settled.heartbeatSequences.isEmpty)
+        s!"{label} cancellation timeout retained physical ownership"
+      match ← owner.poll with
+      | .ok .pending => pure ()
+      | .ok _ => fail s!"{label} cancellation timeout published twice"
+      | .error error =>
+          fail s!"{label} cancellation timeout final poll failed: {repr error}"
+      match ← owner.cancelAndJoin with
+      | .ok () => pure ()
+      | .error error =>
+          fail s!"{label} cancellation timeout cleanup failed: {repr error}"
+    finally
+      discard <| owner.cancelAndJoin
+
+private def testStreamingCancellationAfterBufferedCompletion : IO Unit := do
+  let bodyCalls ← Std.Mutex.new (#[] : Array String)
+  let registry ← register (handler := fun input _ _ => do
+    bodyCalls.atomically do modify (·.push input)
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := fixedWallEffects)
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
+    | fail "test Workflow time was invalid"
+  let waitItem := {
+    indexedRequest 0 "buffered-wait" with
+    cancellation_type := .WAIT_CANCELLATION_COMPLETED
+  }
+  let tryItem := {
+    indexedRequest 0 "buffered-try" with
+    cancellation_type := .TRY_CANCEL
+  }
+  let abandonItem := {
+    indexedRequest 0 "buffered-abandon" with
+    cancellation_type := .ABANDON
+  }
+  let cases := #[(waitItem, true, "WAIT_CANCELLATION_COMPLETED"),
+    (tryItem, false, "TRY_CANCEL"), (abandonItem, false, "ABANDON")]
+  for (item, preservesPhysical, label) in cases do
+    let shutdown ← Temporal.Cancellation.create
+    let owner ← openStreamingOk executor shutdown
+    try
+      match ← owner.submit workflowTime #[.execute item] with
+      | .ok () => pure ()
+      | .error error =>
+          fail s!"{label} buffered execution submission failed: {repr error}"
+      awaitStreamingBuffered owner 1
+      let buffered ← owner.snapshot
+      expect (buffered.valid && buffered.acceptedSequences == #[1] &&
+          buffered.bufferedSequences == #[1] &&
+          buffered.cancellationSequences.isEmpty && buffered.taskCount == 1 &&
+          buffered.inFlight == 0)
+        s!"{label} did not retain its unseen physical completion"
+      match ← owner.submit workflowTime #[.cancelAfterStart item] with
+      | .ok () => pure ()
+      | .error error =>
+          fail s!"{label} buffered control submission failed: {repr error}"
+      let replaced ← owner.snapshot
+      expect (replaced.valid && replaced.acceptedSequences == #[1] &&
+          replaced.bufferedSequences == #[1] &&
+          replaced.cancellationSequences == #[1] &&
+          replaced.heartbeatSequences.isEmpty &&
+          (replaced.suppressedSequences ==
+            if preservesPhysical then #[] else #[1]))
+        s!"{label} buffered cancellation changed its ownership evidence"
+      let completion ← awaitPolledStreamingCompletion owner
+        s!"{label} buffered cancellation"
+      expectEq completion.data.seq item.seq
+        s!"{label} buffered cancellation changed its sequence"
+      if preservesPhysical then
+        match completion.result.status with
+        | some (.completed _) => pure ()
+        | _ => fail "WAIT cancellation replaced an already-buffered result"
+        expect completion.data.complete_time.isSome
+          "WAIT buffered physical completion omitted completion time"
+      else
+        expectRawCancellation completion s!"{label} buffered replacement"
+        expect completion.data.complete_time.isNone
+          s!"{label} buffered synthetic completion recorded completion time"
+      let settled ← awaitStreamingSnapshot owner
+        (fun snapshot => snapshot.taskCount == 0 && snapshot.inFlight == 0)
+        s!"{label} buffered cancellation cleanup"
+      expect (settled.valid && settled.acceptedSequences == #[1] &&
+          settled.cancellationSequences == #[1] &&
+          settled.heartbeatSequences.isEmpty &&
+          settled.bufferedSequences.isEmpty &&
+          (settled.suppressedSequences ==
+            if preservesPhysical then #[] else #[1]))
+        s!"{label} buffered cancellation leaked task ownership"
+      match ← owner.poll with
+      | .ok .pending => pure ()
+      | .ok _ => fail s!"{label} buffered cancellation published twice"
+      | .error error =>
+          fail s!"{label} buffered cancellation final poll failed: {repr error}"
+      match ← owner.cancelAndJoin with
+      | .ok () => pure ()
+      | .error error =>
+          fail s!"{label} buffered cancellation cleanup failed: {repr error}"
+      let closed ← owner.snapshot
+      expect (closed.valid && closed.closed && closed.taskCount == 0 &&
+          closed.inFlight == 0 && closed.heartbeatSequences.isEmpty &&
+          closed.bufferedSequences.isEmpty)
+        s!"{label} buffered cancellation closed snapshot was invalid"
+    finally
+      discard <| owner.cancelAndJoin
+  expectEq (← bodyCalls.atomically get)
+    #["buffered-wait", "buffered-try", "buffered-abandon"]
+    "buffered cancellation body execution order"
+
+private def testStreamingCancellationClockFailureJoinsBody : IO Unit := do
+  let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let joined ← IO.mkRef false
+  let failClock ← IO.mkRef false
+  let registry ← register (handler := fun input _ cancellation => do
+    bodyEntered.resolve (some ())
+    while !(← cancellation.isCancelled) do IO.sleep 0
+    joined.set true
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (config := { pollIntervalMilliseconds := 1 })
+    (effects := {
+      nowMilliseconds := do
+        if ← failClock.get then
+          throw (IO.userError "clock unavailable")
+        pure 0
+      wallTime := pure (timestampMilliseconds 0)
+      sleepMilliseconds := fun _ => IO.sleep 0
+    })
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let item := {
+    indexedRequest 0 "cancellation-clock-failure" with
+    cancellation_type := .WAIT_CANCELLATION_COMPLETED
+  }
+  try
+    match ← owner.submit workflowTime #[.execute item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"clock-failure execution submission failed: {repr error}"
+    awaitSignal bodyEntered
+    failClock.set true
+    match ← owner.submit workflowTime #[.cancelAfterStart item] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"clock-failure cancellation submission failed: {repr error}"
+    let failed ← awaitStreamingSnapshot owner
+      (fun snapshot => snapshot.firstError == some .clockFailure &&
+        snapshot.inFlight == 0)
+      "request-cancellation clock failure"
+    let bodyJoined ← joined.get
+    expect (failed.valid && failed.taskCount == 1 && bodyJoined)
+      "request-cancellation clock failure released an unjoined body"
+    match ← owner.poll with
+    | .error .clockFailure => pure ()
+    | .error error =>
+        fail s!"request-cancellation clock failure changed error: {repr error}"
+    | .ok _ => fail "request-cancellation clock failure was not sticky"
+    match ← owner.cancelAndJoin with
+    | .error .clockFailure => pure ()
+    | .error error =>
+        fail s!"clock-failure cleanup changed error: {repr error}"
+    | .ok () => fail "clock-failure cleanup lost the sticky failure"
+    let closed ← owner.snapshot
+    expect (closed.valid && closed.closed && closed.taskCount == 0 &&
+        closed.inFlight == 0)
+      "clock-failure cleanup retained exact task ownership"
+  finally
+    discard <| owner.cancelAndJoin
 
 private def testStreamingOwnerFailureIsStickyAndJoinsPeers : IO Unit := do
   let peerEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -2023,6 +2886,16 @@ def run : IO Unit := do
   testRetryPreservesScheduleToStartOrigin
   testStreamingOwnerIncrementalObservedOrder
   testStreamingOwnerQueuedCancellationAndAdmission
+  testStreamingTryCancelAfterHandoff
+  testStreamingWaitCancellationCompletedAfterHandoff
+  testStreamingWaitCancellationPreservesActualResult
+  testStreamingWaitCancellationPreservesFinishedFailure
+  testStreamingAbandonAfterHandoff
+  testStreamingWaitCancellationDuringAdmission
+  testStreamingWaitCancellationDuringRetryBackoff
+  testStreamingCancellationRetainsCloseTimeouts
+  testStreamingCancellationAfterBufferedCompletion
+  testStreamingCancellationClockFailureJoinsBody
   testStreamingOwnerFailureIsStickyAndJoinsPeers
   testStreamingOwnerRejectsDuplicateExecution
   testStreamingOwnerReapsConsumedTaskHandles

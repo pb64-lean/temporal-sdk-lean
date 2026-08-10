@@ -64,7 +64,8 @@ private def executionRequest
     (work : Workflow.LocalActivity.Work) (detail : String) : IO Request :=
   match work with
   | .execute request => pure request
-  | .cancelBeforeStart _ => fail s!"{detail}: expected body-execution work"
+  | .cancelBeforeStart _ | .cancelAfterStart _ =>
+      fail s!"{detail}: expected body-execution work"
 
 private def completedResult (value : String) : ExecutionResult := {
   status := some (.completed { result := some (payload value) })
@@ -396,20 +397,26 @@ private def testReplayLeftoverAndMismatch : IO Unit := do
       (.activityIdMismatch 41 "activity-1" "wrong-activity")))
     "replay marker identity mismatch"
 
-private def testCompletionMarkerPrecedesTerminal : IO Unit := do
+private def testReservedCancellationMarkerPrecedesTerminal : IO Unit := do
   let store ← getOk "begin terminal-order activation" <|
     beginLocalActivityActivation empty false
   let allocation ← getOk "create terminal-order Local Activity" <|
     createLocalActivity store (request 1)
-  let drained ← getOk "drain terminal-order Local Activity" <|
-    drainLocalActivityWork allocation.store
+  let canceled ← getOk "cancel terminal-order Local Activity" <|
+    cancelLocalActivity allocation.store allocation.seq
   let store ← getOk "select terminal before local completion" <|
-    selectTerminal drained.store (.completeWorkflow {})
+    selectTerminal canceled (.completeWorkflow {})
+  expect (isTerminating store && outstandingLocalActivityCount store == 1)
+    "terminal selection discarded its reserved cancellation marker"
+  let drained ← getOk "drain terminal-order cancellation" <|
+    drainLocalActivityWork store
   let localWork ← arrayValue drained.work 0 "terminal-order work"
-  let localRequest ← executionRequest localWork "terminal-order work"
-  let store ← getOk "complete Local Activity after terminal selection" <|
-    completeLocalActivities store #[
-      completion localRequest "done" 1_700_000_050
+  let localRequest ← match localWork with
+    | .cancelBeforeStart request => pure request
+    | _ => fail "terminal-order reservation did not produce synthetic cancellation"
+  let store ← getOk "complete reserved cancellation after terminal selection" <|
+    completeLocalActivities drained.store #[
+      cancellationCompletion localRequest none
     ]
   let jobs := drainJobs store
   let finished ← getOk "finish terminal-order activation" <|
@@ -422,10 +429,46 @@ private def testCompletionMarkerPrecedesTerminal : IO Unit := do
   let terminal ← arrayValue finalized.commands 1 "terminal-order commands"
   let marker ← markerAttributes marker
   expect (marker.marker_name == Workflow.LocalActivity.markerName)
-    "late Local Activity marker was not placed before the terminal command"
+    "reserved Local Activity marker was not placed before the terminal command"
   match terminal with
   | .completeWorkflow _ => pure ()
   | _ => fail "Local Activity completion moved the terminal command from last"
+
+private def testTerminalSuppressesOrdinaryWork : IO Unit := do
+  let store ← getOk "begin terminal suppression activation" <|
+    beginLocalActivityActivation empty false
+  let accepted ← getOk "create accepted terminal Local Activity" <|
+    createLocalActivity store
+      (requestWithPolicy 1 .WAIT_CANCELLATION_COMPLETED)
+  let executing ← getOk "create ordinary executing terminal Local Activity" <|
+    createLocalActivity accepted.store (request 2)
+  let transferred ← getOk "transfer accepted terminal Local Activity" <|
+    drainLocalActivityWork executing.store
+  expect (transferred.work.size == 2)
+    "terminal suppression fixture did not transfer its executions"
+  let queued ← getOk "create queued terminal Local Activity" <|
+    createLocalActivity transferred.store (request 3)
+  let canceled ← getOk "queue unreserved WAIT cancellation" <|
+    cancelLocalActivity queued.store accepted.seq
+  let terminating ← getOk "select terminal over ordinary Local Activities" <|
+    selectTerminal canceled (.completeWorkflow {})
+  expect (isTerminating terminating &&
+      outstandingLocalActivityCount terminating == 0)
+    "terminal selection retained ordinary Local Activity blockers"
+  let drained ← getOk "drain terminating Local Activity store" <|
+    drainLocalActivityWork terminating
+  expect drained.work.isEmpty
+    "termination dispatched a queued body or unreserved WAIT control"
+  let finished ← getOk "finish terminal suppression activation" <|
+    finishLocalActivityActivation drained.store
+  let finalized ← getOk "finalize terminal suppression commands" <|
+    finalizeCommands finished.store
+  expect (finalized.commands.size == 1 &&
+      outstandingLocalActivityCount finalized.store == 0)
+    "terminal suppression retained work or emitted extra commands"
+  match finalized.commands[0]? with
+  | some (Command.Intent.completeWorkflow _) => pure ()
+  | _ => fail "terminal suppression lost Workflow completion"
 
 private def testCancellationActionOrderAndPolicies : IO Unit := do
   let store ← getOk "begin cancellation-order activation" <|
@@ -467,6 +510,8 @@ private def testCancellationActionOrderAndPolicies : IO Unit := do
           "cancellation work changed action order or Core policy"
     | .execute _ =>
         fail "cancellation work was converted into body execution"
+    | .cancelAfterStart _ =>
+        fail "pre-dispatch cancellation became post-handoff control"
   let finalItem ← arrayValue drained.work 3 "uncancelled work"
   match finalItem with
   | .execute request =>
@@ -474,6 +519,8 @@ private def testCancellationActionOrderAndPolicies : IO Unit := do
         "ordinary execution did not follow cancellation work"
   | .cancelBeforeStart _ =>
       fail "uncancelled Local Activity became cancellation work"
+  | .cancelAfterStart _ =>
+      fail "uncancelled Local Activity became post-handoff cancellation"
 
   let repeated ← getOk "repeat work drain" <|
     drainLocalActivityWork drained.store
@@ -507,6 +554,8 @@ private def testCancellationMarkerKeepsActionPosition : IO Unit := do
   let canceledRequest ← match item with
     | .cancelBeforeStart request => pure request
     | .execute _ => fail "command-order cancellation became body execution"
+    | .cancelAfterStart _ =>
+        fail "pre-dispatch command-order cancellation became post-handoff control"
   let completed ← getOk "complete command-order cancellation" <|
     completeLocalActivities drained.store #[
       cancellationCompletion canceledRequest none
@@ -531,14 +580,266 @@ private def testCancellationMarkerKeepsActionPosition : IO Unit := do
         "later Timer command changed identity"
   | _ => fail "later Timer moved ahead of the cancellation marker"
 
+private def testPostHandoffNoWaitCancellationOrdering : IO Unit := do
+  let policies : Array Workflow.LocalActivity.CancellationType := #[
+    .TRY_CANCEL,
+    .ABANDON
+  ]
+  for policy in policies do
+    let store ← getOk "begin post-handoff no-wait activation" <|
+      beginLocalActivityActivation empty false
+    let allocation ← getOk "create post-handoff no-wait Local Activity" <|
+      createLocalActivity store (requestWithPolicy 1 policy)
+    let started ← getOk "transfer post-handoff no-wait execution" <|
+      drainLocalActivityWork allocation.store
+    let startedRequest ← executionRequest started.work[0]!
+      "post-handoff no-wait execution"
+    let canceled ← getOk "request post-handoff no-wait cancellation" <|
+      cancelLocalActivity started.store allocation.seq
+    let timer ← getOk "create command after post-handoff no-wait cancellation" <|
+      createTimer canceled {
+        timer_id := "after-post-handoff-no-wait"
+        start_to_fire_timeout := some (duration 5)
+      }
+    expectError
+      (finalizeCommands timer.store)
+      (.unresolvedLocalActivityCancellationReservation allocation.seq)
+      "post-handoff no-wait cancellation omitted its reservation"
+    let control ← getOk "drain post-handoff no-wait cancellation" <|
+      drainLocalActivityWork timer.store
+    expect (control.work.size == 1)
+      "post-handoff no-wait cancellation emitted duplicate control"
+    let controlItem ← arrayValue control.work 0
+      "post-handoff no-wait cancellation control"
+    let canceledRequest ← match controlItem with
+      | .cancelAfterStart request => pure request
+      | .execute _ =>
+          fail "post-handoff no-wait cancellation redispatched execution"
+      | .cancelBeforeStart _ =>
+          fail "post-handoff no-wait cancellation lost Worker ownership"
+    expect (canceledRequest.seq == startedRequest.seq &&
+        canceledRequest.cancellation_type == policy)
+      "post-handoff no-wait cancellation changed identity or policy"
+    let duplicate ← getOk "repeat post-handoff no-wait cancellation" <|
+      cancelLocalActivity control.store allocation.seq
+    let duplicateDrain ← getOk "repeat post-handoff no-wait drain" <|
+      drainLocalActivityWork duplicate
+    expect duplicateDrain.work.isEmpty
+      "duplicate post-handoff no-wait cancellation escaped the Store"
+    let completed ← getOk "complete post-handoff no-wait cancellation" <|
+      completeLocalActivities duplicateDrain.store #[
+        cancellationCompletion canceledRequest none
+      ]
+    let jobs := drainJobs completed
+    let finished ← getOk "finish post-handoff no-wait cancellation" <|
+      finishLocalActivityActivation jobs.store
+    let finalized ← getOk "finalize post-handoff no-wait cancellation" <|
+      finalizeCommands finished.store
+    expect (finalized.commands.size == 2)
+      "post-handoff no-wait cancellation emitted the wrong command count"
+    let firstCommand ← arrayValue finalized.commands 0
+      "post-handoff no-wait commands"
+    let secondCommand ← arrayValue finalized.commands 1
+      "post-handoff no-wait commands"
+    let marker ← markerAttributes firstCommand
+    expect ((← markerSeq 72 marker) == canceledRequest.seq)
+      "post-handoff no-wait marker lost its reserved action position"
+    match secondCommand with
+    | .startTimer attributes =>
+        expect (attributes.timer_id == "after-post-handoff-no-wait")
+          "post-handoff no-wait marker reordered a later command"
+    | _ => fail "post-handoff no-wait cancellation lost its later Timer"
+
+private def testPostHandoffWaitCancellationHeartbeats : IO Unit := do
+  let store ← getOk "begin post-handoff wait activation" <|
+    beginLocalActivityActivation empty false
+  let allocation ← getOk "create post-handoff wait Local Activity" <|
+    createLocalActivity store
+      (requestWithPolicy 1 .WAIT_CANCELLATION_COMPLETED)
+  let started ← getOk "transfer post-handoff wait execution" <|
+    drainLocalActivityWork allocation.store
+  let startedRequest ← executionRequest started.work[0]!
+    "post-handoff wait execution"
+  let canceled ← getOk "request post-handoff wait cancellation" <|
+    cancelLocalActivity started.store allocation.seq
+  let timer ← getOk "create command after post-handoff wait cancellation" <|
+    createTimer canceled {
+      timer_id := "while-waiting-for-cancellation"
+      start_to_fire_timeout := some (duration 5)
+    }
+  let control ← getOk "drain post-handoff wait cancellation" <|
+    drainLocalActivityWork timer.store
+  let controlItem ← arrayValue control.work 0
+    "post-handoff wait cancellation control"
+  let canceledRequest ← match controlItem with
+    | .cancelAfterStart request => pure request
+    | _ => fail "post-handoff wait cancellation did not target accepted work"
+  expect (canceledRequest.seq == startedRequest.seq)
+    "post-handoff wait cancellation changed sequence"
+  let checkpoint ← getOk "checkpoint post-handoff wait cancellation" <|
+    checkpointLocalActivityActivation control.store
+  let heartbeat ← getOk "finalize post-handoff wait heartbeat" <|
+    finalizeCommands checkpoint.store
+  expect (heartbeat.commands.size == 1)
+    "post-handoff wait cancellation blocked or polluted its heartbeat"
+  let heartbeatCommand ← arrayValue heartbeat.commands 0
+    "post-handoff wait heartbeat commands"
+  match heartbeatCommand with
+  | .startTimer attributes =>
+      expect (attributes.timer_id == "while-waiting-for-cancellation")
+        "post-handoff wait heartbeat changed its later command"
+  | _ => fail "post-handoff wait heartbeat omitted its Timer"
+
+  let replacement ← getOk "begin post-handoff wait replacement" <|
+    beginLocalActivityActivation heartbeat.store false
+  let duplicate ← getOk "repeat wait cancellation after heartbeat" <|
+    cancelLocalActivity replacement allocation.seq
+  let noControl ← getOk "drain repeated wait cancellation" <|
+    drainLocalActivityWork duplicate
+  expect noControl.work.isEmpty
+    "wait cancellation was transferred twice across heartbeat"
+  let completed ← getOk "complete post-handoff wait with actual result" <|
+    completeLocalActivities noControl.store #[
+      completion canceledRequest "completed-during-cancel" 1_700_000_090
+    ]
+  let jobs := drainJobs completed
+  let finished ← getOk "finish post-handoff wait replacement" <|
+    finishLocalActivityActivation jobs.store
+  let finalized ← getOk "finalize post-handoff wait marker" <|
+    finalizeCommands finished.store
+  expect (finalized.commands.size == 1)
+    "post-handoff wait completion did not emit exactly one deferred marker"
+  let markerCommand ← arrayValue finalized.commands 0
+    "post-handoff wait marker commands"
+  let marker ← markerAttributes markerCommand
+  expect ((← markerSeq 73 marker) == canceledRequest.seq)
+    "post-handoff wait marker changed sequence"
+
+private def testReplayCancellationOrderSurvivesCrash : IO Unit := do
+  let store ← getOk "begin replay cancellation-order activation" <|
+    beginLocalActivityActivation empty true
+  let first ← getOk "create first replay-canceled Local Activity" <|
+    createLocalActivity store (requestWithPolicy 1 .TRY_CANCEL)
+  let second ← getOk "create second replay-canceled Local Activity" <|
+    createLocalActivity first.store
+      (requestWithPolicy 2 .WAIT_CANCELLATION_COMPLETED)
+  let store ← getOk "remember second replay cancellation" <|
+    cancelLocalActivity second.store second.seq
+  let store ← getOk "remember first replay cancellation" <|
+    cancelLocalActivity store first.seq
+  let store ← getOk "repeat second replay cancellation" <|
+    cancelLocalActivity store second.seq
+  let checkpoint ← getOk "checkpoint remembered replay cancellations" <|
+    checkpointLocalActivityActivation store
+  let replayed ← getOk "finalize markerless replay cancellation task" <|
+    finalizeCommands checkpoint.store
+  expect replayed.commands.isEmpty
+    "replay cancellation created a live marker reservation"
+
+  let live ← getOk "reach live frontier with remembered cancellations" <|
+    beginLocalActivityActivation replayed.store false
+  let timer ← getOk "create command after crash cancellation recovery" <|
+    createTimer live {
+      timer_id := "after-crash-cancellation"
+      start_to_fire_timeout := some (duration 5)
+    }
+  let drained ← getOk "drain remembered crash cancellations" <|
+    drainLocalActivityWork timer.store
+  expect (drained.work.size == 2)
+    "crash cancellation recovery emitted the wrong control count"
+  let secondItem ← arrayValue drained.work 0
+    "crash-recovered cancellation controls"
+  let firstItem ← arrayValue drained.work 1
+    "crash-recovered cancellation controls"
+  let secondRequest ← match secondItem with
+    | .cancelBeforeStart request => pure request
+    | _ => fail "second replay cancellation did not lead crash recovery"
+  let firstRequest ← match firstItem with
+    | .cancelBeforeStart request => pure request
+    | _ => fail "first replay cancellation lost its action order"
+  expect (secondRequest.seq == 2 && firstRequest.seq == 1)
+    "replay cancellation action order changed at the live frontier"
+
+  let completed ← getOk "complete crash-recovered cancellations" <|
+    completeLocalActivities drained.store #[
+      cancellationCompletion firstRequest none,
+      cancellationCompletion secondRequest (some (timestamp 1_700_000_100))
+    ]
+  let jobs := drainJobs completed
+  let finished ← getOk "finish crash-recovered cancellations" <|
+    finishLocalActivityActivation jobs.store
+  let finalized ← getOk "finalize crash-recovered cancellation order" <|
+    finalizeCommands finished.store
+  expect (finalized.commands.size == 3)
+    "crash-recovered cancellations emitted the wrong command count"
+  let secondCommand ← arrayValue finalized.commands 0
+    "crash-recovered cancellation commands"
+  let firstCommand ← arrayValue finalized.commands 1
+    "crash-recovered cancellation commands"
+  let timerCommand ← arrayValue finalized.commands 2
+    "crash-recovered cancellation commands"
+  let secondMarker ← markerAttributes secondCommand
+  let firstMarker ← markerAttributes firstCommand
+  expect ((← markerSeq 74 secondMarker) == 2 &&
+      (← markerSeq 75 firstMarker) == 1)
+    "opposite completion order changed replay cancellation action order"
+  match timerCommand with
+  | .startTimer attributes =>
+      expect (attributes.timer_id == "after-crash-cancellation")
+        "crash-recovered cancellation markers reordered the current command"
+  | _ => fail "crash-recovered cancellations lost the current Timer"
+
+private def testReplayMarkerWinsRememberedCancellation : IO Unit := do
+  let store ← getOk "begin remembered-cancellation replay activation" <|
+    beginLocalActivityActivation empty true
+  let allocation ← getOk "create remembered-cancellation replay request" <|
+    createLocalActivity store (requestWithPolicy 1 .TRY_CANCEL)
+  let store ← getOk "remember replay cancellation before marker" <|
+    cancelLocalActivity allocation.store allocation.seq
+  let checkpoint ← getOk "checkpoint replay cancellation before marker" <|
+    checkpointLocalActivityActivation store
+  let replayed ← getOk "finalize replay cancellation before marker" <|
+    finalizeCommands checkpoint.store
+
+  let recorded : Array Recorded := #[
+    (91, replayCompletion 1 1 "marker-won" 1_700_000_091)
+  ]
+  let projected ← getOk "project marker over remembered cancellation" <|
+    beginLocalActivityActivation replayed.store true recorded
+  expect (outstandingLocalActivityCount projected == 0)
+    "recorded marker did not resolve remembered replay cancellation"
+  let jobs := drainJobs projected
+  expect (jobs.jobs.size == 2)
+    "recorded marker over cancellation omitted its time/result jobs"
+  let finished ← getOk "finish marker-wins replay activation" <|
+    finishLocalActivityActivation jobs.store
+  expect (finished.replayedEventIds == #[91])
+    "marker-wins replay lost recorded-event ownership"
+  let finalized ← getOk "finalize marker-wins replay activation" <|
+    finalizeCommands finished.store
+  expect finalized.commands.isEmpty
+    "marker-wins replay manufactured a live cancellation marker"
+
+  let live ← getOk "reach live frontier after marker won" <|
+    beginLocalActivityActivation finalized.store false
+  let drained ← getOk "drain work after marker won" <|
+    drainLocalActivityWork live
+  expect drained.work.isEmpty
+    "stale replay cancellation escaped after its marker resolved"
+
 def main : IO Unit := do
   testLiveCanonicalCompletionOrder
   testHeartbeatActivationRollover
   testReverseOrderReplay
   testReplayLeftoverAndMismatch
-  testCompletionMarkerPrecedesTerminal
+  testReservedCancellationMarkerPrecedesTerminal
+  testTerminalSuppressesOrdinaryWork
   testCancellationActionOrderAndPolicies
   testCancellationMarkerKeepsActionPosition
+  testPostHandoffNoWaitCancellationOrdering
+  testPostHandoffWaitCancellationHeartbeats
+  testReplayCancellationOrderSurvivesCrash
+  testReplayMarkerWinsRememberedCancellation
   IO.println "Local Activity Store tests passed"
 
 end Temporal.Test.LocalActivityStore

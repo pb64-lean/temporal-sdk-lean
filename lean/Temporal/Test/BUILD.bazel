@@ -533,6 +533,14 @@ lean_test(
 )
 
 lean_test(
+    name = "local_activity_streaming_single_thread_test",
+    srcs = ["LocalActivityStreamingSingleThread.lean"],
+    deps = ["//lean/Temporal/Worker:local_activity"],
+    env = {"LEAN_NUM_THREADS": "1"},
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "local_activity_scheduler_test",
     srcs = ["LocalActivityScheduler.lean"],
     deps = [

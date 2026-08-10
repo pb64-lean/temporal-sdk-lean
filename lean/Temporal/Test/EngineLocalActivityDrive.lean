@@ -97,6 +97,14 @@ private def markerRecorded
   })
 }
 
+private def workflowCompleted
+    (eventId workflowTaskCompletedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowExecutionCompleted with
+  attributes := some (.workflow_execution_completed_event_attributes {
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
 private def task
     (events : Array Event)
     (previousStartedEventId currentStartedEventId : Int64) :
@@ -206,12 +214,27 @@ private def registration : Registered Unit Unit := {
   workflow := stagedWorkflow
 }
 
+private def terminalQueuedRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let _ ← LocalActivity.start (request 20)
+    pure ()
+}
+
+private def terminalCancellationRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let handle ← LocalActivity.start (request 21) .TRY_CANCEL
+    LocalActivity.cancel handle
+    pure ()
+}
+
 private def cancellationWorkflow
     (policy : Workflow.LocalActivity.CancellationType)
     (_ : Unit) : Workflow Unit := do
-  let handle ← LocalActivity.start {
-    request 10 with cancellation_type := policy
-  }
+  let handle ← LocalActivity.start (request 10) policy
   LocalActivity.cancel handle
   let _ ← LocalActivity.await handle
   Workflow.quiesce
@@ -252,6 +275,71 @@ private def executableRequests
     | .execute request => pure request
     | .cancelBeforeStart request =>
         fail s!"unexpected queued cancellation for {request.activity_id}"
+    | .cancelAfterStart request =>
+        fail s!"unexpected in-flight cancellation for {request.activity_id}"
+
+private def testTerminalDropsQueuedLiveAndReplay : IO Unit := do
+  let driven ← getOk "terminal Local Activity live drive failed" <|
+    Engine.runDriven "payments" terminalQueuedRegistration.frontend initialTask
+  let completed ← match driven.view with
+    | .complete result => pure result
+    | .suspended suspension =>
+        fail s!"terminal Workflow dispatched {suspension.work.size} Local Activities"
+  expect (Machine.Store.isTerminating completed.finalStore &&
+      Machine.Store.outstandingLocalActivityCount completed.finalStore == 0 &&
+      completed.completion.intents.size == 1)
+    "terminal Workflow retained its queued Local Activity"
+  match completed.completion.intents[0]? with
+  | some (Command.Intent.completeWorkflow _) => pure ()
+  | _ => fail "terminal Workflow omitted its completion command"
+
+  let closed : Engine.ClosedHistory := {
+    execution := {
+      workflow_id := "workflow-1"
+      run_id := "run-1"
+    }
+    workflowType := { name := "LocalActivityWorkflow" }
+    history := { events := #[
+      workflowStarted,
+      workflowTaskScheduled 2,
+      workflowTaskStarted 3 2 1_700_000_000 123,
+      workflowTaskCompleted 4 2 3 completed.completion.coreUsedFlags,
+      workflowCompleted 5 4
+    ] }
+  }
+  let replayed ← getOk "terminal Local Activity replay failed" <|
+    Engine.replayClosed "payments" terminalQueuedRegistration.frontend closed
+  expect (replayed.activationCount == 1 && replayed.terminalEventId == 5 &&
+      replayed.matchedCommands.map (fun matched => matched.eventId) == #[5] &&
+      Machine.Store.isTerminating replayed.finalStore &&
+      Machine.Store.outstandingLocalActivityCount replayed.finalStore == 0)
+    "terminal replay demanded a missing Local Activity marker"
+
+private def testTerminalDrivesReservedCancellationMarker : IO Unit := do
+  let driven ← getOk "terminal cancellation drive failed" <|
+    Engine.runDriven "payments" terminalCancellationRegistration.frontend
+      initialTask
+  let suspension ← match driven.view with
+    | .suspended suspension => pure suspension
+    | .complete _ => fail "reserved terminal cancellation was abandoned"
+  expect (suspension.work.size == 1 && suspension.heartbeatCheckpoint.isNone)
+    "reserved terminal cancellation exposed an unsafe checkpoint"
+  let request ← match suspension.work[0]? with
+    | some (Workflow.LocalActivity.Work.cancelBeforeStart request) => pure request
+    | _ => fail "reserved terminal cancellation did not produce synthetic work"
+  let resumed ← getOk "reserved terminal cancellation did not resume" <|
+    Engine.resumeLocalActivities suspension #[canceledCompletion request false]
+  let completed ← match resumed.view with
+    | .complete result => pure result
+    | .suspended next =>
+        fail s!"reserved terminal cancellation requested {next.work.size} more work"
+  expect (completed.completion.intents.size == 2 &&
+      Machine.Store.outstandingLocalActivityCount completed.finalStore == 0)
+    "reserved terminal cancellation did not settle exactly once"
+  let _ ← markerAttributesAt completed.completion.intents 0
+  match completed.completion.intents[1]? with
+  | some (Command.Intent.completeWorkflow _) => pure ()
+  | _ => fail "reserved cancellation marker did not precede Workflow completion"
 
 private def testStagedLiveDriveAndReplay : IO Unit := do
   let initial ← getOk "initial Local Activity drive failed" <|
@@ -262,8 +350,10 @@ private def testStagedLiveDriveAndReplay : IO Unit := do
   let firstRequests ← executableRequests firstSuspension.work
   expect (firstRequests.map (fun value => value.activity_id) ==
       #["activity-1", "activity-2"] &&
-      firstRequests.map (fun value => value.seq) == #[1, 2])
-    "first suspension changed deterministic request order or identity"
+      firstRequests.map (fun value => value.seq) == #[1, 2] &&
+      firstRequests.all fun value =>
+        value.cancellation_type == .WAIT_CANCELLATION_COMPLETED)
+    "first suspension changed deterministic identity or SDK cancellation default"
   expect (firstSuspension.workflowTime.seconds == 1_700_000_000 &&
       firstSuspension.workflowTime.nanos == 123)
     "first suspension did not expose Workflow Task time"
@@ -535,6 +625,8 @@ private def testQueuedCancellationDriveAndReplay : IO Unit := do
       | some (Workflow.LocalActivity.Work.cancelBeforeStart request) => pure request
       | some (Workflow.LocalActivity.Work.execute request) =>
           fail s!"{label} cancellation tried to execute {request.activity_id}"
+      | some (Workflow.LocalActivity.Work.cancelAfterStart request) =>
+          fail s!"{label} cancellation unexpectedly targeted {request.activity_id} after handoff"
       | none => fail s!"{label} cancellation work was missing"
     expect (canceledRequest.seq == 1 &&
         canceledRequest.cancellation_type == policy)
@@ -592,6 +684,8 @@ private def testQueuedCancellationDriveAndReplay : IO Unit := do
     | _ => fail s!"{label} cancellation replay did not resume the Workflow"
 
 def main : IO Unit := do
+  testTerminalDropsQueuedLiveAndReplay
+  testTerminalDrivesReservedCancellationMarker
   testStagedLiveDriveAndReplay
   testCommandBearingHeartbeatCheckpoint
   testHeartbeatReplayChain

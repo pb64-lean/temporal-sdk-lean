@@ -339,11 +339,13 @@ Error channel of one activity body.  A plain `String` coerces to `.plain`
 and settles as a message-only wire failure — exactly the previous `String`
 error channel — while `.application` (a coerced `ActivityFailure`) settles
 with the application failure-info oneof so the server can honor failure type,
-non-retryability, and details.
+non-retryability, and details. `.canceled` lets a cooperative body explicitly
+confirm cancellation while preserving any encoded details.
 -/
 inductive ActivityError where
   | plain (detail : String)
   | application (failure : ActivityFailure)
+  | canceled (details : Option Payloads := none)
 
 instance : Coe String ActivityError := ⟨.plain⟩
 instance : Coe ActivityFailure ActivityError := ⟨.application⟩
@@ -359,6 +361,10 @@ def failureOfError : ActivityError → Failure
         details := failure.details
         next_retry_delay := failure.nextRetryDelay
       })
+    }
+  | .canceled details => {
+      «message» := "Activity cancelled"
+      failure_info := some (.canceled_failure_info { details })
     }
 
 end Temporal.Payloads

@@ -29,18 +29,24 @@ abbrev ActivityResolution := Workflow.LocalActivity.ActivityResolution
 abbrev RecordMarkerAttributes :=
   Workflow.LocalActivity.RecordMarkerAttributes
 
-/-- The six retained phases of one Local Activity operation. -/
+/-- The retained phases of one Local Activity operation. -/
 inductive State where
   /-- Replay must consume the corresponding indexed marker. -/
   | replayWaiting
+  /-- Replay observed cancellation, but remains marker-driven. -/
+  | replayCancellationWaiting
   /-- Live execution has not yet been admitted by the worker. -/
   | queued
   /-- Live cancellation was requested before worker admission. -/
   | cancellationQueued
   /-- The worker owns the one in-flight execution. -/
   | executing
+  /-- Cancellation of worker-owned execution awaits one control transfer. -/
+  | cancellationRequested
   /-- The worker owns synthetic completion of a pre-dispatch cancellation. -/
   | cancellationExecuting
+  /-- The worker owns policy-specific cancellation of accepted execution. -/
+  | cancellationWaiting
   /-- The frontend resolution has been delivered exactly once. -/
   | resolved
 deriving BEq, DecidableEq, Repr
@@ -72,6 +78,8 @@ structure Machine where
   private mk ::
   request : Request
   state : State
+  /-- Whether cancellation completion fills an exact command-plan position. -/
+  cancellationMarkerReserved : Bool := false
 
 /--
 Effects of one pure transition. Live completion carries canonical marker
@@ -83,6 +91,7 @@ structure Transition where
   machine : Machine
   work : Option Work := none
   cancellationQueued : Bool := false
+  replayCancellationRemembered : Bool := false
   cancellationMarkerReserved : Bool := false
   markerAttributes : Option RecordMarkerAttributes := none
   recordedEventId : Option Int64 := none
@@ -121,38 +130,74 @@ def isResolved (machine : Machine) : Bool :=
 
 /--
 Replay reached the first live Workflow Task without finding a committed marker.
-The Local Activity must therefore be executed again. This transition does not
-cross the worker-ownership boundary; the ordinary drain still performs that
-single transfer.
+An ordinary waiter must therefore execute again; a waiter with remembered
+cancellation instead becomes pre-dispatch cancellation work. This transition
+does not cross the worker-ownership boundary; the ordinary drain still performs
+that single transfer.
 -/
 def reachLive (machine : Machine) : Except Error Transition := do
-  unless machine.state == .replayWaiting do
-    throw (.illegalTransition .reachLive machine.state)
-  pure { machine := { machine with state := .queued } }
+  match machine.state with
+  | .replayWaiting =>
+      pure { machine := { machine with state := .queued } }
+  | .replayCancellationWaiting =>
+      pure {
+        machine := {
+          machine with
+          state := .cancellationQueued
+          cancellationMarkerReserved := true
+        }
+        cancellationQueued := true
+        cancellationMarkerReserved := true
+      }
+  | state => throw (.illegalTransition .reachLive state)
 
 /--
 Request cancellation without manufacturing nondeterministic completion data.
-A live request still owned by the Workflow becomes cancellation work for the
-next drain. Replay remains marker-driven, and cancellation after resolution is
-an idempotent no-op. Cancellation of Worker-owned execution is deliberately
-outside this pre-dispatch transition.
+A live request still owned by the Workflow becomes pre-dispatch cancellation
+work. Worker-owned execution instead queues one exact-sequence control. Replay
+remembers the request without performing live work so a markerless heartbeat
+can reproduce cancellation if crash recovery later reaches the live frontier.
+Repeated cancellation and cancellation after resolution are idempotent.
 -/
 def cancel (machine : Machine) : Except Error Transition := do
   match machine.state with
   | .queued =>
       pure {
-        machine := { machine with state := .cancellationQueued }
+        machine := {
+          machine with
+          state := .cancellationQueued
+          cancellationMarkerReserved := true
+        }
         cancellationQueued := true
+        cancellationMarkerReserved := true
       }
-  | .cancellationQueued | .replayWaiting | .resolved =>
+  | .executing =>
+      let reserveMarker :=
+        machine.request.cancellation_type != .WAIT_CANCELLATION_COMPLETED
+      pure {
+        machine := {
+          machine with
+          state := .cancellationRequested
+          cancellationMarkerReserved := reserveMarker
+        }
+        cancellationQueued := true
+        cancellationMarkerReserved := reserveMarker
+      }
+  | .replayWaiting =>
+      pure {
+        machine := { machine with state := .replayCancellationWaiting }
+        replayCancellationRemembered := true
+      }
+  | .replayCancellationWaiting | .cancellationQueued |
+      .cancellationRequested | .cancellationExecuting |
+      .cancellationWaiting | .resolved =>
       pure { machine }
-  | .executing | .cancellationExecuting =>
-      throw (.illegalTransition .cancel machine.state)
 
 /--
 Transfer one live queued request to the execution owner. A request canceled
 before admission becomes synthetic-cancellation work instead of body-execution
-work. Repeated drains are rejected so Store integration cannot launch or
+work, while a request canceled after admission becomes an exact-sequence Worker
+control. Repeated drains are rejected so Store integration cannot launch or
 cancel the same request twice.
 -/
 def drain (machine : Machine) : Except Error Transition := do
@@ -166,6 +211,11 @@ def drain (machine : Machine) : Except Error Transition := do
       pure {
         machine := { machine with state := .cancellationExecuting }
         work := some (.cancelBeforeStart machine.request)
+      }
+  | .cancellationRequested =>
+      pure {
+        machine := { machine with state := .cancellationWaiting }
+        work := some (.cancelAfterStart machine.request)
       }
   | state => throw (.illegalTransition .drain state)
 
@@ -182,15 +232,22 @@ this machine's sequence and deterministic identity.
 -/
 def complete
     (machine : Machine) (completion : Completion) : Except Error Transition := do
-  let cancellationMarkerReserved ← match machine.state with
-    | .executing => pure false
-    | .cancellationExecuting => pure true
+  let (cancellationMarkerReserved, cancellationMustCancel,
+      validateCancellationTime) ←
+    match machine.state with
+    | .executing => pure (false, false, false)
+    | .cancellationExecuting =>
+        pure (machine.cancellationMarkerReserved, true, true)
+    | .cancellationWaiting =>
+      pure (machine.cancellationMarkerReserved,
+          machine.request.cancellation_type != .WAIT_CANCELLATION_COMPLETED,
+          true)
     | state => throw (.illegalTransition .complete state)
-  if cancellationMarkerReserved then
+  if cancellationMustCancel then
     match completion.result.status with
     | some (.cancelled _) => pure ()
     | _ => throw .cancellationDidNotCancel
-  if cancellationMarkerReserved &&
+  if validateCancellationTime &&
       completion.data.complete_time.isSome !=
         (machine.request.cancellation_type == .WAIT_CANCELLATION_COMPLETED) then
     throw .cancellationCompleteTimeMismatch
@@ -231,7 +288,8 @@ decoder need not satisfy today's stricter emission rules.
 def replay
     (machine : Machine) (recorded : Recorded)
     (checkIdentity : Bool := true) : Except Error Transition := do
-  unless machine.state == .replayWaiting do
+  unless machine.state == .replayWaiting ||
+      machine.state == .replayCancellationWaiting do
     throw (.illegalTransition .replay machine.state)
   unless recorded.eventId > 0 do
     throw (.invalidRecordedEventId recorded.eventId)

@@ -33,10 +33,12 @@ shared by normal and sticky Workflow pollers; its permit is held only by a
 physical attempt, so queueing counts toward Schedule-to-Start and retry backoff
 releases capacity. Cancellation before Worker handoff is represented as
 distinct batch work and produces a Core-compatible marker without admitting or
-running a body. Cancellation after Worker handoff is not yet propagated to
-accepted stream work. Handlers must cooperate with the supplied cancellation
-token: Lean tasks cannot safely preempt arbitrary code, and timeout, disposal,
-or shutdown ownership waits for the exact body task to exit.
+running a body. After handoff, WAIT and TRY signal the exact accepted execution
+while ABANDON leaves it running; TRY and ABANDON publish their no-wait
+cancellation immediately and suppress the later physical result. Handlers must
+cooperate with the supplied cancellation token: Lean tasks cannot safely
+preempt arbitrary code, and timeout, disposal, cancellation confirmation, or
+shutdown ownership waits for the exact body task to exit.
 The executor clock is millisecond-granular; positive sub-millisecond protobuf
 durations round upward so a deadline is never observed prematurely.
 -/
@@ -64,6 +66,9 @@ structure Context where
 /--
 A Local Activity body receives cooperative cancellation and no heartbeat.
 The body must observe cancellation; the executor joins it before returning.
+After a WAIT or TRY signal, returning `.error (.canceled details)` explicitly
+confirms cancellation. Returning success or another failure preserves that
+actual terminal result for WAIT.
 -/
 abbrev Handler (Input Output : Type) :=
   Input → Context → Temporal.Cancellation →
@@ -72,6 +77,7 @@ abbrev Handler (Input Output : Type) :=
 private inductive AttemptResult where
   | succeeded (result : Payload)
   | failed (failure : Failure) (terminal : Bool := false)
+  | canceled (failure : Failure)
 
 private def applicationFailure
     (failureType detail : String) (nonRetryable : Bool := true) : Failure := {
@@ -132,7 +138,10 @@ def register
             (codecFailure "LocalActivityInputDecodeError" "input") true
     match ← handler input context cancellation with
     | .error error =>
-        pure (.failed (Temporal.Payloads.failureOfError error))
+        let failure := Temporal.Payloads.failureOfError error
+        match error with
+        | .canceled _ => pure (.canceled failure)
+        | _ => pure (.failed failure)
     | .ok output =>
         let encoded := outputCodec.encode output
         if encoded.payloads.size != 1 then
@@ -155,8 +164,12 @@ structure Config where
   /-- Largest backoff slept inside this Workflow Task; larger values are durable. -/
   maxBackoffMilliseconds : Nat := 60_000
 
-private def systemSleepMilliseconds (milliseconds : Nat) : IO Unit :=
-  IO.sleep (UInt32.ofNat milliseconds)
+private def systemSleepMilliseconds (milliseconds : Nat) : IO Unit := do
+  let sleeper ← (Std.Async.Sleep.mk
+    (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
+  discard <| (Std.Async.Selectable.one #[
+    Std.Async.Selectable.case sleeper.selector fun _ => pure ()
+  ]).block
 
 private def systemWallTime : IO Timestamp := do
   let current ← Std.Time.Timestamp.now
@@ -331,14 +344,14 @@ private def failedResult (failure : Failure) : ActivityExecutionResult := {
   status := some (.failed { failure := some failure })
 }
 
-private def canceledResult : ActivityExecutionResult := {
+private def canceledResultWith (failure : Failure) : ActivityExecutionResult := {
   status := some (.cancelled {
-    failure := some {
-      «message» := "Activity cancelled"
-      failure_info := some (.canceled_failure_info {})
-    }
+    failure := some failure
   })
 }
+
+private def canceledResult : ActivityExecutionResult :=
+  canceledResultWith (Temporal.Payloads.failureOfError (.canceled none))
 
 private def now (effects : Effects) : IO (Except Error Nat) :=
   try
@@ -477,14 +490,62 @@ private def remaining? (startedAt duration current : Nat) : Option Nat :=
   let spent := elapsed startedAt current
   if spent >= duration then none else some (duration - spent)
 
+private def requestCancellationCompletion
+    (effects : Effects)
+    (workflowTime : Option Temporal.Workflow.Activation.WorkflowTimestamp)
+    (request : Request)
+    (attempt : UInt32)
+    (scheduledAt : Nat) : IO (Except Error Completion) := do
+  let current ← match ← now effects with
+    | .ok value => pure value
+    | .error error => return .error error
+  if current < scheduledAt then return .error .clockFailure
+  complete (completionEffectsAt effects workflowTime
+    (elapsed scheduledAt current)) request attempt canceledResult
+
 private inductive WaitResult where
-  | body (result : AttemptResult) (runtimeMilliseconds : Nat)
-  | timedOut (timeoutType : TimeoutType) (runtimeMilliseconds : Nat)
+  | body
+      (result : AttemptResult)
+      (runtimeMilliseconds : Nat)
+      (requestWasSignaled : Bool)
+  | timedOut
+      (timeoutType : TimeoutType)
+      (runtimeMilliseconds : Nat)
+      (requestWasSignaled : Bool)
   | canceled
 
 private inductive AttemptDispatch where
   | completed (completion : Completion)
   | waited (result : WaitResult)
+
+private inductive ControlCause where
+  | running
+  | request
+  | owner
+deriving BEq, DecidableEq
+
+private def controlCause
+    (shutdown : Temporal.Cancellation)
+    (batchAbort : Option Temporal.Cancellation)
+    (requestCancel : Option Temporal.Cancellation := none) :
+    IO ControlCause := do
+  if ← shutdown.isCancelled then
+    pure .owner
+  else
+    match batchAbort with
+    | some cancellation =>
+        if ← cancellation.isCancelled then
+          pure .owner
+        else
+          match requestCancel with
+          | some cancellation =>
+              pure (if ← cancellation.isCancelled then .request else .running)
+          | none => pure .running
+    | none =>
+        match requestCancel with
+        | some cancellation =>
+            pure (if ← cancellation.isCancelled then .request else .running)
+        | none => pure .running
 
 private def admissionError
     (error : Temporal.Worker.LocalActivityAdmission.Error) : Error :=
@@ -492,16 +553,25 @@ private def admissionError
   | .closed | .cancelled => .shutdown
   | _ => .admissionFailure
 
+private inductive AttemptLeaseResult where
+  | acquired (lease : Option Temporal.Worker.LocalActivityAdmission.Lease)
+  | requestCanceled
+
 private def acquireAttemptLease
     (admission :
       Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
-    (batchAbort : Option Temporal.Cancellation) :
+    (batchAbort : Option Temporal.Cancellation)
+    (requestCancel : Option Temporal.Cancellation) :
     IO (Except Error
-      (Option Temporal.Worker.LocalActivityAdmission.Lease)) := do
-  let some admission := admission | return .ok none
-  match ← admission.acquire shutdown batchAbort with
-  | .ok lease => pure (.ok (some lease))
+      AttemptLeaseResult) := do
+  let some admission := admission | return .ok (.acquired none)
+  match ← admission.acquire shutdown batchAbort requestCancel with
+  | .ok lease => pure (.ok (.acquired (some lease)))
+  | .error .cancelled =>
+      match ← controlCause shutdown batchAbort requestCancel with
+      | .request => pure (.ok .requestCanceled)
+      | _ => pure (.error .shutdown)
   | .error error => pure (.error (admissionError error))
 
 /-- Run one admitted attempt and release its exact lease on every exit path. -/
@@ -544,22 +614,19 @@ private def cancelAndJoin
 private def cancellationRequested
     (shutdown : Temporal.Cancellation)
     (batchAbort : Option Temporal.Cancellation) : IO Bool := do
-  if ← shutdown.isCancelled then
-    pure true
-  else
-    match batchAbort with
-    | some cancellation => cancellation.isCancelled
-    | none => pure false
+  pure ((← controlCause shutdown batchAbort) != .running)
 
 private partial def waitForBody
     (effects : Effects)
     (shutdown : Temporal.Cancellation)
     (batchAbort : Option Temporal.Cancellation)
+    (requestCancel : Option Temporal.Cancellation)
     (cancellation : Temporal.Cancellation)
     (task : Task (Except IO.Error AttemptResult))
     (scheduledAt startedAt : Nat)
     (timeouts : ValidatedTimeouts)
-    (pollMilliseconds : Nat) : IO (Except Error WaitResult) := do
+    (pollMilliseconds : Nat)
+    (requestedAt : Option Nat := none) : IO (Except Error WaitResult) := do
   if ← IO.hasFinished task then
     let current ← match ← now effects with
       | .ok value => pure value
@@ -569,10 +636,36 @@ private partial def waitForBody
     if current < startedAt then
       discard <| joinBody task
       return .error .clockFailure
-    return .ok (.body (← joinBody task) (elapsed startedAt current))
-  if ← cancellationRequested shutdown batchAbort then
-    cancelAndJoin cancellation task
-    return .ok .canceled
+    let result ← joinBody task
+    let requestIsSignaled ← match requestCancel with
+      | some cancellation => cancellation.isCancelled
+      | none => pure false
+    return .ok (.body result (elapsed startedAt current)
+      (requestedAt.isSome || requestIsSignaled))
+  match ← controlCause shutdown batchAbort requestCancel with
+  | .owner =>
+      cancelAndJoin cancellation task
+      return .ok .canceled
+  | .request =>
+      match requestedAt with
+      | some _ => pure ()
+      | none =>
+          -- Workflow-requested cancellation is cooperative. Remember its
+          -- first observation and signal the exact handler, while preserving
+          -- deadline polling so timeout or owner shutdown can settle custody.
+          let current ← match ← now effects with
+            | .ok value => pure value
+            | .error error =>
+                cancelAndJoin cancellation task
+                return .error error
+          if current < startedAt then
+            cancelAndJoin cancellation task
+            return .error .clockFailure
+          cancellation.cancel
+          return ← waitForBody effects shutdown batchAbort requestCancel
+            cancellation task scheduledAt startedAt timeouts pollMilliseconds
+            (some (elapsed startedAt current))
+  | .running => pure ()
   let current ← match ← now effects with
     | .ok value => pure value
     | .error error =>
@@ -585,14 +678,16 @@ private partial def waitForBody
   | some duration =>
       if (remaining? scheduledAt duration current).isNone then
         cancelAndJoin cancellation task
-        return .ok (.timedOut .TIMEOUT_TYPE_SCHEDULE_TO_CLOSE 0)
+        return .ok (.timedOut .TIMEOUT_TYPE_SCHEDULE_TO_CLOSE 0
+          requestedAt.isSome)
   | none => pure ()
   match timeouts.startToClose with
   | some duration =>
       if (remaining? startedAt duration current).isNone then
         let runtime := elapsed startedAt current
         cancelAndJoin cancellation task
-        return .ok (.timedOut .TIMEOUT_TYPE_START_TO_CLOSE runtime)
+        return .ok (.timedOut .TIMEOUT_TYPE_START_TO_CLOSE runtime
+          requestedAt.isSome)
   | none => pure ()
   let totalRemaining := timeouts.scheduleToClose.bind fun duration =>
     remaining? scheduledAt duration current
@@ -606,8 +701,8 @@ private partial def waitForBody
     | none, none => pollMilliseconds
   match ← sleep effects delay with
   | .ok () =>
-      waitForBody effects shutdown batchAbort cancellation task scheduledAt
-        startedAt timeouts pollMilliseconds
+    waitForBody effects shutdown batchAbort requestCancel cancellation task scheduledAt
+        startedAt timeouts pollMilliseconds requestedAt
   | .error error =>
       cancelAndJoin cancellation task
       pure (.error error)
@@ -659,6 +754,7 @@ private def policyAttemptsExhausted
 
 private inductive DelayResult where
   | elapsed
+  | requestCanceled
   | canceled
   | scheduleTimedOut
 
@@ -666,11 +762,15 @@ private partial def waitForRetry
     (effects : Effects)
     (shutdown : Temporal.Cancellation)
     (batchAbort : Option Temporal.Cancellation)
+    (requestCancel : Option Temporal.Cancellation)
     (scheduledAt : Nat)
     (scheduleToClose : Option Nat)
     (remainingDelay pollMilliseconds : Nat) : IO (Except Error DelayResult) := do
   if remainingDelay == 0 then return .ok .elapsed
-  if ← cancellationRequested shutdown batchAbort then return .ok .canceled
+  match ← controlCause shutdown batchAbort requestCancel with
+  | .owner => return .ok .canceled
+  | .request => return .ok .requestCanceled
+  | .running => pure ()
   let current ← match ← now effects with
     | .ok value => pure value
     | .error error => return .error error
@@ -686,7 +786,7 @@ private partial def waitForRetry
   match ← sleep effects delay with
   | .error error => pure (.error error)
   | .ok () =>
-      waitForRetry effects shutdown batchAbort scheduledAt scheduleToClose
+      waitForRetry effects shutdown batchAbort requestCancel scheduledAt scheduleToClose
         (remainingDelay - delay) pollMilliseconds
 
 private def configError? (config : Config) : Option Error :=
@@ -716,6 +816,7 @@ private partial def executeAttempts
       Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (batchAbort : Option Temporal.Cancellation)
+    (requestCancel : Option Temporal.Cancellation)
     (request : Request)
     (validated : ValidatedRequest)
     (config : Config)
@@ -724,11 +825,19 @@ private partial def executeAttempts
     (scheduledAt : Nat)
     (attempt : UInt32)
     (executed : Nat) : IO (Except Error Completion) := do
-  if ← cancellationRequested shutdown batchAbort then
-    return .error .shutdown
+  match ← controlCause shutdown batchAbort requestCancel with
+  | .owner => return .error .shutdown
+  | .request =>
+      return ← requestCancellationCompletion effects workflowTime request
+        attempt scheduledAt
+  | .running => pure ()
   let attemptScheduledAt := scheduledAt
-  let lease ← match ← acquireAttemptLease admission shutdown batchAbort with
-    | .ok lease => pure lease
+  let lease ← match ← acquireAttemptLease admission shutdown batchAbort
+      requestCancel with
+    | .ok (.acquired lease) => pure lease
+    | .ok .requestCanceled =>
+        return ← requestCancellationCompletion effects workflowTime request
+          attempt scheduledAt
     | .error error => return .error error
   let dispatch ← match ← withAttemptLease lease do
       try
@@ -740,8 +849,12 @@ private partial def executeAttempts
         | .error error => return .error error
       if admissionTime < scheduledAt || admissionTime < attemptScheduledAt then
         return .error .clockFailure
-      if ← cancellationRequested shutdown batchAbort then
-        return .error .shutdown
+      match ← controlCause shutdown batchAbort requestCancel with
+      | .owner => return .error .shutdown
+      | .request =>
+          return (← requestCancellationCompletion effects workflowTime request
+            attempt scheduledAt).map AttemptDispatch.completed
+      | .running => pure ()
       match validated.timeouts.scheduleToClose with
       | some duration =>
           if (remaining? scheduledAt duration admissionTime).isNone then
@@ -774,7 +887,7 @@ private partial def executeAttempts
       let (cancellation, task) ← match allocated with
         | Except.ok owned => pure owned
         | Except.error _ => return .error .spawnFailure
-      match ← waitForBody effects shutdown batchAbort cancellation task
+      match ← waitForBody effects shutdown batchAbort requestCancel cancellation task
           scheduledAt admissionTime validated.timeouts
           config.pollIntervalMilliseconds with
       | .ok result => pure (.ok (.waited result))
@@ -784,37 +897,42 @@ private partial def executeAttempts
   let result ← match dispatch with
   | .completed completion => return .ok completion
   | .waited result => pure result
-  if ← cancellationRequested shutdown batchAbort then
+  if (← controlCause shutdown batchAbort requestCancel) == .owner then
     return .error .shutdown
   match result with
   | .canceled => pure (.error .shutdown)
-  | .timedOut .TIMEOUT_TYPE_SCHEDULE_TO_CLOSE _ =>
+  | .timedOut .TIMEOUT_TYPE_SCHEDULE_TO_CLOSE _ _ =>
       complete (completionEffectsAt effects workflowTime 0) request attempt
         (failedResult (timeoutFailure .TIMEOUT_TYPE_SCHEDULE_TO_CLOSE))
-  | .timedOut .TIMEOUT_TYPE_SCHEDULE_TO_START runtime =>
+  | .timedOut .TIMEOUT_TYPE_SCHEDULE_TO_START runtime _ =>
       complete (completionEffectsAt effects workflowTime runtime) request attempt
         (failedResult (timeoutFailure .TIMEOUT_TYPE_SCHEDULE_TO_START))
-  | .timedOut timeoutType runtime =>
+  | .timedOut timeoutType runtime requestWasSignaled =>
       let failure := timeoutFailure timeoutType
       let attemptEffects := completionEffectsAt effects workflowTime runtime
       let executed := executed + 1
-      if policyAttemptsExhausted validated.retry attempt then
+      if requestWasSignaled || policyAttemptsExhausted validated.retry attempt then
         complete attemptEffects request attempt (failedResult failure)
       else
-        retryOrBackoff entry admission shutdown batchAbort request validated config effects
+        retryOrBackoff entry admission shutdown batchAbort requestCancel request
+          validated config effects
           workflowTime attemptEffects scheduledAt attempt executed failure
           (executed >= config.maxAttempts)
-  | .body (.succeeded result) runtime =>
+  | .body (.succeeded result) runtime _ =>
       complete (completionEffectsAt effects workflowTime runtime) request attempt
         (completedResult result)
-  | .body (.failed failure terminal) runtime =>
+  | .body (.canceled failure) runtime _ =>
+      complete (completionEffectsAt effects workflowTime runtime) request attempt
+        (canceledResultWith failure)
+  | .body (.failed failure terminal) runtime requestWasSignaled =>
       let attemptEffects := completionEffectsAt effects workflowTime runtime
       let executed := executed + 1
-      if terminal || isNonRetryable validated.retry failure ||
+      if requestWasSignaled || terminal || isNonRetryable validated.retry failure ||
           policyAttemptsExhausted validated.retry attempt then
         terminalFailure attemptEffects request attempt failure
       else
-        retryOrBackoff entry admission shutdown batchAbort request validated config effects
+        retryOrBackoff entry admission shutdown batchAbort requestCancel request
+          validated config effects
           workflowTime attemptEffects scheduledAt attempt executed failure
           (executed >= config.maxAttempts)
 
@@ -824,6 +942,7 @@ private partial def retryOrBackoff
       Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (batchAbort : Option Temporal.Cancellation)
+    (requestCancel : Option Temporal.Cancellation)
     (request : Request)
     (validated : ValidatedRequest)
     (config : Config)
@@ -835,8 +954,12 @@ private partial def retryOrBackoff
     (executed : Nat)
     (failure : Failure)
     (forceDurable : Bool := false) : IO (Except Error Completion) := do
-  if ← cancellationRequested shutdown batchAbort then
-    return .error .shutdown
+  match ← controlCause shutdown batchAbort requestCancel with
+  | .owner => return .error .shutdown
+  | .request =>
+      return ← requestCancellationCompletion effects workflowTime request
+        attempt scheduledAt
+  | .running => pure ()
   let delay := retryDelay failure
     (policyRetryDelay validated.retry attempt)
   let current ← match ← now effects with
@@ -855,17 +978,19 @@ private partial def retryOrBackoff
       delay > config.maxBackoffMilliseconds then
     return ← complete attemptEffects request attempt (failedResult failure)
       (some (millisecondsDuration delay))
-  match ← waitForRetry effects shutdown batchAbort scheduledAt
+  match ← waitForRetry effects shutdown batchAbort requestCancel scheduledAt
       validated.timeouts.scheduleToClose delay
       config.pollIntervalMilliseconds with
   | .error error => pure (.error error)
   | .ok .canceled => pure (.error .shutdown)
+  | .ok .requestCanceled =>
+      requestCancellationCompletion effects workflowTime request attempt scheduledAt
   | .ok .scheduleTimedOut =>
       complete (completionEffectsAt effects workflowTime 0) request attempt
         (failedResult (timeoutFailure .TIMEOUT_TYPE_SCHEDULE_TO_CLOSE))
   | .ok .elapsed =>
-      executeAttempts entry admission shutdown batchAbort request validated config
-        effects workflowTime scheduledAt (attempt + 1) executed
+      executeAttempts entry admission shutdown batchAbort requestCancel request
+        validated config effects workflowTime scheduledAt (attempt + 1) executed
 
 end
 
@@ -882,13 +1007,14 @@ private def executeWithWorkflowTime
       Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (batchAbort : Option Temporal.Cancellation)
+    (requestCancel : Option Temporal.Cancellation)
     (request : Request)
     (config : Config)
     (effects : Effects)
     (workflowTime : Option Temporal.Workflow.Activation.WorkflowTimestamp)
     (origin : Option ExecutionOrigin := none) :
     IO (Except Error Completion) := do
-  if ← cancellationRequested shutdown batchAbort then
+  if (← controlCause shutdown batchAbort requestCancel) == .owner then
     return .error .shutdown
   if let some error := configError? config then
     return .error error
@@ -911,6 +1037,12 @@ private def executeWithWorkflowTime
   let validated ← match validateRequest request with
     | .ok value => pure value
     | .error detail => return .error (.invalidRequest detail)
+  match ← controlCause shutdown batchAbort requestCancel with
+  | .owner => return .error .shutdown
+  | .request =>
+      return ← requestCancellationCompletion effects workflowTime request
+        attempt origin.scheduledAt
+  | .running => pure ()
   let originalScheduleTime := request.original_schedule_time.getD wallTime
   let wallElapsed := wallElapsedMilliseconds originalScheduleTime wallTime
   let validated ← match validated.timeouts.scheduleToClose with
@@ -931,8 +1063,8 @@ private def executeWithWorkflowTime
         (failedResult (applicationFailure "LocalActivityNotRegistered"
           ("No Local Activity is registered as " ++ request.activity_type)))
   let scheduledAt := origin.scheduledAt
-  executeAttempts entry admission shutdown batchAbort request validated config
-    effects workflowTime scheduledAt attempt 0
+  executeAttempts entry admission shutdown batchAbort requestCancel request
+    validated config effects workflowTime scheduledAt attempt 0
 
 def execute
     (registry : Registry)
@@ -940,7 +1072,7 @@ def execute
     (request : Request)
     (config : Config := {})
     (effects : Effects := {}) : IO (Except Error Completion) :=
-  executeWithWorkflowTime registry none shutdown none request config effects none
+  executeWithWorkflowTime registry none shutdown none none request config effects none
 
 /-!
 ## Concurrent batches and retained streams
@@ -966,7 +1098,16 @@ private structure OwnedBatchTask where
 
 private structure StreamingOwnedTask where
   sequence : UInt32
+  request : Request
+  workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp
+  origin : ExecutionOrigin
+  requestCancel : Temporal.Cancellation
   owned : OwnedBatchTask
+
+private structure StreamingPublication where
+  completion : Completion
+  /-- Physical completion owns exact reaping; synthetic no-wait does not. -/
+  reapSequence : Option UInt32 := none
 
 /-- Nonblocking observation of one run-local Local Activity stream. -/
 inductive StreamingPoll where
@@ -983,10 +1124,19 @@ inductive StreamingWait where
   | deadline
   | closed
 
+/-- Physical TRY_CANCEL custody which may require another Workflow Task. -/
+inductive StreamingTrackingWait where
+  | settled
+  | deadline
+  | closed
+
 /-- Read-only ownership evidence for a run-local Local Activity stream. -/
 structure StreamingSnapshot where
   acceptedSequences : Array UInt32
   bufferedSequences : Array UInt32
+  cancellationSequences : Array UInt32
+  suppressedSequences : Array UInt32
+  heartbeatSequences : Array UInt32
   taskCount : Nat
   inFlight : Nat
   firstError : Option Error
@@ -1002,17 +1152,33 @@ def valid (snapshot : StreamingSnapshot) : Bool :=
       snapshot.acceptedSequences.size &&
     snapshot.acceptedSequences.all (· != 0) &&
     snapshot.bufferedSequences.all snapshot.acceptedSequences.contains &&
+    snapshot.cancellationSequences.eraseDups.size ==
+      snapshot.cancellationSequences.size &&
+    snapshot.cancellationSequences.all snapshot.acceptedSequences.contains &&
+    snapshot.suppressedSequences.eraseDups.size ==
+      snapshot.suppressedSequences.size &&
+    snapshot.suppressedSequences.all snapshot.cancellationSequences.contains &&
+    snapshot.heartbeatSequences.eraseDups.size ==
+      snapshot.heartbeatSequences.size &&
+    snapshot.heartbeatSequences.all snapshot.suppressedSequences.contains &&
     decide (snapshot.inFlight <= snapshot.taskCount) &&
     (!snapshot.closed || snapshot.closing) &&
     (!snapshot.closed || snapshot.taskCount == 0) &&
     (!snapshot.closed || snapshot.inFlight == 0) &&
+    (!snapshot.closed || snapshot.heartbeatSequences.isEmpty) &&
     (!snapshot.closed || snapshot.bufferedSequences.isEmpty)
 
 end StreamingSnapshot
 
 private structure StreamingState where
   acceptedSequences : Array UInt32 := #[]
-  completions : Array Completion := #[]
+  publications : Array StreamingPublication := #[]
+  cancellationSequences : Array UInt32 := #[]
+  suppressedSequences : Array UInt32 := #[]
+  heartbeatSequences : Array UInt32 := #[]
+  cleanupSequences : Array UInt32 := #[]
+  /-- A no-wait result is withheld until its exact cancel signal is published. -/
+  controlPublishing : Bool := false
   tasks : Array StreamingOwnedTask := #[]
   inFlight : Nat := 0
   firstError : Option Error := none
@@ -1023,7 +1189,10 @@ private structure StreamingState where
 
 private def StreamingState.snapshot (state : StreamingState) : StreamingSnapshot := {
   acceptedSequences := state.acceptedSequences
-  bufferedSequences := state.completions.map (·.data.seq)
+  bufferedSequences := state.publications.map (·.completion.data.seq)
+  cancellationSequences := state.cancellationSequences
+  suppressedSequences := state.suppressedSequences
+  heartbeatSequences := state.heartbeatSequences
   taskCount := state.tasks.size
   inFlight := state.inFlight
   firstError := state.firstError
@@ -1069,7 +1238,8 @@ structure BatchExecutor where
 namespace StreamingOwner
 
 private def requestOfWork : Work → Request
-  | .execute request | .cancelBeforeStart request => request
+  | .execute request | .cancelBeforeStart request | .cancelAfterStart request =>
+      request
 
 private def currentError? (owner : StreamingOwner) : IO (Option Error) :=
   owner.state.atomically do
@@ -1105,7 +1275,8 @@ private def shutdownFailure?
     pure none
 
 private def publishCompletion
-    (owner : StreamingOwner) (completion : Completion) : IO Unit := do
+    (owner : StreamingOwner) (completion : Completion)
+    (reapSequence : Option UInt32 := none) : IO Unit := do
   let freshWake ← Temporal.Cancellation.create
   let (wake, published) ← owner.state.atomically do
     let state ← get
@@ -1114,14 +1285,15 @@ private def publishCompletion
     else
       set {
         state with
-        completions := state.completions.push completion
+        publications := state.publications.push { completion, reapSequence }
         wake := freshWake
       }
       pure (state.wake, true)
   if published then wake.cancel
 
 private def settleTask
-    (owner : StreamingOwner) (result : Except Error Completion) : IO Unit := do
+    (owner : StreamingOwner) (sequence : UInt32)
+    (result : Except Error Completion) : IO Unit := do
   let freshWake ← Temporal.Cancellation.create
   let (wake, publish, abort) ← owner.state.atomically do
     let state ← get
@@ -1129,6 +1301,22 @@ private def settleTask
     if state.closing then
       set { state with inFlight }
       pure (state.wake, false, false)
+    else if state.suppressedSequences.contains sequence then
+      -- TRY_CANCEL and ABANDON already published their synthetic result. The
+      -- eventual physical outcome exists only to discharge exact ownership.
+      set {
+        state with
+        inFlight
+        heartbeatSequences :=
+          state.heartbeatSequences.filter (· != sequence)
+        cleanupSequences :=
+          if state.cleanupSequences.contains sequence then
+            state.cleanupSequences
+          else
+            state.cleanupSequences.push sequence
+        wake := freshWake
+      }
+      pure (state.wake, true, false)
     else
       match result with
       | .ok completion =>
@@ -1138,7 +1326,10 @@ private def settleTask
           else
             set {
               state with
-              completions := state.completions.push completion
+              publications := state.publications.push {
+                completion
+                reapSequence := some sequence
+              }
               inFlight
               wake := freshWake
             }
@@ -1163,16 +1354,17 @@ private def executeRequest
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (origin : ExecutionOrigin)
     (request : Request)
+    (requestCancel : Temporal.Cancellation)
     (gate : IO.Promise (Option Unit)) : IO Unit := do
   let some (some ()) ← IO.wait gate.result? | return ()
   let result : Except Error Completion ← try
     executeWithWorkflowTime owner.registry owner.admission owner.shutdown
-      (some owner.abort) request owner.config owner.effects (some workflowTime)
-        (some origin)
+      (some owner.abort) (some requestCancel) request owner.config owner.effects
+        (some workflowTime) (some origin)
   catch _ =>
     pure (.error .batchTaskFailure)
   try
-    owner.settleTask result
+    owner.settleTask request.seq result
   catch _ =>
     owner.abort.cancel
 
@@ -1180,17 +1372,29 @@ private def allocateTask
     (owner : StreamingOwner)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (origin : ExecutionOrigin)
-    (request : Request) : IO (Except Error OwnedBatchTask) := do
-  let allocated : Except IO.Error OwnedBatchTask ← try
+    (request : Request) : IO (Except Error StreamingOwnedTask) := do
+  let allocated : Except IO.Error StreamingOwnedTask ← try
     let gate : IO.Promise (Option Unit) ← IO.Promise.new
     let settled ← Temporal.Cancellation.create
+    let requestCancel ← Temporal.Cancellation.create
     let task ← IO.asTask
-      (executeRequest owner workflowTime origin request gate)
+      (executeRequest owner workflowTime origin request requestCancel gate)
       Task.Priority.default
     let settlementTask ← BaseIO.mapTask
       (prio := Task.Priority.default) (sync := false)
-      (fun _ => settled.cancel) task
-    pure (Except.ok { gate, settled, task, settlementTask })
+      (fun _ => pure ()) task
+    -- `settled` proves both retained handles are terminal. Signaling from the
+    -- retained continuation itself would expose a sticky wake one scheduler
+    -- step too early and could starve that final step on a single worker.
+    BaseIO.chainTask settlementTask (fun _ => settled.cancel)
+    pure (Except.ok {
+      sequence := request.seq
+      request
+      workflowTime
+      origin
+      requestCancel
+      owned := { gate, settled, task, settlementTask }
+    })
   catch error =>
     pure (Except.error error)
   match allocated with
@@ -1256,10 +1460,196 @@ private def appendOwnedTask
           }
           pure (.ok ())
 
+private def sameCancellationIdentity
+    (expected actual : Request) : Bool :=
+  expected.seq == actual.seq &&
+    expected.attempt == actual.attempt &&
+    expected.activity_id == actual.activity_id &&
+    expected.activity_type == actual.activity_type &&
+    expected.cancellation_type == actual.cancellation_type
+
+private def cancellationTarget
+    (owner : StreamingOwner) (request : Request) :
+    IO (Except Error StreamingOwnedTask) := do
+  let result : Except Error StreamingOwnedTask ← owner.state.atomically do
+    let state ← get
+    match state.firstError with
+    | some error => pure (.error error)
+    | none =>
+        if state.closing then
+          pure (.error .shutdown)
+        else if request.seq == 0 ||
+            !state.acceptedSequences.contains request.seq then
+          pure (.error (.invalidRequest
+            "Local Activity cancellation addressed an unknown stream sequence"))
+        else if state.cancellationSequences.contains request.seq then
+          pure (.error (.invalidRequest
+            "Local Activity stream cancellation repeated a sequence"))
+        else
+          match state.tasks.find? (·.sequence == request.seq) with
+          | none =>
+              pure (.error (.invalidRequest
+                "Local Activity cancellation addressed a settled stream sequence"))
+          | some task =>
+              if sameCancellationIdentity task.request request then
+                pure (.ok task)
+              else
+                pure (.error (.invalidRequest
+                  "Local Activity cancellation changed accepted request identity"))
+  match result with
+  | .ok target => pure (.ok target)
+  | .error .shutdown => pure (.error .shutdown)
+  | .error error => pure (.error (← owner.recordFailure error))
+
+private def applyAfterStartCancellation
+    (owner : StreamingOwner)
+    (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
+    (request : Request) : IO (Except Error Unit) := do
+  let target ← match ← owner.cancellationTarget request with
+    | .ok target => pure target
+    | .error error => return .error error
+  let noWait :=
+    request.cancellation_type != .WAIT_CANCELLATION_COMPLETED
+  let synthetic ←
+    if !noWait then
+      pure none
+    else
+      match ← cancelBeforeStart owner.effects workflowTime target.origin request with
+      | .ok completion => pure (some completion)
+      | .error error => return .error (← owner.recordFailure error)
+  let freshWake ← Temporal.Cancellation.create
+  let applied : Except Error
+      (Temporal.Cancellation × Option Temporal.Cancellation × Bool) ←
+      owner.state.atomically do
+    let state ← get
+    match state.firstError with
+    | some error => pure (.error error)
+    | none =>
+        if state.closing then
+          pure (.error .shutdown)
+        else if state.cancellationSequences.contains request.seq then
+          pure (.error (.invalidRequest
+            "Local Activity stream cancellation repeated a sequence"))
+        else
+          match state.tasks.find? (·.sequence == request.seq) with
+          | none =>
+              pure (.error (.invalidRequest
+                "Local Activity cancellation lost its accepted execution"))
+          | some current =>
+              if !sameCancellationIdentity current.request request then
+                pure (.error (.invalidRequest
+                  "Local Activity cancellation changed accepted request identity"))
+              else if !noWait then
+                let completionAlreadyKnown := state.publications.any fun
+                    (publication : StreamingPublication) =>
+                  publication.completion.data.seq == request.seq
+                set {
+                  state with
+                  cancellationSequences :=
+                    state.cancellationSequences.push request.seq
+                }
+                pure (.ok (state.wake,
+                  if completionAlreadyKnown then none else some current.requestCancel,
+                  false))
+              else
+                let some completion := synthetic
+                  | pure (.error (.invalidRequest
+                      "Local Activity no-wait cancellation omitted its completion"))
+                let completionAlreadyKnown := state.publications.any fun
+                    (publication : StreamingPublication) =>
+                  publication.reapSequence == some request.seq
+                set {
+                  state with
+                  publications :=
+                    (state.publications.filter fun
+                        (publication : StreamingPublication) =>
+                      publication.completion.data.seq != request.seq).push {
+                        completion
+                      }
+                  cancellationSequences :=
+                    state.cancellationSequences.push request.seq
+                  suppressedSequences :=
+                    state.suppressedSequences.push request.seq
+                  heartbeatSequences :=
+                    if request.cancellation_type ==
+                        _root_.coresdk.workflow_commands.ActivityCancellationType.TRY_CANCEL &&
+                        !completionAlreadyKnown then
+                      state.heartbeatSequences.push request.seq
+                    else
+                      state.heartbeatSequences
+                  cleanupSequences :=
+                    if completionAlreadyKnown &&
+                        !state.cleanupSequences.contains request.seq then
+                      state.cleanupSequences.push request.seq
+                    else
+                      state.cleanupSequences
+                  controlPublishing := true
+                  wake := freshWake
+                }
+                pure (.ok (state.wake,
+                  if request.cancellation_type ==
+                      _root_.coresdk.workflow_commands.ActivityCancellationType.TRY_CANCEL &&
+                      !completionAlreadyKnown then
+                    some current.requestCancel
+                  else
+                    none,
+                  true))
+  match applied with
+  | .ok (wake, signal, published) =>
+      signal.forM (·.cancel)
+      if published then
+        let readyWake ← Temporal.Cancellation.create
+        let publishingWake ← owner.state.atomically do
+          let state ← get
+          set { state with controlPublishing := false, wake := readyWake }
+          pure state.wake
+        wake.cancel
+        publishingWake.cancel
+      pure (.ok ())
+  | .error .shutdown => pure (.error .shutdown)
+  | .error error => pure (.error (← owner.recordFailure error))
+
+private def readyCleanupTasks
+    (owner : StreamingOwner) : IO (Array StreamingOwnedTask) :=
+  owner.state.atomically do
+    let state ← get
+    let mut ready : Array StreamingOwnedTask := #[]
+    for sequence in state.cleanupSequences do
+      match state.tasks.find? (·.sequence == sequence) with
+      | none => pure ()
+      | some task =>
+          if (← IO.hasFinished task.owned.task) &&
+              (← IO.hasFinished task.owned.settlementTask) then
+            ready := ready.push task
+    pure ready
+
+private def reapReadyCleanup
+    (owner : StreamingOwner) : IO (Except Error Unit) := do
+  let ready ← owner.readyCleanupTasks
+  let mut failure : Option Error := none
+  for retained in ready do
+    match ← IO.wait retained.owned.task with
+    | .ok () => pure ()
+    | .error _ => failure := some .batchTaskFailure
+    discard <| IO.wait retained.owned.settlementTask
+    owner.state.atomically do
+      modify fun state => {
+        state with
+        tasks := state.tasks.filter (·.sequence != retained.sequence)
+        cleanupSequences :=
+          state.cleanupSequences.filter (· != retained.sequence)
+      }
+  match failure with
+  | none => pure (.ok ())
+  | some error => pure (.error (← owner.recordFailure error))
+
 private def submitOwned
     (owner : StreamingOwner)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (work : Array Work) : IO (Except Error Unit) := do
+  match ← owner.reapReadyCleanup with
+  | .ok () => pure ()
+  | .error error => return .error error
   match ← owner.currentError? with
   | some error => return .error error
   | none => pure ()
@@ -1270,7 +1660,26 @@ private def submitOwned
       let state ← get
       pure state.closing
     return if closed then .error .shutdown else .ok ()
-  let requests := work.map requestOfWork
+  -- Controls target already accepted executions and must linearize before any
+  -- new body from this deterministic delta is allowed to start.
+  for item in work do
+    match item with
+    | .cancelAfterStart request =>
+        match ← owner.applyAfterStartCancellation workflowTime request with
+        | .ok () => pure ()
+        | .error error => return .error error
+    | _ => pure ()
+  let mut freshWork : Array Work := #[]
+  for item in work do
+    match item with
+    | .execute _ | .cancelBeforeStart _ =>
+        freshWork := freshWork.push item
+    | .cancelAfterStart _ => pure ()
+  if freshWork.isEmpty then
+    match ← owner.currentError? with
+    | some error => return .error error
+    | none => return .ok ()
+  let requests := freshWork.map requestOfWork
   match ← owner.reserve requests with
   | .error error => return .error error
   | .ok () => pure ()
@@ -1281,7 +1690,7 @@ private def submitOwned
   -- Preserve action precedence for synthetic pre-dispatch cancellation before
   -- allowing any executable request from this submission to start.
   let mut executable : Array Request := #[]
-  for item in work do
+  for item in freshWork do
     match item with
     | .execute request => executable := executable.push request
     | .cancelBeforeStart request =>
@@ -1289,23 +1698,23 @@ private def submitOwned
         | .ok completion => owner.publishCompletion completion
         | .error error =>
             return .error (← owner.recordFailure error)
+    | .cancelAfterStart _ =>
+        return .error (← owner.recordFailure (.invalidRequest
+          "Local Activity cancellation escaped stream control routing"))
   let mut allocated : Array StreamingOwnedTask := #[]
   let mut allocationError : Option Error := none
   for request in executable do
     if allocationError.isNone then
       match ← owner.allocateTask workflowTime origin request with
       | .error error => allocationError := some error
-      | .ok owned =>
-          let retained : StreamingOwnedTask := {
-            sequence := request.seq
-            owned
-          }
+      | .ok retained =>
           match ← owner.appendOwnedTask retained with
           | .ok () => allocated := allocated.push retained
           | .error error =>
-              owned.gate.resolve none
-              discard <| IO.wait owned.task
-              discard <| IO.wait owned.settlementTask
+              retained.owned.gate.resolve none
+              retained.owned.settled.wait
+              discard <| IO.wait retained.owned.task
+              discard <| IO.wait retained.owned.settlementTask
               allocationError := some error
   match allocationError with
   | some error =>
@@ -1356,10 +1765,12 @@ private def observe
     match state.firstError with
     | some error => pure (.error error)
     | none =>
-        match state.completions[0]? with
-        | some completion =>
-            let task := state.tasks.find? fun retained =>
-              retained.sequence == completion.data.seq
+        if state.controlPublishing then
+          pure (.ok (.wait state.wake))
+        else match state.publications[0]? with
+        | some publication =>
+            let task := publication.reapSequence.bind fun sequence =>
+              state.tasks.find? fun retained => retained.sequence == sequence
             let settlementWake ←
               if !settledOnly then
                 pure none
@@ -1377,10 +1788,10 @@ private def observe
             | none =>
               set {
                 state with
-                completions :=
-                  state.completions.extract 1 state.completions.size
+                publications :=
+                  state.publications.extract 1 state.publications.size
               }
-              pure (.ok (.completion completion task))
+              pure (.ok (.completion publication.completion task))
         | none =>
             if state.closed then
               pure (.ok .closed)
@@ -1410,6 +1821,9 @@ private def reapConsumedTask
 
 /-- Poll for exactly one completion without waiting. -/
 def poll (owner : StreamingOwner) : IO (Except Error StreamingPoll) := do
+  match ← owner.reapReadyCleanup with
+  | .ok () => pure ()
+  | .error error => return .error error
   match ← owner.lifecycleView with
   | .error error => return .error error
   | .ok .closed => return .ok .closed
@@ -1440,6 +1854,9 @@ def nowMilliseconds (owner : StreamingOwner) : IO (Except Error Nat) := do
 private partial def waitUntilLoop
     (owner : StreamingOwner) (deadlineMilliseconds : Nat) :
     IO (Except Error StreamingWait) := do
+  match ← owner.reapReadyCleanup with
+  | .ok () => pure ()
+  | .error error => return .error error
   match ← owner.lifecycleView with
   | .error error => return .error error
   | .ok .closed => return .ok .closed
@@ -1484,6 +1901,76 @@ def waitUntil
     IO (Except Error StreamingWait) :=
   waitUntilLoop owner deadlineMilliseconds
 
+private inductive TrackingObservation where
+  | settled
+  | closed
+  | wait (wake : Temporal.Cancellation)
+
+private def observeTracking
+    (owner : StreamingOwner) : IO (Except Error TrackingObservation) :=
+  owner.state.atomically do
+    let state ← get
+    match state.firstError with
+    | some error => pure (.error error)
+    | none =>
+        if state.closed then
+          pure (.ok .closed)
+        else if state.heartbeatSequences.isEmpty then
+          pure (.ok .settled)
+        else
+          pure (.ok (.wait state.wake))
+
+private partial def waitForTrackingUntilLoop
+    (owner : StreamingOwner) (deadlineMilliseconds : Nat) :
+    IO (Except Error StreamingTrackingWait) := do
+  match ← owner.reapReadyCleanup with
+  | .ok () => pure ()
+  | .error error => return .error error
+  if let some error ← owner.shutdownFailure? then return .error error
+  match ← owner.observeTracking with
+  | .error error => return .error error
+  | .ok .settled => return .ok .settled
+  | .ok .closed => return .ok .closed
+  | .ok (.wait wake) =>
+      let current ← match ← now owner.effects with
+        | .ok current => pure current
+        | .error error => return .error (← owner.recordFailure error)
+      if current >= deadlineMilliseconds then return .ok .deadline
+      let selected : Except IO.Error Unit ← try
+        let timer ← (Std.Async.Sleep.mk (Std.Time.Millisecond.Offset.ofNat
+          (deadlineMilliseconds - current))).block
+        discard <| (Std.Async.Selectable.one #[
+          Std.Async.Selectable.case wake.selector fun _ => pure (),
+          Std.Async.Selectable.case owner.shutdown.selector fun _ => pure (),
+          Std.Async.Selectable.case timer.selector fun _ => pure ()
+        ]).block
+        pure (Except.ok ())
+      catch error => pure (Except.error error)
+      match selected with
+      | .ok () => waitForTrackingUntilLoop owner deadlineMilliseconds
+      | .error _ => pure (.error (← owner.recordFailure .timerFailure))
+
+/--
+Wait until every TRY_CANCEL execution has physically acknowledged cancellation,
+or until the current Workflow Task reaches its absolute heartbeat deadline.
+ABANDON work is deliberately excluded while remaining under exact task custody.
+-/
+def waitForTrackingUntil
+    (owner : StreamingOwner) (deadlineMilliseconds : Nat) :
+    IO (Except Error StreamingTrackingWait) :=
+  waitForTrackingUntilLoop owner deadlineMilliseconds
+
+/--
+Promptly signal every accepted execution when its Workflow selects a terminal
+command. This is intentionally nonblocking: the terminal Workflow Task may be
+sent immediately, while retained-session disposal still owns the exact joins.
+-/
+def requestCancellationOfAll (owner : StreamingOwner) : IO Unit := do
+  let cancellations ← owner.state.atomically do
+    let state ← get
+    pure <| state.tasks.map (·.requestCancel)
+  for cancellation in cancellations do cancellation.cancel
+
 private inductive CloseDecision where
   | owner (tasks : Array StreamingOwnedTask) (wake : Temporal.Cancellation)
   | wait
@@ -1501,7 +1988,7 @@ private def claimClose (owner : StreamingOwner) : IO CloseDecision :=
       else
         set {
           state with
-          completions := #[]
+          publications := #[]
           closing := true
           wake := freshWake
         }
@@ -1535,6 +2022,7 @@ def cancelAndJoin (owner : StreamingOwner) : IO (Except Error Unit) := do
       let mut joinFailure := false
       for retained in tasks do retained.owned.gate.resolve (some ())
       for retained in tasks do
+        retained.owned.settled.wait
         match ← IO.wait retained.owned.task with
         | .ok () => pure ()
         | .error _ => joinFailure := true
@@ -1549,6 +2037,9 @@ def cancelAndJoin (owner : StreamingOwner) : IO (Except Error Unit) := do
           state with
           tasks := #[]
           inFlight := 0
+          cleanupSequences := #[]
+          heartbeatSequences := #[]
+          controlPublishing := false
           closed := true
           closeError := error
         }
@@ -1560,7 +2051,8 @@ def cancelAndJoin (owner : StreamingOwner) : IO (Except Error Unit) := do
       | none => pure (.ok ())
 
 /-- Inspect immutable ownership evidence without exposing task handles. -/
-def snapshot (owner : StreamingOwner) : IO StreamingSnapshot :=
+def snapshot (owner : StreamingOwner) : IO StreamingSnapshot := do
+  discard <| owner.reapReadyCleanup
   owner.state.atomically do
     let state ← get
     pure state.snapshot
@@ -1595,7 +2087,8 @@ private def ownerCancellationPollMilliseconds : Nat := 25
 private partial def waitOwnedTask
     (owned : OwnedBatchTask) : IO (Except IO.Error Unit) := do
   checkOwnerCancellation
-  if ← IO.hasFinished owned.task then
+  if (← IO.hasFinished owned.task) &&
+      (← IO.hasFinished owned.settlementTask) then
     return owned.task.get
   let poll ← (Std.Async.Sleep.mk (Std.Time.Millisecond.Offset.ofNat
     ownerCancellationPollMilliseconds)).block
@@ -1618,8 +2111,8 @@ private def executeBatchRequest
     (outcomes : Std.Mutex (Array BatchOutcome))
     (batchAbort : Temporal.Cancellation) : IO Unit := do
   let result : Except Error Completion ← try
-    executeWithWorkflowTime registry admission shutdown (some batchAbort) request
-      config effects (some workflowTime) (some origin)
+    executeWithWorkflowTime registry admission shutdown (some batchAbort) none
+      request config effects (some workflowTime) (some origin)
   catch _ =>
     pure (.error .batchTaskFailure)
   let outcome := match result with
@@ -1662,6 +2155,9 @@ private def executeOwnedBatch
         | .ok completion =>
             immediate := immediate.push (.completed completion)
         | .error error => return .error error
+    | .cancelAfterStart _ =>
+        return .error (.invalidRequest
+          "post-handoff Local Activity cancellation requires a retained stream")
   let batchAbort ← Temporal.Cancellation.create
   let outcomes ← Std.Mutex.new immediate
   let tasks ← IO.mkRef (#[] : Array OwnedBatchTask)
@@ -1686,12 +2182,12 @@ private def executeOwnedBatch
                 modify (·.push (.failed .batchTaskFailure))
               batchAbort.cancel
           let task ← IO.asTask action Task.Priority.default
-          -- Publish only from a continuation of the terminal task state. A
-          -- signal in `action`'s finalizer would become sticky just before the
-          -- task itself settles and could starve that last scheduler step.
           let settlementTask ← BaseIO.mapTask
             (prio := Task.Priority.default) (sync := false)
-            (fun _ => settled.cancel) task
+            (fun _ => pure ()) task
+          -- Publish only after the retained continuation is itself terminal;
+          -- consumers may then join both handles without occupying a worker.
+          BaseIO.chainTask settlementTask (fun _ => settled.cancel)
           pure (Except.ok { gate, settled, task, settlementTask })
         catch error =>
           pure (Except.error error)
@@ -1730,6 +2226,7 @@ private def executeOwnedBatch
     for owned in ownedTasks do
       owned.gate.resolve (some ())
     for owned in ownedTasks do
+      owned.settled.wait
       discard <| IO.wait owned.task
       discard <| IO.wait owned.settlementTask
 
