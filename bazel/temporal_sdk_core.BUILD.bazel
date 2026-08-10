@@ -1,0 +1,89 @@
+"""Bazel proto targets for the canonical Temporal SDK Core schema."""
+
+load("@rules_proto//proto:defs.bzl", "proto_library")
+
+package(default_visibility = ["//visibility:public"])
+
+proto_library(
+    name = "common_proto",
+    srcs = [
+        "crates/protos/protos/local/temporal/sdk/core/common/common.proto",
+    ],
+    deps = ["@protobuf//:duration_proto"],
+    strip_import_prefix = "/crates/protos/protos/local",
+)
+
+proto_library(
+    name = "activity_result_proto",
+    srcs = [
+        "crates/protos/protos/local/temporal/sdk/core/activity_result/activity_result.proto",
+    ],
+    deps = [
+        "@protobuf//:duration_proto",
+        "@protobuf//:timestamp_proto",
+        "@temporal_api//:common_v1_proto",
+        "@temporal_api//:failure_v1_proto",
+    ],
+    strip_import_prefix = "/crates/protos/protos/local",
+)
+
+proto_library(
+    name = "child_workflow_proto",
+    srcs = [
+        "crates/protos/protos/local/temporal/sdk/core/child_workflow/child_workflow.proto",
+    ],
+    deps = [
+        ":common_proto",
+        "@temporal_api//:common_v1_proto",
+        "@temporal_api//:failure_v1_proto",
+    ],
+    strip_import_prefix = "/crates/protos/protos/local",
+)
+
+proto_library(
+    name = "external_data_proto",
+    srcs = [
+        "crates/protos/protos/local/temporal/sdk/core/external_data/external_data.proto",
+    ],
+    deps = [
+        "@protobuf//:duration_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+    strip_import_prefix = "/crates/protos/protos/local",
+)
+
+proto_library(
+    name = "nexus_proto",
+    srcs = [
+        "crates/protos/protos/local/temporal/sdk/core/nexus/nexus.proto",
+    ],
+    deps = [
+        ":common_proto",
+        "@protobuf//:timestamp_proto",
+        "@temporal_api//:common_v1_proto",
+        "@temporal_api//:failure_v1_proto",
+        "@temporal_api//:nexus_v1_proto",
+        "@temporal_api//:workflowservice_request_response_v1_proto",
+    ],
+    strip_import_prefix = "/crates/protos/protos/local",
+)
+
+proto_library(
+    name = "workflow_commands_proto",
+    srcs = [
+        "crates/protos/protos/local/temporal/sdk/core/workflow_commands/workflow_commands.proto",
+    ],
+    deps = [
+        ":child_workflow_proto",
+        ":common_proto",
+        ":nexus_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:empty_proto",
+        "@protobuf//:timestamp_proto",
+        "@temporal_api//:common_v1_proto",
+        "@temporal_api//:enums_v1_proto",
+        "@temporal_api//:failure_v1_proto",
+        "@temporal_api//:sdk_v1_proto",
+    ],
+    strip_import_prefix = "/crates/protos/protos/local",
+)

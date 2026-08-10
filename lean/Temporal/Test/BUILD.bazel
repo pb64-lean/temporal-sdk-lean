@@ -305,6 +305,13 @@ lean_test(
 )
 
 lean_test(
+    name = "local_activity_test",
+    srcs = ["LocalActivity.lean"],
+    deps = ["//lean/Temporal/Workflow:local_activity"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "workflow_patch_test",
     srcs = ["WorkflowPatch.lean"],
     deps = ["//lean/Temporal/Workflow:workflow_api"],
@@ -498,4 +505,15 @@ lean_test(
         "//:macos": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
+)
+
+lean_test(
+    name = "local_activity_worker_test",
+    srcs = ["LocalActivityWorker.lean"],
+    deps = [
+        "//lean/Temporal/Proto:sdk_core_activity_result_lean_proto",
+        "//lean/Temporal/Proto:sdk_core_workflow_commands_lean_proto",
+        "//lean/Temporal/Worker:local_activity",
+    ],
+    strip_module_prefix = "lean",
 )

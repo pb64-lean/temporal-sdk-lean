@@ -1,4 +1,5 @@
 exports_files([
     "grpc_lean_protobuf_temporal_api.patch",
     "temporal_api.BUILD.bazel",
+    "temporal_sdk_core.BUILD.bazel",
 ])

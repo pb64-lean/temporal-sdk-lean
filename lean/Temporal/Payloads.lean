@@ -324,13 +324,15 @@ Structured application failure for one activity body, mirroring
 `temporal.api.failure.v1.ApplicationFailureInfo`: an application-defined
 failure `type` (the value matched against a retry policy's
 `non_retryable_error_types`), a human-readable message, the explicit
-non-retryable flag, and optional structured details payloads.
+non-retryable flag, optional structured details payloads, and an optional
+override for the next retry interval.
 -/
 structure ActivityFailure where
   «type» : String
   «message» : String := ""
   nonRetryable : Bool := false
   details : Option Payloads := none
+  nextRetryDelay : Option _root_.google.protobuf.Duration := none
 
 /--
 Error channel of one activity body.  A plain `String` coerces to `.plain`
@@ -355,6 +357,7 @@ def failureOfError : ActivityError → Failure
         «type» := failure.«type»
         non_retryable := failure.nonRetryable
         details := failure.details
+        next_retry_delay := failure.nextRetryDelay
       })
     }
 

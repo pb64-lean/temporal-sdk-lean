@@ -344,7 +344,7 @@ One registered activity handler: decoded input, the runtime context, and the
 fresh liveness-owned cancellation for exactly this body.  The error channel
 accepts a plain `String` (message-only failure) or a structured
 `Temporal.Payloads.ActivityFailure` carrying failure type, non-retryability,
-and details.
+details, and an optional next-retry delay.
 -/
 abbrev ActivityHandler (Input Output : Type) :=
   Input → ActivityContext → Temporal.Cancellation →

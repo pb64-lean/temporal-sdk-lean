@@ -107,3 +107,17 @@ lean_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
 )
+
+lean_library(
+    name = "local_activity",
+    srcs = ["LocalActivity.lean"],
+    deps = [
+        "//lean/Temporal:cancellation",
+        "//lean/Temporal:identifiers",
+        "//lean/Temporal:payloads",
+        "//lean/Temporal/Proto:sdk_core_activity_result_lean_proto",
+        "//lean/Temporal/Proto:sdk_core_workflow_commands_lean_proto",
+        "//lean/Temporal/Workflow:local_activity",
+    ],
+    strip_module_prefix = "lean",
+)

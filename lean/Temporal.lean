@@ -22,6 +22,7 @@ import Temporal.Worker.Client
 import Temporal.Worker.Capabilities
 import Temporal.Worker.Liveness
 import Temporal.Worker.Connection
+import Temporal.Worker.LocalActivity
 import Temporal.Worker.PollerGroups
 import Temporal.Worker.Runtime
 import Temporal.Worker.WorkflowCache
@@ -35,6 +36,7 @@ import Temporal.Workflow.Deterministic
 import Temporal.Workflow.Engine
 import Temporal.Workflow.EventJobs
 import Temporal.Workflow.History
+import Temporal.Workflow.LocalActivity
 import Temporal.Workflow.Machine.Activity
 import Temporal.Workflow.Machine.Child
 import Temporal.Workflow.Machine.External
@@ -64,6 +66,9 @@ together with generated canonical Temporal WorkflowService bindings, Worker
 runtime, and the language-neutral full-history and retained-session Workflow
 replay foundation. The Worker supports bounded sticky execution with
 incremental replay and full-history cache-miss recovery.
+The Local Activity foundation provides Core-compatible durable markers, typed
+registration, bounded local retry execution, and joined cooperative
+cancellation ownership.
 The Workflow boundary includes canonical protocol-message Update delivery and
 synchronous acceptance, rejection, and completion handling, plus durable
 patch/deprecation decisions for replay-compatible Workflow code evolution.

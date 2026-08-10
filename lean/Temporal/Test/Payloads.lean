@@ -391,12 +391,15 @@ private def testFailureConversion : IO Unit := do
     «message» := "inventory unavailable"
     nonRetryable := true
     details := some { payloads := #[stringPayload "sku-1"] }
+    nextRetryDelay := some { seconds := 7, nanos := 8 }
   }
   match structured.failure_info with
   | some (.application_failure_info info) =>
       expect (structured.«message» == "inventory unavailable" &&
           info.«type» == "InventoryError" && info.non_retryable &&
-          info.details.isSome)
+          info.details.isSome &&
+          info.next_retry_delay.map (·.seconds) == some 7 &&
+          info.next_retry_delay.map (·.nanos) == some 8)
         "structured activity failure changed its canonical oneof"
   | _ => fail "structured activity failure omitted ApplicationFailureInfo"
 

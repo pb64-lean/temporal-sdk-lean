@@ -1,4 +1,4 @@
-"""Generated Lean bindings for the canonical Temporal WorkflowService API."""
+"""Generated Lean bindings for canonical Temporal API and SDK Core schemas."""
 
 load("@rules_lean//lean:defs.bzl", "lean_library")
 load("@rules_lean_grpc//:defs.bzl", "lean_proto_library")
@@ -30,6 +30,68 @@ lean_proto_library(
     name = "google_wrappers_lean_proto",
     module_prefix = "Google.Protobuf",
     proto = "@protobuf//:wrappers_proto",
+)
+
+lean_proto_library(
+    name = "sdk_core_common_lean_proto",
+    module_prefix = "Coresdk.Common",
+    proto = "@temporal_sdk_core//:common_proto",
+)
+
+lean_proto_library(
+    name = "sdk_core_activity_result_lean_proto",
+    module_prefix = "Coresdk.ActivityResult",
+    proto = "@temporal_sdk_core//:activity_result_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":failure_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "sdk_core_child_workflow_lean_proto",
+    module_prefix = "Coresdk.ChildWorkflow",
+    proto = "@temporal_sdk_core//:child_workflow_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":failure_v1_lean_proto",
+        ":sdk_core_common_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "sdk_core_external_data_lean_proto",
+    module_prefix = "Coresdk.ExternalData",
+    proto = "@temporal_sdk_core//:external_data_proto",
+)
+
+lean_proto_library(
+    name = "sdk_core_nexus_lean_proto",
+    module_prefix = "Coresdk.Nexus",
+    proto = "@temporal_sdk_core//:nexus_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":failure_v1_lean_proto",
+        ":nexus_v1_lean_proto",
+        ":sdk_core_common_lean_proto",
+        ":workflowservice_request_response_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "sdk_core_workflow_commands_lean_proto",
+    module_prefix = "Coresdk.WorkflowCommands",
+    proto = "@temporal_sdk_core//:workflow_commands_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+        ":google_empty_lean_proto",
+        ":sdk_core_child_workflow_lean_proto",
+        ":sdk_core_common_lean_proto",
+        ":sdk_core_nexus_lean_proto",
+        ":sdk_v1_lean_proto",
+    ],
 )
 
 lean_proto_library(

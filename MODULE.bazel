@@ -34,6 +34,18 @@ http_archive(
     ],
 )
 
+# Canonical SDK-owned Local Activity command, result, and durable marker
+# schemas. The BUILD overlay selects only their required transitive files.
+http_archive(
+    name = "temporal_sdk_core",
+    build_file = "//bazel:temporal_sdk_core.BUILD.bazel",
+    integrity = "sha256-ZFSWCFx0Lk49ac1Aaud4/Mx8uAC/VCuj+bWI2BSCohI=",
+    strip_prefix = "sdk-rust-1cb4ee273f177354afd2a404df5d5c1463198a00",
+    urls = [
+        "https://github.com/temporalio/sdk-core/archive/1cb4ee273f177354afd2a404df5d5c1463198a00.tar.gz",
+    ],
+)
+
 # Pure-Lean gRPC client/runtime and its protobuf codegen support.
 bazel_dep(name = "rules_lean_grpc", version = "0.1.0")
 archive_override(

@@ -250,6 +250,20 @@ lean_library(
 )
 
 lean_library(
+    name = "local_activity",
+    srcs = ["LocalActivity.lean"],
+    deps = [
+        ":history",
+        "//lean/Temporal:json",
+        "//lean/Temporal:payloads",
+        "//lean/Temporal/Proto:sdk_core_activity_result_lean_proto",
+        "//lean/Temporal/Proto:sdk_core_external_data_lean_proto",
+        "//lean/Temporal/Proto:sdk_core_workflow_commands_lean_proto",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "workflow_action",
     srcs = ["Action.lean"],
     deps = [
