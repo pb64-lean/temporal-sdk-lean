@@ -63,13 +63,38 @@ inductive Error where
   | localDeadlineExceeded
   /-- The supplied local owner cancellation won after the exact call was joined. -/
   | ownerCancelled
-  | rpc (status : Grpc.Status)
+  /--
+  The exact terminal status and, when unambiguous, the peer's decoded
+  `grpc-status-details-bin` trailer.  Synthetic adapter failures never carry
+  status details.
+  -/
+  | rpc (status : Grpc.Status) (statusDetails : Option ByteArray := none)
   | responseDecoding
   /-- An unexpected call action failed after exact cleanup was acknowledged. -/
   | actionFailed
   /-- Neither the call nor its containing connection proved terminal cleanup. -/
   | cleanupUncertain
-deriving Repr, DecidableEq
+deriving DecidableEq
+
+namespace Error
+
+/-- Render only bounded classifications, never peer-controlled descriptions or details. -/
+def render : Error → String
+  | .requestEncoding => "transport request encoding failed"
+  | .localDeadlineExceeded => "transport local deadline exceeded"
+  | .ownerCancelled => "transport call was cancelled by its local owner"
+  | .rpc status _ =>
+      s!"transport RPC failed with status code {status.code.toNat}"
+  | .responseDecoding => "transport response decoding failed"
+  | .actionFailed => "transport call action failed after cleanup"
+  | .cleanupUncertain =>
+      "transport call cleanup was uncertain"
+
+end Error
+
+/-- Ordinary diagnostics redact peer-controlled status messages and binary details. -/
+instance : Repr Error where
+  reprPrec error _ := Std.Format.text (Error.render error)
 
 /--
 The operations required to own one already-started unary call.  This
@@ -80,7 +105,9 @@ structure CallPrimitives (Handle : Type) where
   send : Handle → ByteArray → Async (Except Grpc.Status Unit)
   closeSend : Handle → Async (Except Grpc.Status Unit)
   recv? : Handle → Async (Except Grpc.Status (Option ByteArray))
-  finish : Handle → Async (Except Grpc.Status Grpc.Status)
+  finish :
+    Handle →
+      Async (Except Grpc.Status (Grpc.Status × Grpc.Metadata × Grpc.Metadata))
   cancel : Handle → Async Unit
 
 /--
@@ -132,10 +159,7 @@ private def grpcPrimitives : CallPrimitives Grpc.Client.Call where
   send := Grpc.Client.Call.send
   closeSend := Grpc.Client.Call.closeSend
   recv? := Grpc.Client.Call.recv?
-  finish := fun call => do
-    match ← Grpc.Client.Call.finish call with
-    | .ok (status, _, _) => pure (.ok status)
-    | .error status => pure (.error status)
+  finish := Grpc.Client.Call.finish
   cancel := Grpc.Client.Call.cancel
 
 private def cardinalityStatus (count : String) : Grpc.Status :=
@@ -150,6 +174,41 @@ deadline or owner-cancellation provenance.
 private def locallyCancelledStatus : Grpc.Status :=
   Grpc.Status.cancelled "call cancelled locally"
 
+/--
+Decode the standard rich-status trailer.  Multiple values are ambiguous and
+therefore fail closed instead of making retry policy depend on header order.
+Malformed binary metadata is likewise not exposed as typed status evidence.
+-/
+private def statusDetailsFromTrailers
+    (trailers : Grpc.Metadata) : Option ByteArray :=
+  match trailers.getBinaryAll "grpc-status-details-bin" with
+  | .ok values =>
+      if values.size == 1 then values[0]? else none
+  | .error _ => none
+
+private def rpcErrorFromTerminal
+    (status : Grpc.Status)
+    (trailers : Grpc.Metadata) : Error :=
+  .rpc status (statusDetailsFromTrailers trailers)
+
+/--
+Recover details after an earlier call action returned a status only when the
+terminal status agrees.  This preserves the earlier status without attaching
+details that may describe a different failure.
+-/
+private def rpcErrorAfterFinish
+    (status : Grpc.Status)
+    (finishResult :
+      Except Grpc.Status (Grpc.Status × Grpc.Metadata × Grpc.Metadata)) :
+    Error :=
+  match finishResult with
+  | .ok (terminalStatus, _, trailers) =>
+      if terminalStatus == status then
+        rpcErrorFromTerminal status trailers
+      else
+        .rpc status
+  | .error _ => .rpc status
+
 private def cancelAndFinish
     (primitives : CallPrimitives Handle)
     (call : Handle) : Async Unit := do
@@ -160,26 +219,27 @@ private def failAfterCancel
     (primitives : CallPrimitives Handle)
     (call : Handle)
     (status : Grpc.Status) : Async (Except Error ByteArray) := do
-  cancelAndFinish primitives call
-  pure (.error (.rpc status))
+  primitives.cancel call
+  let finishResult ← primitives.finish call
+  pure (.error (rpcErrorAfterFinish status finishResult))
 
 private def failAfterTerminal
     (primitives : CallPrimitives Handle)
     (call : Handle)
     (status : Grpc.Status) : Async (Except Error ByteArray) := do
-  discard <| primitives.finish call
-  pure (.error (.rpc status))
+  let finishResult ← primitives.finish call
+  pure (.error (rpcErrorAfterFinish status finishResult))
 
 private def settleNoResponse
     (primitives : CallPrimitives Handle)
     (call : Handle) : Async (Except Error ByteArray) := do
   match ← primitives.finish call with
   | .error status => pure (.error (.rpc status))
-  | .ok status =>
+  | .ok (status, _, trailers) =>
       if status.isOk then
         pure (.error (.rpc (cardinalityStatus "0")))
       else
-        pure (.error (.rpc status))
+        pure (.error (rpcErrorFromTerminal status trailers))
 
 private def settleOneResponse
     (primitives : CallPrimitives Handle)
@@ -187,22 +247,22 @@ private def settleOneResponse
     (response : ByteArray) : Async (Except Error ByteArray) := do
   match ← primitives.finish call with
   | .error status => pure (.error (.rpc status))
-  | .ok status =>
+  | .ok (status, _, trailers) =>
       if status.isOk then
         pure (.ok response)
       else
-        pure (.error (.rpc status))
+        pure (.error (rpcErrorFromTerminal status trailers))
 
 private def settleMultipleResponses
     (primitives : CallPrimitives Handle)
     (call : Handle) : Async (Except Error ByteArray) := do
   primitives.cancel call
   match ← primitives.finish call with
-  | .ok status =>
+  | .ok (status, _, trailers) =>
       if status.isOk then
         pure (.error (.rpc (cardinalityStatus "at least 2")))
       else
-        pure (.error (.rpc status))
+        pure (.error (rpcErrorFromTerminal status trailers))
   | .error _ =>
       -- Cancellation makes this the usual production branch.  The semantic
       -- error remains the unary response-cardinality violation.
@@ -290,11 +350,11 @@ private def resultAfterLocalCancellation
     (decode : ByteArray → Except δ Response) :
     Option (Except Error ByteArray) → Except Error Response
   | none => .error .cleanupUncertain
-  | some (.error (.rpc status)) =>
-      if status == locallyCancelledStatus then
+  | some (.error (.rpc status statusDetails)) =>
+      if status == locallyCancelledStatus && statusDetails.isNone then
         .error localResult
       else
-        .error (.rpc status)
+        .error (.rpc status statusDetails)
   | some result => decodeOwnedResult decode result
 
 /--

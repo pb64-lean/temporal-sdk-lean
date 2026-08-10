@@ -93,7 +93,7 @@ def transportLiveness (error : Error) : Bool :=
   match error.client with
   | some (.transport transport) =>
       match transport with
-      | .rpc status =>
+      | .rpc status _ =>
           Temporal.Transport.SharedChannel.rpcCodeRequiresGenerationRetirement
             status.code
       | .localDeadlineExceeded => true
@@ -879,6 +879,16 @@ structure Runtime where
   Production resolves this capability on every retained connection generation.
   -/
   sdkMetadataSupported : Bool := true
+  /--
+  Generation-local namespace support for paginated Workflow Task completions.
+  Production replaces this deterministic default after every namespace probe.
+  -/
+  workflowTaskCompletionPaginationSupported : Bool := false
+  /--
+  Generation-local server error threshold for a Workflow Task completion, in
+  bytes. Zero means that no usable threshold was advertised.
+  -/
+  workflowTaskCompletionSizeLimitError : Nat := 0
   /-- Deterministic retained-scope seam; production uses `connection`. -/
   runWorkerGenerationForTest : Option GenerationRunner := none
   /-- True only while the worker is running inside an exact retained scope. -/
@@ -995,10 +1005,14 @@ def Runtime.createForTest
       Temporal.Worker.Liveness.maximumHeartbeatThrottleMilliseconds)
     (localActivityTimeoutBufferMilliseconds : Nat :=
       Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds)
-    (maxEagerActivityReservationsPerWorkflowTask : Nat := 3) : Runtime := {
+    (maxEagerActivityReservationsPerWorkflowTask : Nat := 3)
+    (workflowTaskCompletionPaginationSupported : Bool := false)
+    (workflowTaskCompletionSizeLimitError : Nat := 0) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
+  workflowTaskCompletionPaginationSupported
+  workflowTaskCompletionSizeLimitError
   runWorkerGenerationForTest
   temporalNamespace
   taskQueue
@@ -1746,7 +1760,7 @@ private def retryable (runtime : Runtime) : ClientError → Bool
   | .transport .localDeadlineExceeded => true
   | .transport error =>
       let statusRetryable := match error with
-        | .rpc status =>
+        | .rpc status _ =>
             status.code == .unavailable ||
             status.code == .deadlineExceeded ||
             status.code == .resourceExhausted ||
@@ -4422,10 +4436,11 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
   pure (.ok owner)
 
 /--
-Prove one fresh generation's namespace and return the pinned identity.  The
-first generation with no prior expectation pins its DescribeNamespace
-observation; every later generation — and a first generation with a caller
-expectation — must observe exactly the pinned identity.  The cross-generation
+Prove one fresh generation's namespace and return its generation-local
+description with the pinned identity. The first generation with no prior
+expectation pins only its DescribeNamespace identity; every later generation
+— and a first generation with a caller expectation — must observe exactly that
+identity, while capability and limit fields remain fresh. The cross-generation
 mismatch check stays fail-closed.
 -/
 private def resolveNamespaceGeneration
@@ -4699,6 +4714,10 @@ private def Runtime.startOnGeneration
                   connection := none
                   runWorkerGenerationForTest := none
                   namespaceIdentity := namespaceDescription.identity
+                  workflowTaskCompletionPaginationSupported :=
+                    namespaceDescription.workflowTaskCompletionPaginationSupported
+                  workflowTaskCompletionSizeLimitError :=
+                    namespaceDescription.workflowTaskCompletionSizeLimitError
                   initialPollerGroupsInfo :=
                     namespaceDescription.pollerGroupsInfo
                   initialLegacyPollerGroups :=

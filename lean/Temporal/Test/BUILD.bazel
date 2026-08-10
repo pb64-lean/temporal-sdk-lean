@@ -40,6 +40,18 @@ lean_test(
 )
 
 lean_test(
+    name = "rpc_details_test",
+    srcs = ["RpcDetails.lean"],
+    deps = ["//lean/Temporal/Worker:rpc_details"],
+    strip_module_prefix = "lean",
+    target_compatible_with = select({
+        "//:linux": [],
+        "//:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+lean_test(
     name = "local_activity_admission_test",
     srcs = ["LocalActivityAdmission.lean"],
     deps = ["//lean/Temporal/Worker:local_activity_admission"],

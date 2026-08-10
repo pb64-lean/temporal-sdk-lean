@@ -89,7 +89,7 @@ inductive ReplayFence where
   | unresolved (error : ClientError)
 
 private def alreadyExists : ClientError → Bool
-  | .transport (.rpc status) => status.code == .alreadyExists
+  | .transport (.rpc status _) => status.code == .alreadyExists
   | _ => false
 
 private def ambiguousStart : ClientError → Bool
@@ -107,7 +107,7 @@ private def ambiguousStart : ClientError → Bool
   | .transport .channelDraining
   | .transport .channelClosed
   | .transport .scopeClosed => false
-  | .transport (.rpc status) =>
+  | .transport (.rpc status _) =>
       status.code == .cancelled ||
       status.code == .unknown ||
       status.code == .deadlineExceeded ||
@@ -125,7 +125,7 @@ private def ambiguousStart : ClientError → Bool
   | .transport .cleanupUncertain => true
 
 private def definitelyAbsent : ClientError → Bool
-  | .transport (.rpc status) => status.code == .notFound
+  | .transport (.rpc status _) => status.code == .notFound
   | _ => false
 
 private def validCurrentStatus (status : Int32) : Bool :=

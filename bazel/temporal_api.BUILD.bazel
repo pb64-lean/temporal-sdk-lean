@@ -108,6 +108,18 @@ proto_library(
 )
 
 proto_library(
+    name = "errordetails_v1_proto",
+    srcs = ["temporal/api/errordetails/v1/message.proto"],
+    deps = [
+        ":common_v1_proto",
+        ":enums_v1_proto",
+        ":failure_v1_proto",
+        "@protobuf//:any_proto",
+    ],
+    strip_import_prefix = "/",
+)
+
+proto_library(
     name = "callback_v1_proto",
     srcs = ["temporal/api/callback/v1/message.proto"],
     deps = [

@@ -29,6 +29,8 @@ deriving BEq, Repr
 private structure Harness where
   calls : IO.Ref (Array CallShape)
   requests : IO.Ref (Array ByteArray)
+  workflowTaskCompletionPagination : IO.Ref (Option Bool)
+  workflowTaskCompletionSizeLimitError : IO.Ref (Option Int64)
   sdkMetadata : IO.Ref Bool
   workflowResponse : IO.Ref PollWorkflowResponse
   activityResponse : IO.Ref PollActivityResponse
@@ -37,11 +39,19 @@ private def encodeResponse
     (method : Grpc.MethodName) (h : Harness) :
     IO (Except Temporal.Transport.CallError ByteArray) := do
   if method == Temporal.Proto.describeNamespaceMethod then
+    let pagination ← h.workflowTaskCompletionPagination.get
+    let completionLimit ← h.workflowTaskCompletionSizeLimitError.get
     pure <|
       (_root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode {
         namespace_info := some {
           name := "default"
           id := "00000000-0000-0000-0000-0000000000cc"
+          capabilities := pagination.map fun supported => {
+            workflow_task_completion_pagination := supported
+          }
+          limits := completionLimit.map fun limit => {
+            workflow_task_completion_size_limit_error := limit
+          }
         }
         poller_groups_info := some {
           version := 7
@@ -135,6 +145,8 @@ private def Harness.client (h : Harness) : Client :=
 private def harness : IO Harness := do
   let calls ← IO.mkRef (#[] : Array CallShape)
   let requests ← IO.mkRef (#[] : Array ByteArray)
+  let workflowTaskCompletionPagination ← IO.mkRef (some true)
+  let workflowTaskCompletionSizeLimitError ← IO.mkRef (some (1024 : Int64))
   let sdkMetadata ← IO.mkRef true
   let workflowResponse ← IO.mkRef ({
     task_token := ByteArray.mk #[1, 2]
@@ -160,7 +172,15 @@ private def harness : IO Harness := do
     input := some { payloads := #[] }
     attempt := 1
   } : PollActivityResponse)
-  pure { calls, requests, sdkMetadata, workflowResponse, activityResponse }
+  pure {
+    calls
+    requests
+    workflowTaskCompletionPagination
+    workflowTaskCompletionSizeLimitError
+    sdkMetadata
+    workflowResponse
+    activityResponse
+  }
 
 private def workflowPollRequest : PollWorkflowRequest := {
   «namespace» := "default"
@@ -196,11 +216,58 @@ private def testNamespaceDescriptionCarriesInitialRouting : IO Unit := do
       expectEq description.identity
         "00000000-0000-0000-0000-0000000000cc"
         "namespace description changed the immutable identity"
+      expect description.workflowTaskCompletionPaginationSupported
+        "namespace description lost Workflow Task completion pagination support"
+      expectEq description.workflowTaskCompletionSizeLimitError 1024
+        "namespace description changed the Workflow Task completion size limit"
       let some groups := description.pollerGroupsInfo
         | fail "namespace description omitted initial poller groups"
       expect (groups.version == 7 && groups.poller_groups.size == 1 &&
           groups.poller_groups[0]!.id == "group-a")
         "namespace description changed initial poller routing"
+
+private def testNamespaceCompletionCapabilityNormalization : IO Unit := do
+  let defaults : NamespaceDescription := { identity := "namespace-id" }
+  expect (!defaults.workflowTaskCompletionPaginationSupported)
+    "namespace description default fabricated completion pagination support"
+  expectEq defaults.workflowTaskCompletionSizeLimitError 0
+    "namespace description default fabricated a completion size limit"
+
+  let absent ← harness
+  absent.workflowTaskCompletionPagination.set none
+  absent.workflowTaskCompletionSizeLimitError.set none
+  match ← namespaceDescription (Harness.client absent) "default" with
+  | .error error =>
+      fail s!"absent namespace completion settings failed: {repr error}"
+  | .ok description =>
+      expect (!description.workflowTaskCompletionPaginationSupported)
+        "absent namespace capabilities fabricated completion pagination support"
+      expectEq description.workflowTaskCompletionSizeLimitError 0
+        "absent namespace limits fabricated a completion size limit"
+
+  let unsupported ← harness
+  unsupported.workflowTaskCompletionPagination.set (some false)
+  unsupported.workflowTaskCompletionSizeLimitError.set (some (-1))
+  match ← namespaceDescription (Harness.client unsupported) "default" with
+  | .error error =>
+      fail s!"negative namespace completion limit failed: {repr error}"
+  | .ok description =>
+      expect (!description.workflowTaskCompletionPaginationSupported)
+        "false namespace capability became supported"
+      expectEq description.workflowTaskCompletionSizeLimitError 0
+        "negative namespace completion limit did not normalize to disabled"
+
+  let zero ← harness
+  zero.workflowTaskCompletionPagination.set (some true)
+  zero.workflowTaskCompletionSizeLimitError.set (some 0)
+  match ← namespaceDescription (Harness.client zero) "default" with
+  | .error error =>
+      fail s!"zero namespace completion limit failed: {repr error}"
+  | .ok description =>
+      expect description.workflowTaskCompletionPaginationSupported
+        "true namespace completion capability became unsupported"
+      expectEq description.workflowTaskCompletionSizeLimitError 0
+        "zero namespace completion limit did not remain disabled"
 
 private def testSdkMetadataCapabilityUsesWorkerInvoker : IO Unit := do
   let h ← harness
@@ -664,6 +731,7 @@ private def testProtocolFieldNumbersAndPeerStatus : IO Unit := do
 def main : IO Unit := do
   testNamespaceIdentityUsesWorkerInvoker
   testNamespaceDescriptionCarriesInitialRouting
+  testNamespaceCompletionCapabilityNormalization
   testSdkMetadataCapabilityUsesWorkerInvoker
   testWorkerMethodsAndOwnership
   testStickyControlMethods

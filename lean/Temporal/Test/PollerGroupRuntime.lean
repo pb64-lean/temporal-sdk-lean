@@ -358,6 +358,7 @@ private def testSeededActivityGroupsOwnSeparatePollers : IO Unit := do
 
 private def testHighestRoutingVersionSurvivesReconnect : IO Unit := do
   let generationRuns ← IO.mkRef 0
+  let descriptionGenerations ← IO.mkRef (#[] : Array Nat)
   let firstCalls ← IO.mkRef 0
   let secondCalls ← IO.mkRef 0
   let firstGroups ← IO.mkRef (#[] : Array String)
@@ -380,9 +381,13 @@ private def testHighestRoutingVersionSurvivesReconnect : IO Unit := do
       (fun _ _ => fail "a Workflow-only reconnect generation polled Activities")
     ({
       base with
-      namespaceDescription? := some fun _ =>
+      namespaceDescription? := some fun _ => do
+        descriptionGenerations.modify (·.push generation)
         pure (.ok {
           identity := "00000000-0000-0000-0000-000000000003"
+          workflowTaskCompletionPaginationSupported := generation != 0
+          workflowTaskCompletionSizeLimitError :=
+            if generation == 0 then 1024 else 2048
           pollerGroupsInfo := some {
             version := 0
             poller_groups := #[{
@@ -419,6 +424,8 @@ private def testHighestRoutingVersionSurvivesReconnect : IO Unit := do
     fail "routing reconnect worker did not reach its second generation"
   expectEq (← generationRuns.get) 2
     "routing failure did not rebuild exactly one generation"
+  expectEq (← descriptionGenerations.get) #[0, 1]
+    "reconnect did not recompute generation-local namespace settings"
   expectEq (← firstGroups.get) #["initial-group", "persistent-group"]
     "first generation did not advance to its response routing version"
   expectEq (← secondGroups.get) #["persistent-group"]

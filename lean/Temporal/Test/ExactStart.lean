@@ -363,7 +363,7 @@ private def expectOuterAlreadyExists
     (result : Except ClientError StartOwnership)
     (detail : String) : IO Unit :=
   match result with
-  | .error (.transport (.rpc status)) =>
+  | .error (.transport (.rpc status _)) =>
       expectEq status.code Grpc.Code.alreadyExists detail
   | .error error =>
       fail s!"{detail}: wrong outer error {repr error}"

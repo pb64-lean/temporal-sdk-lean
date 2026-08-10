@@ -83,7 +83,7 @@ deriving Repr
 namespace Error
 
 def peerStatus? : Error → Option Grpc.Status
-  | .transport (.rpc status) => some status
+  | .transport (.rpc status _) => some status
   | _ => none
 
 end Error

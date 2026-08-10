@@ -648,16 +648,20 @@ inductive CallError where
   | supervisorInvariant
   | requestEncoding
   /--
-  The exact terminal status returned by the peer.  Delivery adapters need both
-  the code and description to preserve the peer failure at their
-  public gRPC boundary.
+  The exact terminal status and optional binary status details returned by the
+  peer. Delivery adapters preserve both values at their public gRPC boundary.
   -/
-  | rpc (status : Grpc.Status)
+  | rpc (status : Grpc.Status) (statusDetails : Option ByteArray := none)
   | responseDecoding
   | callActionFailed
   | cleanupUncertain
 
 namespace CallError
+
+/-- Opaque peer-provided `grpc-status-details-bin` bytes, when unambiguous. -/
+def statusDetails? : CallError → Option ByteArray
+  | .rpc _ statusDetails => statusDetails
+  | _ => none
 
 def render : CallError → String
   | .channelDraining => "transport channel is draining"
@@ -668,7 +672,7 @@ def render : CallError → String
   | .actionFailed => "transport call action failed"
   | .supervisorInvariant => "transport call supervisor invariant failed"
   | .requestEncoding => "transport request encoding failed"
-  | .rpc status =>
+  | .rpc status _ =>
       s!"transport RPC failed with status code {status.code.toNat}"
   | .responseDecoding => "transport response decoding failed"
   | .callActionFailed => "transport call action failed after cleanup"
@@ -1126,7 +1130,7 @@ private def mapCallError : Temporal.Transport.Call.Error → CallError
   | .requestEncoding => .requestEncoding
   | .localDeadlineExceeded => .localDeadlineExceeded
   | .ownerCancelled => .ownerCancelled
-  | .rpc status => .rpc status
+  | .rpc status statusDetails => .rpc status statusDetails
   | .responseDecoding => .responseDecoding
   | .actionFailed => .callActionFailed
   | .cleanupUncertain => .cleanupUncertain
@@ -3562,7 +3566,7 @@ def requiresGenerationRetirement : CallError → Bool
   | .scopeClosed
   | .localDeadlineExceeded
   | .ownerCancelled => false
-  | .rpc status => rpcCodeRequiresGenerationRetirement status.code
+  | .rpc status _ => rpcCodeRequiresGenerationRetirement status.code
 
 /--
 Severity used when concurrently admitted calls publish generation-retirement
@@ -3576,7 +3580,7 @@ private def retirementPriority : CallError → Nat
   | .callActionFailed
   | .channelDraining
   | .channelClosed => 3
-  | .rpc _ => 2
+  | .rpc _ _ => 2
   | _ => 0
 
 private def mergeRetirement
@@ -4441,7 +4445,7 @@ private def useGeneration
               pure (.error error)
             else
               match error with
-              | .rpc _ =>
+              | .rpc _ _ =>
                   -- The admitted call has already settled with this exact
                   -- peer status. Failed retirement is retained by the shared
                   -- close owner, but must not overwrite the caller's result.
@@ -4715,7 +4719,8 @@ private def InvocationBudget.finishCore
   match result with
   | .error .cleanupUncertain => pure (.error .cleanupUncertain)
   | .error .supervisorInvariant => pure (.error .supervisorInvariant)
-  | .error (.rpc status) => pure (.error (.rpc status))
+  | .error (.rpc status statusDetails) =>
+      pure (.error (.rpc status statusDetails))
   | .error .callActionFailed => pure (.error .callActionFailed)
   | .error .actionFailed => pure (.error .actionFailed)
   | result =>

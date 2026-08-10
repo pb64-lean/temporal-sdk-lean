@@ -67,9 +67,19 @@ abbrev PollerGroupInfo :=
 abbrev PollerGroupsInfo :=
   _root_.temporal.api.taskqueue.v1.PollerGroupsInfo
 
-/-- Validated namespace identity together with its initial poll-routing view. -/
+/--
+Validated namespace identity together with generation-local server features
+and its initial poll-routing view.
+-/
 structure NamespaceDescription where
   identity : String
+  /-- Whether this namespace accepts paginated Workflow Task completions. -/
+  workflowTaskCompletionPaginationSupported : Bool := false
+  /--
+  Server error threshold for one Workflow Task completion, in bytes. Zero
+  means that no usable threshold was advertised.
+  -/
+  workflowTaskCompletionSizeLimitError : Nat := 0
   pollerGroupsInfo : Option PollerGroupsInfo := none
   legacyPollerGroups : Array PollerGroupInfo := #[]
 
@@ -81,7 +91,7 @@ deriving Repr
 namespace Error
 
 def peerStatus? : Error → Option Grpc.Status
-  | .transport (.rpc status) => some status
+  | .transport (.rpc status _) => some status
   | _ => none
 
 end Error
@@ -181,9 +191,14 @@ private def invoke
   pure ((← client.invoker.invoke method encode decode deadline cancellation request)
     |>.mapError .transport)
 
+/-- Normalize the signed wire limit into a safe, zero-disabled byte count. -/
+private def normalizeWorkflowTaskCompletionSizeLimit (limit : Int64) : Nat :=
+  if limit <= 0 then 0 else limit.toInt.toNat
+
 /--
-Resolve the immutable namespace identity and the server's initial poller-group
-snapshot through one strong-consistency DescribeNamespace call.
+Resolve the immutable namespace identity, generation-local Workflow Task
+completion settings, and initial poller-group snapshot through one
+strong-consistency DescribeNamespace call.
 -/
 def namespaceDescription
     (client : Client) (temporalNamespace : String) :
@@ -211,6 +226,15 @@ def namespaceDescription
   else
     pure (.ok {
       identity := info.id
+      workflowTaskCompletionPaginationSupported :=
+        info.capabilities.any
+          (fun capabilities =>
+            capabilities.workflow_task_completion_pagination)
+      workflowTaskCompletionSizeLimitError :=
+        info.limits.map
+          (fun limits => normalizeWorkflowTaskCompletionSizeLimit
+            limits.workflow_task_completion_size_limit_error)
+          |>.getD 0
       pollerGroupsInfo := response.poller_groups_info
       legacyPollerGroups := response.poller_group_infos
     })

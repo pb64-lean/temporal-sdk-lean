@@ -1126,6 +1126,27 @@ private def testWorkflowWorkerRequiresSdkMetadataCapability : IO Unit := do
   expectEq (← activityPolls.get) 0
     "capability rejection happened after Activity polling began"
 
+private def testWorkflowTaskCompletionConfigHasDeterministicDefaults : IO Unit := do
+  let service := baseService
+    (fun _ _ => pure (.ok none))
+    (fun _ _ => pure (.ok none))
+  let defaults :=
+    Temporal.Worker.Runtime.Runtime.createForTest service
+      "default" "queue-1" "worker-1" handlers
+  expect (!defaults.workflowTaskCompletionPaginationSupported)
+    "direct Runtime default fabricated Workflow Task completion pagination"
+  expectEq defaults.workflowTaskCompletionSizeLimitError 0
+    "direct Runtime default fabricated a Workflow Task completion size limit"
+  let configured :=
+    Temporal.Worker.Runtime.Runtime.createForTest service
+      "default" "queue-1" "worker-1" handlers
+      (workflowTaskCompletionPaginationSupported := true)
+      (workflowTaskCompletionSizeLimitError := 4096)
+  expect configured.workflowTaskCompletionPaginationSupported
+    "direct Runtime seam lost Workflow Task completion pagination support"
+  expectEq configured.workflowTaskCompletionSizeLimitError 4096
+    "direct Runtime seam changed the Workflow Task completion size limit"
+
 private def testGenerationScopesSdkMetadataCapabilityProbe : IO Unit := do
   let expectedNamespaceIdentity :=
     "00000000-0000-0000-0000-0000000000c1"
@@ -2959,7 +2980,7 @@ private def testWorkflowFailureSettlementFailureStaysFatal : IO Unit := do
       expectEq error.phase .workflowResponse
         "a rejected Workflow Task failure changed its fatal phase"
       match error.client with
-      | some (.transport (.rpc status)) =>
+      | some (.transport (.rpc status _)) =>
           expectEq status.code .permissionDenied
             "a rejected Workflow Task failure lost its transport status"
       | other =>
@@ -7172,6 +7193,7 @@ def main : IO Unit := do
   testWorkflowCloseDrainsAllAcceptedTasks
   testWorkflowPollerFailureContainsAndJoinsPeer
   testWorkflowWorkerRequiresSdkMetadataCapability
+  testWorkflowTaskCompletionConfigHasDeterministicDefaults
   testGenerationScopesSdkMetadataCapabilityProbe
   testAdditionalWorkflowTypeDispatch
   testKeyedQueriesReachWorkflowCompletion

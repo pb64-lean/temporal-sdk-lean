@@ -5,6 +5,13 @@ load("@rules_proto//proto:defs.bzl", "proto_library")
 package(default_visibility = ["//visibility:public"])
 
 proto_library(
+    name = "google_rpc_status_proto",
+    srcs = ["crates/protos/protos/google/rpc/status.proto"],
+    deps = ["@protobuf//:any_proto"],
+    strip_import_prefix = "/crates/protos/protos",
+)
+
+proto_library(
     name = "common_proto",
     srcs = [
         "crates/protos/protos/local/temporal/sdk/core/common/common.proto",

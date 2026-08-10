@@ -71,7 +71,8 @@ private structure ScriptedCall where
   events : IO.Ref (Array String)
   sent : IO.Ref (Option ByteArray)
   responses : IO.Ref (List ByteArray)
-  finishResult : Except Grpc.Status Grpc.Status
+  finishResult :
+    Except Grpc.Status (Grpc.Status × Grpc.Metadata × Grpc.Metadata)
 
 private def scriptedPrimitives : CallPrimitives ScriptedCall where
   send := fun call message => do
@@ -97,8 +98,12 @@ private def scriptedPrimitives : CallPrimitives ScriptedCall where
 private def scriptedCall
     (events : IO.Ref (Array String))
     (responses : List ByteArray)
-    (finishResult : Except Grpc.Status Grpc.Status := .ok Grpc.Status.ok) :
+    (finishResult : Except Grpc.Status Grpc.Status := .ok Grpc.Status.ok)
+    (trailers : Grpc.Metadata := Grpc.Metadata.empty) :
     IO ScriptedCall := do
+  let finishResult := match finishResult with
+    | .ok status => .ok (status, Grpc.Metadata.empty, trailers)
+    | .error status => .error status
   pure {
     events
     sent := ← IO.mkRef none
@@ -159,7 +164,7 @@ private def testStatusAndCardinality : IO Unit := do
   let statusEvents ← IO.mkRef #[]
   let statusCall ← scriptedCall statusEvents ["ignored".toUTF8] (.ok denied)
   match ← runScripted statusCall with
-  | .error (.rpc status) =>
+  | .error (.rpc status _) =>
       expect (status == denied) "server status was not preserved"
   | result => fail s!"non-OK server status returned {repr result}"
 
@@ -169,7 +174,7 @@ private def testStatusAndCardinality : IO Unit := do
     let peerEvents ← IO.mkRef #[]
     let peerCall ← scriptedCall peerEvents ["ignored".toUTF8] (.ok peerStatus)
     match ← runScripted peerCall with
-    | .error (.rpc status) =>
+    | .error (.rpc status _) =>
         expect (status == peerStatus)
           "peer cancellation/deadline provenance was changed"
     | result =>
@@ -178,7 +183,7 @@ private def testStatusAndCardinality : IO Unit := do
   let emptyEvents ← IO.mkRef #[]
   let emptyCall ← scriptedCall emptyEvents []
   match ← runScripted emptyCall with
-  | .error (.rpc status) =>
+  | .error (.rpc status _) =>
       expect (status.code == .internal)
         "zero-response unary call was not rejected as INTERNAL"
   | result => fail s!"zero-response unary call returned {repr result}"
@@ -186,7 +191,7 @@ private def testStatusAndCardinality : IO Unit := do
   let multipleEvents ← IO.mkRef #[]
   let multipleCall ← scriptedCall multipleEvents ["one".toUTF8, "two".toUTF8]
   match ← runScripted multipleCall with
-  | .error (.rpc status) =>
+  | .error (.rpc status _) =>
       expect (status.code == .internal)
         "multi-response unary call was not rejected as INTERNAL"
   | result => fail s!"multi-response unary call returned {repr result}"
@@ -194,6 +199,163 @@ private def testStatusAndCardinality : IO Unit := do
     "multi-response rejection did not finish the call"
   expect ((← multipleEvents.get).contains "cancel")
     "multi-response rejection did not cancel the open stream"
+
+private def testStatusDetailsTrailers : IO Unit := do
+  let denied := Grpc.Status.error .invalidArgument "invalid request"
+
+  -- `insertBinary` exercises grpc-lean's normal unpadded `-bin` encoding.
+  let unpaddedDetails := "unpadded-rich-status".toUTF8
+  let unpaddedTrailers := Grpc.Metadata.empty.insertBinary
+    "grpc-status-details-bin" unpaddedDetails
+  let unpaddedEvents ← IO.mkRef #[]
+  let unpaddedCall ← scriptedCall unpaddedEvents ["ignored".toUTF8]
+    (.ok denied) unpaddedTrailers
+  match ← runScripted unpaddedCall with
+  | .error (.rpc status (some details)) =>
+      expect (status == denied && details == unpaddedDetails)
+        "unpadded grpc-status-details-bin was not decoded exactly"
+  | result => fail s!"unpadded status details returned {repr result}"
+
+  let noResponseEvents ← IO.mkRef #[]
+  let noResponseCall ← scriptedCall noResponseEvents []
+    (.ok denied) unpaddedTrailers
+  match ← runScripted noResponseCall with
+  | .error (.rpc status (some details)) =>
+      expect (status == denied && details == unpaddedDetails)
+        "status details were lost on the no-response terminal path"
+  | result => fail s!"no-response status details returned {repr result}"
+
+  let multipleEvents ← IO.mkRef #[]
+  let multipleCall ← scriptedCall multipleEvents
+    ["one".toUTF8, "two".toUTF8] (.ok denied) unpaddedTrailers
+  match ← runScripted multipleCall with
+  | .error (.rpc status (some details)) =>
+      expect (status == denied && details == unpaddedDetails)
+        "status details were lost after multi-response cancellation"
+  | result => fail s!"multi-response status details returned {repr result}"
+
+  let syntheticEvents ← IO.mkRef #[]
+  let syntheticCall ← scriptedCall syntheticEvents []
+    (.ok Grpc.Status.ok) unpaddedTrailers
+  match ← runScripted syntheticCall with
+  | .error (.rpc status none) =>
+      expect (status.code == .internal)
+        "synthetic cardinality failure changed classification"
+  | result =>
+      fail s!"synthetic cardinality failure retained peer details: {repr result}"
+
+  -- Peers may send the standard padded base64 spelling as well.
+  let paddedDetails := ByteArray.empty.push 1 |>.push 2
+  let paddedTrailers := Grpc.Metadata.empty.insert
+    "grpc-status-details-bin" "AQI="
+  let paddedEvents ← IO.mkRef #[]
+  let paddedCall ← scriptedCall paddedEvents ["ignored".toUTF8]
+    (.ok denied) paddedTrailers
+  match ← runScripted paddedCall with
+  | .error (.rpc status (some details)) =>
+      expect (status == denied && details == paddedDetails)
+        "padded grpc-status-details-bin was not decoded exactly"
+  | result => fail s!"padded status details returned {repr result}"
+
+  let duplicateTrailers := Grpc.Metadata.empty
+    |>.insertBinary "grpc-status-details-bin" "first-details".toUTF8
+    |>.insertBinary "grpc-status-details-bin" "second-details".toUTF8
+  let duplicateEvents ← IO.mkRef #[]
+  let duplicateCall ← scriptedCall duplicateEvents ["ignored".toUTF8]
+    (.ok denied) duplicateTrailers
+  match ← runScripted duplicateCall with
+  | .error (.rpc status none) =>
+      expect (status == denied)
+        "duplicate status-details rejection changed the terminal status"
+  | result =>
+      fail s!"duplicate grpc-status-details-bin did not fail closed: {repr result}"
+
+  let malformedTrailers := Grpc.Metadata.empty.insert
+    "grpc-status-details-bin" "not%%%base64"
+  let malformedEvents ← IO.mkRef #[]
+  let malformedCall ← scriptedCall malformedEvents ["ignored".toUTF8]
+    (.ok denied) malformedTrailers
+  match ← runScripted malformedCall with
+  | .error (.rpc status none) =>
+      expect (status == denied)
+        "malformed status-details rejection changed the terminal status"
+  | result =>
+      fail s!"malformed grpc-status-details-bin did not fail closed: {repr result}"
+
+private def testFastActionErrorsRecoverStatusDetails : IO Unit := do
+  let actionStatus := Grpc.Status.error .failedPrecondition "rejected early"
+  let details := "fast-action-status-details".toUTF8
+  let trailers := Grpc.Metadata.empty.insertBinary
+    "grpc-status-details-bin" details
+
+  let sendEvents ← IO.mkRef #[]
+  let sendCall ← scriptedCall sendEvents [] (.ok actionStatus) trailers
+  let sendPrimitives : CallPrimitives ScriptedCall := {
+    scriptedPrimitives with
+    send := fun call _ => do
+      record call.events "send"
+      pure (.error actionStatus)
+  }
+  let sendResult ← Async.block <| unaryWith RpcDeadline.default neverDeadline
+    (pure (.ok sendCall)) sendPrimitives encodeString decodeString "request"
+  match sendResult with
+  | .error (.rpc status (some observed)) =>
+      expect (status == actionStatus && observed == details)
+        "fast send error did not recover matching terminal status details"
+  | result => fail s!"fast send error returned {repr result}"
+  expect ((← sendEvents.get) == #["send", "cancel", "finish"])
+    "fast send error did not cancel and finish exactly once"
+
+  let closeEvents ← IO.mkRef #[]
+  let closeCall ← scriptedCall closeEvents [] (.ok actionStatus) trailers
+  let closePrimitives : CallPrimitives ScriptedCall := {
+    scriptedPrimitives with
+    closeSend := fun call => do
+      record call.events "closeSend"
+      pure (.error actionStatus)
+  }
+  let closeResult ← Async.block <| unaryWith RpcDeadline.default neverDeadline
+    (pure (.ok closeCall)) closePrimitives encodeString decodeString "request"
+  match closeResult with
+  | .error (.rpc status (some observed)) =>
+      expect (status == actionStatus && observed == details)
+        "fast close-send error did not recover matching terminal status details"
+  | result => fail s!"fast close-send error returned {repr result}"
+  expect ((← closeEvents.get) == #["send", "closeSend", "finish"])
+    "fast close-send error did not finish exactly once"
+
+  let mismatchedStatus := Grpc.Status.error .unavailable "different terminal"
+  let mismatchEvents ← IO.mkRef #[]
+  let mismatchCall ← scriptedCall mismatchEvents []
+    (.ok mismatchedStatus) trailers
+  let mismatchPrimitives : CallPrimitives ScriptedCall := {
+    scriptedPrimitives with
+    closeSend := fun call => do
+      record call.events "closeSend"
+      pure (.error actionStatus)
+  }
+  let mismatchResult ← Async.block <| unaryWith RpcDeadline.default neverDeadline
+    (pure (.ok mismatchCall)) mismatchPrimitives encodeString decodeString "request"
+  match mismatchResult with
+  | .error (.rpc status none) =>
+      expect (status == actionStatus)
+        "terminal mismatch replaced the original call-action status"
+  | result =>
+      fail s!"mismatched terminal status attached unrelated details: {repr result}"
+
+private def testErrorRenderingRedactsPeerEvidence : IO Unit := do
+  let error : Error := .rpc
+    (Grpc.Status.error .permissionDenied "peer-message-sentinel")
+    (some "binary-details-sentinel".toUTF8)
+  let rendered := reprStr error
+  expect (!(rendered.contains "peer-message-sentinel") &&
+      !(rendered.contains "binary-details-sentinel") &&
+      !(rendered.contains "112, 101, 101, 114") &&
+      !(rendered.contains "98, 105, 110, 97, 114, 121"))
+    "Call.Error Repr exposed peer status text or status-details bytes"
+  expect (rendered.contains
+      s!"status code {Grpc.Code.permissionDenied.toNat}")
+    "Call.Error Repr omitted the bounded status classification"
 
 private structure TimeoutCall where
   events : IO.Ref (Array String)
@@ -300,7 +462,8 @@ private def completionRacePrimitives : CallPrimitives CompletionRaceCall where
     call.finished.resolve ()
     match call.terminalStatus with
     | some status => pure (.error status)
-    | none => pure (.ok Grpc.Status.ok)
+    | none => pure (.ok
+        (Grpc.Status.ok, Grpc.Metadata.empty, Grpc.Metadata.empty))
   cancel := fun call =>
     record call.events "cancel"
 
@@ -365,7 +528,7 @@ private def testDeadlineWinnerPreservesCompletedOwner : IO Unit := do
     (completionRaceDeadline statusCall) (pure (.ok statusCall))
     completionRacePrimitives encodeString decodeString "request"
   match statusResult with
-  | .error (.rpc status) =>
+  | .error (.rpc status _) =>
       expect (status == peerStatus)
         "completed peer status was rewritten as local deadline provenance"
   | other =>
@@ -386,6 +549,8 @@ private structure PostCancelCall where
   receives : IO.Ref Nat
   cancels : IO.Ref Nat
   outcome : PostCancelOutcome
+  finishResult :
+    Except Grpc.Status (Grpc.Status × Grpc.Metadata × Grpc.Metadata)
 
 private def postCancelPrimitives : CallPrimitives PostCancelCall where
   send := fun call _ => do
@@ -408,7 +573,7 @@ private def postCancelPrimitives : CallPrimitives PostCancelCall where
         throw (IO.userError "injected post-cancel receive failure")
   finish := fun call => do
     record call.events "finish"
-    pure (.ok Grpc.Status.ok)
+    pure call.finishResult
   cancel := fun call => do
     record call.events "cancel"
     let count ← call.cancels.get
@@ -434,6 +599,8 @@ private def runPostCancel
     receives := ← IO.mkRef 0
     cancels := ← IO.mkRef 0
     outcome
+    finishResult := .ok
+      (Grpc.Status.ok, Grpc.Metadata.empty, Grpc.Metadata.empty)
   }
   let deadlineDriver : DeadlineDriver := {
     arm := fun _ => pure {
@@ -456,7 +623,7 @@ private def testPostCancelOwnerEvidenceDominatesLocalDeadline : IO Unit := do
       Grpc.Status.error .unavailable "connection failed concurrently"] do
     let (result, events) ← runPostCancel (.status status)
     match result with
-    | .error (.rpc observed) =>
+    | .error (.rpc observed _) =>
         expect (observed == status)
           "post-cancel terminal RPC status lost its exact provenance"
     | other =>
@@ -502,6 +669,43 @@ private def testPostCancelOwnerEvidenceDominatesLocalDeadline : IO Unit := do
   | .error .cleanupUncertain => pure ()
   | other =>
       fail s!"deadline disarm failure rewrote cleanup uncertainty: {repr other}"
+
+private def testPostCancelPreservesPeerStatusDetails : IO Unit := do
+  let events ← IO.mkRef #[]
+  let recvEntered ← IO.Promise.new
+  let details := "peer-cancel-status-details".toUTF8
+  let trailers := Grpc.Metadata.empty.insertBinary
+    "grpc-status-details-bin" details
+  -- Deliberately use grpc-lean's byte-equal local-cancel sentinel.  The rich
+  -- trailer is terminal peer evidence and must prevent local reclassification.
+  let call : PostCancelCall := {
+    events
+    recvEntered
+    cancelled := ← IO.Promise.new
+    receives := ← IO.mkRef 0
+    cancels := ← IO.mkRef 0
+    outcome := .status locallyCancelledStatus
+    finishResult := .ok
+      (locallyCancelledStatus, Grpc.Metadata.empty, trailers)
+  }
+  let deadlineDriver : DeadlineDriver := {
+    arm := fun _ => pure {
+      selector := promiseSelector recvEntered
+      disarm := pure ()
+    }
+  }
+  let result ← Async.block <| unaryWith RpcDeadline.default deadlineDriver
+    (pure (.ok call)) postCancelPrimitives encodeString decodeString "request"
+  match result with
+  | .error (.rpc status (some observed)) =>
+      expect (status == locallyCancelledStatus && observed == details)
+        "post-cancel peer details were rewritten as a local deadline"
+  | other =>
+      fail s!"post-cancel peer status details returned {repr other}"
+  let observedEvents ← events.get
+  expect (observedEvents.contains "cancel" &&
+      (observedEvents.filter (· == "finish")).size == 1)
+    "post-cancel peer-details path did not finish exactly once"
 
 private def testTimeoutDisarmFailureStillJoinsCleanup : IO Unit := do
   let events ← IO.mkRef #[]
@@ -575,7 +779,7 @@ private def testStartStatusAndDeadlineDisarm : IO Unit := do
     (pure (.error unavailable : Except Grpc.Status ScriptedCall))
     scriptedPrimitives encodeString decodeString "request"
   match result with
-  | .error (.rpc status) =>
+  | .error (.rpc status none) =>
       expect (status == unavailable) "start failure status was not preserved"
   | other => fail s!"start failure returned {repr other}"
   expect (← disarmed.get) "start failure leaked its armed deadline"
@@ -824,10 +1028,14 @@ def run : IO Unit := do
   testCompletedBeforeTimeout
   testEncodingAndDecodingErrors
   testStatusAndCardinality
+  testStatusDetailsTrailers
+  testFastActionErrorsRecoverStatusDetails
+  testErrorRenderingRedactsPeerEvidence
   testTimeoutCancelsAndJoinsCleanup
   testExternalCancellationCancelsAndJoinsCleanup
   testDeadlineWinnerPreservesCompletedOwner
   testPostCancelOwnerEvidenceDominatesLocalDeadline
+  testPostCancelPreservesPeerStatusDetails
   testTimeoutDisarmFailureStillJoinsCleanup
   testSelectorFailureCancelsAndJoinsCleanup
   testStartStatusAndDeadlineDisarm

@@ -782,17 +782,28 @@ private def testCallLeaseAndCloseLifecycle : IO Unit := do
     | fail "call lifecycle channel did not open"
 
   let secret := "metadata-or-peer-secret-must-not-escape"
+  let detailsSecret := "binary-status-details-must-not-escape"
+  let statusDetails := some detailsSecret.toUTF8
   let rpcFailure : Except CallError Nat ←
     unaryWith channel fun _ _ =>
-      pure (.error (.rpc (Grpc.Status.error .permissionDenied secret)))
+      pure (.error (.rpc
+        (Grpc.Status.error .permissionDenied secret) statusDetails))
   match rpcFailure with
-  | .error error@(.rpc status) =>
+  | .error error@(.rpc status observedDetails) =>
       expect (status.code == .permissionDenied && status.message == some secret)
         "public RPC error did not retain the exact peer status"
+      expect (observedDetails == statusDetails)
+        "public RPC error did not retain binary status details"
+      expect (error.statusDetails? == statusDetails)
+        "public RPC status-details accessor changed binary details"
       expectNoSubstring (toString error) secret
         "public RPC error text leaked the peer message"
       expectNoSubstring (reprStr error) secret
         "public RPC error repr leaked the peer message"
+      expectNoSubstring (toString error) detailsSecret
+        "public RPC error text leaked binary status details"
+      expectNoSubstring (reprStr error) detailsSecret
+        "public RPC error repr leaked binary status details"
       expectNoSubstring (toString error) "production-api-key"
         "public RPC error text leaked credential material"
   | _ => fail "RPC status was not retained"
@@ -973,7 +984,7 @@ private def testLazySharedSingleFlightAndReconnect : IO Unit := do
       pure (.error (.rpc
         (Grpc.Status.error .unavailable "ambiguous admitted RPC")))
   match ambiguous with
-  | .error (.rpc status) =>
+  | .error (.rpc status _) =>
       expect (status ==
           Grpc.Status.error .unavailable "ambiguous admitted RPC")
         "terminal shared call changed its exact status"
@@ -1092,7 +1103,7 @@ private def testSharedGenerationScopePinsAcrossReconnect : IO Unit := do
   | .ok (.ok ()) => pure ()
   | _ => fail "pinned G scope did not settle successfully"
   match ← IO.wait retiringCaller with
-  | .ok (.error (.rpc status)) =>
+  | .ok (.error (.rpc status _)) =>
       expect (status == exactStatus)
         "G retirement changed the admitted peer status"
   | _ => fail "G retirement was replayed or changed classification"
@@ -1248,14 +1259,14 @@ private def testGenerationScopePreservesDetachedRetirement : IO Unit := do
     "generation scope abandoned an admitted retiring invocation"
   allowFailure.resolve (some ())
   match ← IO.wait scopedTask with
-  | .ok (.error (.rpc status)) =>
+  | .ok (.error (.rpc status _)) =>
       expect (status == exactStatus)
         "generation scope changed the detached retirement status"
   | _ => fail "generation scope discarded detached retirement evidence"
   let some task ← invocationTask.get
     | fail "generation scope lost its retiring invocation task"
   match ← IO.wait task with
-  | .ok (.error (.rpc status)) =>
+  | .ok (.error (.rpc status _)) =>
       expect (status == exactStatus)
         "retiring invocation itself changed peer status"
   | _ => fail "retiring invocation did not return its exact peer status"
@@ -1317,7 +1328,7 @@ private def testGenerationRetirementMergesBySeverity : IO Unit := do
       allowRpc.resolve (some ())
       waitForTask rpc
       match ← IO.wait rpc with
-      | .ok (.error (.rpc status)) =>
+      | .ok (.error (.rpc status _)) =>
           expect (status == exactStatus)
             "earlier retiring invocation changed exact peer status"
       | _ => return .error .actionFailed
@@ -1337,7 +1348,7 @@ private def testGenerationRetirementMergesBySeverity : IO Unit := do
         pure (Except.error (.rpc exactStatus) :
           Except Temporal.Transport.Call.Error Unit)
       match rpc with
-      | .error (.rpc status) =>
+      | .error (.rpc status _) =>
           expect (status == exactStatus)
             "callback-merge invocation changed exact peer status"
       | _ => return .error .actionFailed
@@ -1468,7 +1479,7 @@ private def testSharedRpcRetirementClassification : IO Unit := do
         pure (.error (.rpc
           (Grpc.Status.error code "bounded classification fixture")))
     match failed with
-    | .error (.rpc actual) =>
+    | .error (.rpc actual _) =>
         expect (actual ==
             Grpc.Status.error code "bounded classification fixture")
           s!"shared call changed classified status {repr code}"
@@ -1544,7 +1555,7 @@ private def testSharedRpcRetirementCloseFailure : IO Unit := do
     SharedChannel.unaryWith shared fun _ _ =>
       pure (.error (.rpc expected))
   match failed with
-  | .error (.rpc actual) =>
+  | .error (.rpc actual _) =>
       expect (actual == expected)
         "failed generation retirement overwrote the admitted RPC status"
   | _ =>
@@ -2714,7 +2725,7 @@ private def testStaleOwnerFreeWaiterUsesAuthoritativeFailure : IO Unit := do
 
   allowFirstFailure.resolve (some ())
   match ← IO.wait peer with
-  | .ok (.error (.rpc status)) =>
+  | .ok (.error (.rpc status _)) =>
       expect (status.code == .unavailable)
         "generation-zero retryable failure changed status"
   | _ => fail "peer did not settle generation-zero retryable failure"
@@ -3194,7 +3205,7 @@ private def testCleanOpeningFailurePreservesUnavailableAndRetry : IO Unit := do
       actionCount.modify (· + 1)
       pure (Except.ok () : Except Temporal.Transport.Call.Error Unit)
   match first with
-  | .error (.rpc status) =>
+  | .error (.rpc status _) =>
       expect (status.code == .unavailable)
         "clean resolver failure lost upstream UNAVAILABLE status"
   | _ => fail "clean resolver failure did not surface as an RPC status"
@@ -3352,7 +3363,7 @@ private def testTrustPreparationIsTerminalAndPinned : IO Unit := do
         (Grpc.Status.error .unavailable "retire cached-trust generation")) :
           Except Temporal.Transport.Call.Error Unit)
   match retired with
-  | .error (.rpc status) =>
+  | .error (.rpc status _) =>
       expect (status.code == .unavailable)
         "trust cache retirement changed its RPC status"
   | result => fail s!"trust cache retirement returned {repr result}"
@@ -4345,6 +4356,8 @@ private def testDeadlineOverridesLateActionEvidence : IO Unit := do
   let some deadline := Temporal.Transport.RpcDeadline.ofSeconds? 1
     | fail "late action deadline fixture was rejected"
   let shared ← SharedChannel.createWith dependencies configuration
+  let peerStatusDetails :=
+    some (ByteArray.mk #[0x08, 0x03, 0x12, 0x02, 0xaa, 0xbb])
   let success ← IO.asTask <|
     SharedChannel.TestSupport.unaryWithInvocationDeadline shared deadline
       fun _ _ => do
@@ -4361,7 +4374,8 @@ private def testDeadlineOverridesLateActionEvidence : IO Unit := do
       fun _ _ => do
         IO.sleep 1_100
         pure (Except.error (.rpc
-          (Grpc.Status.invalidArgument "late peer evidence")) :
+          (Grpc.Status.invalidArgument "late peer evidence")
+          peerStatusDetails) :
           Except Temporal.Transport.Call.Error Unit)
   for task in #[success, encoding] do
     waitForTask task 3_000
@@ -4370,23 +4384,29 @@ private def testDeadlineOverridesLateActionEvidence : IO Unit := do
     | _ => fail "late nonterminal result escaped absolute deadline provenance"
   waitForTask peer 3_000
   match ← IO.wait peer with
-  | .ok (.error (.rpc status)) =>
+  | .ok (.error (.rpc status observedDetails)) =>
       expect (status == Grpc.Status.invalidArgument "late peer evidence")
         "late exact peer status changed after local expiration"
+      expect (observedDetails == peerStatusDetails)
+        "late exact peer status details changed after local expiration"
   | _ => fail "late exact peer evidence was rewritten as a local deadline"
 
   let unavailableStatus :=
     Grpc.Status.error .unavailable "late transport owner evidence"
+  let unavailableDetails :=
+    some (ByteArray.mk #[0x08, 0x0e, 0x12, 0x02, 0xcc, 0xdd])
   let unavailable : Except CallError Unit ←
     SharedChannel.TestSupport.unaryWithInvocationDeadline shared deadline
       fun _ _ => do
         IO.sleep 1_100
-        pure (Except.error (.rpc unavailableStatus) :
+        pure (Except.error (.rpc unavailableStatus unavailableDetails) :
           Except Temporal.Transport.Call.Error Unit)
   match unavailable with
-  | .error (.rpc status) =>
+  | .error (.rpc status observedDetails) =>
       expect (status == unavailableStatus)
         "late transport status lost exact provenance"
+      expect (observedDetails == unavailableDetails)
+        "late transport status details lost exact provenance"
   | _ => fail "late transport status was rewritten as a local deadline"
   expect ((← closes.get) == #[997])
     "late ambiguous transport evidence did not retire its generation"

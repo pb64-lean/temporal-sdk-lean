@@ -33,6 +33,13 @@ lean_proto_library(
 )
 
 lean_proto_library(
+    name = "google_rpc_status_lean_proto",
+    module_prefix = "Google.Rpc",
+    proto = "@temporal_sdk_core//:google_rpc_status_proto",
+    proto_deps = [":google_any_lean_proto"],
+)
+
+lean_proto_library(
     name = "sdk_core_common_lean_proto",
     module_prefix = "Coresdk.Common",
     proto = "@temporal_sdk_core//:common_proto",
@@ -139,6 +146,18 @@ lean_proto_library(
     proto_deps = [
         ":common_v1_lean_proto",
         ":enums_v1_lean_proto",
+    ],
+)
+
+lean_proto_library(
+    name = "errordetails_v1_lean_proto",
+    module_prefix = "Temporal.Api.Errordetails.V1",
+    proto = "@temporal_api//:errordetails_v1_proto",
+    proto_deps = [
+        ":common_v1_lean_proto",
+        ":enums_v1_lean_proto",
+        ":failure_v1_lean_proto",
+        ":google_any_lean_proto",
     ],
 )
 
