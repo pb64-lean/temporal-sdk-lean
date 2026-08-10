@@ -31,7 +31,10 @@ lean_library(
 lean_library(
     name = "activation",
     srcs = ["Activation.lean"],
-    deps = ["//lean/Temporal/Proto:wire"],
+    deps = [
+        "//lean/Temporal/Proto:sdk_core_activity_result_lean_proto",
+        "//lean/Temporal/Proto:wire",
+    ],
     strip_module_prefix = "lean",
 )
 
@@ -103,6 +106,7 @@ lean_library(
     srcs = ["Replay.lean"],
     deps = [
         ":command",
+        ":local_activity",
         ":patch",
     ],
     strip_module_prefix = "lean",
@@ -190,6 +194,7 @@ lean_library(
         ":child_machine",
         ":event_jobs",
         ":external_machine",
+        ":local_activity_machine",
         ":terminal_machine",
         ":timer_machine",
         "//lean/Temporal:identifiers",
@@ -259,6 +264,16 @@ lean_library(
         "//lean/Temporal/Proto:sdk_core_activity_result_lean_proto",
         "//lean/Temporal/Proto:sdk_core_external_data_lean_proto",
         "//lean/Temporal/Proto:sdk_core_workflow_commands_lean_proto",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "local_activity_machine",
+    srcs = ["Machine/LocalActivity.lean"],
+    deps = [
+        ":local_activity",
+        "//lean/Temporal:identifiers",
     ],
     strip_module_prefix = "lean",
 )

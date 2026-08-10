@@ -178,6 +178,7 @@ inductive Error (DefinitionError : Type) where
   | sideEffectLedgerConsumptionMismatch (expectedNext actualNext : Nat)
   | invalidQuerySnapshotActivation
       (hasWorkflowStart : Bool) (nonQueryJobs sideEffects patches : Nat)
+  | invalidLocalActivityResumeJob
   | unknownRetainedUpdateExit (fiberId : Scheduler.FiberId)
   | localTurnLimitExceeded (limit : Nat)
 deriving Repr
@@ -681,6 +682,53 @@ private def activate
     forceCreateNewWorkflowTask
   }
 
+private def isLocalActivityResumeJob (job : Activation.Job) : Bool :=
+  match job.variant with
+  | .advanceWorkflowTime _ | .resolveLocalActivity _ => true
+  | _ => false
+
+/-- Continue the same logical activation after worker-local execution. -/
+private def resumeLocal
+    (definition : StatefulDefinition Program Result Shared DefinitionError)
+    (state : StatefulState Program Result Shared)
+    (store : Store)
+    (activation : Activation.WorkflowActivation)
+    (jobs : Array Activation.Job) :
+    Except (Error DefinitionError)
+      (Engine.FrontendTurn (StatefulState Program Result Shared)) := do
+  unless jobs.all isLocalActivityResumeJob do
+    throw .invalidLocalActivityResumeJob
+  let some scheduler := state.scheduler
+    | throw .missingWorkflowStart
+  let some shared := state.shared
+    | throw .inconsistentWorkflowState
+  let driver := match definition.driverForActivation with
+    | some select => select activation
+    | none => definition.driver
+  let processed ← processOrderedJobs definition driver jobs.toList {
+    scheduler
+    shared
+    store
+    pending := state.pendingUpdates
+  }
+  let settled ← settleProcessing definition driver processed
+  let (store, terminalSelected) ← selectTerminal definition
+    state.terminalSelected settled.store settled.outcome
+  let forceCreateNewWorkflowTask := match settled.outcome with
+    | .quiescent => true
+    | .blocked | .completed _ => false
+  pure {
+    state := {
+      scheduler := some settled.scheduler
+      shared := some settled.shared
+      pendingUpdates := if terminalSelected then [] else settled.pending
+      terminalSelected
+    }
+    store
+    updateResults := settled.results
+    forceCreateNewWorkflowTask
+  }
+
 /-- Expose a stateful deterministic definition through the Engine frontend. -/
 def StatefulDefinition.frontend
     (definition : StatefulDefinition Program Result Shared DefinitionError) :
@@ -688,6 +736,7 @@ def StatefulDefinition.frontend
       (StatefulState Program Result Shared) (Error DefinitionError) := {
   initial := {}
   activate := activate definition
+  resumeLocal := some (resumeLocal definition)
 }
 
 private def AsyncUpdateDefinition.toStateful
@@ -731,6 +780,25 @@ def Definition.frontend
       terminalSelected := state.terminalSelected
     }
     let turn ← activate definition.toStateful stateful store activation
+    pure {
+      state := {
+        scheduler := turn.state.scheduler
+        pendingUpdates := turn.state.pendingUpdates
+        terminalSelected := turn.state.terminalSelected
+      }
+      store := turn.store
+      queryResults := turn.queryResults
+      updateResults := turn.updateResults
+      forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
+    }
+  resumeLocal := some fun state store activation jobs => do
+    let stateful : StatefulState Program Result Unit := {
+      scheduler := state.scheduler
+      shared := state.scheduler.map fun _ => ()
+      pendingUpdates := state.pendingUpdates
+      terminalSelected := state.terminalSelected
+    }
+    let turn ← resumeLocal definition.toStateful stateful store activation jobs
     pure {
       state := {
         scheduler := turn.state.scheduler

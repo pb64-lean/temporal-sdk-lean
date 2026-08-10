@@ -27,6 +27,14 @@ private def event (id : Int64) (eventType : EventType) : Event := {
   event_type := eventType
 }
 
+private def workflowTaskCompleted
+    (id : Int64) (coreUsedFlags : Array UInt32 := #[]) : Event := {
+  event id Temporal.Proto.eventWorkflowTaskCompleted with
+  attributes := some (.workflow_task_completed_event_attributes {
+    sdk_metadata := some { core_used_flags := coreUsedFlags }
+  })
+}
+
 private def scheduleActivity
     (activityId activityType : String) (input : String := "command") : Intent :=
   .scheduleActivity {
@@ -62,6 +70,14 @@ private def timerStarted
   attributes := some (.timer_started_event_attributes {
     timer_id := timerId
     start_to_fire_timeout := some { seconds }
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
+private def localActivityMarker (id workflowTaskCompletedEventId : Int64) : Event := {
+  event id Temporal.Proto.eventMarkerRecorded with
+  attributes := some (.marker_recorded_event_attributes {
+    marker_name := Temporal.Workflow.LocalActivity.markerName
     workflow_task_completed_event_id := workflowTaskCompletedEventId
   })
 }
@@ -159,6 +175,80 @@ private def testWorkflowTaskCorrelationAndTerminalFamily : IO Unit := do
     (fun | .commandKindMismatch 5 0 .completeWorkflow .failWorkflow => true
          | _ => false)
     "terminal command family drift was accepted"
+
+private def testExactWorkflowTaskCoreFlagLookup : IO Unit := do
+  let lookahead := #[
+    workflowTaskCompleted 4 #[2],
+    timerStarted 5 4 "first",
+    workflowTaskCompleted 8 #[1],
+    timerStarted 9 8 "second"
+  ]
+  expect (observesCoreFlagAt 2 4 lookahead)
+    "exact Core flag lookup missed its Workflow Task completion"
+  expect (!(observesCoreFlagAt 1 4 lookahead))
+    "a Core flag on a different lookahead completion leaked backward"
+  expect (observesCoreFlagAt 1 8 lookahead)
+    "exact Core flag lookup missed the later Workflow Task completion"
+  expect (!(observesCoreFlagAt 2 8 lookahead))
+    "a Core flag on an earlier completion leaked forward"
+  expect (!(observesCoreFlagAt 1 99 lookahead))
+    "exact Core flag lookup matched a missing completion Event ID"
+  expect (observesCoreFlag 1 lookahead && observesCoreFlag 2 lookahead)
+    "cumulative Core flag lookup no longer observes the full event window"
+
+private def testLocalActivityLedgerOwnsMarkers : IO Unit := do
+  let liveMatched ← match matchRecordedCommands #[
+      .recordMarker {
+        marker_name := Temporal.Workflow.LocalActivity.markerName
+      },
+      startTimer "after-local"
+    ] 4 #[
+      workflowTaskCompleted 4 #[1],
+      localActivityMarker 5 4,
+      timerStarted 6 4 "after-local"
+    ] with
+    | .ok matched => pure matched
+    | .error error =>
+        fail s!"live-issued Local Activity marker failed matching: {repr error}"
+  expect (liveMatched == #[
+      { commandIndex := 0, eventId := 5, kind := .recordMarker },
+      { commandIndex := 1, eventId := 6, kind := .startTimer }
+    ]) "live-issued Local Activity marker changed command provenance"
+
+  let replayMatched ← match matchRecordedCommands #[
+      startTimer "after-local"
+    ] 4 #[
+      localActivityMarker 5 4,
+      timerStarted 6 4 "after-local"
+    ] (ledgerOwnedLocalActivityMarkerEventIds := #[5]) with
+    | .ok matched => pure matched
+    | .error error =>
+        fail s!"ledger-owned Local Activity marker was not skipped: {repr error}"
+  expect (replayMatched == #[{
+      commandIndex := 0
+      eventId := 6
+      kind := .startTimer
+    }]) "ledger-owned marker shifted the next language command"
+
+  expectError (matchRecordedCommands #[] 4 #[localActivityMarker 5 4])
+    (fun
+      | .unexpectedRecordedCommand 5 .recordMarker 0 => true
+      | _ => false)
+    "an unowned Local Activity marker was silently accepted"
+
+  expectError (matchRecordedCommands #[
+      .recordMarker {
+        marker_name := Temporal.Workflow.LocalActivity.markerName
+      },
+      startTimer "after-local"
+    ] 4 #[
+      timerStarted 5 4 "after-local",
+      localActivityMarker 6 4
+    ])
+    (fun
+      | .commandKindMismatch 5 0 .recordMarker .startTimer => true
+      | _ => false)
+    "a live-issued Local Activity marker was reordered around a Timer"
 
 private def testExternalControlIdentity : IO Unit := do
   let signalIntent : Intent := .signalExternalWorkflow {
@@ -477,6 +567,8 @@ def run : IO Unit := do
   testKindAndOrderMismatch
   testMissingUnexpectedAndIdentityMismatch
   testWorkflowTaskCorrelationAndTerminalFamily
+  testExactWorkflowTaskCoreFlagLookup
+  testLocalActivityLedgerOwnsMarkers
   testExternalControlIdentity
   testChildCommandIdentity
   testImmediateCommandFamilies

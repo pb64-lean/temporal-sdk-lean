@@ -38,6 +38,8 @@ instance : FrontendErrorClassification
     | .scheduler (.driverAbort (.nondeterminism _)) => some .nondeterminism
     | .scheduler (.driverAbort (.malformedData _)) => some .malformedHistory
     | .scheduler (.driverAbort (.handlerFailure _)) => some .handler
+    | .action (.store (.localActivity (.replayMismatch _))) =>
+        some .nondeterminism
     | .sideEffectLedgerSequenceMismatch _ _ => some .nondeterminism
     | .sideEffectLedgerConsumptionMismatch _ _ => some .nondeterminism
     | _ => none
@@ -188,6 +190,16 @@ private def fromUpdateDeliveryError
   | .unsupportedCommandSequencing _ _ => unsupportedFeature detail
   | _ => malformedHistory detail
 
+private def fromMachineFinalizationError
+    (error : Temporal.Workflow.Machine.Store.Error) :
+    Except Temporal.Failure.Error TaskFailure :=
+  let detail := s!"Workflow machine finalization failed: {repr error}"
+  match error with
+  | .localActivityReplayMarkerMissing _
+  | .localActivityReplayMarkersRemaining _
+  | .localActivity (.replayMismatch _) => nondeterminism detail
+  | _ => handler detail
+
 /-- Classify the pure live Engine's typed failure for Worker settlement. -/
 def ofEngineError [Repr FrontendError]
     [FrontendErrorClassification FrontendError]
@@ -199,6 +211,7 @@ def ofEngineError [Repr FrontendError]
   | .machineHistory machineError => fromMachineHistoryError machineError
   | .sideEffectLedger _
   | .patchLedger _
+  | .localActivityLedger _
   | .missingReplayLookahead _ => malformedHistory detail
   | .incompleteHistory _
   | .semanticHistory _
@@ -219,6 +232,9 @@ def ofEngineError [Repr FrontendError]
       | some kind => classified kind detail
       | none => handler detail
   | .replayQueryResults _ _
+  | .missingLocalActivityResumer _
+  | .localActivityResumeQueryResults _ _
+  | .localActivitiesRequireDriving _
   | .sessionNamespaceMismatch _ _
   | .sessionWorkflowIdMismatch _ _
   | .sessionRunIdMismatch _ _
@@ -226,11 +242,12 @@ def ofEngineError [Repr FrontendError]
   | .missingSessionContinuation
   | .missingRetainedLegacyQuery
   | .undrainedFrontendJobs _ _
-  | .machineFinalization _
   | .jobsAfterFinalization _ _
   | .querySnapshotMutation _ _
   | .queryCompletion _
   | .commandEncoding _ => handler detail
+  | .machineFinalization machineError =>
+      fromMachineFinalizationError machineError
   | .updateCompletion updateError =>
       fromUpdateCompletionError updateError
 

@@ -25,6 +25,9 @@ inductive Action where
       (seq : OperationSeq)
       (policy : Machine.Activity.CancellationPolicy)
       (attributes : Command.ScheduleActivityAttributes)
+  | createLocalActivity
+      (seq : OperationSeq)
+      (request : Workflow.LocalActivity.Request)
   | cancelActivity
       (seq : OperationSeq) (details : Option Activation.Payloads := none)
   | createTimer
@@ -71,6 +74,9 @@ def apply (store : Store) : Action → Except Error Store
   | .createActivity seq policy attributes =>
       acceptAllocation .activity seq
         (Machine.Store.createActivity store policy attributes)
+  | .createLocalActivity seq request =>
+      acceptAllocation .localActivity seq
+        (Machine.Store.createLocalActivity store request)
   | .cancelActivity seq details =>
       fromStore (Machine.Store.cancelActivity store seq details)
   | .createTimer seq attributes =>

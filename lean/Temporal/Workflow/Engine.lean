@@ -58,6 +58,15 @@ structure Frontend (State FrontendError : Type) where
   activate :
     State → MachineStore → Activation.WorkflowActivation →
       Except FrontendError (FrontendTurn State)
+  /--
+  Resume only Local Activity time/result jobs inside the same logical
+  activation. Language frontends which can create Local Activities must
+  provide this seam; it neither opens a new activation nor wakes explicit
+  quiescence.
+  -/
+  resumeLocal : Option
+    (State → MachineStore → Activation.WorkflowActivation →
+      Array Activation.Job → Except FrontendError (FrontendTurn State)) := none
 
 /-- Wire-ready data for `RespondWorkflowTaskCompleted`. -/
 structure ValidatedCompletion where
@@ -126,9 +135,13 @@ inductive Error (FrontendError : Type) where
   | sideEffectLedger (error : SideEffect.Error)
   | patchLedger (error : Patch.Error)
   | missingReplayLookahead (startedEventId : Int64)
+  | localActivityLedger (error : Workflow.LocalActivity.Error)
   | machineHistory (error : Machine.Store.Error)
   | activationBuilder (error : ActivationBuilder.Error)
   | frontendFailure (startedEventId : Int64) (error : FrontendError)
+  | missingLocalActivityResumer (startedEventId : Int64)
+  | localActivityResumeQueryResults (startedEventId : Int64) (count : Nat)
+  | localActivitiesRequireDriving (count : Nat)
   | replayQueryResults (startedEventId : Int64) (count : Nat)
   | undrainedFrontendJobs (startedEventId : Int64) (count : Nat)
   | machineFinalization (error : Machine.Store.Error)
@@ -141,6 +154,9 @@ inductive Error (FrontendError : Type) where
   | updateCompletion (error : UpdateBoundary.Error)
   | commandEncoding (error : Command.Error)
 deriving Repr
+
+private instance : Inhabited (Error FrontendError) :=
+  ⟨.missingCurrentChunk⟩
 
 private structure Cursor (State : Type) where
   state : State
@@ -158,6 +174,9 @@ private structure Cursor (State : Type) where
   updateState : UpdateBoundary.State := UpdateBoundary.State.empty
   currentPatchBaseIds : Option (Array String) := none
   currentIntroducesPatchUpsertFlag : Bool := false
+  localActivityIdentityChecksEnabled : Bool := false
+  currentIntroducesLocalActivityIdentityFlag : Bool := false
+  pendingReplayLocalActivityMarkerEventIds : Array Int64 := #[]
 
 /--
 Opaque deterministic state retained after an open Workflow Task. A session is
@@ -183,6 +202,96 @@ succeeds; failed settlement must leave the prior cache entry unchanged.
 -/
 structure SessionResult (State FrontendError : Type) extends Result State where
   session : Session State FrontendError
+
+private inductive DriveStep (Output FrontendError : Type) where
+  | complete (output : Output)
+  | suspended
+      (requests : Array Workflow.LocalActivity.Request)
+      (workflowTime : Activation.WorkflowTimestamp)
+      (continueWith : Array Workflow.LocalActivity.Completion →
+        Except (Error FrontendError) (DriveStep Output FrontendError))
+
+/--
+An opaque Local Activity suspension. Its request batch and deterministic
+Workflow-time base are observable; only `resumeLocalActivities` can consume
+the retained continuation.
+-/
+structure Suspension (Output FrontendError : Type) where
+  private mk ::
+  requests : Array Workflow.LocalActivity.Request
+  workflowTime : Activation.WorkflowTimestamp
+  private continueWith : Array Workflow.LocalActivity.Completion →
+    Except (Error FrontendError) (DriveStep Output FrontendError)
+
+/--
+Pure execution either completed or suspended on worker-owned Local Activity
+requests. The continuation retains the exact immutable replay/session
+candidate until all requests settle.
+-/
+structure Drive (Output FrontendError : Type) where
+  private mk ::
+  private step : DriveStep Output FrontendError
+
+/-- Public, read-only projection of an Engine drive. -/
+inductive Drive.View (Output FrontendError : Type) where
+  | complete (output : Output)
+  | suspended (suspension : Suspension Output FrontendError)
+
+namespace Drive
+
+private def complete (output : Output) : Drive Output FrontendError :=
+  ⟨DriveStep.complete output⟩
+
+private def suspend
+    (requests : Array Workflow.LocalActivity.Request)
+    (workflowTime : Activation.WorkflowTimestamp)
+    (continueWith : Array Workflow.LocalActivity.Completion →
+      Except (Error FrontendError) (Drive Output FrontendError)) :
+    Drive Output FrontendError :=
+  ⟨DriveStep.suspended requests workflowTime fun completions => do
+    pure (← continueWith completions).step⟩
+
+private partial def bindStep
+    (step : DriveStep α FrontendError)
+    (next : α → Except (Error FrontendError) (Drive β FrontendError)) :
+    Except (Error FrontendError) (DriveStep β FrontendError) :=
+  match step with
+  | .complete output => do
+      pure (← next output).step
+  | .suspended requests workflowTime continueWith =>
+      pure (.suspended requests workflowTime fun completions => do
+        bindStep (← continueWith completions) next)
+
+private def bind
+    (drive : Drive α FrontendError)
+    (next : α → Except (Error FrontendError) (Drive β FrontendError)) :
+    Except (Error FrontendError) (Drive β FrontendError) := do
+  pure ⟨← bindStep drive.step next⟩
+
+/-- Inspect whether execution completed or requires Local Activity work. -/
+def view (drive : Drive Output FrontendError) : View Output FrontendError :=
+  match drive.step with
+  | .complete output => .complete output
+  | .suspended requests workflowTime continueWith =>
+      .suspended ⟨requests, workflowTime, continueWith⟩
+
+end Drive
+
+/-- Resume one Engine-owned suspension with its complete execution batch. -/
+def resumeLocalActivities
+    (suspension : Suspension Output FrontendError)
+    (completions : Array Workflow.LocalActivity.Completion) :
+    Except (Error FrontendError) (Drive Output FrontendError) := do
+  let step ← suspension.continueWith completions
+  pure ⟨step⟩
+
+private def requireCompletedDrive
+    (drive : Drive Output FrontendError) :
+    Except (Error FrontendError) Output :=
+  match drive.view with
+  | .complete output => pure output
+  | .suspended suspension =>
+      throw (.localActivitiesRequireDriving suspension.requests.size)
 
 private structure TaskIdentity where
   execution : Activation.WorkflowExecution
@@ -233,6 +342,7 @@ private def Cursor.beginIncremental (cursor : Cursor State) : Cursor State := {
   forceCreateNewWorkflowTask := false
   currentPatchBaseIds := none
   currentIntroducesPatchUpsertFlag := false
+  currentIntroducesLocalActivityIdentityFlag := false
 }
 
 private def firstEventId (chunk : TaskChunk.Chunk) : Int64 :=
@@ -288,7 +398,14 @@ private def matchPending
     Except (Error FrontendError) (Cursor State) := do
   let patchUpsertsEnabled := cursor.patchUpsertsEnabled ||
     Replay.observesPatchUpsertFlag chunk.events
-  let cursor := { cursor with patchUpsertsEnabled }
+  let localActivityIdentityChecksEnabled :=
+    cursor.localActivityIdentityChecksEnabled ||
+      Replay.observesCoreFlag 1 chunk.events
+  let cursor := {
+    cursor with
+    patchUpsertsEnabled
+    localActivityIdentityChecksEnabled
+  }
   let some commands := cursor.pendingCommands
     | pure cursor
   let some completedEventId := firstWorkflowTaskCompletedId? chunk
@@ -296,12 +413,13 @@ private def matchPending
         (firstEventId chunk) (startedEventId chunk))
   let matched ← match Replay.matchRecordedCommandsWithLedger
       cursor.updateLedger commands completedEventId chunk.events
-      patchUpsertsEnabled with
+      patchUpsertsEnabled cursor.pendingReplayLocalActivityMarkerEventIds with
     | .ok matched => pure matched
     | .error error => throw (.commandReplay error)
   pure {
     cursor with
     pendingCommands := none
+    pendingReplayLocalActivityMarkerEventIds := #[]
     matchedCommands := cursor.matchedCommands ++ matched.matched
     updateLedger := matched.updateLedger
   }
@@ -311,7 +429,14 @@ private def matchPendingTail
     Except (Error FrontendError) (Cursor State) := do
   let patchUpsertsEnabled := cursor.patchUpsertsEnabled ||
     Replay.observesPatchUpsertFlag events
-  let cursor := { cursor with patchUpsertsEnabled }
+  let localActivityIdentityChecksEnabled :=
+    cursor.localActivityIdentityChecksEnabled ||
+      Replay.observesCoreFlag 1 events
+  let cursor := {
+    cursor with
+    patchUpsertsEnabled
+    localActivityIdentityChecksEnabled
+  }
   let some commands := cursor.pendingCommands
     | pure cursor
   let some completedEventId := firstWorkflowTaskCompletedIdIn? events
@@ -319,12 +444,13 @@ private def matchPendingTail
         (events[0]?.map (·.event_id) |>.getD 0) 0)
   let matched ← match Replay.matchRecordedCommandsWithLedger
       cursor.updateLedger commands completedEventId events
-      patchUpsertsEnabled with
+      patchUpsertsEnabled cursor.pendingReplayLocalActivityMarkerEventIds with
     | .ok matched => pure matched
     | .error error => throw (.commandReplay error)
   pure {
     cursor with
     pendingCommands := none
+    pendingReplayLocalActivityMarkerEventIds := #[]
     matchedCommands := cursor.matchedCommands ++ matched.matched
     updateLedger := matched.updateLedger
   }
@@ -427,6 +553,155 @@ private def encodeCurrentCommands
     } : WireEncodingCursor)
   pure encoded.commands
 
+private structure ChunkProgress (State : Type) where
+  cursor : Cursor State
+  current : Bool
+  startedEventId : Int64
+  activation : Activation.WorkflowActivation
+  updateDelivery : UpdateBoundary.Delivery
+  state : State
+  store : MachineStore
+  queryResults : Array Activation.QueryResult
+  updateResults : Array Activation.UpdateResult
+  forceCreateNewWorkflowTask : Bool
+  workflowTime : Activation.WorkflowTimestamp
+
+private def advanceCompletionTime
+    (current : Activation.WorkflowTimestamp)
+    (completion : Workflow.LocalActivity.Completion) :
+    Activation.WorkflowTimestamp :=
+  match completion.data.complete_time.bind
+      Activation.WorkflowTimestamp.ofProto? with
+  | none => current
+  | some timestamp =>
+      if Activation.WorkflowTimestamp.compare current timestamp == .lt then
+        timestamp
+      else
+        current
+
+private def finalizeChunk
+    (progress : ChunkProgress State) :
+    Except (Error FrontendError) (Cursor State) := do
+  let localFinish ← match
+      Machine.Store.finishLocalActivityActivation progress.store with
+    | .ok finished => pure finished
+    | .error error => throw (.machineFinalization error)
+  let (updateState, encodedUpdates) ← match
+      UpdateBoundary.advance progress.cursor.updateState progress.updateDelivery
+        progress.updateResults with
+    | .ok advanced => pure advanced
+    | .error error => throw (.updateCompletion error)
+  let store ← encodedUpdates.effects.foldlM (fun store effect =>
+    match Machine.Store.emitProtocol store effect with
+    | .ok store => pure store
+    | .error error => throw (.machineFinalization error)) localFinish.store
+  let frontendDrain := Machine.Store.drainJobs store
+  unless frontendDrain.jobs.isEmpty do
+    throw (.undrainedFrontendJobs progress.startedEventId
+      frontendDrain.jobs.size)
+  let finalized ← match Machine.Store.finalizeCommands frontendDrain.store with
+    | .ok finalized => pure finalized
+    | .error error => throw (.machineFinalization error)
+  let finalDrain := Machine.Store.drainJobs finalized.store
+  unless finalDrain.jobs.isEmpty do
+    throw (.jobsAfterFinalization progress.startedEventId
+      finalDrain.jobs.size)
+  let cursor := progress.cursor
+  let deduplicated := deduplicatePatchMarkers cursor.patchIds finalized.commands
+  let patchCompatibilityActive := cursor.patchUpsertsEnabled ||
+    (progress.current && (deduplicated.any isPatchMarkerIntent ||
+      deduplicated.any isSearchAttributesIntent))
+  let commands := if patchCompatibilityActive then
+    deduplicated.map sanitizeReservedPatchUpsert
+  else
+    deduplicated
+  let patchBaseIds := cursor.patchIds
+  let patchIds := recordPatchIds patchBaseIds commands
+  let nextRecordedSideEffectSequence :=
+    if progress.current then
+      cursor.nextRecordedSideEffectSequence + liveSideEffectCount commands
+    else
+      cursor.nextRecordedSideEffectSequence
+  let introducesLocalActivityIdentityFlag :=
+    progress.current && localFinish.created &&
+      !cursor.localActivityIdentityChecksEnabled
+  pure {
+    cursor with
+    state := progress.state
+    store := finalDrain.store
+    pendingCommands := some commands
+    pendingReplayLocalActivityMarkerEventIds := localFinish.replayedEventIds
+    matchedCommands := cursor.matchedCommands
+    activationCount := cursor.activationCount + 1
+    currentQueryResults :=
+      if progress.current then some progress.queryResults
+      else cursor.currentQueryResults
+    currentMessages :=
+      if progress.current then some finalized.messages else cursor.currentMessages
+    nextRecordedSideEffectSequence
+    patchIds
+    currentPatchBaseIds :=
+      if progress.current then some patchBaseIds else cursor.currentPatchBaseIds
+    currentIntroducesPatchUpsertFlag :=
+      if progress.current then patchCompatibilityActive && !cursor.patchUpsertsEnabled
+      else cursor.currentIntroducesPatchUpsertFlag
+    localActivityIdentityChecksEnabled :=
+      cursor.localActivityIdentityChecksEnabled ||
+        (progress.current && localFinish.created)
+    currentIntroducesLocalActivityIdentityFlag :=
+      if progress.current then introducesLocalActivityIdentityFlag
+      else cursor.currentIntroducesLocalActivityIdentityFlag
+    updateState
+    forceCreateNewWorkflowTask :=
+      if progress.current then progress.forceCreateNewWorkflowTask
+      else cursor.forceCreateNewWorkflowTask
+  }
+
+private partial def driveChunk
+    (frontend : Frontend State FrontendError)
+    (progress : ChunkProgress State) :
+    Except (Error FrontendError) (Drive (Cursor State) FrontendError) := do
+  let frontendDrain := Machine.Store.drainJobs progress.store
+  unless frontendDrain.jobs.isEmpty do
+    throw (.undrainedFrontendJobs progress.startedEventId
+      frontendDrain.jobs.size)
+  let progress := { progress with store := frontendDrain.store }
+  let drained ← match Machine.Store.drainLocalActivityRequests progress.store with
+    | .ok drained => pure drained
+    | .error error => throw (.machineFinalization error)
+  if drained.requests.isEmpty then
+    pure (Drive.complete (← finalizeChunk { progress with store := drained.store }))
+  else
+    let some resume := frontend.resumeLocal
+      | throw (.missingLocalActivityResumer progress.startedEventId)
+    pure (Drive.suspend drained.requests progress.workflowTime
+      fun completions => do
+        let store ← match
+            Machine.Store.completeLocalActivities drained.store completions with
+          | .ok store => pure store
+          | .error error => throw (.machineFinalization error)
+        let jobs := Machine.Store.drainJobs store
+        let turn ← match resume progress.state jobs.store
+            progress.activation jobs.jobs with
+          | .ok turn => pure turn
+          | .error error =>
+              throw (.frontendFailure progress.startedEventId error)
+        unless turn.queryResults.isEmpty do
+          throw (.localActivityResumeQueryResults progress.startedEventId
+            turn.queryResults.size)
+        let workflowTime := completions.foldl advanceCompletionTime
+          progress.workflowTime
+        driveChunk frontend {
+          progress with
+          state := turn.state
+          store := turn.store
+          workflowTime
+          updateResults := progress.updateResults ++ turn.updateResults
+          forceCreateNewWorkflowTask :=
+            progress.forceCreateNewWorkflowTask ||
+              turn.forceCreateNewWorkflowTask
+        })
+
 private def applyChunk
     (temporalNamespace : String)
     (task : WorkflowTask)
@@ -436,10 +711,16 @@ private def applyChunk
     (cursor : Cursor State)
     (chunk : TaskChunk.Chunk)
     (sideEffects : Array Activation.SideEffectMarker)
-    (patches : Array Activation.PatchMarker) :
-    Except (Error FrontendError) (Cursor State) := do
+    (patches : Array Activation.PatchMarker)
+    (localActivities : Array Workflow.LocalActivity.Recorded := #[])
+    (checkLocalActivityIdentity : Bool := false) :
+    Except (Error FrontendError) (Drive (Cursor State) FrontendError) := do
   let cursor ← matchPending cursor chunk
   let store ← match Machine.Store.applyEvents cursor.store chunk.events with
+    | .ok store => pure store
+    | .error error => throw (.machineHistory error)
+  let store ← match Machine.Store.beginLocalActivityActivation store
+      chunk.replayActivation localActivities checkLocalActivityIdentity with
     | .ok store => pure store
     | .error error => throw (.machineHistory error)
   let drained := Machine.Store.drainJobs store
@@ -462,63 +743,23 @@ private def applyChunk
   if !current && !turn.queryResults.isEmpty then
     throw (.replayQueryResults (startedEventId chunk)
       turn.queryResults.size)
-  let (updateState, encodedUpdates) ← match
-      UpdateBoundary.advance cursor.updateState updateDelivery
-        turn.updateResults with
-    | .ok advanced => pure advanced
-    | .error error => throw (.updateCompletion error)
-  let store ← encodedUpdates.effects.foldlM (fun store effect =>
-    match Machine.Store.emitProtocol store effect with
-    | .ok store => pure store
-    | .error error => throw (.machineFinalization error)) turn.store
-  let frontendDrain := Machine.Store.drainJobs store
-  unless frontendDrain.jobs.isEmpty do
-    throw (.undrainedFrontendJobs (startedEventId chunk)
-      frontendDrain.jobs.size)
-  let finalized ← match Machine.Store.finalizeCommands frontendDrain.store with
-    | .ok finalized => pure finalized
-    | .error error => throw (.machineFinalization error)
-  let finalDrain := Machine.Store.drainJobs finalized.store
-  unless finalDrain.jobs.isEmpty do
-    throw (.jobsAfterFinalization (startedEventId chunk)
-      finalDrain.jobs.size)
-  let deduplicated := deduplicatePatchMarkers cursor.patchIds finalized.commands
-  let patchCompatibilityActive := cursor.patchUpsertsEnabled ||
-    (current && (deduplicated.any isPatchMarkerIntent ||
-      deduplicated.any isSearchAttributesIntent))
-  let commands := if patchCompatibilityActive then
-    deduplicated.map sanitizeReservedPatchUpsert
-  else
-    deduplicated
-  let patchBaseIds := cursor.patchIds
-  let patchIds := recordPatchIds patchBaseIds commands
-  let nextRecordedSideEffectSequence :=
-    if current then
-      cursor.nextRecordedSideEffectSequence + liveSideEffectCount commands
+  let cursor :=
+    if chunk.replayActivation && checkLocalActivityIdentity then
+      { cursor with localActivityIdentityChecksEnabled := true }
     else
-      cursor.nextRecordedSideEffectSequence
-  pure {
-    cursor with
+      cursor
+  driveChunk frontend {
+    cursor
+    current
+    startedEventId := startedEventId chunk
+    activation
+    updateDelivery
     state := turn.state
-    store := finalDrain.store
-    pendingCommands := some commands
-    matchedCommands := cursor.matchedCommands
-    activationCount := cursor.activationCount + 1
-    currentQueryResults :=
-      if current then some turn.queryResults else cursor.currentQueryResults
-    currentMessages :=
-      if current then some finalized.messages else cursor.currentMessages
-    nextRecordedSideEffectSequence
-    patchIds
-    currentPatchBaseIds :=
-      if current then some patchBaseIds else cursor.currentPatchBaseIds
-    currentIntroducesPatchUpsertFlag :=
-      if current then patchCompatibilityActive && !cursor.patchUpsertsEnabled
-      else cursor.currentIntroducesPatchUpsertFlag
-    updateState
-    forceCreateNewWorkflowTask :=
-      if current then turn.forceCreateNewWorkflowTask
-      else cursor.forceCreateNewWorkflowTask
+    store := turn.store
+    queryResults := turn.queryResults
+    updateResults := turn.updateResults
+    forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
+    workflowTime := activation.metadata.timestamp
   }
 
 private def replaySideEffects
@@ -577,14 +818,58 @@ private def replayPatchesFromTail
   | .ok patches => pure patches
   | .error error => throw (.patchLedger error)
 
+private structure IndexedLocalActivities where
+  recorded : Array Workflow.LocalActivity.Recorded := #[]
+  checkIdentity : Bool := false
+
+private def replayLocalActivities
+    (identityChecksEnabled : Bool)
+    (chunk : TaskChunk.Chunk)
+    (following : List TaskChunk.Chunk) :
+    Except (Error FrontendError) IndexedLocalActivities := do
+  if !chunk.replayActivation then
+    pure {}
+  else
+    let some nextChunk := following.head?
+      | throw (.missingReplayLookahead (startedEventId chunk))
+    let some completedEventId := firstWorkflowTaskCompletedId? nextChunk
+      | throw (.missingWorkflowTaskCompletion
+          (firstEventId nextChunk) (startedEventId nextChunk))
+    let recorded ← match Workflow.LocalActivity.index completedEventId
+        nextChunk.events with
+      | .ok recorded => pure recorded
+      | .error error => throw (.localActivityLedger error)
+    pure {
+      recorded
+      checkIdentity := identityChecksEnabled ||
+        Replay.observesCoreFlagAt 1 completedEventId nextChunk.events
+    }
+
+private def replayLocalActivitiesFromTail
+    (identityChecksEnabled : Bool)
+    (chunk : TaskChunk.Chunk)
+    (events : Array History.Event) :
+    Except (Error FrontendError) IndexedLocalActivities := do
+  let some completedEventId := firstWorkflowTaskCompletedIdIn? events
+    | throw (.missingWorkflowTaskCompletion
+        (events[0]?.map (·.event_id) |>.getD 0) (startedEventId chunk))
+  let recorded ← match Workflow.LocalActivity.index completedEventId events with
+    | .ok recorded => pure recorded
+    | .error error => throw (.localActivityLedger error)
+  pure {
+    recorded
+    checkIdentity := identityChecksEnabled ||
+      Replay.observesCoreFlagAt 1 completedEventId events
+  }
+
 private def applyChunks
     (temporalNamespace : String)
     (task : WorkflowTask)
     (delivery : QueryBoundary.Delivery)
     (frontend : Frontend State FrontendError) :
     List TaskChunk.Chunk → Cursor State →
-      Except (Error FrontendError) (Cursor State)
-  | [], cursor => pure cursor
+      Except (Error FrontendError) (Drive (Cursor State) FrontendError)
+  | [], cursor => pure (Drive.complete cursor)
   | chunk :: following, cursor => do
       let indexed ← replaySideEffects
         cursor.nextRecordedSideEffectSequence chunk following
@@ -593,6 +878,8 @@ private def applyChunks
         nextRecordedSideEffectSequence := indexed.nextSequence
       }
       let patches ← replayPatches chunk following
+      let localActivities ← replayLocalActivities
+        cursor.localActivityIdentityChecksEnabled chunk following
       let updateDelivery ←
         if chunk.replayActivation then
           let some nextChunk := following.head?
@@ -605,9 +892,11 @@ private def applyChunks
           match UpdateBoundary.extract task chunk.events with
           | .ok delivery => pure delivery
           | .error error => throw (.updateDelivery error)
-      let cursor ← applyChunk temporalNamespace task delivery updateDelivery
-        frontend cursor chunk indexed.markers patches
-      applyChunks temporalNamespace task delivery frontend following cursor
+      let driven ← applyChunk temporalNamespace task delivery updateDelivery
+        frontend cursor chunk indexed.markers patches localActivities.recorded
+          localActivities.checkIdentity
+      Drive.bind driven fun cursor =>
+        applyChunks temporalNamespace task delivery frontend following cursor
 
 private structure OpenExecution (State : Type) where
   result : Result State
@@ -638,6 +927,11 @@ private def finishCurrent
   let commands ← match encodeCurrentCommands intents patchBaseIds with
     | .ok encoded => pure encoded
     | .error error => throw (.commandEncoding error)
+  let coreUsedFlags :=
+    if cursor.currentIntroducesLocalActivityIdentityFlag then #[1] else #[]
+  let coreUsedFlags :=
+    if cursor.currentIntroducesPatchUpsertFlag then coreUsedFlags.push 2
+    else coreUsedFlags
   pure {
     finalState := cursor.state
     finalStore := cursor.store
@@ -648,8 +942,7 @@ private def finishCurrent
       queryResults := encodedQueries.queryResults
       legacyQueryResult := encodedQueries.legacyResult
       forceCreateNewWorkflowTask := cursor.forceCreateNewWorkflowTask
-      coreUsedFlags :=
-        if cursor.currentIntroducesPatchUpsertFlag then #[2] else #[]
+      coreUsedFlags
     }
     activationCount := cursor.activationCount
     matchedCommands := cursor.matchedCommands
@@ -660,23 +953,24 @@ private def executeTimeline
     (frontend : Frontend State FrontendError)
     (task : WorkflowTask) (delivery : QueryBoundary.Delivery)
     (initialCursor : Cursor State) (timeline : History.Timeline) :
-    Except (Error FrontendError) (OpenExecution State) := do
+    Except (Error FrontendError) (Drive (OpenExecution State) FrontendError) := do
   let chunks ← match TaskChunk.fromTimeline timeline with
     | .ok chunks => pure chunks
     | .error error => throw (.taskChunk error)
   validateChunks timeline chunks
-  let cursor ← applyChunks temporalNamespace task delivery frontend
+  let driven ← applyChunks temporalNamespace task delivery frontend
     chunks.toList initialCursor
-  let result ← finishCurrent delivery cursor
-  let some queryBoundary := chunks.back?
-    | throw .missingCurrentChunk
-  pure { result, cursor, timeline, queryBoundary }
+  Drive.bind driven fun cursor => do
+    let result ← finishCurrent delivery cursor
+    let some queryBoundary := chunks.back?
+      | throw .missingCurrentChunk
+    pure (Drive.complete { result, cursor, timeline, queryBoundary })
 
 private def executeOpen
     (temporalNamespace : String)
     (frontend : Frontend State FrontendError)
     (task : WorkflowTask) (delivery : QueryBoundary.Delivery) :
-    Except (Error FrontendError) (OpenExecution State) := do
+    Except (Error FrontendError) (Drive (OpenExecution State) FrontendError) := do
   let timeline ← match History.normalize task with
     | .ok timeline => pure timeline
     | .error error => throw (.history error)
@@ -703,12 +997,16 @@ private partial def applyQueryReplayChunks
         nextRecordedSideEffectSequence := indexed.nextSequence
       }
       let patches ← replayPatchesFromTail chunk lookahead
+      let localActivities ← replayLocalActivitiesFromTail
+        cursor.localActivityIdentityChecksEnabled chunk lookahead
       let updateDelivery ← match UpdateBoundary.fromFollowingEvents lookahead
           chunk.events with
         | .ok delivery => pure delivery
         | .error error => throw (.updateDelivery error)
-      let cursor ← applyChunk temporalNamespace task delivery updateDelivery
-        frontend cursor chunk indexed.markers patches
+      let driven ← applyChunk temporalNamespace task delivery updateDelivery
+        frontend cursor chunk indexed.markers patches localActivities.recorded
+          localActivities.checkIdentity
+      let cursor ← requireCompletedDrive driven
       applyQueryReplayChunks temporalNamespace task delivery frontend tail
         following cursor
 
@@ -950,49 +1248,70 @@ private def prepareFullTask
     | .error error => throw (.queryDelivery error)
   pure delivery
 
+/-- Replay an open task, suspending only when live Local Activity work exists. -/
+def runDriven
+    (temporalNamespace : String)
+    (frontend : Frontend State FrontendError)
+    (task : WorkflowTask) :
+    Except (Error FrontendError) (Drive (Result State) FrontendError) := do
+  let delivery ← prepareFullTask task
+  if delivery.legacy then
+    return Drive.complete
+      (← runQuerySnapshot temporalNamespace frontend task delivery)
+  Drive.bind (← executeOpen temporalNamespace frontend task delivery) fun executed =>
+    pure (Drive.complete executed.result)
+
 /--
-Replay one fully paginated, open Workflow Task and produce only the wire
-Commands and query results belonging to its current activation.
+Compatibility entry point for frontends which do not create Local Activities.
+Use `runDriven` when worker-owned execution is configured.
 -/
 def run
     (temporalNamespace : String)
     (frontend : Frontend State FrontendError)
     (task : WorkflowTask) :
     Except (Error FrontendError) (Result State) := do
-  let delivery ← prepareFullTask task
-  if delivery.legacy then
-    return ← runQuerySnapshot temporalNamespace frontend task delivery
-  pure (← executeOpen temporalNamespace frontend task delivery).result
+  requireCompletedDrive (← runDriven temporalNamespace frontend task)
 
 /--
 Execute a complete open History once and retain its deterministic state for a
 subsequent incremental poll. Direct legacy-query snapshots are intentionally
 outside the retained-session protocol.
 -/
+def startSessionDriven
+    (temporalNamespace : String)
+    (frontend : Frontend State FrontendError)
+    (task : WorkflowTask) :
+    Except (Error FrontendError)
+      (Drive (SessionResult State FrontendError) FrontendError) := do
+  let delivery ← prepareFullTask task
+  if delivery.legacy then
+    throw .retainedLegacyQuery
+  let identity ← taskIdentity temporalNamespace task
+  let driven ← executeOpen temporalNamespace frontend task delivery
+  Drive.bind driven fun executed => do
+    let some continuation := executed.timeline.continuation?
+      | throw .missingSessionContinuation
+    pure (Drive.complete {
+      toResult := executed.result
+      session := {
+        temporalNamespace
+        execution := identity.execution
+        workflowType := identity.workflowType
+        continuation
+        cursor := executed.cursor
+        queryBoundary := executed.queryBoundary
+        frontend
+      }
+    })
+
+/-- Start a retained session only when no Local Activity driving is required. -/
 def startSession
     (temporalNamespace : String)
     (frontend : Frontend State FrontendError)
     (task : WorkflowTask) :
     Except (Error FrontendError) (SessionResult State FrontendError) := do
-  let delivery ← prepareFullTask task
-  if delivery.legacy then
-    throw .retainedLegacyQuery
-  let identity ← taskIdentity temporalNamespace task
-  let executed ← executeOpen temporalNamespace frontend task delivery
-  let some continuation := executed.timeline.continuation?
-    | throw .missingSessionContinuation
-  pure {
-    toResult := executed.result
-    session := {
-      temporalNamespace
-      execution := identity.execution
-      workflowType := identity.workflowType
-      continuation
-      cursor := executed.cursor
-      queryBoundary := executed.queryBoundary
-      frontend
-    }
-  }
+  requireCompletedDrive
+    (← startSessionDriven temporalNamespace frontend task)
 
 /--
 Answer one direct legacy Query from an exact retained session. The optional
@@ -1049,11 +1368,12 @@ The cached activation is settled from the first completion event but is never
 run again. Any later committed activations are replayed from retained state
 before the new logical current activation runs.
 -/
-def advanceSession
+def advanceSessionDriven
     (temporalNamespace : String)
     (session : Session State FrontendError)
     (task : WorkflowTask) :
-    Except (Error FrontendError) (SessionResult State FrontendError) := do
+    Except (Error FrontendError)
+      (Drive (SessionResult State FrontendError) FrontendError) := do
   unless task.next_page_token.isEmpty do
     throw (.incompleteHistory task.next_page_token.size)
   let some history := task.history
@@ -1072,18 +1392,28 @@ def advanceSession
       History.normalizeIncremental task session.continuation with
     | .ok timeline => pure timeline
     | .error error => throw (.history error)
-  let executed ← executeTimeline temporalNamespace session.frontend task delivery
+  let driven ← executeTimeline temporalNamespace session.frontend task delivery
     session.cursor.beginIncremental timeline
-  let some continuation := executed.timeline.continuation?
-    | throw .missingSessionContinuation
-  pure {
-    toResult := executed.result
-    session := {
-      session with
-      continuation
-      cursor := executed.cursor
-      queryBoundary := executed.queryBoundary
-    }
-  }
+  Drive.bind driven fun executed => do
+    let some continuation := executed.timeline.continuation?
+      | throw .missingSessionContinuation
+    pure (Drive.complete {
+      toResult := executed.result
+      session := {
+        session with
+        continuation
+        cursor := executed.cursor
+        queryBoundary := executed.queryBoundary
+      }
+    })
+
+/-- Advance a retained session only when no Local Activity driving is required. -/
+def advanceSession
+    (temporalNamespace : String)
+    (session : Session State FrontendError)
+    (task : WorkflowTask) :
+    Except (Error FrontendError) (SessionResult State FrontendError) := do
+  requireCompletedDrive
+    (← advanceSessionDriven temporalNamespace session task)
 
 end Temporal.Workflow.Engine

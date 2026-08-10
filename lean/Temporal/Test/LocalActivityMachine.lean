@@ -1,0 +1,254 @@
+import Temporal.Workflow.Machine.LocalActivity
+
+namespace Temporal.Test.LocalActivityMachine
+
+open Temporal.Workflow
+open Temporal.Workflow.Machine.LocalActivity
+
+abbrev Payload := Workflow.LocalActivity.Payload
+abbrev Failure := Workflow.LocalActivity.Failure
+abbrev ExecutionResult := Workflow.LocalActivity.ActivityExecutionResult
+
+private def fail (detail : String) : IO α :=
+  throw (IO.userError detail)
+
+private def expect (condition : Bool) (detail : String) : IO Unit :=
+  unless condition do fail detail
+
+private def getOk (detail : String) : Except Error α → IO α
+  | .ok value => pure value
+  | .error error => fail s!"{detail}: {repr error}"
+
+private def expectError
+    (actual : Except Error α) (expected : Error) (detail : String) : IO Unit :=
+  match actual with
+  | .error error =>
+      unless error == expected do
+        fail s!"{detail}: expected {repr expected}, got {repr error}"
+  | .ok _ => fail s!"{detail}: transition unexpectedly succeeded"
+
+private def timestamp (seconds : Int64) (nanos : Int32 := 0) :
+    Workflow.LocalActivity.Timestamp := {
+  seconds
+  nanos
+}
+
+private def duration (seconds : Int64) (nanos : Int32 := 0) :
+    Workflow.LocalActivity.Duration := {
+  seconds
+  nanos
+}
+
+private def payload (value : String) : Payload :=
+  Temporal.Payloads.stringPayload value
+
+private def request : Request := {
+  seq := 7
+  activity_id := "activity-7"
+  activity_type := "example.Local"
+  attempt := 1
+  original_schedule_time := some (timestamp 1_700_000_000 42)
+  arguments := #[payload "input"]
+  schedule_to_close_timeout := some (duration 30)
+  start_to_close_timeout := some (duration 10)
+}
+
+private def applicationFailure : Failure := {
+  «message» := "retry"
+  failure_info := some (.application_failure_info {
+    «type» := "Retryable"
+  })
+}
+
+private def completedResult (value : String) : ExecutionResult := {
+  status := some (.completed { result := some (payload value) })
+}
+
+private def failedResult : ExecutionResult := {
+  status := some (.failed { failure := some applicationFailure })
+}
+
+private def completion
+    (result : ExecutionResult := completedResult "done")
+    (attempt : UInt32 := 1)
+    (completeTime : Option Workflow.LocalActivity.Timestamp :=
+      some (timestamp 1_700_000_005 123))
+    (backoff : Option Workflow.LocalActivity.Duration := none)
+    (activityId : String := request.activity_id)
+    (activityType : String := request.activity_type) : Completion := {
+  data := {
+    seq := request.seq
+    attempt
+    activity_id := activityId
+    activity_type := activityType
+    complete_time := completeTime
+    backoff
+    original_schedule_time := request.original_schedule_time
+  }
+  result
+}
+
+private def markerAttributes?
+    (transition : Transition) :
+    Option Workflow.LocalActivity.RecordMarkerAttributes :=
+  transition.markerAttributes
+
+private def testLiveCompletion : IO Unit := do
+  let machine ← getOk "live machine creation" (createLive request)
+  expect (machine.state == .queued) "live machine did not begin queued"
+  let admitted ← getOk "live drain" (drain machine)
+  expect (admitted.machine.state == .executing)
+    "drain did not enter executing"
+  expect (admitted.executionRequest.map (·.seq) == some request.seq)
+    "drain did not return the retained request"
+  expect (admitted.markerAttributes.isNone && admitted.resolution.isNone)
+    "drain emitted completion effects"
+
+  let finished ← getOk "live completion" <|
+    complete admitted.machine (completion (completedResult "value"))
+  expect (finished.machine.state == .resolved && isResolved finished.machine)
+    "completion did not become resolved"
+  expect (finished.recordedEventId.isNone)
+    "live completion claimed a replay event"
+  expect (finished.advanceTime.map (·.seconds) == some 1_700_000_005)
+    "live completion did not expose its completion time"
+  let some attributes := markerAttributes? finished
+    | fail "live completion omitted its marker intent"
+  expect (attributes.marker_name == Workflow.LocalActivity.markerName)
+    "live completion emitted the wrong marker family"
+  let some result := attributes.details.get? Workflow.LocalActivity.resultKey
+    | fail "live marker omitted the successful result"
+  expect (result.payloads.back?.map (·.data) == some (payload "value").data)
+    "live marker changed the result payload"
+  match finished.resolution.bind (·.status) with
+  | some (.completed value) =>
+      expect (value.result.map (·.data) == some (payload "value").data)
+        "live completion changed the generated resolution"
+  | _ => fail "live completion did not resolve as completed"
+
+  let originless ← getOk "originless live machine creation" <|
+    createLive { request with original_schedule_time := none }
+  let originlessAdmitted ← getOk "originless live drain" (drain originless)
+  let originAssigned ← getOk "executor origin adoption" <|
+    complete originlessAdmitted.machine completion
+  expect (originAssigned.machine.request.original_schedule_time.map
+      (·.seconds) == request.original_schedule_time.map (·.seconds))
+    "completion did not retain the executor-assigned original schedule time"
+  expect (markerAttributes? originAssigned).isSome
+    "executor-assigned origin did not produce canonical marker attributes"
+
+private def testReplay : IO Unit := do
+  let machine ← getOk "replay machine creation" (createReplay request)
+  expect (machine.state == .replayWaiting)
+    "replay machine did not wait for a marker"
+  let recorded : Recorded := (41, completion)
+  let finished ← getOk "replay marker" (replay machine recorded)
+  expect (finished.machine.state == .resolved)
+    "replay did not become resolved"
+  expect (finished.executionRequest.isNone)
+    "replay dispatched a live execution"
+  expect (finished.recordedEventId == some 41)
+    "replay did not retain the consumed marker event"
+  expect (finished.advanceTime.map (·.nanos) == some 123)
+    "replay did not expose canonical marker time"
+  expect finished.markerAttributes.isNone
+    "replay reconstructed a ledger-owned marker intent"
+  match finished.resolution.bind (·.status) with
+  | some (.completed value) =>
+      expect (value.result.map (·.data) == some (payload "done").data)
+        "replay changed the marker result"
+  | _ => fail "replay did not resolve as completed"
+
+private def testReplayIdentity : IO Unit := do
+  let machine ← getOk "identity replay creation" (createReplay request)
+  let mismatched : Recorded :=
+    (51, completion (activityId := "other-activity"))
+  expectError
+    (replay machine mismatched)
+    (.replayMismatch (.activityIdMismatch 51 request.activity_id
+      "other-activity"))
+    "replay identity mismatch"
+
+  let compatible ← getOk "legacy identity compatibility" <|
+    replay machine mismatched false
+  expect (compatible.machine.state == .resolved &&
+      compatible.recordedEventId == some 51)
+    "legacy replay identity mode did not consume the exact marker"
+
+private def testDuplicateTransitions : IO Unit := do
+  let machine ← getOk "duplicate machine creation" (createLive request)
+  let admitted ← getOk "first drain" (drain machine)
+  expectError
+    (drain admitted.machine)
+    (.illegalTransition .drain .executing)
+    "duplicate drain"
+  let finished ← getOk "first completion" (complete admitted.machine completion)
+  expectError
+    (complete finished.machine completion)
+    (.illegalTransition .complete .resolved)
+    "duplicate completion"
+  expectError
+    (drain finished.machine)
+    (.illegalTransition .drain .resolved)
+    "drain after completion"
+
+  let replaying ← getOk "duplicate replay creation" (createReplay request)
+  let replayed ← getOk "first replay" (replay replaying (61, completion))
+  expectError
+    (replay replayed.machine (61, completion))
+    (.illegalTransition .replay .resolved)
+    "duplicate replay"
+
+private def testDurableBackoff : IO Unit := do
+  let machine ← getOk "backoff machine creation" (createLive request)
+  let admitted ← getOk "backoff drain" (drain machine)
+  let retry := completion failedResult 3
+    (backoff := some (duration 17 250_000_000))
+  let finished ← getOk "backoff completion" (complete admitted.machine retry)
+  let some attributes := markerAttributes? finished
+    | fail "backoff completion omitted its marker"
+  expect (attributes.failure.map (·.«message») == some "retry")
+    "backoff marker did not preserve the raw failure"
+  expect (!attributes.details.contains Workflow.LocalActivity.resultKey)
+    "backoff marker emitted a success result"
+  match finished.resolution.bind (·.status) with
+  | some (.backoff value) =>
+      expect (value.attempt == 4 &&
+          value.backoff_duration.map (·.seconds) == some 17 &&
+          value.backoff_duration.map (·.nanos) == some 250_000_000 &&
+          value.original_schedule_time.map (·.seconds) ==
+            request.original_schedule_time.map (·.seconds))
+        "durable backoff was not preserved in the generated resolution"
+  | _ => fail "retry completion did not produce durable backoff"
+
+private def testValidation : IO Unit := do
+  expectError
+    (createLive { request with seq := 0 })
+    .nonPositiveSequence
+    "zero sequence"
+  expectError
+    (createLive { request with attempt := 0 })
+    .nonPositiveAttempt
+    "zero attempt"
+  expectError
+    (createLive { request with activity_id := " " })
+    (.invalidActivityId " ")
+    "unsafe activity ID"
+  expectError
+    (createLive { request with activity_type := "" })
+    (.invalidActivityType "")
+    "empty activity type"
+
+def main : IO Unit := do
+  testLiveCompletion
+  testReplay
+  testReplayIdentity
+  testDuplicateTransitions
+  testDurableBackoff
+  testValidation
+  IO.println "Local Activity machine tests passed"
+
+end Temporal.Test.LocalActivityMachine
+
+def main : IO Unit :=
+  Temporal.Test.LocalActivityMachine.main

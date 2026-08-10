@@ -1,4 +1,5 @@
 import Temporal.Workflow.Command
+import Temporal.Workflow.LocalActivity
 import Temporal.Workflow.Patch
 
 /-!
@@ -380,7 +381,8 @@ private structure Cursor where
   updateLedger : UpdateLedger := {}
   maySkipPatchUpsert : Bool := false
 
-private def observeCoreFlags
+private def observeCoreFlag
+    (flag : UInt32)
     (workflowTaskCompletedEventId : Option Int64)
     (events : Array Event) : Bool :=
   events.any fun event =>
@@ -391,17 +393,37 @@ private def observeCoreFlags
       match event.attributes with
       | some (.workflow_task_completed_event_attributes attributes) =>
           attributes.sdk_metadata.any fun metadata =>
-            metadata.core_used_flags.any fun flag => flag == 2
+            metadata.core_used_flags.contains flag
       | _ => false
+
+/--
+Observe one Core compatibility flag on the exact `WorkflowTaskCompleted`
+event identified by `workflowTaskCompletedEventId`.
+-/
+def observesCoreFlagAt
+    (flag : UInt32)
+    (workflowTaskCompletedEventId : Int64)
+    (events : Array Event) : Bool :=
+  observeCoreFlag flag (some workflowTaskCompletedEventId) events
 
 private def usesPatchUpsertFlag
     (workflowTaskCompletedEventId : Int64)
     (events : Array Event) : Bool :=
-  observeCoreFlags (some workflowTaskCompletedEventId) events
+  observesCoreFlagAt 2 workflowTaskCompletedEventId events
+
+/-- Observe one cumulative Core compatibility flag in Workflow completions. -/
+def observesCoreFlag (flag : UInt32) (events : Array Event) : Bool :=
+  observeCoreFlag flag none events
 
 /-- Observe Core's cumulative patch-visibility compatibility flag. -/
 def observesPatchUpsertFlag (events : Array Event) : Bool :=
-  observeCoreFlags none events
+  observesCoreFlag 2 events
+
+private def isLocalActivityMarker (event : Event) : Bool :=
+  match event.attributes with
+  | some (.marker_recorded_event_attributes attributes) =>
+      attributes.marker_name == Workflow.LocalActivity.markerName
+  | _ => false
 
 private def isPatchVisibilityUpsert (event : Event) : Bool :=
   match event.attributes with
@@ -469,9 +491,13 @@ private partial def consumeEvent
     (commands : Array Intent)
     (workflowTaskCompletedEventId : Int64)
     (allowPatchUpserts : Bool)
+    (ledgerOwnedLocalActivityMarkerEventIds : Array Int64)
     (cursor : Cursor) (event : Event) : Except Error Cursor := do
   let maySkipPatchUpsert := cursor.maySkipPatchUpsert
-  let cursor := { cursor with maySkipPatchUpsert := false }
+  let cursor := {
+    cursor with
+    maySkipPatchUpsert := false
+  }
   if maySkipPatchUpsert && isPatchVisibilityUpsert event then
     let some actualCompletionId := originatingCompletionId?
         .upsertSearchAttributes event
@@ -479,6 +505,12 @@ private partial def consumeEvent
     unless actualCompletionId == workflowTaskCompletedEventId do
       throw (.workflowTaskCompletionMismatch event.event_id
         cursor.commandIndex workflowTaskCompletedEventId actualCompletionId)
+    pure cursor
+  else if isLocalActivityMarker event &&
+      ledgerOwnedLocalActivityMarkerEventIds.contains event.event_id then
+    -- A lookahead-resolved replay machine owns this marker without issuing a
+    -- command. A live-issued marker remains in `commands` and follows normal
+    -- command/event matching below.
     pure cursor
   else do
     let some actualKind := kindOfEvent? event.event_type.toInt32
@@ -488,6 +520,7 @@ private partial def consumeEvent
     if expected?.any (fun expected => patchFromIntent? expected |>.isSome) &&
         patch.isNone then
       consumeEvent commands workflowTaskCompletedEventId allowPatchUpserts
+        ledgerOwnedLocalActivityMarkerEventIds
         { cursor with commandIndex := cursor.commandIndex + 1 } event
     else
       let ignoreDeprecatedPatch := match patch with
@@ -558,12 +591,14 @@ def matchRecordedCommandsWithLedger
     (commands : Array Intent)
     (workflowTaskCompletedEventId : Int64)
     (events : Array Event)
-    (patchUpsertsAlreadyEnabled : Bool := false) :
+    (patchUpsertsAlreadyEnabled : Bool := false)
+    (ledgerOwnedLocalActivityMarkerEventIds : Array Int64 := #[]) :
     Except Error MatchResult := do
   let allowPatchUpserts := patchUpsertsAlreadyEnabled ||
     usesPatchUpsertFlag workflowTaskCompletedEventId events
   let cursor ← events.foldlM
-    (consumeEvent commands workflowTaskCompletedEventId allowPatchUpserts)
+    (consumeEvent commands workflowTaskCompletedEventId allowPatchUpserts
+      ledgerOwnedLocalActivityMarkerEventIds)
     { updateLedger := updateLedger }
   if let some (index, missing) :=
       firstRequiredCommand? commands cursor.commandIndex then
@@ -581,9 +616,11 @@ def matchRecordedCommands
     (commands : Array Intent)
     (workflowTaskCompletedEventId : Int64)
     (events : Array Event)
-    (patchUpsertsAlreadyEnabled : Bool := false) :
+    (patchUpsertsAlreadyEnabled : Bool := false)
+    (ledgerOwnedLocalActivityMarkerEventIds : Array Int64 := #[]) :
     Except Error (Array Match) := do
   pure (← matchRecordedCommandsWithLedger {} commands
-    workflowTaskCompletedEventId events patchUpsertsAlreadyEnabled).matched
+    workflowTaskCompletedEventId events patchUpsertsAlreadyEnabled
+      ledgerOwnedLocalActivityMarkerEventIds).matched
 
 end Temporal.Workflow.Replay

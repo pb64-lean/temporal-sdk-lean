@@ -35,6 +35,7 @@ inductive FiberExit (Result : Type) where
 /-- Operation families have one global sequence-number namespace. -/
 inductive OperationKind where
   | activity
+  | localActivity
   | timer
   | childStart
   | childResult
@@ -45,6 +46,7 @@ deriving BEq, DecidableEq, Repr
 /-- Public operation families allocated in one global deterministic sequence. -/
 inductive OperationFamily where
   | activity
+  | localActivity
   | timer
   | child
   | externalSignal
@@ -57,6 +59,10 @@ inductive ResolutionKind where
   | activityFailed
   | activityTimedOut
   | activityCanceled
+  | localActivityCompleted
+  | localActivityFailed
+  | localActivityCanceled
+  | localActivityBackoff
   | timerFired
   | timerCanceled
   | childStartStarted
@@ -80,6 +86,8 @@ namespace ResolutionKind
 def operation : ResolutionKind → OperationKind
   | .activityCompleted | .activityFailed | .activityTimedOut |
       .activityCanceled => .activity
+  | .localActivityCompleted | .localActivityFailed |
+      .localActivityCanceled | .localActivityBackoff => .localActivity
   | .timerFired | .timerCanceled => .timer
   | .childStartStarted | .childStartFailed | .childStartCanceled =>
       .childStart
@@ -127,6 +135,7 @@ inductive Error where
       (seq : OperationSeq) (first received : ResolutionKind)
   | unknownOperationResolution
       (seq : OperationSeq) (kind : ResolutionKind)
+  | missingLocalActivityResolutionStatus (seq : OperationSeq)
   | resolutionWaitMismatch
       (seq : OperationSeq) (expected received : OperationKind)
   | duplicateWorkflowCancellation
@@ -178,6 +187,9 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | waitActivity
       (seq : OperationSeq)
       (resume : Activation.ActivityResolution → Program)
+  | waitLocalActivity
+      (seq : OperationSeq)
+      (resume : Activation.LocalActivityResolution → Program)
   | waitTimer
       (seq : OperationSeq)
       (resume : Activation.TimerResolution → Program)
@@ -221,6 +233,9 @@ inductive Step (Program Action Result : Type) where
   | waitActivity
       (seq : OperationSeq)
       (resume : Activation.ActivityResolution → Program)
+  | waitLocalActivity
+      (seq : OperationSeq)
+      (resume : Activation.LocalActivityResolution → Program)
   | waitTimer
       (seq : OperationSeq)
       (resume : Activation.TimerResolution → Program)
@@ -259,6 +274,7 @@ def toStateful
   | .waitSignal name resume => .waitSignal name resume
   | .waitCancellation resume => .waitCancellation resume
   | .waitActivity seq resume => .waitActivity seq resume
+  | .waitLocalActivity seq resume => .waitLocalActivity seq resume
   | .waitTimer seq resume => .waitTimer seq resume
   | .waitChildStart seq resume => .waitChildStart seq resume
   | .waitChildResult seq resume => .waitChildResult seq resume
@@ -291,6 +307,7 @@ def toStateless :
   | .waitSignal name resume => .waitSignal name resume
   | .waitCancellation resume => .waitCancellation resume
   | .waitActivity seq resume => .waitActivity seq resume
+  | .waitLocalActivity seq resume => .waitLocalActivity seq resume
   | .waitTimer seq resume => .waitTimer seq resume
   | .waitChildStart seq resume => .waitChildStart seq resume
   | .waitChildResult seq resume => .waitChildResult seq resume
@@ -349,6 +366,14 @@ structure Fiber (Program : Type) where
 
 inductive OperationResolution where
   | activity (seq : OperationSeq) (value : Activation.ActivityResolution)
+  | localActivityCompleted
+      (seq : OperationSeq) (value : Activation.LocalActivityResolution)
+  | localActivityFailed
+      (seq : OperationSeq) (value : Activation.LocalActivityResolution)
+  | localActivityCanceled
+      (seq : OperationSeq) (value : Activation.LocalActivityResolution)
+  | localActivityBackoff
+      (seq : OperationSeq) (value : Activation.LocalActivityResolution)
   | timer (seq : OperationSeq) (value : Activation.TimerResolution)
   | childStart
       (seq : OperationSeq) (value : Activation.ChildStartResolution)
@@ -361,7 +386,9 @@ inductive OperationResolution where
 namespace OperationResolution
 
 def seq : OperationResolution → OperationSeq
-  | .activity seq _ | .timer seq _ | .childStart seq _ |
+  | .activity seq _ | .localActivityCompleted seq _ |
+      .localActivityFailed seq _ | .localActivityCanceled seq _ |
+      .localActivityBackoff seq _ | .timer seq _ | .childStart seq _ |
       .childResult seq _ | .externalSignal seq _ |
       .externalCancellation seq _ => seq
 
@@ -370,6 +397,10 @@ def kind : OperationResolution → ResolutionKind
   | .activity _ (.failed _) => .activityFailed
   | .activity _ (.timedOut _) => .activityTimedOut
   | .activity _ (.canceled _) => .activityCanceled
+  | .localActivityCompleted _ _ => .localActivityCompleted
+  | .localActivityFailed _ _ => .localActivityFailed
+  | .localActivityCanceled _ _ => .localActivityCanceled
+  | .localActivityBackoff _ _ => .localActivityBackoff
   | .timer _ .fired => .timerFired
   | .timer _ .canceled => .timerCanceled
   | .childStart _ (.started _) => .childStartStarted
@@ -525,6 +556,22 @@ def signalBufferCount (scheduler : Scheduler Program Result) : Nat :=
 
 def operationWaitCount (scheduler : Scheduler Program Result) : Nat :=
   scheduler.operationWaiters.length
+
+/--
+Advance deterministic Workflow time monotonically without opening an
+activation or waking fibers suspended at an explicit quiescence point.
+Earlier and equal timestamps are harmless no-ops.
+-/
+def advanceWorkflowTimeMax
+    (scheduler : Scheduler Program Result)
+    (timestamp : WorkflowTimestamp) : Scheduler Program Result :=
+  match scheduler.workflowTime with
+  | none => { scheduler with workflowTime := some timestamp }
+  | some previous =>
+      if Activation.WorkflowTimestamp.compare previous timestamp == .lt then
+        { scheduler with workflowTime := some timestamp }
+      else
+        scheduler
 
 private def enqueue
     (scheduler : Scheduler Program Result) (fiber : Fiber Program) :
@@ -691,6 +738,7 @@ private def trackFamily
     (seq : OperationSeq) : OperationFamily →
     Except Error (Scheduler Program Result)
   | .activity => trackOperation scheduler seq .activity
+  | .localActivity => trackOperation scheduler seq .localActivity
   | .timer => trackOperation scheduler seq .timer
   | .child => do
       let scheduler ← trackOperation scheduler seq .childStart
@@ -1089,6 +1137,15 @@ private def applyStatefulStep
           | .activity _ value => some (resume value)
           | _ => none)
       pure (scheduler, shared, actions)
+  | .waitLocalActivity seq resume => do
+      let scheduler ← registerOperation scheduler fiber.id seq .localActivity
+        (fun resolution => match resolution with
+          | .localActivityCompleted _ value |
+              .localActivityFailed _ value |
+              .localActivityCanceled _ value |
+              .localActivityBackoff _ value => some (resume value)
+          | _ => none)
+      pure (scheduler, shared, actions)
   | .waitTimer seq resume => do
       let scheduler ← registerOperation scheduler fiber.id seq .timer
         (fun resolution => match resolution with
@@ -1196,12 +1253,25 @@ private def ingestOne
   | .startWorkflow _ => throw (.unsupportedJob .startWorkflow)
   | .queryWorkflow _ => throw (.unsupportedJob .queryWorkflow)
   | .updateWorkflow _ => throw (.unsupportedJob .updateWorkflow)
+  | .advanceWorkflowTime timestamp =>
+      pure (scheduler.advanceWorkflowTimeMax timestamp)
   | .signalWorkflow signal => pure (ingestSignal scheduler signal)
   | .cancelWorkflow cancellation =>
       ingestCancellation scheduler cancellation
   | .resolveActivity resolution =>
       resolveOperation scheduler
         (.activity resolution.seq resolution.resolution)
+  | .resolveLocalActivity resolution =>
+      match resolution.resolution.status with
+      | some (.completed _) => resolveOperation scheduler
+          (.localActivityCompleted resolution.seq resolution.resolution)
+      | some (.failed _) => resolveOperation scheduler
+          (.localActivityFailed resolution.seq resolution.resolution)
+      | some (.cancelled _) => resolveOperation scheduler
+          (.localActivityCanceled resolution.seq resolution.resolution)
+      | some (.backoff _) => resolveOperation scheduler
+          (.localActivityBackoff resolution.seq resolution.resolution)
+      | none => throw (.missingLocalActivityResolutionStatus resolution.seq)
   | .resolveTimer resolution =>
       resolveOperation scheduler (.timer resolution.seq resolution.resolution)
   | .resolveChildStart resolution =>

@@ -98,6 +98,7 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .waitSignal _ _
   | .waitCancellation _
   | .waitActivity _ _
+  | .waitLocalActivity _ _
   | .waitTimer _ _
   | .waitChildStart _ _
   | .waitChildResult _ _

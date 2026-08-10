@@ -154,6 +154,27 @@ private def testEngineClassification : IO Unit := do
     Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     "MalformedWorkflowHistoryError"
 
+  let localIdentityMismatch : Temporal.Workflow.Engine.Error
+      (Temporal.Workflow.Deterministic.Error String) :=
+    .frontendFailure 3 (.action (.store (.localActivity (.replayMismatch
+      (.activityIdMismatch 5 "expected" "actual")))))
+  let _ ← expectTask (ofEngineError localIdentityMismatch)
+    .nondeterminism Temporal.Proto.workflowTaskFailedCauseNonDeterministic
+    Temporal.Failure.nondeterminismFailureType
+
+  let missingLocalMarker : Temporal.Workflow.Engine.Error String :=
+    .machineFinalization (.localActivityReplayMarkerMissing (.ofNat 1))
+  let _ ← expectTask (ofEngineError missingLocalMarker)
+    .nondeterminism Temporal.Proto.workflowTaskFailedCauseNonDeterministic
+    Temporal.Failure.nondeterminismFailureType
+
+  let malformedLocalMarker : Temporal.Workflow.Engine.Error String :=
+    .localActivityLedger (.malformedData 7)
+  let _ ← expectTask (ofEngineError malformedLocalMarker)
+    .malformedHistory
+    Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    "MalformedWorkflowHistoryError"
+
 def run : IO Unit := do
   testKindsAndCauses
   testReplayClassification

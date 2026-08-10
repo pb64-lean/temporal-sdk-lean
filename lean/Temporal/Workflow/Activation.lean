@@ -1,3 +1,4 @@
+import Coresdk.ActivityResult.activity_result
 import Temporal.Proto.Wire
 
 /-!
@@ -21,6 +22,9 @@ abbrev Header := _root_.temporal.api.common.v1.Header
 abbrev Failure := _root_.temporal.api.failure.v1.Failure
 abbrev WorkflowExecution :=
   _root_.temporal.api.common.v1.WorkflowExecution
+/-- The canonical SDK Core result delivered for one Local Activity. -/
+abbrev LocalActivityResolution :=
+  _root_.coresdk.activity_result.ActivityResolution
 
 /-!
 ## Stable identifiers and Workflow time
@@ -187,6 +191,10 @@ structure ResolveActivity where
   seq : OperationSeq
   resolution : ActivityResolution
 
+structure ResolveLocalActivity where
+  seq : OperationSeq
+  resolution : LocalActivityResolution
+
 inductive TimerResolution where
   | fired
   /-- Used for a locally observed cancellation; server cancellation events
@@ -239,7 +247,10 @@ inductive JobVariant where
   | cancelWorkflow (cancellation : WorkflowCancellation)
   | queryWorkflow (query : WorkflowQuery)
   | updateWorkflow (update : WorkflowUpdate)
+  /-- Advance deterministic time to at least this Local Activity completion. -/
+  | advanceWorkflowTime (timestamp : WorkflowTimestamp)
   | resolveActivity (resolution : ResolveActivity)
+  | resolveLocalActivity (resolution : ResolveLocalActivity)
   | resolveTimer (resolution : ResolveTimer)
   | resolveChildStart (resolution : ResolveChildStart)
   | resolveChild (resolution : ResolveChild)

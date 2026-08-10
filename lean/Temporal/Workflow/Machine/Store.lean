@@ -3,6 +3,7 @@ import Temporal.Workflow.EventJobs
 import Temporal.Workflow.Machine.Activity
 import Temporal.Workflow.Machine.Child
 import Temporal.Workflow.Machine.External
+import Temporal.Workflow.Machine.LocalActivity
 import Temporal.Workflow.Machine.Terminal
 import Temporal.Workflow.Machine.Timer
 
@@ -30,6 +31,7 @@ abbrev EventType := _root_.temporal.api.enums.v1.EventType
 
 inductive OperationKind where
   | activity
+  | localActivity
   | timer
   | child
   | externalSignal
@@ -51,6 +53,17 @@ structure ActivityEntry where
   machine : Activity.Machine
   activityId : String
   scheduledEventId : Option Activation.EventId := none
+
+structure LocalActivityEntry where
+  seq : Activation.OperationSeq
+  machine : LocalActivity.Machine
+
+private structure LocalActivityActivation where
+  replaying : Bool
+  recorded : Array Workflow.LocalActivity.Recorded
+  nextRecorded : Nat := 0
+  checkIdentity : Bool
+  created : Bool := false
 
 structure TimerEntry where
   machine : Timer.Machine
@@ -75,6 +88,7 @@ structure Store where
   private mk ::
   nextOperationSeq : Nat
   activities : Array ActivityEntry
+  localActivities : Array LocalActivityEntry
   timers : Array TimerEntry
   children : Array ChildEntry
   externalSignals : Array SignalEntry
@@ -85,6 +99,7 @@ structure Store where
   pendingJobs : Array Activation.Job
   lastHistoryEventId : Option Activation.EventId
   lastWorkflowTaskCompletedEventId : Option Activation.EventId
+  localActivityActivation : Option LocalActivityActivation
 
 structure Allocation where
   store : Store
@@ -99,9 +114,22 @@ structure JobDrain where
   store : Store
   jobs : Array Activation.Job
 
+/-- Live requests transferred exactly once to a Worker execution owner. -/
+structure LocalActivityDrain where
+  store : Store
+  requests : Array Workflow.LocalActivity.Request
+
+/-- Evidence returned when one Local Activity activation ledger is settled. -/
+structure LocalActivityFinish where
+  store : Store
+  created : Bool
+  /-- Exact replay marker events owned outside generic command matching. -/
+  replayedEventIds : Array Int64 := #[]
+
 inductive Error where
   | command (error : Command.Error)
   | activity (error : Activity.Error)
+  | localActivity (error : LocalActivity.Error)
   | timer (error : Timer.Error)
   | child (error : Child.Error)
   | external (error : External.Error)
@@ -114,6 +142,16 @@ inductive Error where
   | notTerminalIntent
   | notImmediateIntent
   | terminalAlreadyFinalized
+  | localActivityActivationAlreadyOpen
+  | localActivityActivationNotOpen
+  | localActivityMarkersOnLiveActivation (count : Nat)
+  | localActivityReplayMarkerMissing (seq : Activation.OperationSeq)
+  | localActivityReplayMarkersRemaining (count : Nat)
+  | localActivitySequenceOverflow (seq : Activation.OperationSeq)
+  | localActivitySequenceMismatch
+      (seq : Activation.OperationSeq) (request : UInt32)
+  | localActivityCompletionMissing (seq : UInt32)
+  | localActivityOutstanding (count : Nat)
   | duplicateUpdateAcceptanceReservation (protocolInstanceId : String)
   | duplicateUpdateCompletionReservation (protocolInstanceId : String)
   | unresolvedUpdateAcceptanceReservation (protocolInstanceId : String)
@@ -128,6 +166,7 @@ deriving BEq, DecidableEq, Repr
 def empty : Store := {
   nextOperationSeq := 1
   activities := #[]
+  localActivities := #[]
   timers := #[]
   children := #[]
   externalSignals := #[]
@@ -138,6 +177,7 @@ def empty : Store := {
   pendingJobs := #[]
   lastHistoryEventId := none
   lastWorkflowTaskCompletedEventId := none
+  localActivityActivation := none
 }
 
 /-- Number of positions currently reserved in the deferred command plan. -/
@@ -249,6 +289,14 @@ private def activityIndexBySeq?
     (store : Store) (seq : Activation.OperationSeq) : Option Nat :=
   findIndex? store.activities (fun entry => entry.machine.seq == seq)
 
+private def localActivityIndexBySeq?
+    (store : Store) (seq : Activation.OperationSeq) : Option Nat :=
+  findIndex? store.localActivities (fun entry => entry.seq == seq)
+
+private def localActivityIndexByWireSeq?
+    (store : Store) (seq : UInt32) : Option Nat :=
+  findIndex? store.localActivities fun entry => entry.machine.request.seq == seq
+
 private def timerIndexBySeq?
     (store : Store) (seq : Activation.OperationSeq) : Option Nat :=
   findIndex? store.timers (fun entry => entry.machine.seq == seq)
@@ -269,6 +317,161 @@ private def terminalIsOpen (store : Store) : Bool :=
   match store.terminal with
   | .open => true
   | _ => false
+
+/--
+Open the per-activation Local Activity ledger before deterministic Workflow
+code runs. Replayed markers are already attributed to this Workflow Task by
+the Engine's lookahead index; a live activation can never receive them.
+-/
+def beginLocalActivityActivation
+    (store : Store)
+    (replaying : Bool)
+    (recorded : Array Workflow.LocalActivity.Recorded := #[])
+    (checkIdentity : Bool := true) : Except Error Store := do
+  if store.localActivityActivation.isSome then
+    throw .localActivityActivationAlreadyOpen
+  if !replaying && !recorded.isEmpty then
+    throw (.localActivityMarkersOnLiveActivation recorded.size)
+  pure { store with
+    localActivityActivation := some {
+      replaying
+      recorded
+      checkIdentity
+    }
+  }
+
+private def localActivityJobs
+    (seq : Activation.OperationSeq)
+    (transition : Temporal.Workflow.Machine.LocalActivity.Transition) :
+    Except Error (Array Activation.Job) := do
+  let some resolution := transition.resolution
+    | throw (.planStateMismatch .localActivity seq)
+  let sourceEventId :=
+    transition.recordedEventId.bind Activation.EventId.ofInt64?
+  let jobs : Array Activation.Job := match transition.advanceTime with
+    | none => #[]
+    | some timestamp =>
+        match Activation.WorkflowTimestamp.ofProto? timestamp with
+        | none => #[]
+        | some workflowTime => #[{
+            sourceEventId
+            variant := .advanceWorkflowTime workflowTime
+          }]
+  pure (jobs.push {
+    sourceEventId
+    variant := .resolveLocalActivity { seq, resolution }
+  })
+
+private def assignedLocalActivityRequest
+    (seq : Activation.OperationSeq)
+    (request : Workflow.LocalActivity.Request) : Except Error Workflow.LocalActivity.Request := do
+  if seq.value == 0 || seq.value > 4_294_967_295 then
+    throw (.localActivitySequenceOverflow seq)
+  let assigned := UInt32.ofNat seq.value
+  unless request.seq == 0 || request.seq == assigned do
+    throw (.localActivitySequenceMismatch seq request.seq)
+  pure {
+    request with
+    seq := assigned
+    attempt := if request.attempt == 0 then 1 else request.attempt
+  }
+
+private def projectReplayLocalActivityHead
+    (store : Store) : Except Error (Option Store) := do
+  let some activation := store.localActivityActivation
+    | throw .localActivityActivationNotOpen
+  if !activation.replaying then
+    return none
+  let some recorded := activation.recorded[activation.nextRecorded]?
+    | return none
+  let some index := findIndex? store.localActivities fun entry =>
+      entry.machine.state == .replayWaiting &&
+        entry.machine.request.seq == recorded.data.seq
+    | return none
+  let some entry := store.localActivities[index]?
+    | throw (.localActivityCompletionMissing recorded.data.seq)
+  let transition ← match Temporal.Workflow.Machine.LocalActivity.replay
+      entry.machine recorded activation.checkIdentity with
+    | .ok transition => pure transition
+    | .error error => throw (.localActivity error)
+  let jobs ← localActivityJobs entry.seq transition
+  let projected := {
+    store with
+    localActivities := store.localActivities.set! index {
+      entry with machine := transition.machine
+    }
+    localActivityActivation := some {
+      activation with nextRecorded := activation.nextRecorded + 1
+    }
+  }
+  pure (some (enqueueJobs projected jobs))
+
+private def projectReplayLocalActivitiesLoop :
+    Nat → Store → Except Error Store
+  | 0, store => pure store
+  | fuel + 1, store => do
+      match ← projectReplayLocalActivityHead store with
+      | none => pure store
+      | some projected =>
+          projectReplayLocalActivitiesLoop fuel projected
+
+/--
+Project the maximal recorded-order prefix whose Local Activity requests have
+already been recreated. The ledger length is an explicit recursion bound, so
+each successful step consumes exactly one marker and malformed input cannot
+turn projection into an unbounded search.
+-/
+private def projectReplayLocalActivities
+    (store : Store) : Except Error Store := do
+  let some activation := store.localActivityActivation
+    | throw .localActivityActivationNotOpen
+  projectReplayLocalActivitiesLoop
+    (activation.recorded.size - activation.nextRecorded) store
+
+/--
+Allocate one Local Activity in the global operation namespace. Replay first
+retains a waiting machine and then consumes the maximal recorded-order marker
+prefix whose sequence has already been recreated; a missing later request
+stops projection without allowing another marker to skip the head. Live
+execution queues the generated Core request without emitting a server command.
+-/
+def createLocalActivity
+    (store : Store)
+    (request : Workflow.LocalActivity.Request) : Except Error Allocation := do
+  let some activation := store.localActivityActivation
+    | throw .localActivityActivationNotOpen
+  let (store, seq) := allocate store
+  let request ← assignedLocalActivityRequest seq request
+  if store.localActivities.any fun entry =>
+      !Temporal.Workflow.Machine.LocalActivity.isResolved entry.machine &&
+        entry.machine.request.activity_id == request.activity_id then
+    throw (.duplicateStableId .localActivity request.activity_id)
+  if activation.replaying then
+    let machine ← match Temporal.Workflow.Machine.LocalActivity.createReplay request with
+      | .ok machine => pure machine
+      | .error error => throw (.localActivity error)
+    let store := {
+      store with
+      localActivities := store.localActivities.push { seq, machine }
+      localActivityActivation := some { activation with created := true }
+    }
+    let store ← projectReplayLocalActivities store
+    pure {
+      store
+      seq
+    }
+  else
+    let machine ← match Temporal.Workflow.Machine.LocalActivity.createLive request with
+      | .ok machine => pure machine
+      | .error error => throw (.localActivity error)
+    pure {
+      store := {
+        store with
+        localActivities := store.localActivities.push { seq, machine }
+        localActivityActivation := some { activation with created := true }
+      }
+      seq
+    }
 
 /-- Allocate an Activity and reserve its schedule position in API-call order. -/
 def createActivity
@@ -549,13 +752,8 @@ def emitImmediate
   | .error error => throw (.command error)
   pure { store with commandPlan := store.commandPlan.push (.ready intent) }
 
-/--
-Append one canonical protocol message and, for durable lifecycle transitions,
-reserve its correlated protocol command. Protocol commands are inserted before
-an already-selected terminal command because Temporal requires the terminal
-command to remain last in the completion.
--/
-private def insertProtocolCommand
+/-- Insert a late durable command without moving a selected terminal from last. -/
+private def insertBeforeTerminal
     (planned : PlannedCommand) : List PlannedCommand → List PlannedCommand
   | [] => [planned]
   | current :: rest =>
@@ -564,8 +762,8 @@ private def insertProtocolCommand
           if (Terminal.TerminalIntent.ofCommand? intent).isSome then
             planned :: current :: rest
           else
-            current :: insertProtocolCommand planned rest
-      | _ => current :: insertProtocolCommand planned rest
+            current :: insertBeforeTerminal planned rest
+      | _ => current :: insertBeforeTerminal planned rest
 
 private def fillReservedUpdateAcceptance?
     (protocolInstanceId : String) (planned : PlannedCommand)
@@ -635,8 +833,112 @@ private def emitProtocolUsing
 def emitProtocol
     (store : Store) (effect : Command.ProtocolEffect) : Except Error Store :=
   emitProtocolUsing (fun planned commandPlan =>
-    pure <| insertProtocolCommand planned commandPlan.toList |>.toArray)
+    pure <| insertBeforeTerminal planned commandPlan.toList |>.toArray)
     store effect
+
+/-!
+## Local Activity execution boundary
+-/
+
+/-- Number of live or replayed Local Activities not yet resolved. -/
+def outstandingLocalActivityCount (store : Store) : Nat :=
+  store.localActivities.foldl (fun count entry =>
+    if Temporal.Workflow.Machine.LocalActivity.isResolved entry.machine then
+      count
+    else
+      count + 1) 0
+
+/--
+Transfer every newly queued live request to one external owner. Entries already
+executing are never returned again, and resolved entries remain retained for
+duplicate-completion diagnosis.
+-/
+def drainLocalActivityRequests (store : Store) : Except Error LocalActivityDrain := do
+  let (store, requests) ← store.localActivities.foldlM
+    (fun (current : Store × Array Workflow.LocalActivity.Request) entry => do
+      if entry.machine.state != .queued then
+        pure current
+      else
+        let transition ← match Temporal.Workflow.Machine.LocalActivity.drain
+            entry.machine with
+          | .ok transition => pure transition
+          | .error error => throw (.localActivity error)
+        let some request := transition.executionRequest
+          | throw (.planStateMismatch .localActivity entry.seq)
+        let some index := localActivityIndexBySeq? current.1 entry.seq
+          | throw (.missingOperation .localActivity entry.seq)
+        let updated := { current.1 with
+          localActivities := current.1.localActivities.set! index {
+            entry with machine := transition.machine
+          }
+        }
+        pure (updated, current.2.push request)) (store, #[])
+  pure { store, requests }
+
+private def completeOneLocalActivity
+    (store : Store)
+    (completion : Workflow.LocalActivity.Completion) : Except Error Store := do
+  let some index := localActivityIndexByWireSeq? store completion.data.seq
+    | throw (.localActivityCompletionMissing completion.data.seq)
+  let some entry := store.localActivities[index]?
+    | throw (.localActivityCompletionMissing completion.data.seq)
+  let transition ← match Temporal.Workflow.Machine.LocalActivity.complete
+      entry.machine completion with
+    | .ok transition => pure transition
+    | .error error => throw (.localActivity error)
+  let some marker := transition.markerAttributes
+    | throw (.planStateMismatch .localActivity entry.seq)
+  let jobs ← localActivityJobs entry.seq transition
+  let store := {
+    store with
+    localActivities := store.localActivities.set! index {
+      entry with machine := transition.machine
+    }
+    commandPlan := insertBeforeTerminal (.ready (.recordMarker marker))
+      store.commandPlan.toList |>.toArray
+  }
+  pure (enqueueJobs store jobs)
+
+/--
+Apply one complete execution batch in observed completion order. The caller
+must settle every transferred request, which prevents a partially executing
+Store from escaping into command finalization.
+-/
+def completeLocalActivities
+    (store : Store)
+    (completions : Array Workflow.LocalActivity.Completion) : Except Error Store := do
+  let outstanding := outstandingLocalActivityCount store
+  unless completions.size == outstanding do
+    throw (.localActivityOutstanding outstanding)
+  completions.foldlM completeOneLocalActivity store
+
+/--
+Close the current ledger after Workflow code and all live executions settle.
+Every replay marker must have been consumed and no execution may remain owned.
+-/
+def finishLocalActivityActivation
+    (store : Store) : Except Error LocalActivityFinish := do
+  let some activation := store.localActivityActivation
+    | throw .localActivityActivationNotOpen
+  let remaining := activation.recorded.size - activation.nextRecorded
+  unless remaining == 0 do
+    throw (.localActivityReplayMarkersRemaining remaining)
+  if activation.replaying then
+    if let some entry := store.localActivities.find? fun entry =>
+        entry.machine.state == .replayWaiting then
+      throw (.localActivityReplayMarkerMissing entry.seq)
+  let outstanding := outstandingLocalActivityCount store
+  unless outstanding == 0 do
+    throw (.localActivityOutstanding outstanding)
+  pure {
+    store := { store with localActivityActivation := none }
+    created := activation.created
+    replayedEventIds :=
+      if activation.replaying then
+        activation.recorded.map Workflow.LocalActivity.Recorded.eventId
+      else
+        #[]
+  }
 
 /-!
 ## Deferred command-plan materialization

@@ -60,6 +60,9 @@ inductive Program (Shared : Type := Unit) where
   | waitActivity
       (seq : Activation.OperationSeq)
       (resume : Activation.ActivityResolution → Program Shared)
+  | waitLocalActivity
+      (seq : Activation.OperationSeq)
+      (resume : Activation.LocalActivityResolution → Program Shared)
   | waitTimer
       (seq : Activation.OperationSeq)
       (resume : Activation.TimerResolution → Program Shared)
@@ -161,6 +164,7 @@ def statefulDriver
     | .waitSignal name resume => .waitSignal name resume
     | .waitCancellation resume => .waitCancellation resume
     | .waitActivity seq resume => .waitActivity seq resume
+    | .waitLocalActivity seq resume => .waitLocalActivity seq resume
     | .waitTimer seq resume => .waitTimer seq resume
     | .waitChildStart seq resume => .waitChildStart seq resume
     | .waitChildResult seq resume => .waitChildResult seq resume
@@ -432,6 +436,82 @@ def execute
   await handle
 
 end Activity
+
+namespace LocalActivity
+
+/-- A deterministic future for one worker-local Activity execution. -/
+structure Handle where
+  private mk ::
+  seq : Activation.OperationSeq
+deriving BEq, Repr
+
+/--
+Queue one generated SDK Core Local Activity request. The operation sequence is
+owned by the Workflow scheduler; callers should leave the generated `seq`
+field at zero.
+-/
+def start (request : Request) : StatefulWorkflow Shared Handle :=
+  ⟨fun next =>
+    .allocateOperation .localActivity fun seq =>
+      .emit (.createLocalActivity seq request) (next ⟨seq⟩)⟩
+
+def await (handle : Handle) :
+    StatefulWorkflow Shared Activation.LocalActivityResolution :=
+  ⟨fun next => .waitLocalActivity handle.seq next⟩
+
+/-- Execute one attempt group, exposing a durable-backoff resolution directly. -/
+def executeOnce (request : Request) :
+    StatefulWorkflow Shared Activation.LocalActivityResolution := do
+  let handle ← start request
+  await handle
+
+private def malformedResolution (detail : String) :
+    StatefulWorkflow Shared α :=
+  ⟨fun _ => .abort (.malformedData s!"Local Activity resolution: {detail}")⟩
+
+private def backoffTimerAttributes
+    (handle : Handle)
+    (attempt : UInt32)
+    (duration : _root_.google.protobuf.Duration) :
+    Command.StartTimerAttributes := {
+  timer_id :=
+    s!"temporal-lean-local-activity-backoff-{handle.seq.value}-{attempt}"
+  start_to_fire_timeout := some duration
+}
+
+/--
+Execute a Local Activity through any durable backoff requested by SDK Core.
+Each durable wait is an ordinary Temporal Timer, followed by a fresh global
+operation sequence carrying Core's next attempt and original schedule time.
+-/
+partial def execute (request : Request) :
+    StatefulWorkflow Shared Activation.LocalActivityResolution := do
+  let handle ← start request
+  let resolution ← await handle
+  match resolution.status with
+  | some (.backoff backoff) =>
+      if backoff.attempt == 0 then
+        malformedResolution "durable backoff omitted its next attempt"
+      else
+        let some duration := backoff.backoff_duration
+          | malformedResolution "durable backoff omitted its duration"
+        let timer ← Timer.sleep
+          (backoffTimerAttributes handle backoff.attempt duration)
+        match timer with
+        | .fired =>
+            execute {
+              request with
+              seq := 0
+              attempt := backoff.attempt
+              original_schedule_time := backoff.original_schedule_time
+            }
+        | .canceled =>
+            malformedResolution "private durable-backoff timer was canceled"
+  | some (.completed _) | some (.failed _) | some (.cancelled _) =>
+      pure resolution
+  | none => malformedResolution "status is missing"
+
+end LocalActivity
 
 namespace Child
 
