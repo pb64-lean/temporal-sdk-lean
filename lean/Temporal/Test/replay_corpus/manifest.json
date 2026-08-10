@@ -59,6 +59,70 @@
         "compatibility with a specifically identified Temporal server version",
         "compatibility with a specifically identified producing language SDK"
       ]
+    },
+    {
+      "id": "temporal-sdk-lean-df3508b-timer",
+      "file": "temporal-sdk-lean-df3508b-timer.history.pb.hex",
+      "wireType": "temporal.api.history.v1.History",
+      "encoding": "lowercase-hex-of-protobuf-binary",
+      "decodedBytes": 1102,
+      "sourceBinarySha256": "0ff8dca4259db8b8e9b96eca29f91b323f3dd0a7f46f36e9e77b00ad60b576f4",
+      "transformation": "Lossless lowercase hexadecimal of the generated canonical History binary; decoding removes ASCII whitespace only.",
+      "source": {
+        "project": "temporal-sdk-lean",
+        "commit": "df3508bfc9242f6ccb1466da0c12c11e0bd6198b",
+        "commitTimestamp": "2026-08-10T10:35:49Z",
+        "trackedSourceState": "clean before the disposable producer package was created",
+        "producerTarget": "//live_timer_capture_20260810t104403z:capture",
+        "producerBinary": "bazel-bin/live_timer_capture_20260810t104403z/capture",
+        "sdkName": "temporal-sdk-lean",
+        "sdkVersion": "0.1.0"
+      },
+      "capture": {
+        "kind": "live-same-build-execute-save-replay",
+        "producerSdk": "temporal-sdk-lean 0.1.0",
+        "serverVersion": "1.31.1",
+        "clusterId": "e3e722b3-2b2a-4662-a4a8-df06008a178c",
+        "persistence": "PostgreSQL",
+        "visibility": "PostgreSQL",
+        "historyPageCount": 1,
+        "method": "The producer binary started and executed the typed Workflow, fetched complete History through GetWorkflowExecutionHistory, encoded only the inner temporal.api.history.v1.History with the generated encoder, hashed it, and replayed it immediately. Temporal CLI 1.5.1 independently cross-checked server provenance, timestamps, status, and events but did not produce the fixture."
+      },
+      "workflow": {
+        "type": "LeanSameBuildTimer20260810T104403Z",
+        "taskQueue": "lean-same-build-timer-20260810t104403z",
+        "workerIdentity": "temporal-lean-worker-1d50f5f0-df34-44dd-9165-8e4131d00c57",
+        "timerId": "same-build-timer",
+        "semantics": "decode zero Workflow arguments, start one one-second Timer with ID same-build-timer, await firing, then encode a Unit result and complete",
+        "startTime": "2026-08-10T10:47:16.463427649Z",
+        "timerStartedTime": "2026-08-10T10:47:16.547122360Z",
+        "timerFiredTime": "2026-08-10T10:47:17.549148533Z",
+        "closeTime": "2026-08-10T10:47:17.557126076Z",
+        "executionDuration": "1.093698427s"
+      },
+      "replayEnvelope": {
+        "namespace": "default",
+        "workflowId": "lean-same-build-timer-20260810t104403z",
+        "runId": "019feb48-acef-7683-a16f-87cb67cfe9fd",
+        "identitySource": "The namespace and current execution identity came from the SDK Start response and exact History request; start-event workflow, first-run, and original-run fields independently corroborate the workflow and run IDs."
+      },
+      "expected": {
+        "activationCount": 2,
+        "terminalEventId": 10,
+        "matchedCommandEventIds": [5, 10],
+        "matchedCommandKinds": ["startTimer", "completeWorkflow"]
+      },
+      "evidence": [
+        "same-build live execute-save-replay through the production typed Workflow Engine, Worker runtime, and clients",
+        "compatibility with Temporal server 1.31.1 using PostgreSQL persistence and visibility",
+        "recorded temporal-sdk-lean SDK name and version in persisted Workflow Task metadata"
+      ],
+      "notEvidence": [
+        "backward compatibility with a released temporal-sdk-lean version",
+        "general language-SDK interoperability",
+        "compatibility with other Temporal server versions",
+        "a broad replay corpus or cross-version release matrix"
+      ]
     }
   ]
 }

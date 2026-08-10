@@ -6,8 +6,8 @@ import Temporal.Workflow.API
 /-!
 # Persisted History replay conformance
 
-This test replays a provenance-labelled binary History captured outside this
-repository. The fixture remains encoded as canonical
+This test replays provenance-labelled binary Histories: one persisted upstream
+fixture and one same-build live capture. Both remain encoded as canonical
 `temporal.api.history.v1.History` protobuf bytes; no Temporal schema or History
 event is reproduced in Lean source.
 -/
@@ -69,52 +69,152 @@ private def arrayField?
   | some (.array values) => some values
   | _ => none
 
+private def stringArrayField?
+    (value : Temporal.Json.Value) (name : String) :
+    Option (Array String) := do
+  let values ← arrayField? value name
+  let mut strings := #[]
+  for value in values do
+    match value with
+    | .string string => strings := strings.push string
+    | _ => failure
+  pure strings
+
+private def integerArrayField?
+    (value : Temporal.Json.Value) (name : String) :
+    Option (Array Int) := do
+  let values ← arrayField? value name
+  let mut integers := #[]
+  for value in values do
+    let integer ← value.integer?
+    integers := integers.push integer
+  pure integers
+
 private def parseManifest (document : String) : IO Temporal.Json.Value :=
   match Temporal.Json.parseValue document with
   | .ok manifest => pure manifest
   | .error detail => fail s!"saved replay manifest is invalid: {detail}"
 
-private def testManifest : IO String := do
+private structure FixtureDigests where
+  upstream : String
+  sameBuild : String
+
+private def fixtureById?
+    (fixtures : Array Temporal.Json.Value) (id : String) :
+    Option Temporal.Json.Value :=
+  fixtures.find? fun fixture => stringField? fixture "id" == some id
+
+private def testManifest : IO FixtureDigests := do
   let manifest ← parseManifest (← readRunfile "manifest.json")
   expect (integerField? manifest "formatVersion" == some 1)
     "saved replay manifest format version changed"
   let some fixtures := arrayField? manifest "fixtures"
     | fail "saved replay manifest has no fixtures array"
-  expect (fixtures.size == 1)
-    "saved replay manifest must describe exactly one checked-in fixture"
-  let some fixture := fixtures[0]?
-    | fail "saved replay manifest fixture is missing"
-  let some expectedDigest := stringField? fixture "sourceBinarySha256"
-    | fail "saved replay fixture SHA-256 is missing"
-  expect (stringField? fixture "id" == some "sdk-core-e3f54276-timer" &&
-      stringField? fixture "file" ==
+  expect (fixtures.size == 2)
+    "saved replay manifest must describe exactly two checked-in fixtures"
+  let some upstream := fixtureById? fixtures "sdk-core-e3f54276-timer"
+    | fail "saved upstream replay fixture is missing"
+  let some sameBuild :=
+      fixtureById? fixtures "temporal-sdk-lean-df3508b-timer"
+    | fail "saved same-build replay fixture is missing"
+  let some upstreamDigest := stringField? upstream "sourceBinarySha256"
+    | fail "saved upstream replay fixture SHA-256 is missing"
+  let some sameBuildDigest := stringField? sameBuild "sourceBinarySha256"
+    | fail "saved same-build replay fixture SHA-256 is missing"
+  expect (stringField? upstream "file" ==
         some "sdk-core-e3f54276-timer.history.pb.hex" &&
-      stringField? fixture "wireType" ==
+      stringField? upstream "wireType" ==
         some "temporal.api.history.v1.History" &&
-      integerField? fixture "decodedBytes" == some 711 &&
-      expectedDigest ==
+      stringField? upstream "encoding" ==
+        some "lowercase-hex-of-protobuf-binary" &&
+      integerField? upstream "decodedBytes" == some 711 &&
+      upstreamDigest ==
         "b6640408c3880d5283b38f00de51665b4b16d372f99fdd9747407faade9babfb")
-    "saved replay fixture identity or integrity metadata changed"
-  let some source := objectField? fixture "source"
-    | fail "saved replay fixture source metadata is missing"
-  expect (stringField? source "project" == some "temporalio/sdk-core" &&
-      stringField? source "commit" ==
+    "saved upstream replay fixture identity or integrity metadata changed"
+  let some upstreamSource := objectField? upstream "source"
+    | fail "saved upstream replay fixture source metadata is missing"
+  expect (stringField? upstreamSource "project" == some "temporalio/sdk-core" &&
+      stringField? upstreamSource "commit" ==
         some "e3f54276f971bcc9b6e1d1cf4d0ecbeb853387ae" &&
-      stringField? source "sourceBlobGitSha" ==
+      stringField? upstreamSource "sourceBlobGitSha" ==
         some "4b7d5513219c96241dac4826d259d36abe850a6f" &&
-      stringField? source "license" == some "MIT")
-    "saved replay fixture provenance changed"
-  let some workflow := objectField? fixture "workflow"
-    | fail "saved replay fixture Workflow metadata is missing"
-  expect (stringField? workflow "type" ==
+      stringField? upstreamSource "license" == some "MIT")
+    "saved upstream replay fixture provenance changed"
+  let some upstreamWorkflow := objectField? upstream "workflow"
+    | fail "saved upstream replay fixture Workflow metadata is missing"
+  expect (stringField? upstreamWorkflow "type" ==
       some "timer_workflow_NqA7v+rB")
-    "saved replay fixture Workflow metadata changed"
-  let some replayEnvelope := objectField? fixture "replayEnvelope"
-    | fail "saved replay fixture replay envelope is missing"
-  expect (stringField? replayEnvelope "runId" ==
+    "saved upstream replay fixture Workflow metadata changed"
+  let some upstreamEnvelope := objectField? upstream "replayEnvelope"
+    | fail "saved upstream replay fixture replay envelope is missing"
+  expect (stringField? upstreamEnvelope "namespace" == some "default" &&
+      stringField? upstreamEnvelope "workflowId" ==
+        some "timer_workflow_NqA7v+rB" &&
+      stringField? upstreamEnvelope "runId" ==
         some "8212ae33-7a76-4bb1-8496-5e0515d2ce1a")
-    "saved replay fixture replay envelope changed"
-  pure expectedDigest
+    "saved upstream replay fixture replay envelope changed"
+  expect (stringField? sameBuild "file" ==
+        some "temporal-sdk-lean-df3508b-timer.history.pb.hex" &&
+      stringField? sameBuild "wireType" ==
+        some "temporal.api.history.v1.History" &&
+      stringField? sameBuild "encoding" ==
+        some "lowercase-hex-of-protobuf-binary" &&
+      integerField? sameBuild "decodedBytes" == some 1102 &&
+      sameBuildDigest ==
+        "0ff8dca4259db8b8e9b96eca29f91b323f3dd0a7f46f36e9e77b00ad60b576f4")
+    "saved same-build replay fixture identity or integrity metadata changed"
+  let some sameBuildSource := objectField? sameBuild "source"
+    | fail "saved same-build replay fixture source metadata is missing"
+  expect (stringField? sameBuildSource "project" ==
+        some "temporal-sdk-lean" &&
+      stringField? sameBuildSource "commit" ==
+        some "df3508bfc9242f6ccb1466da0c12c11e0bd6198b" &&
+      stringField? sameBuildSource "producerTarget" ==
+        some "//live_timer_capture_20260810t104403z:capture" &&
+      stringField? sameBuildSource "sdkName" ==
+        some "temporal-sdk-lean" &&
+      stringField? sameBuildSource "sdkVersion" == some "0.1.0")
+    "saved same-build replay fixture producer provenance changed"
+  let some capture := objectField? sameBuild "capture"
+    | fail "saved same-build replay fixture capture metadata is missing"
+  expect (stringField? capture "kind" ==
+        some "live-same-build-execute-save-replay" &&
+      stringField? capture "serverVersion" == some "1.31.1" &&
+      stringField? capture "clusterId" ==
+        some "e3e722b3-2b2a-4662-a4a8-df06008a178c" &&
+      stringField? capture "persistence" == some "PostgreSQL" &&
+      stringField? capture "visibility" == some "PostgreSQL" &&
+      integerField? capture "historyPageCount" == some 1)
+    "saved same-build replay fixture server provenance changed"
+  let some sameBuildWorkflow := objectField? sameBuild "workflow"
+    | fail "saved same-build replay fixture Workflow metadata is missing"
+  expect (stringField? sameBuildWorkflow "type" ==
+        some "LeanSameBuildTimer20260810T104403Z" &&
+      stringField? sameBuildWorkflow "taskQueue" ==
+        some "lean-same-build-timer-20260810t104403z" &&
+      stringField? sameBuildWorkflow "timerId" ==
+        some "same-build-timer" &&
+      stringField? sameBuildWorkflow "workerIdentity" ==
+        some "temporal-lean-worker-1d50f5f0-df34-44dd-9165-8e4131d00c57")
+    "saved same-build replay fixture Workflow provenance changed"
+  let some sameBuildEnvelope := objectField? sameBuild "replayEnvelope"
+    | fail "saved same-build replay fixture replay envelope is missing"
+  expect (stringField? sameBuildEnvelope "namespace" == some "default" &&
+      stringField? sameBuildEnvelope "workflowId" ==
+        some "lean-same-build-timer-20260810t104403z" &&
+      stringField? sameBuildEnvelope "runId" ==
+        some "019feb48-acef-7683-a16f-87cb67cfe9fd")
+    "saved same-build replay fixture replay envelope changed"
+  let some sameBuildExpected := objectField? sameBuild "expected"
+    | fail "saved same-build replay fixture expectations are missing"
+  expect (integerField? sameBuildExpected "activationCount" == some 2 &&
+      integerField? sameBuildExpected "terminalEventId" == some 10 &&
+      integerArrayField? sameBuildExpected "matchedCommandEventIds" ==
+        some #[5, 10] &&
+      stringArrayField? sameBuildExpected "matchedCommandKinds" ==
+        some #["startTimer", "completeWorkflow"])
+    "saved same-build replay fixture expectations changed"
+  pure { upstream := upstreamDigest, sameBuild := sameBuildDigest }
 
 private def lowercaseHexNibble? (character : Char) : Option UInt8 :=
   if '0' ≤ character && character ≤ '9' then
@@ -154,12 +254,12 @@ private def unitCodec : Payloads.Codec Unit := {
       throw (.payloadCount "workflow value" 0 payloads.payloads.size)
 }
 
-private def timerRegistration : Registered Unit Unit := {
+private def timerRegistration (timerId : String) : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
   workflow := fun _ => do
     let _ ← Timer.sleep {
-      timer_id := "0"
+      timer_id := timerId
       start_to_fire_timeout := some { seconds := 1 }
     }
     pure ()
@@ -176,55 +276,137 @@ private def changedRegistration : Registered Unit Unit := {
     Workflow.quiesce
 }
 
-private def execution : Activation.WorkflowExecution := {
+private def upstreamExecution : Activation.WorkflowExecution := {
   workflow_id := "timer_workflow_NqA7v+rB"
   run_id := "8212ae33-7a76-4bb1-8496-5e0515d2ce1a"
 }
 
-private def workflowType : Engine.WireWorkflowType := {
+private def upstreamWorkflowType : Engine.WireWorkflowType := {
   name := "timer_workflow_NqA7v+rB"
 }
 
-private def loadHistoryBytes (expectedDigest : String) : IO ByteArray := do
-  let bytes ← decodeHex
-    (← readRunfile "sdk-core-e3f54276-timer.history.pb.hex")
-  expect (bytes.size == 711)
-    "saved replay fixture decoded byte length changed"
+private def sameBuildExecution : Activation.WorkflowExecution := {
+  workflow_id := "lean-same-build-timer-20260810t104403z"
+  run_id := "019feb48-acef-7683-a16f-87cb67cfe9fd"
+}
+
+private def sameBuildWorkflowType : Engine.WireWorkflowType := {
+  name := "LeanSameBuildTimer20260810T104403Z"
+}
+
+private def sameBuildWorkerIdentity : String :=
+  "temporal-lean-worker-1d50f5f0-df34-44dd-9165-8e4131d00c57"
+
+private def loadHistoryBytes
+    (file : String) (decodedBytes : Nat) (expectedDigest : String) :
+    IO ByteArray := do
+  let bytes ← decodeHex (← readRunfile file)
+  expect (bytes.size == decodedBytes)
+    s!"saved replay fixture {file} decoded byte length changed"
   expect (HaclStar.Hex.encode (HaclStar.sha256 bytes) == expectedDigest)
-    "saved replay fixture SHA-256 does not match its provenance manifest"
+    s!"saved replay fixture {file} SHA-256 does not match its provenance manifest"
   pure bytes
 
-private def testPersistedTimerReplay (encoded : ByteArray) : IO Unit := do
-  let result ← match timerRegistration.replayClosedProto "default"
-      execution workflowType encoded {
+private def testSameBuildHistoryProvenance (encoded : ByteArray) : IO Unit := do
+  let history ← match
+      _root_.temporal.api.history.v1.History.decode encoded with
+    | .ok history => pure history
+    | .error error =>
+        fail s!"same-build provenance History did not decode: {repr error}"
+  expect (history.events.size == 10)
+    "same-build provenance History event count changed"
+  let expectedTypes := #[
+    Temporal.Proto.eventWorkflowExecutionStarted,
+    Temporal.Proto.eventWorkflowTaskScheduled,
+    Temporal.Proto.eventWorkflowTaskStarted,
+    Temporal.Proto.eventWorkflowTaskCompleted,
+    Temporal.Proto.eventTimerStarted,
+    Temporal.Proto.eventTimerFired,
+    Temporal.Proto.eventWorkflowTaskScheduled,
+    Temporal.Proto.eventWorkflowTaskStarted,
+    Temporal.Proto.eventWorkflowTaskCompleted,
+    Temporal.Proto.eventWorkflowExecutionCompleted
+  ]
+  for index in [0:history.events.size] do
+    let event := history.events[index]!
+    expect (event.event_id == Int64.ofNat (index + 1) &&
+        event.event_type == expectedTypes[index]!)
+      s!"same-build provenance History event {index + 1} changed"
+  let some first := history.events[0]?
+    | fail "same-build provenance History omitted its start event"
+  let some (.workflow_execution_started_event_attributes started) :=
+      first.attributes
+    | fail "same-build provenance History start attributes changed"
+  expect (started.workflow_id == sameBuildExecution.workflow_id &&
+      started.original_execution_run_id == sameBuildExecution.run_id &&
+      started.first_execution_run_id == sameBuildExecution.run_id &&
+      started.workflow_type.map (·.name) == some sameBuildWorkflowType.name &&
+      started.identity == sameBuildWorkerIdentity)
+    "same-build provenance History start identity changed"
+  let some timer := history.events[4]?
+    | fail "same-build provenance History omitted its Timer start"
+  let some (.timer_started_event_attributes timerStarted) := timer.attributes
+    | fail "same-build provenance History Timer attributes changed"
+  expect (timerStarted.timer_id == "same-build-timer" &&
+      timerStarted.start_to_fire_timeout.map (·.seconds) == some 1)
+    "same-build provenance History Timer identity or duration changed"
+  for index in #[3, 8] do
+    let some completed := history.events[index]?
+      | fail "same-build provenance History omitted a Workflow Task completion"
+    let some (.workflow_task_completed_event_attributes attributes) :=
+        completed.attributes
+      | fail "same-build provenance Workflow Task completion attributes changed"
+    expect (attributes.identity == sameBuildWorkerIdentity)
+      "same-build provenance Workflow Task worker identity changed"
+  let some firstCompletion := history.events[3]?
+    | fail "same-build provenance History omitted its first Workflow Task completion"
+  let some (.workflow_task_completed_event_attributes firstAttributes) :=
+      firstCompletion.attributes
+    | fail "same-build provenance first Workflow Task attributes changed"
+  expect (firstAttributes.sdk_metadata.any fun metadata =>
+      metadata.sdk_name == "temporal-sdk-lean" &&
+        metadata.sdk_version == "0.1.0")
+    "same-build provenance History did not record the producing Lean SDK"
+
+private def testPersistedTimerReplay
+    (label temporalNamespace timerId : String)
+    (execution : Activation.WorkflowExecution)
+    (workflowType : Engine.WireWorkflowType)
+    (encoded : ByteArray) : IO Unit := do
+  let result ← match (timerRegistration timerId).replayClosedProto
+      temporalNamespace execution workflowType encoded {
         maxMessageBytes := 4096
         maxRecursionDepth := 64
       } with
     | .ok result => pure result
     | .error error =>
-        fail s!"persisted SDK Core Timer History failed replay: {repr error}"
+        fail s!"persisted {label} Timer History failed replay: {repr error}"
   expect (result.activationCount == 2 && result.terminalEventId == 10)
-    "persisted Timer History activation or terminal boundary changed"
+    s!"persisted {label} Timer History activation or terminal boundary changed"
   expect (result.finalState.terminalSelected &&
       result.finalState.pendingUpdates.isEmpty)
-    "persisted Timer History did not leave the deterministic frontend settled"
+    s!"persisted {label} Timer History did not leave the deterministic frontend settled"
   expect (result.finalStore.timers.size == 1 &&
       result.finalStore.pendingJobs.isEmpty &&
       Machine.Store.commandPlanSize result.finalStore == 0)
-    "persisted Timer History did not leave the Timer machine store settled"
+    s!"persisted {label} Timer History did not leave the Timer machine store settled"
   match result.finalStore.terminal with
   | .closed close =>
       expect (close.family == .completed && close.eventId == 10)
-        "persisted Timer History terminal machine result changed"
-  | _ => fail "persisted Timer History did not close the terminal machine"
+        s!"persisted {label} Timer History terminal machine result changed"
+  | _ => fail s!"persisted {label} Timer History did not close the terminal machine"
   expect (result.matchedCommands.map (fun matched => matched.eventId) ==
       #[5, 10] &&
       result.matchedCommands.map (fun matched => matched.kind) ==
         #[.startTimer, .completeWorkflow])
-    "persisted Timer History command matches changed"
+    s!"persisted {label} Timer History command matches changed"
 
-private def testChangedWorkflowNondeterminism (encoded : ByteArray) : IO Unit := do
-  match changedRegistration.replayClosedProto "default"
+private def testChangedWorkflowNondeterminism
+    (label temporalNamespace : String)
+    (execution : Activation.WorkflowExecution)
+    (workflowType : Engine.WireWorkflowType)
+    (encoded : ByteArray) : IO Unit := do
+  match changedRegistration.replayClosedProto temporalNamespace
       execution workflowType encoded {
         maxMessageBytes := 4096
         maxRecursionDepth := 64
@@ -232,15 +414,26 @@ private def testChangedWorkflowNondeterminism (encoded : ByteArray) : IO Unit :=
   | .error (.replay (.commandReplay (.commandKindMismatch
       5 0 .scheduleActivity .startTimer))) => pure ()
   | .error error =>
-      fail s!"changed Workflow nondeterminism error changed: {repr error}"
+      fail s!"changed {label} Workflow nondeterminism error changed: {repr error}"
   | .ok _ =>
-      fail "a changed Activity Workflow replayed against persisted Timer History"
+      fail s!"a changed Activity Workflow replayed against persisted {label} Timer History"
 
 def runTests : IO Unit := do
-  let expectedDigest ← testManifest
-  let encoded ← loadHistoryBytes expectedDigest
-  testPersistedTimerReplay encoded
-  testChangedWorkflowNondeterminism encoded
+  let digests ← testManifest
+  let upstream ← loadHistoryBytes
+    "sdk-core-e3f54276-timer.history.pb.hex" 711 digests.upstream
+  testPersistedTimerReplay "SDK Core" "default" "0"
+    upstreamExecution upstreamWorkflowType upstream
+  testChangedWorkflowNondeterminism "SDK Core" "default"
+    upstreamExecution upstreamWorkflowType upstream
+  let sameBuild ← loadHistoryBytes
+    "temporal-sdk-lean-df3508b-timer.history.pb.hex" 1102
+    digests.sameBuild
+  testSameBuildHistoryProvenance sameBuild
+  testPersistedTimerReplay "same-build Lean" "default" "same-build-timer"
+    sameBuildExecution sameBuildWorkflowType sameBuild
+  testChangedWorkflowNondeterminism "same-build Lean" "default"
+    sameBuildExecution sameBuildWorkflowType sameBuild
   IO.println "Temporal persisted History replay conformance tests passed"
 
 end Temporal.Test.SavedHistoryReplay
