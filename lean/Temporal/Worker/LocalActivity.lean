@@ -18,17 +18,25 @@ registry decodes application inputs and encodes application results through
 exact task before returning after completion, timeout, or shutdown. A Workflow
 Task batch may own several such executions concurrently.
 
-Execution is currently synchronous with the Workflow Task. Short retries may
-run locally, while a longer retry is returned as a durable backoff for the
-Workflow layer. The Runtime supplies one FIFO admission owner shared by normal
-and sticky Workflow pollers; its permit is held only by a physical attempt, so
-queueing counts toward Schedule-to-Start and retry backoff releases capacity.
-Cancellation before Worker handoff is represented as distinct batch work and
-produces a Core-compatible marker without admitting or running a body.
-There is not yet a long-Workflow-Task heartbeat owner. Handlers must cooperate
-with the supplied cancellation token: Lean tasks cannot safely preempt
-arbitrary code, and timeout or shutdown ownership waits for the exact body
-task to exit.
+The direct batch path synchronously joins one Engine suspension. Retained
+Workflow execution instead uses a run-local stream that accepts successive work
+deltas across physical Workflow Tasks, reserves each sequence identity once,
+and exposes completions in physical publication order. The Workflow adapter can
+use a safe Engine checkpoint near four-fifths of the Workflow Task timeout to
+request an immediate replacement task without abandoning unresolved Local
+Activities. Disposing the retained session closes the stream and joins its
+exact execution tasks.
+
+Short retries may run locally, while a longer retry is returned as a durable
+backoff for the Workflow layer. The Runtime supplies one FIFO admission owner
+shared by normal and sticky Workflow pollers; its permit is held only by a
+physical attempt, so queueing counts toward Schedule-to-Start and retry backoff
+releases capacity. Cancellation before Worker handoff is represented as
+distinct batch work and produces a Core-compatible marker without admitting or
+running a body. Cancellation after Worker handoff is not yet propagated to
+accepted stream work. Handlers must cooperate with the supplied cancellation
+token: Lean tasks cannot safely preempt arbitrary code, and timeout, disposal,
+or shutdown ownership waits for the exact body task to exit.
 The executor clock is millisecond-granular; positive sub-millisecond protobuf
 durations round upward so a deadline is never observed prematurely.
 -/
@@ -138,7 +146,7 @@ def register
 
 end Registry
 
-/-- Runtime bounds for one synchronous execution owner. -/
+/-- Runtime bounds shared by direct-batch and retained-stream execution owners. -/
 structure Config where
   /-- Hard local bound even when the wire retry policy has no maximum. -/
   maxAttempts : Nat := 100
@@ -935,12 +943,15 @@ def execute
   executeWithWorkflowTime registry none shutdown none request config effects none
 
 /-!
-## Concurrent Workflow Task batches
+## Concurrent batches and retained streams
 
-The Workflow Engine exposes every runnable Local Activity in one suspension.
-This owner starts the whole suspension concurrently, joins every exact task,
-and returns completions in the order in which executions publish their
-results. That order is durable because it becomes marker-command order.
+The direct Workflow Engine path exposes every runnable Local Activity in one
+suspension. Its batch owner starts the whole suspension concurrently, joins
+every exact task, and returns completions in the order in which executions
+publish their results. Retained execution uses the streaming owner below to
+preserve the same publication ordering while completions and later work cross
+physical Workflow Task boundaries. That order is durable because it becomes
+marker-command order.
 -/
 
 private inductive BatchOutcome where
@@ -953,10 +964,96 @@ private structure OwnedBatchTask where
   task : Task (Except IO.Error Unit)
   settlementTask : Task Unit
 
+private structure StreamingOwnedTask where
+  sequence : UInt32
+  owned : OwnedBatchTask
+
+/-- Nonblocking observation of one run-local Local Activity stream. -/
+inductive StreamingPoll where
+  /-- The next completion in physical publication order. -/
+  | completion (completion : Completion)
+  /-- No completion is ready for nonblocking consumption; work may remain. -/
+  | pending
+  /-- Cleanup has completed and the stream is permanently inert. -/
+  | closed
+
+/-- Result of waiting for one stream publication up to an absolute monotonic deadline. -/
+inductive StreamingWait where
+  | completion (completion : Completion)
+  | deadline
+  | closed
+
+/-- Read-only ownership evidence for a run-local Local Activity stream. -/
+structure StreamingSnapshot where
+  acceptedSequences : Array UInt32
+  bufferedSequences : Array UInt32
+  taskCount : Nat
+  inFlight : Nat
+  firstError : Option Error
+  closing : Bool
+  closed : Bool
+deriving BEq, Repr
+
+namespace StreamingSnapshot
+
+/-- Accepted identities are unique and all retained execution counts are bounded. -/
+def valid (snapshot : StreamingSnapshot) : Bool :=
+  snapshot.acceptedSequences.eraseDups.size ==
+      snapshot.acceptedSequences.size &&
+    snapshot.acceptedSequences.all (· != 0) &&
+    snapshot.bufferedSequences.all snapshot.acceptedSequences.contains &&
+    decide (snapshot.inFlight <= snapshot.taskCount) &&
+    (!snapshot.closed || snapshot.closing) &&
+    (!snapshot.closed || snapshot.taskCount == 0) &&
+    (!snapshot.closed || snapshot.inFlight == 0) &&
+    (!snapshot.closed || snapshot.bufferedSequences.isEmpty)
+
+end StreamingSnapshot
+
+private structure StreamingState where
+  acceptedSequences : Array UInt32 := #[]
+  completions : Array Completion := #[]
+  tasks : Array StreamingOwnedTask := #[]
+  inFlight : Nat := 0
+  firstError : Option Error := none
+  closing : Bool := false
+  closed : Bool := false
+  closeError : Option Error := none
+  wake : Temporal.Cancellation
+
+private def StreamingState.snapshot (state : StreamingState) : StreamingSnapshot := {
+  acceptedSequences := state.acceptedSequences
+  bufferedSequences := state.completions.map (·.data.seq)
+  taskCount := state.tasks.size
+  inFlight := state.inFlight
+  firstError := state.firstError
+  closing := state.closing
+  closed := state.closed
+}
+
 /--
-Worker-owned execution for one complete Local Activity suspension. Capturing
-the typed registry here keeps Workflow registration type-erased without
-weakening Local Activity payload validation.
+One run-local owner which accepts deterministic Local Activity work in
+successive Engine suspensions. Its constructor and concrete task custody remain
+private: callers can submit work, observe ordered completions, or close and
+join the exact tasks, but cannot detach an execution.
+-/
+structure StreamingOwner where
+  private mk ::
+  private registry : Registry
+  private admission : Option Temporal.Worker.LocalActivityAdmission.Admission
+  private shutdown : Temporal.Cancellation
+  private config : Config
+  private effects : Effects
+  private abort : Temporal.Cancellation
+  private state : Std.Mutex StreamingState
+  /-- Serializes allocation against the close snapshot without running bodies. -/
+  private submissions : Std.Mutex Unit
+  private closeDone : Temporal.Cancellation
+
+/--
+Worker-owned execution for either a direct Local Activity suspension or one
+retained stream. Capturing the typed registry here keeps Workflow registration
+type-erased without weakening Local Activity payload validation.
 -/
 structure BatchExecutor where
   private mk ::
@@ -965,6 +1062,526 @@ structure BatchExecutor where
       Temporal.Cancellation →
       Temporal.Workflow.Activation.WorkflowTimestamp →
       Array Work → IO (Except Error (Array Completion))
+  private openStreaming :
+    Option Temporal.Worker.LocalActivityAdmission.Admission →
+      Temporal.Cancellation → IO (Except Error StreamingOwner)
+
+namespace StreamingOwner
+
+private def requestOfWork : Work → Request
+  | .execute request | .cancelBeforeStart request => request
+
+private def currentError? (owner : StreamingOwner) : IO (Option Error) :=
+  owner.state.atomically do
+    let state ← get
+    pure state.firstError
+
+private def publishFailure
+    (owner : StreamingOwner) (error : Error) : IO Unit := do
+  let freshWake ← Temporal.Cancellation.create
+  let (wake, won) ← owner.state.atomically do
+    let state ← get
+    if state.closing || state.firstError.isSome then
+      pure (state.wake, false)
+    else
+      set { state with firstError := some error, wake := freshWake }
+      pure (state.wake, true)
+  if won then
+    wake.cancel
+    owner.abort.cancel
+
+private def recordFailure
+    (owner : StreamingOwner) (error : Error) : IO Error := do
+  owner.publishFailure error
+  match ← owner.currentError? with
+  | some firstError => pure firstError
+  | none => pure error
+
+private def shutdownFailure?
+    (owner : StreamingOwner) : IO (Option Error) := do
+  if ← owner.shutdown.isCancelled then
+    some <$> owner.recordFailure .shutdown
+  else
+    pure none
+
+private def publishCompletion
+    (owner : StreamingOwner) (completion : Completion) : IO Unit := do
+  let freshWake ← Temporal.Cancellation.create
+  let (wake, published) ← owner.state.atomically do
+    let state ← get
+    if state.closing || state.firstError.isSome then
+      pure (state.wake, false)
+    else
+      set {
+        state with
+        completions := state.completions.push completion
+        wake := freshWake
+      }
+      pure (state.wake, true)
+  if published then wake.cancel
+
+private def settleTask
+    (owner : StreamingOwner) (result : Except Error Completion) : IO Unit := do
+  let freshWake ← Temporal.Cancellation.create
+  let (wake, publish, abort) ← owner.state.atomically do
+    let state ← get
+    let inFlight := state.inFlight - 1
+    if state.closing then
+      set { state with inFlight }
+      pure (state.wake, false, false)
+    else
+      match result with
+      | .ok completion =>
+          if state.firstError.isSome then
+            set { state with inFlight }
+            pure (state.wake, false, false)
+          else
+            set {
+              state with
+              completions := state.completions.push completion
+              inFlight
+              wake := freshWake
+            }
+            pure (state.wake, true, false)
+      | .error error =>
+          if state.firstError.isSome then
+            set { state with inFlight }
+            pure (state.wake, false, false)
+          else
+            set {
+              state with
+              firstError := some error
+              inFlight
+              wake := freshWake
+            }
+            pure (state.wake, true, true)
+  if publish then wake.cancel
+  if abort then owner.abort.cancel
+
+private def executeRequest
+    (owner : StreamingOwner)
+    (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
+    (origin : ExecutionOrigin)
+    (request : Request)
+    (gate : IO.Promise (Option Unit)) : IO Unit := do
+  let some (some ()) ← IO.wait gate.result? | return ()
+  let result : Except Error Completion ← try
+    executeWithWorkflowTime owner.registry owner.admission owner.shutdown
+      (some owner.abort) request owner.config owner.effects (some workflowTime)
+        (some origin)
+  catch _ =>
+    pure (.error .batchTaskFailure)
+  try
+    owner.settleTask result
+  catch _ =>
+    owner.abort.cancel
+
+private def allocateTask
+    (owner : StreamingOwner)
+    (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
+    (origin : ExecutionOrigin)
+    (request : Request) : IO (Except Error OwnedBatchTask) := do
+  let allocated : Except IO.Error OwnedBatchTask ← try
+    let gate : IO.Promise (Option Unit) ← IO.Promise.new
+    let settled ← Temporal.Cancellation.create
+    let task ← IO.asTask
+      (executeRequest owner workflowTime origin request gate)
+      Task.Priority.default
+    let settlementTask ← BaseIO.mapTask
+      (prio := Task.Priority.default) (sync := false)
+      (fun _ => settled.cancel) task
+    pure (Except.ok { gate, settled, task, settlementTask })
+  catch error =>
+    pure (Except.error error)
+  match allocated with
+  | .ok owned => pure (.ok owned)
+  | .error _ => pure (.error .spawnFailure)
+
+private def invalidSequenceBatch? (requests : Array Request) : Option Error :=
+  if requests.any (fun request => request.seq == 0) then
+    some (.invalidRequest "Local Activity stream sequence must be positive")
+  else if (requests.map (fun (request : Request) => request.seq)).eraseDups.size !=
+      requests.size then
+    some (.invalidRequest
+      "Local Activity stream submission repeated a sequence")
+  else
+    none
+
+private def reserve
+    (owner : StreamingOwner) (requests : Array Request) :
+    IO (Except Error Unit) := do
+  let result : Except Error Unit ← owner.state.atomically do
+    let state ← get
+    match state.firstError with
+    | some error => pure (.error error)
+    | none =>
+        if state.closing then
+          pure (.error .shutdown)
+        else if let some error := invalidSequenceBatch? requests then
+          pure (.error error)
+        else if requests.any fun request =>
+            state.acceptedSequences.contains request.seq then
+          pure (.error (.invalidRequest
+            "Local Activity stream sequence was already accepted"))
+        else
+          set {
+            state with
+            acceptedSequences := state.acceptedSequences ++
+              requests.map (fun (request : Request) => request.seq)
+          }
+          pure (.ok ())
+  match result with
+  | .ok () => pure (.ok ())
+  | .error error =>
+      if error == .shutdown then
+        pure (.error error)
+      else
+        pure (.error (← owner.recordFailure error))
+
+private def appendOwnedTask
+    (owner : StreamingOwner) (owned : StreamingOwnedTask) :
+    IO (Except Error Unit) :=
+  owner.state.atomically do
+    let state ← get
+    match state.firstError with
+    | some error => pure (.error error)
+    | none =>
+        if state.closing then
+          pure (.error .shutdown)
+        else
+          set {
+            state with
+            tasks := state.tasks.push owned
+            inFlight := state.inFlight + 1
+          }
+          pure (.ok ())
+
+private def submitOwned
+    (owner : StreamingOwner)
+    (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
+    (work : Array Work) : IO (Except Error Unit) := do
+  match ← owner.currentError? with
+  | some error => return .error error
+  | none => pure ()
+  if ← cancellationRequested owner.shutdown (some owner.abort) then
+    return .error (← owner.recordFailure .shutdown)
+  if work.isEmpty then
+    let closed ← owner.state.atomically do
+      let state ← get
+      pure state.closing
+    return if closed then .error .shutdown else .ok ()
+  let requests := work.map requestOfWork
+  match ← owner.reserve requests with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let origin ← match ← captureExecutionOrigin owner.effects with
+    | .ok origin => pure origin
+    | .error error =>
+        return .error (← owner.recordFailure error)
+  -- Preserve action precedence for synthetic pre-dispatch cancellation before
+  -- allowing any executable request from this submission to start.
+  let mut executable : Array Request := #[]
+  for item in work do
+    match item with
+    | .execute request => executable := executable.push request
+    | .cancelBeforeStart request =>
+        match ← cancelBeforeStart owner.effects workflowTime origin request with
+        | .ok completion => owner.publishCompletion completion
+        | .error error =>
+            return .error (← owner.recordFailure error)
+  let mut allocated : Array StreamingOwnedTask := #[]
+  let mut allocationError : Option Error := none
+  for request in executable do
+    if allocationError.isNone then
+      match ← owner.allocateTask workflowTime origin request with
+      | .error error => allocationError := some error
+      | .ok owned =>
+          let retained : StreamingOwnedTask := {
+            sequence := request.seq
+            owned
+          }
+          match ← owner.appendOwnedTask retained with
+          | .ok () => allocated := allocated.push retained
+          | .error error =>
+              owned.gate.resolve none
+              discard <| IO.wait owned.task
+              discard <| IO.wait owned.settlementTask
+              allocationError := some error
+  match allocationError with
+  | some error =>
+      let error ← owner.recordFailure error
+      for retained in allocated do retained.owned.gate.resolve (some ())
+      pure (.error error)
+  | none =>
+      for retained in allocated do retained.owned.gate.resolve (some ())
+      match ← owner.currentError? with
+      | some error => pure (.error error)
+      | none => pure (.ok ())
+
+/--
+Accept one deterministic work delta. Sequence identities are reserved across
+the whole run before effects begin, so a repeated submission can never execute
+the same Local Activity twice.
+-/
+def submit
+    (owner : StreamingOwner)
+    (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
+    (work : Array Work) : IO (Except Error Unit) :=
+  owner.submissions.atomically do
+    owner.submitOwned workflowTime work
+
+private inductive Observation where
+  | completion
+      (completion : Completion) (task : Option StreamingOwnedTask)
+  | closed
+  | wait (wake : Temporal.Cancellation)
+
+private inductive LifecycleView where
+  | active
+  | closed
+
+private def lifecycleView
+    (owner : StreamingOwner) : IO (Except Error LifecycleView) :=
+  owner.state.atomically do
+    let state ← get
+    match state.firstError with
+    | some error => pure (.error error)
+    | none => pure (.ok (if state.closed then .closed else .active))
+
+private def observe
+    (owner : StreamingOwner) (settledOnly : Bool := false) :
+    IO (Except Error Observation) :=
+  owner.state.atomically do
+    let state ← get
+    match state.firstError with
+    | some error => pure (.error error)
+    | none =>
+        match state.completions[0]? with
+        | some completion =>
+            let task := state.tasks.find? fun retained =>
+              retained.sequence == completion.data.seq
+            let settlementWake ←
+              if !settledOnly then
+                pure none
+              else
+                match task with
+                | none => pure none
+                | some retained =>
+                    if (← IO.hasFinished retained.owned.task) &&
+                        (← IO.hasFinished retained.owned.settlementTask) then
+                      pure none
+                    else
+                      pure (some retained.owned.settled)
+            match settlementWake with
+            | some wake => pure (.ok (.wait wake))
+            | none =>
+              set {
+                state with
+                completions :=
+                  state.completions.extract 1 state.completions.size
+              }
+              pure (.ok (.completion completion task))
+        | none =>
+            if state.closed then
+              pure (.ok .closed)
+            else
+              pure (.ok (.wait state.wake))
+
+private def reapConsumedTask
+    (owner : StreamingOwner) (task : Option StreamingOwnedTask) :
+    IO (Except Error Unit) := do
+  let some retained := task | return .ok ()
+  let taskResult ← IO.wait retained.owned.task
+  discard <| IO.wait retained.owned.settlementTask
+  let failure ← match taskResult with
+    | .error _ => some <$> owner.recordFailure .batchTaskFailure
+    | .ok () => pure none
+  owner.state.atomically do
+    modify fun state => {
+      state with
+      tasks := state.tasks.filter (·.sequence != retained.sequence)
+    }
+  match failure with
+  | some error => pure (.error error)
+  | none =>
+      match ← owner.currentError? with
+      | some error => pure (.error error)
+      | none => pure (.ok ())
+
+/-- Poll for exactly one completion without waiting. -/
+def poll (owner : StreamingOwner) : IO (Except Error StreamingPoll) := do
+  match ← owner.lifecycleView with
+  | .error error => return .error error
+  | .ok .closed => return .ok .closed
+  | .ok .active => pure ()
+  if let some error ← owner.shutdownFailure? then return .error error
+  match ← owner.observe (settledOnly := true) with
+  | .error error => pure (.error error)
+  | .ok (.completion completion task) =>
+      match ← owner.reapConsumedTask task with
+      | .error error => pure (.error error)
+      | .ok () => pure (.ok (.completion completion))
+  | .ok .closed => pure (.ok .closed)
+  | .ok (.wait _) => pure (.ok .pending)
+
+/-- Read the monotonic clock used by this owner and its absolute deadlines. -/
+def nowMilliseconds (owner : StreamingOwner) : IO (Except Error Nat) := do
+  if let some error ← owner.shutdownFailure? then return .error error
+  match ← owner.currentError? with
+  | some error => return .error error
+  | none => pure ()
+  match ← now owner.effects with
+  | .ok current =>
+      match ← owner.currentError? with
+      | some error => pure (.error error)
+      | none => pure (.ok current)
+  | .error error => pure (.error (← owner.recordFailure error))
+
+private partial def waitUntilLoop
+    (owner : StreamingOwner) (deadlineMilliseconds : Nat) :
+    IO (Except Error StreamingWait) := do
+  match ← owner.lifecycleView with
+  | .error error => return .error error
+  | .ok .closed => return .ok .closed
+  | .ok .active => pure ()
+  if let some error ← owner.shutdownFailure? then return .error error
+  let current ← match ← now owner.effects with
+    | .ok current => pure current
+    | .error error => return .error (← owner.recordFailure error)
+  -- Errors and terminal cleanup which linearize during the clock read still
+  -- take precedence over an expired deadline.
+  match ← owner.lifecycleView with
+  | .error error => return .error error
+  | .ok .closed => return .ok .closed
+  | .ok .active => pure ()
+  if current >= deadlineMilliseconds then return .ok .deadline
+  match ← owner.observe (settledOnly := true) with
+  | .error error => return .error error
+  | .ok (.completion completion task) =>
+      match ← owner.reapConsumedTask task with
+      | .error error => return .error error
+      | .ok () => return .ok (.completion completion)
+  | .ok .closed => return .ok .closed
+  | .ok (.wait wake) =>
+      let selected : Except IO.Error Unit ← try
+        let timer ← (Std.Async.Sleep.mk (Std.Time.Millisecond.Offset.ofNat
+          (deadlineMilliseconds - current))).block
+        discard <| (Std.Async.Selectable.one #[
+          Std.Async.Selectable.case wake.selector fun _ => pure (),
+          Std.Async.Selectable.case owner.shutdown.selector fun _ => pure (),
+          Std.Async.Selectable.case timer.selector fun _ => pure ()
+        ]).block
+        pure (Except.ok ())
+      catch error => pure (Except.error error)
+      match selected with
+      | .ok () => waitUntilLoop owner deadlineMilliseconds
+      | .error _ =>
+          pure (.error (← owner.recordFailure .timerFailure))
+
+/-- Wait for one completion or an absolute monotonic deadline. -/
+def waitUntil
+    (owner : StreamingOwner) (deadlineMilliseconds : Nat) :
+    IO (Except Error StreamingWait) :=
+  waitUntilLoop owner deadlineMilliseconds
+
+private inductive CloseDecision where
+  | owner (tasks : Array StreamingOwnedTask) (wake : Temporal.Cancellation)
+  | wait
+  | done (error : Option Error)
+
+private def claimClose (owner : StreamingOwner) : IO CloseDecision :=
+  owner.submissions.atomically do
+    let freshWake ← Temporal.Cancellation.create
+    owner.state.atomically do
+      let state ← get
+      if state.closed then
+        pure (.done state.closeError)
+      else if state.closing then
+        pure .wait
+      else
+        set {
+          state with
+          completions := #[]
+          closing := true
+          wake := freshWake
+        }
+        pure (.owner state.tasks state.wake)
+
+private def closeResult (owner : StreamingOwner) : IO (Except Error Unit) :=
+  owner.state.atomically do
+    let state ← get
+    if !state.closed then
+      pure (.error .batchTaskFailure)
+    else
+      match state.closeError with
+      | some error => pure (.error error)
+      | none => pure (.ok ())
+
+/--
+Cancel the stream and join every exact outer and settlement task. The first
+caller owns cleanup; concurrent and later callers observe the same sticky
+result.
+-/
+def cancelAndJoin (owner : StreamingOwner) : IO (Except Error Unit) := do
+  match ← owner.claimClose with
+  | .done (some error) => pure (.error error)
+  | .done none => pure (.ok ())
+  | .wait =>
+      owner.closeDone.wait
+      owner.closeResult
+  | .owner tasks wake =>
+      wake.cancel
+      owner.abort.cancel
+      let mut joinFailure := false
+      for retained in tasks do retained.owned.gate.resolve (some ())
+      for retained in tasks do
+        match ← IO.wait retained.owned.task with
+        | .ok () => pure ()
+        | .error _ => joinFailure := true
+        discard <| IO.wait retained.owned.settlementTask
+      let (error, finalWake) ← owner.state.atomically do
+        let state ← get
+        let error := match state.firstError with
+          | some error => some error
+          | none => if joinFailure || state.inFlight != 0 then
+              some .batchTaskFailure else none
+        set {
+          state with
+          tasks := #[]
+          inFlight := 0
+          closed := true
+          closeError := error
+        }
+        pure (error, state.wake)
+      finalWake.cancel
+      owner.closeDone.cancel
+      match error with
+      | some error => pure (.error error)
+      | none => pure (.ok ())
+
+/-- Inspect immutable ownership evidence without exposing task handles. -/
+def snapshot (owner : StreamingOwner) : IO StreamingSnapshot :=
+  owner.state.atomically do
+    let state ← get
+    pure state.snapshot
+
+private def create
+    (registry : Registry) (config : Config) (effects : Effects)
+    (admission : Option Temporal.Worker.LocalActivityAdmission.Admission)
+    (shutdown : Temporal.Cancellation) : IO (Except Error StreamingOwner) := do
+  if let some error := configError? config then return .error error
+  if ← shutdown.isCancelled then return .error .shutdown
+  let abort ← Temporal.Cancellation.create
+  let wake ← Temporal.Cancellation.create
+  let closeDone ← Temporal.Cancellation.create
+  let state ← Std.Mutex.new ({ wake } : StreamingState)
+  let submissions ← Std.Mutex.new ()
+  pure (.ok {
+    registry, admission, shutdown, config, effects, abort, state, submissions,
+    closeDone
+  })
+
+end StreamingOwner
 
 namespace BatchExecutor
 
@@ -1122,6 +1739,22 @@ def ofRegistry
     (config : Config := {})
     (effects : Effects := {}) : BatchExecutor :=
   .mk (executeOwnedBatch registry config effects)
+    (StreamingOwner.create registry config effects)
+
+/-- Open one run-local completion stream without shared Worker admission. -/
+def openStream
+    (executor : BatchExecutor)
+    (shutdown : Temporal.Cancellation) :
+    IO (Except Error StreamingOwner) :=
+  executor.openStreaming none shutdown
+
+/-- Open one run-local completion stream under shared Worker admission. -/
+def openStreamWithAdmission
+    (executor : BatchExecutor)
+    (admission : Temporal.Worker.LocalActivityAdmission.Admission)
+    (shutdown : Temporal.Cancellation) :
+    IO (Except Error StreamingOwner) :=
+  executor.openStreaming (some admission) shutdown
 
 /-- Execute Engine-owned Local Activity work, including queued cancellation. -/
 def executeWork

@@ -14,6 +14,13 @@ private def awaitSignal (signal : IO.Promise (Option Unit)) : IO Unit := do
 private abbrev EventType :=
   _root_.temporal.api.enums.v1.EventType
 
+private abbrev WorkerService := Temporal.WorkerClient.Service
+private abbrev WorkflowCompletionRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest
+
+private def pollCancelled : Temporal.WorkerClient.Error :=
+  .transport (.rpc (Grpc.Status.error .cancelled "poll cancelled"))
+
 private def event (eventId : Int64) (eventType : EventType) :
     History.Event := {
   event_id := eventId
@@ -33,6 +40,7 @@ private def currentTask : History.WorkflowTask := {
       event 1 Temporal.Proto.eventWorkflowExecutionStarted with
       attributes := some (.workflow_execution_started_event_attributes {
         attempt := 1
+        workflow_task_timeout := some { seconds := 10 }
       })
     },
     {
@@ -120,6 +128,83 @@ private def queuedCancellationRegistration : Registered Unit Unit := {
     LocalActivity.cancel handle
     let _ ← LocalActivity.await handle
     Workflow.quiesce
+}
+
+private def heartbeatLocalActivityRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let _ ← Timer.start {
+      timer_id := "before-local-activity"
+      start_to_fire_timeout := some { seconds := 30 }
+    }
+    let _ ← LocalActivity.executeOnce (localActivityRequest
+      (activityId := "heartbeat-local-activity"))
+    Workflow.quiesce
+}
+
+private def heartbeatInitialTask : History.WorkflowTask := {
+  currentTask with
+  history := some { events := #[
+    {
+      event 1 Temporal.Proto.eventWorkflowExecutionStarted with
+      attributes := some (.workflow_execution_started_event_attributes {
+        attempt := 1
+        workflow_task_timeout := some { nanos := 50_000_000 }
+      })
+    },
+    {
+      event 2 Temporal.Proto.eventWorkflowTaskScheduled with
+      attributes := some (.workflow_task_scheduled_event_attributes {
+        attempt := 1
+      })
+    },
+    {
+      event 3 Temporal.Proto.eventWorkflowTaskStarted with
+      event_time := some { seconds := 1_700_000_000 }
+      attributes := some (.workflow_task_started_event_attributes {
+        scheduled_event_id := 2
+      })
+    }
+  ] }
+}
+
+private def heartbeatIncrementalTask : History.WorkflowTask := {
+  heartbeatInitialTask with
+  task_token := ByteArray.mk #[0x02]
+  previous_started_event_id := 3
+  started_event_id := 7
+  history := some { events := #[
+    {
+      event 4 Temporal.Proto.eventWorkflowTaskCompleted with
+      attributes := some (.workflow_task_completed_event_attributes {
+        scheduled_event_id := 2
+        started_event_id := 3
+        sdk_metadata := some { core_used_flags := #[1] }
+      })
+    },
+    {
+      event 5 Temporal.Proto.eventTimerStarted with
+      attributes := some (.timer_started_event_attributes {
+        timer_id := "before-local-activity"
+        start_to_fire_timeout := some { seconds := 30 }
+        workflow_task_completed_event_id := 4
+      })
+    },
+    {
+      event 6 Temporal.Proto.eventWorkflowTaskScheduled with
+      attributes := some (.workflow_task_scheduled_event_attributes {
+        attempt := 1
+      })
+    },
+    {
+      event 7 Temporal.Proto.eventWorkflowTaskStarted with
+      event_time := some { seconds := 1_700_000_001 }
+      attributes := some (.workflow_task_started_event_attributes {
+        scheduled_event_id := 6
+      })
+    }
+  ] }
 }
 
 private def retainedLocalActivityRegistration : Registered Unit Unit := {
@@ -357,6 +442,8 @@ private def testSuccessfulAdaptation : IO Unit := do
     temporalNamespace := "default"
     frontend
   }
+  if installed.requiresRetainedWorkflowTasks then
+    fail "Workflow handler without Local Activities required retained execution"
   match ← installed.handle currentTask with
   | .ok reply =>
       unless reply.commands.isEmpty && reply.messages.isEmpty &&
@@ -385,6 +472,8 @@ private def testDrivenLocalActivityAdaptation : IO Unit := do
     frontend := localActivityRegistration.frontend
     localActivities := some executor
   }
+  unless installed.requiresRetainedWorkflowTasks do
+    fail "Local Activity handler omitted its retained-execution requirement"
   let admission ← match ←
       Temporal.Worker.LocalActivityAdmission.Admission.create 1 with
     | .ok admission => pure admission
@@ -498,6 +587,47 @@ private def testQueuedCancellationLiveDriveAndReplay : IO Unit := do
   unless (← bodyCalls.atomically get) == 0 &&
       (← beforeStartCalls.atomically get) == 0 do
     fail "queued cancellation replay dispatched Local Activity execution"
+
+private def testExpiredHeartbeatConsumesQueuedCancellation : IO Unit := do
+  let bodyCalls ← IO.mkRef (0 : Nat)
+  let beforeStartCalls ← IO.mkRef (0 : Nat)
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun input _ _ => do
+          bodyCalls.modify (· + 1)
+          pure (.ok input)) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (effects := {
+      nowMilliseconds := pure 100
+      wallTime := pure { seconds := 1_800_000_000 }
+      beforeStart := fun _ => beforeStartCalls.modify (· + 1)
+    })
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := queuedCancellationRegistration.frontend
+    localActivities := some executor
+  }
+  let some start := installed.startRetainedWithContext?
+    | fail "queued cancellation fixture omitted retained execution"
+  let shutdown ← Temporal.Cancellation.create
+  let started ← match ← start {
+      task := heartbeatInitialTask
+      shutdown
+      ingestionTimeMilliseconds := 1
+    } with
+    | .ok started => pure started
+    | .error _ =>
+        fail "expired heartbeat rejected a ready queued cancellation"
+  unless started.reply.commands.size == 1 &&
+      started.reply.commands[0]!.command_type ==
+        Temporal.Proto.commandRecordMarker do
+    fail "expired heartbeat lost the queued cancellation marker"
+  unless (← bodyCalls.get) == 0 && (← beforeStartCalls.get) == 0 do
+    fail "expired heartbeat dispatched a pre-cancelled Local Activity"
+  started.retained.dispose
 
 private def testLocalActivityFailureBoundary : IO Unit := do
   let applicationExecutor :=
@@ -683,6 +813,193 @@ private def testRetainedAdaptationPublication : IO Unit := do
   | .ok _ => pure ()
   | .error _ => fail "published retained candidate was not cache-visible"
 
+private def testRetainedLocalActivityHeartbeat : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let release : IO.Promise (Option Unit) ← IO.Promise.new
+  let calls ← IO.mkRef 0
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun input _ _ => do
+          calls.modify (· + 1)
+          entered.resolve (some ())
+          awaitSignal release
+          pure (.ok input)) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (config := { pollIntervalMilliseconds := 1 })
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := heartbeatLocalActivityRegistration.frontend
+    localActivities := some executor
+  }
+  let some start := installed.startRetainedWithContext?
+    | fail "heartbeat handler omitted contextual retained start"
+  let shutdown ← Temporal.Cancellation.create
+  let started ← match ← start { task := heartbeatInitialTask, shutdown } with
+    | .ok started => pure started
+    | .error _ => fail "Local Activity heartbeat start failed"
+  awaitSignal entered
+  unless started.reply.forceCreateNewWorkflowTask &&
+      started.reply.commands.size == 1 &&
+      started.reply.coreUsedFlags == #[1] do
+    fail "heartbeat checkpoint omitted its command, force flag, or Core flag"
+  let some checkpointCommand := started.reply.commands[0]?
+    | fail "heartbeat checkpoint command was missing"
+  match checkpointCommand.attributes with
+  | some (.start_timer_command_attributes attributes) =>
+      unless attributes.timer_id == "before-local-activity" do
+        fail "heartbeat checkpoint changed the preceding Timer command"
+  | _ => fail "heartbeat checkpoint did not carry the preceding Timer command"
+  unless (← calls.get) == 1 do
+    fail "heartbeat checkpoint duplicated Local Activity execution"
+
+  started.publish
+  release.resolve (some ())
+  let some advance := started.retained.advanceWithContext?
+    | fail "heartbeat session omitted contextual retained advance"
+  let finished ← match ← advance {
+      task := heartbeatIncrementalTask, shutdown } with
+    | .ok attempt => pure attempt
+    | .error _ => fail "replacement Workflow Task failed"
+  let completion ← localActivityMarker finished.reply
+  unless completion.data.seq == 2 &&
+      completion.data.activity_id == "heartbeat-local-activity" do
+    fail "replacement Workflow Task changed the retained Local Activity marker"
+  unless (← calls.get) == 1 do
+    fail "replacement Workflow Task redispatched an owned Local Activity"
+  finished.publish
+  started.retained.dispose
+
+private def testRuntimeRetainsHeartbeatOwnerAcrossStickyPoll : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let release : IO.Promise (Option Unit) ← IO.Promise.new
+  let deliverReplacement : IO.Promise (Option Unit) ← IO.Promise.new
+  let firstSettled : IO.Promise (Option Bool) ← IO.Promise.new
+  let secondCompleted : IO.Promise (Option Unit) ← IO.Promise.new
+  let normalRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let stickyRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyCalls ← IO.mkRef (0 : Nat)
+  let normalCalls ← IO.mkRef (0 : Nat)
+  let stickyCalls ← IO.mkRef (0 : Nat)
+  let resets ← IO.mkRef (0 : Nat)
+  let completions ← IO.mkRef (#[] : Array WorkflowCompletionRequest)
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun input _ cancellation => do
+          bodyCalls.modify (· + 1)
+          entered.resolve (some ())
+          while !(← release.isResolved) &&
+              !(← cancellation.isCancelled) do
+            IO.sleep 0
+          pure (.ok input)) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (config := { pollIntervalMilliseconds := 1 })
+  let workflowHandler := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := heartbeatLocalActivityRegistration.frontend
+    localActivities := some executor
+  }
+  let handlers := Temporal.Worker.Runtime.Handlers.ofWorkflowHandler
+    workflowHandler (some #["AdapterWorkflow"])
+  let pollWorkflow := fun cancellation request => do
+    let some queue := request.task_queue
+      | return .error (.transport .actionFailed)
+    if queue.kind == Temporal.Proto.taskQueueKindNormal then
+      let call ← normalCalls.modifyGet fun value => (value, value + 1)
+      if call == 0 then
+        pure (.ok (some heartbeatInitialTask))
+      else
+        normalRepoll.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error pollCancelled)
+    else
+      let call ← stickyCalls.modifyGet fun value => (value, value + 1)
+      if call == 0 then
+        awaitSignal deliverReplacement
+        pure (.ok (some heartbeatIncrementalTask))
+      else
+        stickyRepoll.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error pollCancelled)
+  let service : WorkerService := {
+    pollWorkflowTask := pollWorkflow
+    pollActivityTask := fun cancellation _ => do
+      Temporal.Cancellation.wait cancellation
+      pure (.error pollCancelled)
+    completeWorkflowTask := fun request => do
+      let index ← completions.modifyGet fun requests =>
+        (requests.size, requests.push request)
+      if index == 0 then firstSettled.resolve (some true)
+      else if index == 1 then secondCompleted.resolve (some ())
+      else fail "heartbeat runtime completed an unexpected Workflow Task"
+      pure (.ok {})
+    resetStickyTaskQueue := fun _ => do
+      resets.modify (· + 1)
+      pure (.ok ())
+    respondQueryTaskCompleted := fun _ => pure (.ok ())
+    shutdownWorker := fun _ => pure (.ok ())
+    failWorkflowTask := fun _ => do
+      firstSettled.resolve (some false)
+      pure (.ok ())
+    completeActivityTask := fun _ => pure (.ok ())
+    failActivityTask := fun _ => pure (.ok ())
+    cancelActivityTask := fun _ => pure (.ok ())
+    heartbeatActivityTask := fun _ => pure (.ok {})
+    getHistoryPage := fun _ _ =>
+      fail "heartbeat runtime unexpectedly fetched full History"
+  }
+  let configured := Temporal.Worker.Runtime.Runtime.createForTest service
+    "default" "normal-queue" "heartbeat-worker" handlers
+    (maxConcurrentWorkflowTasks := 2)
+    (sticky := some {
+      taskQueue := "sticky-heartbeat-worker"
+      maxCachedWorkflows := 2
+      scheduleToStartTimeoutSeconds := 5
+      pollerCount := 1
+    })
+    (maxConcurrentLocalActivities := 1)
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"heartbeat Runtime failed to start: {repr error}"
+  awaitSignal entered
+  let some (some accepted) ← IO.wait firstSettled.result?
+    | fail "heartbeat Runtime dropped its first settlement signal"
+  unless accepted do
+    fail "heartbeat Runtime failed its forced checkpoint locally"
+  awaitSignal normalRepoll
+  release.resolve (some ())
+  deliverReplacement.resolve (some ())
+  awaitSignal secondCompleted
+  awaitSignal stickyRepoll
+  let requests ← completions.get
+  unless requests.size == 2 &&
+      requests[0]!.task_token == heartbeatInitialTask.task_token &&
+      requests[1]!.task_token == heartbeatIncrementalTask.task_token do
+    fail "heartbeat Runtime changed or duplicated Workflow Task ownership"
+  unless requests[0]!.force_create_new_workflow_task &&
+      requests[0]!.sticky_attributes.isSome &&
+      requests[0]!.commands.size == 1 &&
+      requests[0]!.commands[0]!.command_type ==
+        Temporal.Proto.commandStartTimer do
+    fail "heartbeat Runtime changed its forced sticky checkpoint"
+  unless requests[1]!.commands.size == 1 &&
+      requests[1]!.commands[0]!.command_type ==
+        Temporal.Proto.commandRecordMarker do
+    fail "heartbeat replacement omitted its Local Activity marker"
+  unless (← bodyCalls.get) == 1 do
+    fail "heartbeat replacement redispatched its retained Local Activity"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"heartbeat Runtime failed to close: {repr error}"
+  unless (← resets.get) == 1 do
+    fail "heartbeat Runtime did not reset its one retained run on close"
+
 private def testDrivenRetainedLocalActivityTransactionality : IO Unit := do
   let calls ← IO.mkRef (#[] : Array String)
   let failExecutionClock ← IO.mkRef false
@@ -736,28 +1053,38 @@ private def testDrivenRetainedLocalActivityTransactionality : IO Unit := do
   | .error _ => fail "retained Local Activity executor failure changed channel"
   | .ok _ => fail "retained Local Activity executor failure produced a candidate"
   failExecutionClock.set false
-  let candidate ← match ← advance { task := delta, shutdown } with
+  match ← advance { task := delta, shutdown } with
+  | .error (.taskFailure _) => pure ()
+  | .error _ => fail "disposed Local Activity owner changed failure channel"
+  | .ok _ => fail "disposed Local Activity owner was reused after failure"
+
+  calls.set #[]
+  let restarted ← match ← start { task := currentTask, shutdown } with
+    | .ok started => pure started
+    | .error _ => fail "fresh retained Local Activity replay failed"
+  let restartedMarker ← localActivityMarkerAttributes restarted.reply
+  let restartedDelta := localActivityIncrementalTask restartedMarker
+  let some restartedAdvance := restarted.retained.advanceWithContext?
+    | fail "fresh retained session omitted contextual advance"
+  let candidate ← match ← restartedAdvance {
+      task := restartedDelta, shutdown } with
     | .ok candidate => pure candidate
-    | .error _ => fail "retained Local Activity retry did not use the old session"
+    | .error _ => fail "fresh retained Local Activity advance failed"
   let secondCompletion ← localActivityMarker candidate.reply
   unless secondCompletion.data.seq == 2 &&
       secondCompletion.data.activity_id == "adapter-local-activity-2" do
     fail "retained advance changed its second Local Activity marker"
-  match ← advance { task := delta, shutdown } with
-  | .ok _ => pure ()
-  | .error _ => fail "unpublished driven candidate became session-visible"
   candidate.publish
-  match ← advance { task := delta, shutdown } with
+  match ← restartedAdvance { task := restartedDelta, shutdown } with
   | .error (.taskFailure _) => pure ()
   | .error _ => fail "published driven session changed failure channel"
   | .ok _ => fail "published driven session accepted its old History delta"
   unless (← calls.get) == #[
       "adapter-local-activity-1",
-      "adapter-local-activity-2",
-      "adapter-local-activity-2",
       "adapter-local-activity-2"
     ] do
-    fail "retained Local Activity attempts crossed a failed or unpublished session"
+    fail "fresh retained Local Activity owner duplicated physical execution"
+  restarted.retained.dispose
 
 private def testProtocolMessageAdaptation : IO Unit := do
   let request := updateRequest "update-1"
@@ -999,13 +1326,15 @@ private def testWorkflowRegistryExactInvocation : IO Unit := do
       (countingHandler alphaCalls)
     | fail "the first probe handler registration was rejected"
   let some registry := alpha.registerOpaqueHandler? "BetaWorkflow"
-      (countingHandler betaCalls)
+      { countingHandler betaCalls with requiresRetainedWorkflowTasks := true }
     | fail "the second probe handler registration was rejected"
   let some assembled :=
       registry.workflowOnlyHandlersForNamespace? "default"
     | fail "the probe registry rejected its authoritative namespace"
   unless assembled.startRetained?.isNone do
     fail "opaque Workflow handlers were advertised as retained sessions"
+  unless assembled.requiresRetainedWorkflowTasks do
+    fail "Workflow registry dropped an opaque handler's retention requirement"
 
   for malformed in #[
       { currentTask with workflow_type := none },
@@ -1047,9 +1376,12 @@ def run : IO Unit := do
   testSuccessfulAdaptation
   testDrivenLocalActivityAdaptation
   testQueuedCancellationLiveDriveAndReplay
+  testExpiredHeartbeatConsumesQueuedCancellation
   testLocalActivityFailureBoundary
   testLocalActivityObservesWorkerShutdown
   testRetainedAdaptationPublication
+  testRetainedLocalActivityHeartbeat
+  testRuntimeRetainsHeartbeatOwnerAcrossStickyPoll
   testDrivenRetainedLocalActivityTransactionality
   testProtocolMessageAdaptation
   testPatchCapabilityAdaptation

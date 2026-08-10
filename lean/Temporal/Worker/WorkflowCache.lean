@@ -129,6 +129,12 @@ def execution (lease : Lease Session) : Execution :=
 
 end Lease
 
+/-- One exact session value removed from cache ownership. -/
+structure OwnedEviction (Session : Type) where
+  execution : Execution
+  session : Session
+deriving BEq, Repr
+
 /-- Successful acquisition of a hit or a newly reserved vacant slot. -/
 structure Acquisition (Session : Type) where
   lease : Lease Session
@@ -142,6 +148,23 @@ inductive BeginResult (Session : Type) where
   /-- A new execution found every bounded slot owned by another lease. -/
   | saturated
   /-- Closing has linearized and no new lease may be issued. -/
+  | closed
+
+/--
+An acquisition which transfers every LRU-evicted session value to the caller.
+This is the resource-owning counterpart of `Acquisition`.
+-/
+structure OwnedAcquisition (Session : Type) where
+  lease : Lease Session
+  /-- `some` for a cache hit and `none` for a vacant reserved slot. -/
+  session : Option Session
+  /-- Exact available LRU entries removed to reserve this slot. -/
+  evicted : Array (OwnedEviction Session) := #[]
+
+/-- Resource-owning counterpart of `BeginResult`. -/
+inductive OwnedBeginResult (Session : Type) where
+  | acquired (acquisition : OwnedAcquisition Session)
+  | saturated
   | closed
 
 /-- A read-only lookup never reserves capacity or evicts another execution. -/
@@ -169,14 +192,14 @@ def create (capacity : Nat) : IO (Except Error (Cache Session)) := do
 
 private inductive BeginDecision (Session : Type) where
   | acquired (leaseId : Nat) (session : Option Session)
-      (evicted : Array Execution)
+      (evicted : Array (OwnedEviction Session))
   | wait (wake : IO.Promise Unit)
   | saturated
   | closed
 
-private partial def beginLoop
+private partial def beginOwnedLoop
     (cache : Cache Session) (execution : Execution) :
-    IO (Except Error (BeginResult Session)) := do
+    IO (Except Error (OwnedBeginResult Session)) := do
   let freshWake : IO.Promise Unit ← IO.Promise.new
   let decision : Except Error (BeginDecision Session) ←
       cache.state.atomically do
@@ -241,7 +264,10 @@ private partial def beginLoop
               if !candidate.valid then
                 return .error (.invariantViolation "LRU cache acquisition")
               set candidate
-              pure (.ok (.acquired leaseId none #[least.execution]))
+              pure (.ok (.acquired leaseId none #[{
+                execution := least.execution
+                session := least.session
+              }]))
   match decision with
   | .error error => pure (.error error)
   | .ok .closed => pure (.ok .closed)
@@ -255,7 +281,17 @@ private partial def beginLoop
   | .ok (.wait wake) =>
       let some () ← IO.wait wake.result?
         | return .error (.waiterDropped execution)
-      beginLoop cache execution
+      beginOwnedLoop cache execution
+
+/--
+Acquire one exact execution and transfer ownership of every displaced LRU
+session to the caller. Same-run contention and saturation semantics are
+identical to `begin`.
+-/
+def beginOwned
+    (cache : Cache Session) (execution : Execution) :
+    IO (Except Error (OwnedBeginResult Session)) :=
+  beginOwnedLoop cache execution
 
 /--
 Acquire one exact execution. Same-run contention waits for the current lease;
@@ -263,8 +299,15 @@ an unrelated miss reports `saturated` only when every bounded slot is busy.
 -/
 def begin
     (cache : Cache Session) (execution : Execution) :
-    IO (Except Error (BeginResult Session)) :=
-  beginLoop cache execution
+    IO (Except Error (BeginResult Session)) := do
+  pure <| (← cache.beginOwned execution).map fun
+    | .acquired acquisition => .acquired {
+        lease := acquisition.lease
+        session := acquisition.session
+        evicted := acquisition.evicted.map (·.execution)
+      }
+    | .saturated => .saturated
+    | .closed => .closed
 
 private inductive ExistingDecision (Session : Type) where
   | acquired (leaseId : Nat) (session : Session)
@@ -338,14 +381,14 @@ private inductive Settlement (Session : Type) where
   | rollback
   | drop
 
-private structure Settled where
+private structure Settled (Session : Type) where
   wake : IO.Promise Unit
-  evicted : Array Execution
+  evicted : Array (OwnedEviction Session)
 
-private def settle
+private def settleOwned
     (lease : Lease Session) (settlement : Settlement Session) :
-    IO (Except Error (Array Execution)) := do
-  let result : Except Error Settled ← lease.cache.state.atomically do
+    IO (Except Error (Array (OwnedEviction Session))) := do
+  let result : Except Error (Settled Session) ← lease.cache.state.atomically do
     let state ← get
     if !state.valid then
       return .error (.invariantViolation "lease settlement source")
@@ -355,11 +398,14 @@ private def settle
       | return .error (.staleLease lease.executionValue)
     let mut available := state.available
     let mut nextRecency := state.nextRecency
-    let mut evicted : Array Execution := #[]
+    let mut evicted : Array (OwnedEviction Session) := #[]
     match settlement with
     | .commit candidate =>
-        if state.closing then
-          evicted := evicted.push lease.executionValue
+      if state.closing then
+          evicted := evicted.push {
+            execution := lease.executionValue
+            session := candidate
+          }
         else
           available := available.push {
             execution := lease.executionValue
@@ -372,12 +418,18 @@ private def settle
         | none => pure ()
         | some prior =>
             if state.closing then
-              evicted := evicted.push lease.executionValue
+              evicted := evicted.push {
+                execution := lease.executionValue
+                session := prior.session
+              }
             else
               available := available.push prior
     | .drop =>
-        if busy.prior.isSome then
-          evicted := evicted.push lease.executionValue
+        if let some prior := busy.prior then
+          evicted := evicted.push {
+            execution := lease.executionValue
+            session := prior.session
+          }
     let candidate : State Session := {
       state with
       available
@@ -396,9 +448,24 @@ private def settle
       settled.wake.resolve ()
       pure (.ok settled.evicted)
 
+private def settle
+    (lease : Lease Session) (settlement : Settlement Session) :
+    IO (Except Error (Array Execution)) := do
+  pure <| (← settleOwned lease settlement).map fun evicted =>
+    evicted.map (·.execution)
+
 end Cache
 
 namespace Lease
+
+/--
+Atomically publish a candidate and transfer any exact session rejected because
+cache closing has already linearized.
+-/
+def commitOwned
+    (lease : Lease Session) (candidate : Session) :
+    IO (Except Error (Array (OwnedEviction Session))) :=
+  Cache.settleOwned lease (.commit candidate)
 
 /-- Atomically publish a candidate session and release the exclusive lease. -/
 def commit
@@ -406,10 +473,25 @@ def commit
     IO (Except Error (Array Execution)) :=
   Cache.settle lease (.commit candidate)
 
+/--
+Restore the observed session, transferring that exact value when cache closing
+has already linearized.
+-/
+def rollbackOwned
+    (lease : Lease Session) :
+    IO (Except Error (Array (OwnedEviction Session))) :=
+  Cache.settleOwned lease .rollback
+
 /-- Restore the session observed by this lease, if any. -/
 def rollback
     (lease : Lease Session) : IO (Except Error (Array Execution)) :=
   Cache.settle lease .rollback
+
+/-- Permanently release this slot and transfer its exact prior session, if any. -/
+def dropOwned
+    (lease : Lease Session) :
+    IO (Except Error (Array (OwnedEviction Session))) :=
+  Cache.settleOwned lease .drop
 
 /-- Permanently release this slot without publishing or restoring a session. -/
 def drop
@@ -421,18 +503,24 @@ end Lease
 namespace Cache
 
 /--
-Stop new acquisitions, drain every available session, and wake same-run
-waiters. Busy sessions remain lease-owned and are returned as evictions by a
-later commit or rollback; `drop` continues to mean an intentional terminal
-discard.
+Stop new acquisitions, transfer every available session to the caller, and
+wake same-run waiters. Busy sessions remain lease-owned and are transferred by
+a later `commitOwned` or `rollbackOwned`; `dropOwned` continues to mean an
+intentional terminal discard.
 -/
-def close (cache : Cache Session) : IO (Except Error (Array Execution)) := do
-  let result : Except Error (Array Execution × Array (IO.Promise Unit)) ←
+def closeOwned
+    (cache : Cache Session) :
+    IO (Except Error (Array (OwnedEviction Session))) := do
+  let result : Except Error
+      (Array (OwnedEviction Session) × Array (IO.Promise Unit)) ←
       cache.state.atomically do
     let state ← get
     if !state.valid then
       return .error (.invariantViolation "cache close source")
-    let evicted := state.available.map (·.execution)
+    let evicted := state.available.map fun entry => {
+      execution := entry.execution
+      session := entry.session
+    }
     let wakes := state.busy.map (·.wake)
     let candidate : State Session := {
       state with
@@ -449,6 +537,16 @@ def close (cache : Cache Session) : IO (Except Error (Array Execution)) := do
       for wake in wakes do
         wake.resolve ()
       pure (.ok evicted)
+
+/--
+Stop new acquisitions, drain every available session, and wake same-run
+waiters. Busy sessions remain lease-owned and are returned as evictions by a
+later commit or rollback; `drop` continues to mean an intentional terminal
+discard.
+-/
+def close (cache : Cache Session) : IO (Except Error (Array Execution)) := do
+  pure <| (← cache.closeOwned).map fun evicted =>
+    evicted.map (·.execution)
 
 end Cache
 

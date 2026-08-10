@@ -6,6 +6,8 @@ private abbrev Service := Temporal.WorkerClient.Service
 private abbrev WorkflowTask := Temporal.WorkerClient.PollWorkflowResponse
 private abbrev CompletionRequest :=
   _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest
+private abbrev FailureRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest
 
 private def fail (detail : String) : IO α :=
   throw (IO.userError detail)
@@ -67,6 +69,8 @@ private def service
       IO (Except Temporal.WorkerClient.Error Unit) := fun _ => pure (.ok ()))
     (respondQuery : Temporal.WorkerClient.CompleteQueryRequest →
       IO (Except Temporal.WorkerClient.Error Unit) := fun _ => pure (.ok ()))
+    (failWorkflow : FailureRequest →
+      IO (Except Temporal.WorkerClient.Error Unit) := fun _ => pure (.ok ()))
     (shutdown : Temporal.WorkerClient.ShutdownWorkerRequest →
       IO (Except Temporal.WorkerClient.Error Unit) := fun _ => pure (.ok ())) :
     Service := {
@@ -76,7 +80,7 @@ private def service
   resetStickyTaskQueue := reset
   respondQueryTaskCompleted := respondQuery
   shutdownWorker := shutdown
-  failWorkflowTask := fun _ => pure (.ok ())
+  failWorkflowTask := failWorkflow
   completeActivityTask := fun _ => pure (.ok ())
   failActivityTask := fun _ => pure (.ok ())
   cancelActivityTask := fun _ => pure (.ok ())
@@ -114,6 +118,7 @@ private def testTransactionalStickyAdvance : IO Unit := do
   let advanceCalls ← IO.mkRef (0 : Nat)
   let legacyAdvanceCalls ← IO.mkRef (0 : Nat)
   let queryCalls ← IO.mkRef (0 : Nat)
+  let disposeCalls ← IO.mkRef (0 : Nat)
   let observedShutdown ← IO.mkRef
     (none : Option Temporal.Cancellation)
   let observedAdmission ← IO.mkRef
@@ -175,6 +180,7 @@ private def testTransactionalStickyAdvance : IO Unit := do
           answer := some { payloads := #[{ data := ByteArray.mk #[0x41] }] }
         }
       })
+    dispose := disposeCalls.modify (· + 1)
   }
   let handler : Temporal.Worker.Runtime.WorkflowTaskHandler := {
     handle := fun _ => do
@@ -193,7 +199,10 @@ private def testTransactionalStickyAdvance : IO Unit := do
       expect (context.task.task_token == initial.task_token)
         "retained start changed the normal task token"
       pure (.ok {
-        reply := { commands := #[] }
+        reply := {
+          commands := #[]
+          forceCreateNewWorkflowTask := true
+        }
         publish := generation.set 1
         retained
       })
@@ -303,6 +312,10 @@ private def testTransactionalStickyAdvance : IO Unit := do
     "sticky legacy Query settlement changed its poller group"
   let requests ← completions.get
   expectEq requests.size 2 "sticky Workflow Tasks were not completed exactly once"
+  expect (requests[0]!.force_create_new_workflow_task &&
+      !requests[1]!.force_create_new_workflow_task &&
+      requests.all (fun request => !request.return_new_workflow_task))
+    "forced retained checkpoint changed heartbeat or inline-return flags"
   for request in requests do
     let some attributes := request.sticky_attributes
       | fail "retained completion omitted sticky attributes"
@@ -332,6 +345,331 @@ private def testTransactionalStickyAdvance : IO Unit := do
       admissionSnapshot.activeLeaseIds.isEmpty &&
       admissionSnapshot.waiterTickets.isEmpty)
     "worker close did not close and drain Local Activity admission"
+  expectEq (← disposeCalls.get) 1
+    "cache shutdown did not dispose the exact retained Workflow session"
+
+private def testCompleteHistoryReplacesRetainedOwner : IO Unit := do
+  let initial := workflowTask #[0x21] #[1] 0 1
+  let replacement := workflowTask #[0x22] #[1, 2] 1 2
+  let starts ← IO.mkRef (0 : Nat)
+  let disposals ← IO.mkRef (#[] : Array Nat)
+  let normalCalls ← IO.mkRef (0 : Nat)
+  let stickyCalls ← IO.mkRef (0 : Nat)
+  let completionCalls ← IO.mkRef (0 : Nat)
+  let deliverReplacement : IO.Promise (Option Unit) ← IO.Promise.new
+  let normalRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let stickyRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let retained := fun generation : Nat =>
+    ({
+      advance := fun _ =>
+        pure (.error "complete History unexpectedly advanced cached state")
+      query := fun _ =>
+        pure (.error "replacement fixture unexpectedly received a Query")
+      dispose := disposals.modify (·.push generation)
+    } : Temporal.Worker.Runtime.RetainedWorkflow)
+  let handler : Temporal.Worker.Runtime.WorkflowTaskHandler := {
+    handle := fun _ =>
+      pure (.error "complete History replacement crossed the raw handler")
+    startRetainedWithContext? := some fun context => do
+      let generation ← starts.modifyGet fun count =>
+        (count + 1, count + 1)
+      if generation == 1 then
+        expect (context.task.task_token == initial.task_token)
+          "initial retained start changed its task token"
+        expectEq (← disposals.get) #[]
+          "initial retained start disposed an unrelated owner"
+      else if generation == 2 then
+        expect (context.task.task_token == replacement.task_token)
+          "complete History replacement changed its task token"
+        expectEq (← disposals.get) #[1]
+          "complete History replacement did not first dispose the cached owner"
+      else
+        fail "complete History replacement started too many retained owners"
+      pure (.ok {
+        reply := { commands := #[] }
+        retained := retained generation
+      })
+  }
+  let pollWorkflow := fun cancellation request => do
+    let some queue := request.task_queue
+      | return .error (.transport .actionFailed)
+    if queue.kind == Temporal.Proto.taskQueueKindNormal then
+      let call ← normalCalls.modifyGet fun value => (value, value + 1)
+      if call == 0 then
+        pure (.ok (some initial))
+      else
+        normalRepoll.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled)
+    else
+      let call ← stickyCalls.modifyGet fun value => (value, value + 1)
+      if call == 0 then
+        awaitSignal deliverReplacement
+        pure (.ok (some replacement))
+      else
+        stickyRepoll.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled)
+  let workerService := service pollWorkflow (fun _ => do
+    completionCalls.modify (· + 1)
+    pure (.ok {}))
+  let owner ← match ← (runtime workerService handler).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"replacement worker start failed: {repr error}"
+  awaitSignal normalRepoll
+  deliverReplacement.resolve (some ())
+  awaitSignal stickyRepoll
+  expectEq (← starts.get) 2
+    "complete History did not restart retained execution exactly once"
+  expectEq (← completionCalls.get) 2
+    "complete History replacement did not settle both Workflow Tasks"
+  expectEq (← disposals.get) #[1]
+    "complete History replacement disposed the wrong retained owner"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"replacement worker close failed: {repr error}"
+  expectEq (← disposals.get) #[1, 2]
+    "cache shutdown did not dispose the replacement retained owner"
+
+private def testCompletionFailureDisposesRetainedOwner : IO Unit := do
+  let initial := workflowTask #[0x31] #[1] 0 1
+  let disposeCalls ← IO.mkRef (0 : Nat)
+  let publishCalls ← IO.mkRef (0 : Nat)
+  let completionCalls ← IO.mkRef (0 : Nat)
+  let resetCalls ← IO.mkRef (0 : Nat)
+  let delivered ← IO.mkRef false
+  let retained : Temporal.Worker.Runtime.RetainedWorkflow := {
+    advance := fun _ =>
+      pure (.error "failed completion fixture unexpectedly advanced")
+    query := fun _ =>
+      pure (.error "failed completion fixture unexpectedly queried")
+    dispose := disposeCalls.modify (· + 1)
+  }
+  let handler : Temporal.Worker.Runtime.WorkflowTaskHandler := {
+    handle := fun _ =>
+      pure (.error "failed completion fixture crossed the raw handler")
+    startRetained? := some fun task => do
+      expect (task.task_token == initial.task_token)
+        "failed completion fixture changed its task token"
+      pure (.ok {
+        reply := { commands := #[] }
+        publish := publishCalls.modify (· + 1)
+        retained
+      })
+  }
+  let pollWorkflow := fun cancellation request => do
+    let some queue := request.task_queue
+      | return .error (.transport .actionFailed)
+    if queue.kind == Temporal.Proto.taskQueueKindNormal &&
+        !(← delivered.get) then
+      delivered.set true
+      pure (.ok (some initial))
+    else
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let denied := Grpc.Status.error .permissionDenied
+    "Workflow Task completion denied"
+  let workerService := service pollWorkflow
+    (fun _ => do
+      completionCalls.modify (· + 1)
+      pure (.error (.transport (.rpc denied))))
+    (reset := fun _ => do
+      resetCalls.modify (· + 1)
+      pure (.ok ()))
+  let owner ← match ← (runtime workerService handler).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"failed-completion worker start failed: {repr error}"
+  match ← owner.await with
+  | .ok () => fail "failed completion reported clean worker termination"
+  | .error error =>
+      expectEq error.phase .workflowResponse
+        "failed completion changed its worker failure phase"
+      expectEq error.peerStatus? (some denied)
+        "failed completion lost its exact peer status"
+  expectEq (← completionCalls.get) 1
+    "nonretryable Workflow Task completion was attempted more than once"
+  expectEq (← publishCalls.get) 0
+    "failed Workflow Task completion published its candidate session"
+  expectEq (← disposeCalls.get) 1
+    "failed Workflow Task completion did not dispose its retained owner"
+  expectEq (← resetCalls.get) 1
+    "failed Workflow Task completion did not reset sticky routing"
+  match ← owner.close with
+  | .ok () => fail "repeated close lost the completion failure"
+  | .error _ => pure ()
+  expectEq (← disposeCalls.get) 1
+    "repeated close disposed a failed retained owner twice"
+
+private def testInvalidFreshReplyDisposesRetainedOwner : IO Unit := do
+  let initial := workflowTask #[0x41] #[1] 0 1
+  let disposeCalls ← IO.mkRef (0 : Nat)
+  let publishCalls ← IO.mkRef (0 : Nat)
+  let resetCalls ← IO.mkRef (0 : Nat)
+  let delivered ← IO.mkRef false
+  let failed : IO.Promise (Option Unit) ← IO.Promise.new
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let invalidCommand : _root_.temporal.api.command.v1.Command := {
+    command_type := .«Unknown.Value» 999
+  }
+  let retained : Temporal.Worker.Runtime.RetainedWorkflow := {
+    advance := fun _ =>
+      pure (.error "invalid-reply fixture unexpectedly advanced")
+    query := fun _ =>
+      pure (.error "invalid-reply fixture unexpectedly queried")
+    dispose := disposeCalls.modify (· + 1)
+  }
+  let handler : Temporal.Worker.Runtime.WorkflowTaskHandler := {
+    handle := fun _ =>
+      pure (.error "invalid-reply fixture crossed the raw handler")
+    startRetained? := some fun _ => pure (.ok {
+      reply := { commands := #[invalidCommand] }
+      publish := publishCalls.modify (· + 1)
+      retained
+    })
+  }
+  let pollWorkflow := fun cancellation request => do
+    let some queue := request.task_queue
+      | return .error (.transport .actionFailed)
+    if queue.kind == Temporal.Proto.taskQueueKindNormal &&
+        !(← delivered.get) then
+      delivered.set true
+      pure (.ok (some initial))
+    else
+      if queue.kind == Temporal.Proto.taskQueueKindNormal then
+        repolled.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let workerService := service pollWorkflow
+    (fun _ => fail "invalid retained reply reached the completion RPC")
+    (reset := fun _ => do
+      resetCalls.modify (· + 1)
+      pure (.ok ()))
+    (failWorkflow := fun request => do
+      expect (request.task_token == initial.task_token)
+        "invalid retained reply changed its failure task token"
+      failed.resolve (some ())
+      pure (.ok ()))
+  let owner ← match ← (runtime workerService handler).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"invalid-reply worker start failed: {repr error}"
+  awaitSignal failed
+  awaitSignal repolled
+  expectEq (← publishCalls.get) 0
+    "invalid retained reply published its candidate session"
+  expectEq (← disposeCalls.get) 1
+    "invalid retained reply did not dispose its fresh candidate"
+  expectEq (← resetCalls.get) 1
+    "invalid retained reply did not reset sticky routing"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"invalid-reply worker close failed: {repr error}"
+  expectEq (← disposeCalls.get) 1
+    "invalid retained reply survived in the cache until shutdown"
+
+private def testInvalidIncrementalReplyDropsRetainedOwner : IO Unit := do
+  let initial := workflowTask #[0x51] #[1] 0 1
+  let delta := workflowTask #[0x52] #[2] 1 2
+  let generation ← IO.mkRef (0 : Nat)
+  let disposed ← IO.mkRef false
+  let disposeCalls ← IO.mkRef (0 : Nat)
+  let deltaPublishCalls ← IO.mkRef (0 : Nat)
+  let resetCalls ← IO.mkRef (0 : Nat)
+  let normalCalls ← IO.mkRef (0 : Nat)
+  let stickyCalls ← IO.mkRef (0 : Nat)
+  let deliverDelta : IO.Promise (Option Unit) ← IO.Promise.new
+  let normalRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let failed : IO.Promise (Option Unit) ← IO.Promise.new
+  let stickyRepoll : IO.Promise (Option Unit) ← IO.Promise.new
+  let invalidCommand : _root_.temporal.api.command.v1.Command := {
+    command_type := .«Unknown.Value» 999
+  }
+  let retained : Temporal.Worker.Runtime.RetainedWorkflow := {
+    advance := fun _ =>
+      pure (.error "incremental fixture used its legacy advance")
+    advanceWithContext? := some fun context => do
+      expect (context.task.task_token == delta.task_token)
+        "invalid incremental reply changed its task token"
+      expectEq (← generation.get) 1
+        "invalid incremental reply did not observe committed state"
+      pure (.ok {
+        reply := { commands := #[invalidCommand] }
+        publish := deltaPublishCalls.modify (· + 1)
+      })
+    query := fun _ =>
+      pure (.error "incremental fixture unexpectedly received a Query")
+    dispose := do
+      let first ← disposed.modifyGet fun already => (!already, true)
+      if first then disposeCalls.modify (· + 1)
+  }
+  let handler : Temporal.Worker.Runtime.WorkflowTaskHandler := {
+    handle := fun _ =>
+      pure (.error "incremental fixture crossed the raw handler")
+    startRetained? := some fun task => do
+      expect (task.task_token == initial.task_token)
+        "incremental fixture changed its initial task token"
+      pure (.ok {
+        reply := { commands := #[] }
+        publish := generation.set 1
+        retained
+      })
+  }
+  let pollWorkflow := fun cancellation request => do
+    let some queue := request.task_queue
+      | return .error (.transport .actionFailed)
+    if queue.kind == Temporal.Proto.taskQueueKindNormal then
+      let call ← normalCalls.modifyGet fun value => (value, value + 1)
+      if call == 0 then
+        pure (.ok (some initial))
+      else
+        normalRepoll.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled)
+    else
+      let call ← stickyCalls.modifyGet fun value => (value, value + 1)
+      if call == 0 then
+        awaitSignal deliverDelta
+        pure (.ok (some delta))
+      else
+        stickyRepoll.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled)
+  let workerService := service pollWorkflow
+    (fun request => do
+      expect (request.task_token == initial.task_token)
+        "invalid incremental fixture completed the wrong task"
+      pure (.ok {}))
+    (reset := fun _ => do
+      resetCalls.modify (· + 1)
+      pure (.ok ()))
+    (failWorkflow := fun request => do
+      expect (request.task_token == delta.task_token)
+        "invalid incremental reply changed its failure token"
+      failed.resolve (some ())
+      pure (.ok ()))
+  let owner ← match ← (runtime workerService handler).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"invalid-incremental worker start failed: {repr error}"
+  awaitSignal normalRepoll
+  deliverDelta.resolve (some ())
+  awaitSignal failed
+  awaitSignal stickyRepoll
+  expectEq (← deltaPublishCalls.get) 0
+    "invalid incremental reply published its Engine candidate"
+  expectEq (← disposeCalls.get) 1
+    "invalid incremental reply restored its consumed retained owner"
+  expectEq (← resetCalls.get) 1
+    "invalid incremental reply did not reset sticky routing"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"invalid-incremental worker close failed: {repr error}"
+  expectEq (← disposeCalls.get) 1
+    "invalid incremental owner survived in cache until shutdown"
 
 private def testCacheMissFetchesFullHistoryAndHonorsServerReset : IO Unit := do
   let partialTask := workflowTask #[0x11, 0x00, 0x12] #[2] 1 2
@@ -344,6 +682,7 @@ private def testCacheMissFetchesFullHistoryAndHonorsServerReset : IO Unit := do
     | .ok data => pure data
     | .error _ => fail "raw History fixture did not encode"
   let published ← IO.mkRef false
+  let disposeCalls ← IO.mkRef (0 : Nat)
   let startCalls ← IO.mkRef (0 : Nat)
   let rawCalls ← IO.mkRef (0 : Nat)
   let historyRequests ← IO.mkRef
@@ -358,6 +697,7 @@ private def testCacheMissFetchesFullHistoryAndHonorsServerReset : IO Unit := do
   let retained : Temporal.Worker.Runtime.RetainedWorkflow := {
     advance := fun _ => pure (.error "cache miss fabricated an advance")
     query := fun _ => pure (.error "cache miss fabricated a Query")
+    dispose := disposeCalls.modify (· + 1)
   }
   let handler : Temporal.Worker.Runtime.WorkflowTaskHandler := {
     handle := fun _ => do
@@ -439,11 +779,15 @@ private def testCacheMissFetchesFullHistoryAndHonorsServerReset : IO Unit := do
     "cache-miss recovery did not reserve retained capacity"
   expectEq (← resetRequests.get).size 1
     "server History reset did not clear the discarded cache reservation"
+  expectEq (← disposeCalls.get) 1
+    "server History reset did not dispose the discarded retained owner"
   match ← owner.close with
   | .ok () => pure ()
   | .error error => fail s!"cache-miss worker close failed: {repr error}"
   expectEq (← resetRequests.get).size 1
     "discarded cache reservation survived worker shutdown"
+  expectEq (← disposeCalls.get) 1
+    "worker shutdown disposed a server-discarded retained owner twice"
 
 private def testNonStickyShutdownNotification : IO Unit := do
   let shutdowns ← IO.mkRef
@@ -488,6 +832,10 @@ private def testNonStickyShutdownNotification : IO Unit := do
 
 def run : IO Unit := do
   testTransactionalStickyAdvance
+  testCompleteHistoryReplacesRetainedOwner
+  testCompletionFailureDisposesRetainedOwner
+  testInvalidFreshReplyDisposesRetainedOwner
+  testInvalidIncrementalReplyDropsRetainedOwner
   testCacheMissFetchesFullHistoryAndHonorsServerReset
   testNonStickyShutdownNotification
   IO.println "Temporal sticky Workflow runtime tests passed"

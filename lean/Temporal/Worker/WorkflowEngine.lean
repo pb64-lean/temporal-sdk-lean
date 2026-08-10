@@ -25,6 +25,32 @@ structure Config (State FrontendError : Type) where
   /-- Worker-owned execution for live Local Activity suspensions. -/
   localActivities : Option Temporal.Worker.LocalActivity.BatchExecutor := none
 
+private def maximumWorkflowTaskTimeoutSeconds : Int64 :=
+  315_576_000_000
+
+private def workflowTaskTimeoutMilliseconds
+    (task : Temporal.Workflow.Engine.WorkflowTask) : Except String Nat := do
+  let some started := task.history.bind fun history =>
+      history.events.find? fun event =>
+        event.event_type == Temporal.Proto.eventWorkflowExecutionStarted
+    | throw "Workflow History omitted WorkflowExecutionStarted"
+  let some (.workflow_execution_started_event_attributes attributes) :=
+      started.attributes
+    | throw "WorkflowExecutionStarted omitted its attributes"
+  let some timeout := attributes.workflow_task_timeout
+    | throw "WorkflowExecutionStarted omitted workflow_task_timeout"
+  if timeout.seconds < 0 || timeout.seconds > maximumWorkflowTaskTimeoutSeconds ||
+      timeout.nanos < 0 || timeout.nanos >= 1_000_000_000 then
+    throw "workflow_task_timeout was not a canonical positive duration"
+  let milliseconds := timeout.seconds.toInt.toNat * 1000 +
+    (timeout.nanos.toInt.toNat + 999_999) / 1_000_000
+  if milliseconds == 0 then
+    throw "workflow_task_timeout must be positive"
+  pure milliseconds
+
+private def heartbeatDelayMilliseconds (workflowTaskTimeout : Nat) : Nat :=
+  max 1 ((workflowTaskTimeout * 4) / 5)
+
 private def fallbackFailure (detail : String) : TaskFailure := {
   kind := .handler
   detail
@@ -57,6 +83,143 @@ private def localActivityFailure
   | .ok failure => failure
   | .error conversionError =>
       fallbackFailure s!"{detail}; failure conversion failed: {repr conversionError}"
+
+private def malformedWorkflowTaskFailure (detail : String) : TaskFailure :=
+  match Temporal.Workflow.TaskFailure.malformedHistory detail with
+  | .ok failure => failure
+  | .error conversionError =>
+      fallbackFailure
+        s!"{detail}; failure conversion failed: {repr conversionError}"
+
+private structure RetainedLocalActivityOwner where
+  executor : Option Temporal.Worker.LocalActivity.BatchExecutor
+  admission : Option Temporal.Worker.LocalActivityAdmission.Admission
+  shutdown : Temporal.Cancellation
+  stream : IO.Ref (Option Temporal.Worker.LocalActivity.StreamingOwner)
+
+namespace RetainedLocalActivityOwner
+
+private def create
+    (executor : Option Temporal.Worker.LocalActivity.BatchExecutor)
+    (admission : Option Temporal.Worker.LocalActivityAdmission.Admission)
+    (shutdown : Temporal.Cancellation) : IO RetainedLocalActivityOwner := do
+  pure { executor, admission, shutdown, stream := ← IO.mkRef none }
+
+private def getOrOpen
+    (owner : RetainedLocalActivityOwner) :
+    IO (Except Temporal.Worker.LocalActivity.Error
+      (Option Temporal.Worker.LocalActivity.StreamingOwner)) := do
+  if let some stream ← owner.stream.get then
+    return .ok (some stream)
+  let some executor := owner.executor | return .ok none
+  let opened ← match owner.admission with
+    | some admission =>
+        executor.openStreamWithAdmission admission owner.shutdown
+    | none => executor.openStream owner.shutdown
+  match opened with
+  | .error error => pure (.error error)
+  | .ok stream =>
+      owner.stream.set (some stream)
+      pure (.ok (some stream))
+
+private def dispose (owner : RetainedLocalActivityOwner) : IO Unit := do
+  let some stream ← owner.stream.get | return ()
+  discard <| stream.cancelAndJoin
+
+end RetainedLocalActivityOwner
+
+private def closeAfterLocalActivityFailure
+    (owner : RetainedLocalActivityOwner)
+    (error : Temporal.Worker.LocalActivity.Error) :
+    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError α) := do
+  owner.dispose
+  pure (.error (.taskFailure (localActivityFailure error)))
+
+private def closeAfterEngineFailure [Repr FrontendError]
+    (owner : RetainedLocalActivityOwner)
+    (error : Temporal.Workflow.Engine.Error FrontendError) :
+    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError α) := do
+  owner.dispose
+  pure (.error (.taskFailure (classify error)))
+
+private partial def driveRetained [Repr FrontendError]
+    (owner : RetainedLocalActivityOwner)
+    (workflowTaskTimeout : Except String Nat)
+    (ingestionTimeMilliseconds : Nat)
+    (driven : Temporal.Workflow.Engine.Drive Output FrontendError)
+    (deadlineMilliseconds : Option Nat := none) :
+    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError Output) := do
+  match driven.view with
+  | .complete output => pure (.ok output)
+  | .suspended suspension =>
+      let stream ← match ← owner.getOrOpen with
+        | .ok (some stream) => pure stream
+        | .ok none =>
+            let error : Temporal.Workflow.Engine.Error FrontendError :=
+              .localActivitiesRequireDriving suspension.work.size
+            return ← closeAfterEngineFailure owner error
+        | .error error =>
+            return ← closeAfterLocalActivityFailure owner error
+      match ← stream.submit suspension.workflowTime suspension.work with
+      | .error error =>
+          return ← closeAfterLocalActivityFailure owner error
+      | .ok () => pure ()
+      let deadlineMilliseconds ← match deadlineMilliseconds with
+        | some deadline => pure deadline
+        | none =>
+            let timeout ← match workflowTaskTimeout with
+              | .ok timeout => pure timeout
+              | .error detail =>
+                  owner.dispose
+                  return .error (.taskFailure
+                    (malformedWorkflowTaskFailure detail))
+            let startedAt ←
+              if ingestionTimeMilliseconds != 0 then
+                pure ingestionTimeMilliseconds
+              else
+                match ← stream.nowMilliseconds with
+                | .ok current => pure current
+                | .error error =>
+                    return ← closeAfterLocalActivityFailure owner error
+            pure (startedAt + heartbeatDelayMilliseconds timeout)
+      if suspension.heartbeatCheckpoint.isNone then
+        -- Pre-dispatch cancellation reserves its exact marker position, so no
+        -- checkpoint is safe until the stream's synchronous synthetic
+        -- completion fills that reservation. Consume only this already-ready
+        -- no-checkpoint result ahead of an expired heartbeat deadline.
+        match ← stream.poll with
+        | .error error =>
+            return ← closeAfterLocalActivityFailure owner error
+        | .ok .closed =>
+            return ← closeAfterLocalActivityFailure owner .shutdown
+        | .ok .pending => pure ()
+        | .ok (.completion completion) =>
+            match Temporal.Workflow.Engine.resumeLocalActivities suspension
+                #[completion] with
+            | .error error =>
+                return ← closeAfterEngineFailure owner error
+            | .ok next =>
+                return ← driveRetained owner workflowTaskTimeout
+                  ingestionTimeMilliseconds next (some deadlineMilliseconds)
+      match ← stream.waitUntil deadlineMilliseconds with
+      | .error error =>
+          closeAfterLocalActivityFailure owner error
+      | .ok .closed =>
+          closeAfterLocalActivityFailure owner .shutdown
+      | .ok .deadline =>
+          match suspension.heartbeatCheckpoint with
+          | some checkpoint => pure (.ok checkpoint)
+          | none =>
+              let error : Temporal.Workflow.Engine.Error FrontendError :=
+                .localActivitiesRequireDriving suspension.work.size
+              closeAfterEngineFailure owner error
+      | .ok (.completion completion) =>
+          match Temporal.Workflow.Engine.resumeLocalActivities suspension
+              #[completion] with
+          | .error error => closeAfterEngineFailure owner error
+          | .ok next =>
+              driveRetained owner workflowTaskTimeout
+                ingestionTimeMilliseconds next (some deadlineMilliseconds)
 
 private partial def drive [Repr FrontendError]
     (executor : Option Temporal.Worker.LocalActivity.BatchExecutor)
@@ -103,16 +266,17 @@ private def runWorkflow [Repr FrontendError]
 
 private def startWorkflow [Repr FrontendError]
     (config : Config State FrontendError)
-    (admission :
-      Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
+    (owner : RetainedLocalActivityOwner)
+    (workflowTaskTimeout : Except String Nat)
+    (ingestionTimeMilliseconds : Nat)
     (task : Temporal.Workflow.Engine.WorkflowTask) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
       (Temporal.Workflow.Engine.SessionResult State FrontendError)) := do
   match Temporal.Workflow.Engine.startSessionDriven config.temporalNamespace
       config.frontend task with
-  | .error error => pure (.error (.taskFailure (classify error)))
-  | .ok driven => drive config.localActivities admission shutdown driven
+  | .error error => closeAfterEngineFailure owner error
+  | .ok driven =>
+      driveRetained owner workflowTaskTimeout ingestionTimeMilliseconds driven
 
 private def withFreshShutdown
     (action : Temporal.Cancellation → IO α) : IO α := do
@@ -122,17 +286,18 @@ private def withFreshShutdown
 private def advanceRetained [Repr FrontendError]
     (config : Config State FrontendError)
     (session : IO.Ref (Temporal.Workflow.Engine.Session State FrontendError))
-    (admission :
-      Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
+    (owner : RetainedLocalActivityOwner)
+    (workflowTaskTimeout : Except String Nat)
+    (ingestionTimeMilliseconds : Nat)
     (task : Temporal.Workflow.Engine.WorkflowTask) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
       Temporal.Worker.Runtime.RetainedWorkflowAttempt) := do
   let current ← session.get
   let result ← match Temporal.Workflow.Engine.advanceSessionDriven
       config.temporalNamespace current task with
-    | .error error => pure (.error (.taskFailure (classify error)))
-    | .ok driven => drive config.localActivities admission shutdown driven
+    | .error error => closeAfterEngineFailure owner error
+    | .ok driven =>
+        driveRetained owner workflowTaskTimeout ingestionTimeMilliseconds driven
   match result with
   | .error error => pure (.error error)
   | .ok result => pure (.ok {
@@ -143,20 +308,44 @@ private def advanceRetained [Repr FrontendError]
 private def retainedWorkflow [Repr FrontendError]
     (config : Config State FrontendError)
     (session : IO.Ref
-      (Temporal.Workflow.Engine.Session State FrontendError)) :
+      (Temporal.Workflow.Engine.Session State FrontendError))
+    (owner : RetainedLocalActivityOwner)
+    (workflowTaskTimeout : Except String Nat) :
     Temporal.Worker.Runtime.RetainedWorkflow := {
-  advance := fun task => withFreshShutdown fun shutdown =>
-    advanceRetained config session none shutdown task
+  advance := fun task =>
+    advanceRetained config session owner workflowTaskTimeout 0 task
   advanceWithContext? := some fun context =>
-    advanceRetained config session context.localActivityAdmission
-      context.shutdown context.task
+    advanceRetained config session owner workflowTaskTimeout
+      context.ingestionTimeMilliseconds context.task
   query := fun task => do
     let current ← session.get
     match Temporal.Workflow.Engine.querySession config.temporalNamespace
         current task with
     | .error error => pure (.error (.taskFailure (classify error)))
     | .ok result => pure (.ok (workflowReply result))
+  dispose := owner.dispose
 }
+
+private def startRetainedWorkflow [Repr FrontendError]
+    (config : Config State FrontendError)
+    (admission : Option Temporal.Worker.LocalActivityAdmission.Admission)
+    (shutdown : Temporal.Cancellation)
+    (ingestionTimeMilliseconds : Nat)
+    (task : Temporal.Workflow.Engine.WorkflowTask) :
+    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
+      Temporal.Worker.Runtime.RetainedWorkflowStart) := do
+  let owner ← RetainedLocalActivityOwner.create config.localActivities
+    admission shutdown
+  let workflowTaskTimeout := workflowTaskTimeoutMilliseconds task
+  match ← startWorkflow config owner workflowTaskTimeout
+      ingestionTimeMilliseconds task with
+  | .error error => pure (.error error)
+  | .ok result => do
+      let session ← IO.mkRef result.session
+      pure (.ok {
+        reply := workflowReply result.toResult
+        retained := retainedWorkflow config session owner workflowTaskTimeout
+      })
 
 /-- Build the exact callback installed in `Runtime.Handlers`. -/
 def handler [Repr FrontendError]
@@ -171,24 +360,11 @@ def handler [Repr FrontendError]
     | .error error => pure (.error error)
     | .ok result => pure (.ok (workflowReply result))
   startRetained? := some fun task => withFreshShutdown fun shutdown => do
-    match ← startWorkflow config none shutdown task with
-    | .error error => pure (.error error)
-    | .ok result => do
-        let session ← IO.mkRef result.session
-        pure (.ok {
-          reply := workflowReply result.toResult
-          retained := retainedWorkflow config session
-        })
-  startRetainedWithContext? := some fun context => do
-    match ← startWorkflow config context.localActivityAdmission
-        context.shutdown context.task with
-    | .error error => pure (.error error)
-    | .ok result => do
-        let session ← IO.mkRef result.session
-        pure (.ok {
-          reply := workflowReply result.toResult
-          retained := retainedWorkflow config session
-        })
+    startRetainedWorkflow config none shutdown 0 task
+  startRetainedWithContext? := some fun context =>
+    startRetainedWorkflow config context.localActivityAdmission
+      context.shutdown context.ingestionTimeMilliseconds context.task
+  requiresRetainedWorkflowTasks := config.localActivities.isSome
 }
 
 /-!
@@ -366,6 +542,9 @@ private def workflowTaskHandler (registry : Registry) : WorkflowTaskHandler := {
                 "Temporal Workflow definition cannot retain execution state"))
     else
       none
+  requiresRetainedWorkflowTasks :=
+    registry.localActivities.isSome ||
+      registry.entries.any (·.handler.requiresRetainedWorkflowTasks)
 }
 
 /--

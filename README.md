@@ -101,7 +101,11 @@ and schedule-to-start timeout, and reserve at least one poller for both the
 normal and sticky queues (`0 < pollerCount < maxConcurrentWorkflowTasks`).
 Sticky mode requires registry-backed typed Workflow Engine handlers; opaque
 handlers retain the non-sticky full-replay path and are rejected by sticky
-startup validation.
+startup validation. A registry configured with Local Activities currently
+requires sticky mode so long-running work can retain its exact owner across
+heartbeat Workflow Tasks. Its `maxCachedWorkflows` must be at least
+`maxConcurrentWorkflowTasks`, preventing cache saturation from falling back to
+synchronous full replay.
 
 Typed Local Activities are installed through a
 `Temporal.Worker.LocalActivity.Registry` and its `BatchExecutor`, then attached
@@ -109,13 +113,22 @@ to the Workflow Engine registry. `maxConcurrentLocalActivities` on
 `Runtime.ofConnection` bounds physical Local Activity attempts across every
 normal and sticky Workflow poller (default 100). Waiting for that Worker-wide
 permit counts toward Schedule-to-Start; local retry backoff releases the permit
-before a later attempt reacquires it. Workflow code can cancel a Local Activity
-handle before Worker handoff under all three Core cancellation policies; this
-records the canonical cancellation marker without registry lookup, admission,
-or body execution, and replay consumes that marker without redispatch.
-Cancellation after Worker handoff still depends on retained incremental Local
-Activity ownership and long-Workflow-Task heartbeating, which are not yet
-implemented.
+before a later attempt reacquires it. Retained Workflow sessions keep one
+run-local streaming owner across physical Workflow Tasks: each Local Activity
+sequence is accepted once, completions resume the Engine individually in
+publication order, and exact execution tasks remain owned until their
+completion is consumed or the retained session is disposed. Every task is
+joined before its handle is released. When unresolved work approaches four-fifths
+of the Workflow Task timeout, the retained adapter can publish a command-bearing
+checkpoint that requests an immediate replacement Workflow Task; the session
+checkpoint is installed only after Temporal accepts that completion.
+
+Workflow code can cancel a Local Activity handle before Worker handoff under
+all three Core cancellation policies; this records the canonical cancellation
+marker without registry lookup, admission, or body execution, and replay
+consumes that marker without redispatch. Cancellation requested after Worker
+handoff is not yet propagated to queued or executing work owned by the retained
+stream.
 
 Set `maxConcurrentActivityPollers` on `Runtime.ofConnection` to own more than
 one Activity long poll. It must be positive and no greater than

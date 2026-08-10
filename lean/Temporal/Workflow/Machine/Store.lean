@@ -153,6 +153,7 @@ inductive Error where
   | localActivitySequenceMismatch
       (seq : Activation.OperationSeq) (request : UInt32)
   | localActivityCompletionMissing (seq : UInt32)
+  | duplicateLocalActivityCompletion (seq : UInt32)
   | localActivityOutstanding (count : Nat)
   | unresolvedLocalActivityCancellationReservation
       (seq : Activation.OperationSeq)
@@ -328,28 +329,6 @@ private def terminalIsOpen (store : Store) : Bool :=
   | .open => true
   | _ => false
 
-/--
-Open the per-activation Local Activity ledger before deterministic Workflow
-code runs. Replayed markers are already attributed to this Workflow Task by
-the Engine's lookahead index; a live activation can never receive them.
--/
-def beginLocalActivityActivation
-    (store : Store)
-    (replaying : Bool)
-    (recorded : Array Workflow.LocalActivity.Recorded := #[])
-    (checkIdentity : Bool := true) : Except Error Store := do
-  if store.localActivityActivation.isSome then
-    throw .localActivityActivationAlreadyOpen
-  if !replaying && !recorded.isEmpty then
-    throw (.localActivityMarkersOnLiveActivation recorded.size)
-  pure { store with
-    localActivityActivation := some {
-      replaying
-      recorded
-      checkIdentity
-    }
-  }
-
 private def localActivityJobs
     (seq : Activation.OperationSeq)
     (transition : Temporal.Workflow.Machine.LocalActivity.Transition) :
@@ -437,6 +416,46 @@ private def projectReplayLocalActivities
     | throw .localActivityActivationNotOpen
   projectReplayLocalActivitiesLoop
     (activation.recorded.size - activation.nextRecorded) store
+
+private def queueUnresolvedReplayLocalActivities
+    (store : Store) : Except Error Store := do
+  let localActivities ← store.localActivities.mapM fun entry => do
+    if entry.machine.state != .replayWaiting then
+      pure entry
+    else
+      let transition ← match
+          Temporal.Workflow.Machine.LocalActivity.reachLive entry.machine with
+        | .ok transition => pure transition
+        | .error error => throw (.localActivity error)
+      pure { entry with machine := transition.machine }
+  pure { store with localActivities }
+
+/--
+Open the physical Workflow Task's Local Activity ledger. Replay first projects
+markers onto operations retained from an earlier heartbeat task. Reaching the
+live task without such a marker queues every remaining replay waiter for crash
+redispatch. A live activation can never receive recorded replay markers.
+-/
+def beginLocalActivityActivation
+    (store : Store)
+    (replaying : Bool)
+    (recorded : Array Workflow.LocalActivity.Recorded := #[])
+    (checkIdentity : Bool := true) : Except Error Store := do
+  if store.localActivityActivation.isSome then
+    throw .localActivityActivationAlreadyOpen
+  if !replaying && !recorded.isEmpty then
+    throw (.localActivityMarkersOnLiveActivation recorded.size)
+  let store := { store with
+    localActivityActivation := some {
+      replaying
+      recorded
+      checkIdentity
+    }
+  }
+  if replaying then
+    projectReplayLocalActivities store
+  else
+    queueUnresolvedReplayLocalActivities store
 
 /--
 Allocate one Local Activity in the global operation namespace. Replay first
@@ -986,10 +1005,33 @@ private def completeOneLocalActivity
   }
   pure (enqueueJobs store jobs)
 
+private def firstDuplicateCompletionSeq?
+    (completions : Array Workflow.LocalActivity.Completion) : Option UInt32 :=
+  let rec loop (seen : Array UInt32) : List Workflow.LocalActivity.Completion →
+      Option UInt32
+    | [] => none
+    | completion :: rest =>
+        if seen.contains completion.data.seq then
+          some completion.data.seq
+        else
+          loop (seen.push completion.data.seq) rest
+  loop #[] completions.toList
+
 /--
-Apply one complete execution batch in observed completion order. The caller
-must settle every transferred request, which prevents a partially executing
-Store from escaping into command finalization.
+Apply any unique subset of worker-owned completions in observed completion
+order. Unmentioned executions remain owned and may be delivered by a later
+call, including after a Workflow Task heartbeat checkpoint.
+-/
+def completeLocalActivitiesPartial
+    (store : Store)
+    (completions : Array Workflow.LocalActivity.Completion) : Except Error Store := do
+  if let some seq := firstDuplicateCompletionSeq? completions then
+    throw (.duplicateLocalActivityCompletion seq)
+  completions.foldlM completeOneLocalActivity store
+
+/--
+Compatibility helper for callers which settle one complete execution batch.
+Use `completeLocalActivitiesPartial` for streaming delivery.
 -/
 def completeLocalActivities
     (store : Store)
@@ -997,7 +1039,29 @@ def completeLocalActivities
   let outstanding := outstandingLocalActivityCount store
   unless completions.size == outstanding do
     throw (.localActivityOutstanding outstanding)
-  completions.foldlM completeOneLocalActivity store
+  completeLocalActivitiesPartial store completions
+
+/--
+Close one physical Workflow Task ledger while Local Activities remain
+unresolved. Every marker attributed to this task must already be consumed, but
+the retained machines deliberately survive for the replacement task.
+-/
+def checkpointLocalActivityActivation
+    (store : Store) : Except Error LocalActivityFinish := do
+  let some activation := store.localActivityActivation
+    | throw .localActivityActivationNotOpen
+  let remaining := activation.recorded.size - activation.nextRecorded
+  unless remaining == 0 do
+    throw (.localActivityReplayMarkersRemaining remaining)
+  pure {
+    store := { store with localActivityActivation := none }
+    created := activation.created
+    replayedEventIds :=
+      if activation.replaying then
+        activation.recorded.map Workflow.LocalActivity.Recorded.eventId
+      else
+        #[]
+  }
 
 /--
 Close the current ledger after Workflow code and all live executions settle.
@@ -1017,15 +1081,7 @@ def finishLocalActivityActivation
   let outstanding := outstandingLocalActivityCount store
   unless outstanding == 0 do
     throw (.localActivityOutstanding outstanding)
-  pure {
-    store := { store with localActivityActivation := none }
-    created := activation.created
-    replayedEventIds :=
-      if activation.replaying then
-        activation.recorded.map Workflow.LocalActivity.Recorded.eventId
-      else
-        #[]
-  }
+  checkpointLocalActivityActivation store
 
 /-!
 ## Deferred command-plan materialization

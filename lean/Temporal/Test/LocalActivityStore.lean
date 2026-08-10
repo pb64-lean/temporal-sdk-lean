@@ -198,6 +198,21 @@ private def testLiveCanonicalCompletionOrder : IO Unit := do
     (completeLocalActivities drained.store #[second])
     (.localActivityOutstanding 2)
     "partial live completion batch"
+  expectError
+    (completeLocalActivitiesPartial drained.store #[second, second])
+    (.duplicateLocalActivityCompletion second.data.seq)
+    "duplicate partial completion delivery"
+  let partialStore ← getOk "partial Local Activity completion" <|
+    completeLocalActivitiesPartial drained.store #[second]
+  expect (outstandingLocalActivityCount partialStore == 1)
+    "partial completion did not retain the unmentioned execution"
+  let partialJobs := drainJobs partialStore
+  expect (partialJobs.jobs.size == 2)
+    "partial completion did not deliver exactly one resolution pair"
+  let partialDone ← getOk "remaining partial Local Activity completion" <|
+    completeLocalActivitiesPartial partialJobs.store #[first]
+  expect (outstandingLocalActivityCount partialDone == 0)
+    "streamed completions did not settle the retained execution"
   let completed ← getOk "reverse-order live completion batch" <|
     completeLocalActivities drained.store #[second, first]
   expect (outstandingLocalActivityCount completed == 0)
@@ -252,6 +267,48 @@ private def replayCompletion
     }
     result := completedResult value
   }
+
+private def testHeartbeatActivationRollover : IO Unit := do
+  let store ← getOk "begin markerless replay activation" <|
+    beginLocalActivityActivation empty true
+  let allocation ← getOk "create markerless replay Local Activity" <|
+    createLocalActivity store (request 1)
+  let checkpoint ← getOk "checkpoint markerless replay activation" <|
+    checkpointLocalActivityActivation allocation.store
+  expect (outstandingLocalActivityCount checkpoint.store == 1)
+    "heartbeat checkpoint discarded its replay waiter"
+
+  let recorded : Array Recorded := #[
+    (81, replayCompletion 1 1 "replayed" 1_700_000_081)
+  ]
+  let projected ← getOk "begin replay replacement activation" <|
+    beginLocalActivityActivation checkpoint.store true recorded
+  expect (outstandingLocalActivityCount projected == 0)
+    "replacement replay activation did not project an existing waiter"
+  let projectedJobs := drainJobs projected
+  expect (projectedJobs.jobs.size == 2)
+    "replacement replay projection omitted its time/result jobs"
+  let finished ← getOk "finish projected replacement activation" <|
+    finishLocalActivityActivation projectedJobs.store
+  expect (finished.replayedEventIds == #[81])
+    "replacement replay projection lost marker ownership"
+
+  let store ← getOk "begin crash replay activation" <|
+    beginLocalActivityActivation empty true
+  let allocation ← getOk "create crash replay Local Activity" <|
+    createLocalActivity store (request 2)
+  let checkpoint ← getOk "checkpoint crash replay activation" <|
+    checkpointLocalActivityActivation allocation.store
+  let live ← getOk "begin live redispatch activation" <|
+    beginLocalActivityActivation checkpoint.store false
+  let redispatched ← getOk "drain crash redispatch" <|
+    drainLocalActivityWork live
+  expect (redispatched.work.size == 1)
+    "live frontier did not redispatch the unresolved replay waiter"
+  let request ← executionRequest redispatched.work[0]!
+    "crash redispatch"
+  expect (request.seq == 1 && request.activity_id == "activity-2")
+    "crash redispatch changed deterministic Local Activity identity"
 
 private def testReverseOrderReplay : IO Unit := do
   let second := replayCompletion 2 2 "two" 1_700_000_022
@@ -476,6 +533,7 @@ private def testCancellationMarkerKeepsActionPosition : IO Unit := do
 
 def main : IO Unit := do
   testLiveCanonicalCompletionOrder
+  testHeartbeatActivationRollover
   testReverseOrderReplay
   testReplayLeftoverAndMismatch
   testCompletionMarkerPrecedesTerminal

@@ -138,6 +138,12 @@ worker shutdown without taking ownership of the shutdown signal.
 structure WorkflowTaskContext where
   task : WorkflowTask
   shutdown : Temporal.Cancellation
+  /--
+  Worker-monotonic time captured immediately after this Workflow Task was
+  polled. Long Local Activity ownership derives its heartbeat deadline from
+  this instant rather than from a later handler-dispatch time.
+  -/
+  ingestionTimeMilliseconds : Nat := 0
   /-- Worker-lifetime capacity shared by normal and sticky Workflow pollers. -/
   localActivityAdmission :
     Option Temporal.Worker.LocalActivityAdmission.Admission := none
@@ -167,6 +173,12 @@ structure RetainedWorkflow where
   advanceWithContext? : Option
     (WorkflowTaskContext →
       IO (Except WorkflowHandlerError RetainedWorkflowAttempt)) := none
+  /--
+  Release every worker-owned resource retained for this exact run. Runtime
+  cache eviction and terminal/error settlement call this hook outside cache
+  locks; implementations must make it idempotent.
+  -/
+  dispose : IO Unit := pure ()
 
 /-- A first retained attempt paired with the session it may publish. -/
 structure RetainedWorkflowStart extends RetainedWorkflowAttempt where
@@ -238,6 +250,13 @@ structure Handlers where
   startRetainedWithContext? : Option
     (WorkflowTaskContext →
       IO (Except WorkflowHandlerError RetainedWorkflowStart)) := none
+  /--
+  Raw full-history fallback is unsafe because handler-owned work may outlive a
+  physical state-mutating Workflow Task. Startup therefore requires
+  nonsaturating retained execution for these handlers. Read-only legacy Query
+  replay remains independent of this requirement.
+  -/
+  requiresRetainedWorkflowTasks : Bool := false
 
 /-!
 ## Workflow-task handler seam
@@ -264,6 +283,8 @@ structure WorkflowTaskHandler where
   startRetainedWithContext? : Option
     (WorkflowTaskContext →
       IO (Except WorkflowHandlerError RetainedWorkflowStart)) := none
+  /-- Whether normal Workflow Tasks must never cross raw full-history fallback. -/
+  requiresRetainedWorkflowTasks : Bool := false
 
 namespace WorkflowTaskHandler
 
@@ -474,6 +495,8 @@ def Handlers.ofRegistry
   workflowWithContext? := workflowHandler.handleWithContext?
   startRetained? := workflowHandler.startRetained?
   startRetainedWithContext? := workflowHandler.startRetainedWithContext?
+  requiresRetainedWorkflowTasks :=
+    workflowHandler.requiresRetainedWorkflowTasks
   activity := registry.dispatch
 }
 
@@ -504,6 +527,8 @@ def Handlers.ofWorkflowHandler
   workflowWithContext? := workflowHandler.handleWithContext?
   startRetained? := workflowHandler.startRetained?
   startRetainedWithContext? := workflowHandler.startRetainedWithContext?
+  requiresRetainedWorkflowTasks :=
+    workflowHandler.requiresRetainedWorkflowTasks
   activity := fun _ => pure (.error
     "a Workflow-only worker cannot handle Activity Tasks")
 }
@@ -1769,7 +1794,8 @@ private def validCommand (command : Command) : Bool :=
   | _ => false
 
 private def validCoreUsedFlags (flags : Array UInt32) : Bool :=
-  flags.eraseDups.size == flags.size && flags.all (fun flag => flag == 2)
+  flags.eraseDups.size == flags.size &&
+    flags.all (fun flag => flag == 1 || flag == 2)
 
 private def updateAcceptanceTypeUrl : String :=
   "type.googleapis.com/temporal.api.update.v1.Acceptance"
@@ -2183,6 +2209,8 @@ private def cacheExecution?
 private def resetStickyExecution
     (runtime : Runtime)
     (execution : Temporal.Worker.WorkflowCache.Execution) : IO Unit := do
+  if runtime.sticky.isNone then
+    return ()
   let result ← try
     runtime.service.resetStickyTaskQueue {
       «namespace» := runtime.temporalNamespace
@@ -2207,17 +2235,41 @@ private def resetStickyExecutions
   for execution in executions do
     resetStickyExecution runtime execution
 
+private def disposeRetainedWorkflow
+    (retained : RetainedWorkflow) : IO (Except Error Unit) := do
+  try
+    retained.dispose
+    pure (.ok ())
+  catch _ =>
+    pure (.error (.localFailure .supervisor
+      "could not dispose a retained Workflow session"))
+
+private def disposeOwnedEvictions
+    (runtime : Runtime)
+    (evicted : Array
+      (Temporal.Worker.WorkflowCache.OwnedEviction RetainedWorkflow)) :
+    IO (Except Error Unit) := do
+  let mut firstFailure : Option Error := none
+  for item in evicted do
+    match ← disposeRetainedWorkflow item.session with
+    | .ok () => pure ()
+    | .error error =>
+        if firstFailure.isNone then
+          firstFailure := some error
+  resetStickyExecutions runtime (evicted.map (·.execution))
+  match firstFailure with
+  | none => pure (.ok ())
+  | some error => pure (.error error)
+
 private def closeWorkflowCache (runtime : Runtime) :
     IO (Except Error Unit) := do
   match runtime.workflowCache with
   | none => pure (.ok ())
   | some cache =>
-      match ← cache.close with
+      match ← cache.closeOwned with
       | .error error => pure (.error (.localFailure .supervisor
           s!"could not close the Workflow session cache: {repr error}"))
-      | .ok evicted =>
-          resetStickyExecutions runtime evicted
-          pure (.ok ())
+      | .ok evicted => disposeOwnedEvictions runtime evicted
 
 private def notifyWorkerShutdown (runtime : Runtime) : IO Unit := do
   let workflowTypes :=
@@ -2845,6 +2897,14 @@ private structure PreparedWorkflow where
   execution : Option Temporal.Worker.WorkflowCache.Execution := none
   lease : Option WorkflowCacheLease := none
   candidate : Option RetainedWorkflow := none
+  /--
+  Handler execution may consume retained worker-owned resources before it
+  returns an immutable Engine candidate. Validation rejection must therefore
+  drop rather than restore this lease.
+  -/
+  dropOnRollback : Bool := false
+  /-- The candidate does not alias the prior session returned by lease drop. -/
+  disposeCandidateOnDrop : Bool := false
   publish : IO Unit := pure ()
 
 private def completeHistoryPresent (task : WorkflowTask) : Bool :=
@@ -2861,46 +2921,54 @@ private def cacheFailure (context : String)
 private def rollbackWorkflowCacheLease
     (runtime : Runtime) (lease : WorkflowCacheLease) :
     IO (Except Error Unit) := do
-  match ← lease.rollback with
+  match ← lease.rollbackOwned with
   | .error error => pure (.error (cacheFailure
       "could not roll back a Workflow cache lease" error))
   | .ok evicted =>
-      resetStickyExecutions runtime evicted
-      pure (.ok ())
-
-private def rollbackPrepared
-    (runtime : Runtime) (prepared : PreparedWorkflow) :
-    IO (Except Error Unit) := do
-  match prepared.lease with
-  | none => pure (.ok ())
-  | some lease => rollbackWorkflowCacheLease runtime lease
+      disposeOwnedEvictions runtime evicted
 
 private def dropPrepared
     (runtime : Runtime) (prepared : PreparedWorkflow)
     (resetCurrent : Bool := false) : IO (Except Error Unit) := do
   let evicted : Except Error
-      (Array Temporal.Worker.WorkflowCache.Execution) ←
+      (Array (Temporal.Worker.WorkflowCache.OwnedEviction RetainedWorkflow)) ←
       match prepared.lease with
     | none => pure (Except.ok #[])
     | some lease =>
-        match ← lease.drop with
+        match ← lease.dropOwned with
         | .error error => pure (Except.error (cacheFailure
             "could not drop a Workflow cache lease" error))
         | .ok evicted => pure (Except.ok evicted)
   match evicted with
   | .error error => pure (.error error)
   | .ok evicted =>
-      let resets :=
-        if resetCurrent then
-          match prepared.execution with
-          | some execution =>
-              if evicted.contains execution then evicted
-              else evicted.push execution
-          | none => evicted
+      let evictedCleanup ← disposeOwnedEvictions runtime evicted
+      let candidateCleanup ←
+        if prepared.disposeCandidateOnDrop then
+          match prepared.candidate with
+          | none => pure (Except.ok ())
+          | some candidate => disposeRetainedWorkflow candidate
         else
-          evicted
-      resetStickyExecutions runtime resets
-      pure (.ok ())
+          pure (.ok ())
+      if resetCurrent then
+        match prepared.execution with
+        | some execution =>
+            unless (evicted.map (·.execution)).contains execution do
+              resetStickyExecution runtime execution
+        | none => pure ()
+      match evictedCleanup with
+      | .error error => pure (.error error)
+      | .ok () => pure candidateCleanup
+
+private def rollbackPrepared
+    (runtime : Runtime) (prepared : PreparedWorkflow) :
+    IO (Except Error Unit) := do
+  if prepared.dropOnRollback then
+    dropPrepared runtime prepared true
+  else
+    match prepared.lease with
+    | none => pure (.ok ())
+    | some lease => rollbackWorkflowCacheLease runtime lease
 
 private def commitPrepared
     (runtime : Runtime) (prepared : PreparedWorkflow) :
@@ -2919,18 +2987,21 @@ private def commitPrepared
               "could not publish a retained Workflow session"))
           | .error error => pure (.error error)
       | .ok () =>
-          match ← lease.commit candidate with
-          | .error error => pure (.error (cacheFailure
-              "could not commit a Workflow cache lease" error))
+          match ← lease.commitOwned candidate with
+          | .error error =>
+              match ← disposeRetainedWorkflow candidate with
+              | .ok () => pure (.error (cacheFailure
+                  "could not commit a Workflow cache lease" error))
+              | .error cleanup => pure (.error cleanup)
           | .ok evicted =>
-              resetStickyExecutions runtime evicted
-              pure (.ok ())
+              disposeOwnedEvictions runtime evicted
   | _, _ =>
       pure (.error (.localFailure .supervisor
         "Workflow cache preparation lost its candidate ownership"))
 
 private def rawWorkflowAttempt
     (runtime : Runtime) (shutdown : Temporal.Cancellation)
+    (ingestionTimeMilliseconds : Nat)
     (task : WorkflowTask) :
     IO (Except WorkflowHandlerError WorkflowReply) := do
   try
@@ -2938,6 +3009,7 @@ private def rawWorkflowAttempt
     | some workflow => workflow {
         task
         shutdown
+        ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
       }
     | none => runtime.handlers.workflow task
@@ -2945,6 +3017,7 @@ private def rawWorkflowAttempt
 
 private def retainedStart
     (runtime : Runtime) (shutdown : Temporal.Cancellation)
+    (ingestionTimeMilliseconds : Nat)
     (task : WorkflowTask) :
     IO (Except WorkflowHandlerError
       (RetainedWorkflowAttempt × RetainedWorkflow)) := do
@@ -2953,6 +3026,7 @@ private def retainedStart
     | some start => start {
         task
         shutdown
+        ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
       }
     | none =>
@@ -2967,6 +3041,7 @@ private def retainedStart
 private def retainedAdvance
     (runtime : Runtime)
     (retained : RetainedWorkflow) (shutdown : Temporal.Cancellation)
+    (ingestionTimeMilliseconds : Nat)
     (task : WorkflowTask) :
     IO (Except WorkflowHandlerError
       (RetainedWorkflowAttempt × RetainedWorkflow)) := do
@@ -2975,6 +3050,7 @@ private def retainedAdvance
     | some advance => advance {
         task
         shutdown
+        ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
       }
     | none => retained.advance task
@@ -2982,16 +3058,22 @@ private def retainedAdvance
   pure (result.map fun attempt => (attempt, retained))
 
 private def prepareWorkflow
-    (runtime : Runtime) (signals : StopSignals) (task : WorkflowTask) :
+    (runtime : Runtime) (signals : StopSignals)
+    (ingestionTimeMilliseconds : Nat) (task : WorkflowTask) :
     IO (Except Error (Except WorkflowHandlerError PreparedWorkflow)) := do
   let execution? := cacheExecution? task.workflow_execution
   match runtime.workflowCache, execution? with
   | none, _ | _, none =>
-      pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown task).map fun reply => {
-        task, reply
-      }))
+      if runtime.handlers.requiresRetainedWorkflowTasks then
+        pure (.error (.localFailure .supervisor
+          "required retained Workflow execution was unavailable"))
+      else
+        pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown
+            ingestionTimeMilliseconds task).map fun reply => {
+          task, reply
+        }))
   | some cache, some execution =>
-      let begun ← cache.begin execution
+      let begun ← cache.beginOwned execution
       let acquisition ← match begun with
         | .error error => return .error (cacheFailure
             "could not acquire a Workflow cache lease" error)
@@ -2999,15 +3081,24 @@ private def prepareWorkflow
         | .ok .saturated | .ok .closed => pure none
       let some acquisition := acquisition
         | do
+          if runtime.handlers.requiresRetainedWorkflowTasks then
+            return .error (.localFailure .supervisor
+              "required retained Workflow execution was unavailable")
           resetStickyExecution runtime execution
           let task ← if completeHistoryPresent task then pure task else
             match ← fetchHistoryFromStart runtime signals task with
             | .ok task => pure task
             | .error error => return .error error
-          pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown task).map fun reply => {
+          pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown
+              ingestionTimeMilliseconds task).map fun reply => {
             task, reply, execution := some execution
           }))
-      resetStickyExecutions runtime acquisition.evicted
+      match ← disposeOwnedEvictions runtime acquisition.evicted with
+      | .ok () => pure ()
+      | .error error =>
+          match ← rollbackWorkflowCacheLease runtime acquisition.lease with
+          | .ok () => return .error error
+          | .error cleanup => return .error cleanup
       let taskResult ← if acquisition.session.isSome ||
           completeHistoryPresent task then
         pure (.ok task)
@@ -3019,18 +3110,39 @@ private def prepareWorkflow
             match ← rollbackWorkflowCacheLease runtime acquisition.lease with
             | .ok () => return .error error
             | .error cleanup => return .error cleanup
+      if completeHistoryPresent task then
+        if let some retained := acquisition.session then
+          match ← disposeRetainedWorkflow retained with
+          | .ok () => pure ()
+          | .error disposal =>
+              match ← acquisition.lease.dropOwned with
+              | .error error => return .error (cacheFailure
+                  "could not drop a retained Workflow session after disposal failed"
+                  error)
+              | .ok evicted =>
+                  resetStickyExecutions runtime (evicted.map (·.execution))
+                  return .error disposal
       let attemptResult ← match acquisition.session with
         | some retained =>
             if completeHistoryPresent task then
-              retainedStart runtime signals.shutdown task
+              retainedStart runtime signals.shutdown ingestionTimeMilliseconds task
             else
-              retainedAdvance runtime retained signals.shutdown task
-        | none => retainedStart runtime signals.shutdown task
+              retainedAdvance runtime retained signals.shutdown
+                ingestionTimeMilliseconds task
+        | none =>
+            retainedStart runtime signals.shutdown ingestionTimeMilliseconds task
       match attemptResult with
       | .error handlerError =>
-          match ← rollbackWorkflowCacheLease runtime acquisition.lease with
-          | .ok () => pure (.ok (.error handlerError))
-          | .error cleanup => pure (.error cleanup)
+          match ← acquisition.lease.dropOwned with
+          | .error error => pure (.error (cacheFailure
+              "could not drop a failed retained Workflow session" error))
+          | .ok evicted =>
+              match ← disposeOwnedEvictions runtime evicted with
+              | .error cleanup => pure (.error cleanup)
+              | .ok () =>
+                  unless (evicted.map (·.execution)).contains execution do
+                    resetStickyExecution runtime execution
+                  pure (.ok (.error handlerError))
       | .ok (attempt, candidate) =>
           pure (.ok (.ok {
             task
@@ -3038,16 +3150,24 @@ private def prepareWorkflow
             execution := some execution
             lease := some acquisition.lease
             candidate := some candidate
+            -- A retained advance may consume Local Activity stream state before
+            -- producing its immutable Engine candidate. No post-handler
+            -- validator may restore that partially consumed owner.
+            dropOnRollback := true
+            disposeCandidateOnDrop := acquisition.session.isNone ||
+              completeHistoryPresent task
             publish := attempt.publish
           }))
 
 private def prepareLegacyQuery
-    (runtime : Runtime) (signals : StopSignals) (task : WorkflowTask) :
+    (runtime : Runtime) (signals : StopSignals)
+    (ingestionTimeMilliseconds : Nat) (task : WorkflowTask) :
     IO (Except Error (Except WorkflowHandlerError PreparedWorkflow)) := do
   let execution? := cacheExecution? task.workflow_execution
   match runtime.workflowCache, execution? with
   | none, _ | _, none =>
-      pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown task).map fun reply => {
+      pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown
+          ingestionTimeMilliseconds task).map fun reply => {
         task, reply
       }))
   | some cache, some execution =>
@@ -3063,12 +3183,14 @@ private def prepareLegacyQuery
             match ← fetchHistoryFromStart runtime signals task with
             | .ok task => pure task
             | .error error => return .error error
-          pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown task).map fun reply => {
+          pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown
+              ingestionTimeMilliseconds task).map fun reply => {
             task, reply, execution := some execution
           }))
       let queryResult ←
         if completeHistoryPresent task then
-          rawWorkflowAttempt runtime signals.shutdown task
+          rawWorkflowAttempt runtime signals.shutdown
+            ingestionTimeMilliseconds task
         else
           try acquisition.session.query task
           catch _ => pure (.error
@@ -3156,6 +3278,9 @@ private partial def workflowLoop
       | .error error => pure (.error error)
       | .ok () => workflowLoop runtime signals activities readiness .clear
   | .ok (some task) =>
+      -- Capture the local start before routing, pagination, or handler
+      -- dispatch consumes any of this Workflow Task's timeout budget.
+      let ingestionTimeMilliseconds ← IO.monoMsNow
       let update := workflowPollerGroupUpdate? task
       let routing ← settlePollerGroup
         "Temporal workflow poll" reservation update
@@ -3178,10 +3303,10 @@ private partial def workflowLoop
           | .error cleanup => return .error cleanup
       let legacyQuery := task.query.isSome
       let resourceId? := workflowResourceId? task.workflow_execution
-      if !legacyQuery && resourceId?.isNone then
+      if !legacyQuery && (cacheExecution? task.workflow_execution).isNone then
         let detail :=
-          "Temporal returned a workflow task without a workflow resource ID"
-        match ← failTaskLease runtime task "" detail with
+          "Temporal returned a workflow task without a complete workflow execution identity"
+        match ← failTaskLease runtime task (resourceId?.getD "") detail with
         | .ok () =>
             return ← workflowLoop runtime signals activities readiness .clear
         | .error cleanup => return .error cleanup
@@ -3222,9 +3347,9 @@ private partial def workflowLoop
           | .error cleanup => return .error cleanup
       | .ok _ => pure ()
       let preparedResult ← if legacyQuery then
-          prepareLegacyQuery runtime signals task
+          prepareLegacyQuery runtime signals ingestionTimeMilliseconds task
         else
-          prepareWorkflow runtime signals task
+          prepareWorkflow runtime signals ingestionTimeMilliseconds task
       let prepared ← match preparedResult with
         | .error error =>
             match ← failTaskLease runtime task resourceId error.detail with
@@ -3695,8 +3820,15 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
           sticky.scheduleToStartTimeoutSeconds > 315576000000 ||
           sticky.pollerCount == 0 ||
           sticky.pollerCount >= runtime.maxConcurrentWorkflowTasks
+  let invalidRequiredRetention :=
+    runtime.handlers.requiresRetainedWorkflowTasks &&
+      match runtime.sticky with
+      | none => true
+      | some sticky =>
+          sticky.maxCachedWorkflows < runtime.maxConcurrentWorkflowTasks
   if invalidAdmission ||
       invalidSticky ||
+      invalidRequiredRetention ||
       !Temporal.Identifiers.isSafeNonBlank runtime.temporalNamespace ||
       !Temporal.Identifiers.isSafeNonBlank runtime.taskQueue ||
       !Temporal.Identifiers.isSafeNonBlank runtime.identity ||

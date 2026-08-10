@@ -177,6 +177,8 @@ private structure Cursor (State : Type) where
   localActivityIdentityChecksEnabled : Bool := false
   currentIntroducesLocalActivityIdentityFlag : Bool := false
   pendingReplayLocalActivityMarkerEventIds : Array Int64 := #[]
+  /-- Logical activation retained across physical Local Activity heartbeat tasks. -/
+  localActivityContinuation : Option Activation.WorkflowActivation := none
 
 /--
 Opaque deterministic state retained after an open Workflow Task. A session is
@@ -208,18 +210,26 @@ private inductive DriveStep (Output FrontendError : Type) where
   | suspended
       (work : Array Workflow.LocalActivity.Work)
       (workflowTime : Activation.WorkflowTimestamp)
+      (heartbeatCheckpoint : Option Output)
       (continueWith : Array Workflow.LocalActivity.Completion →
         Except (Error FrontendError) (DriveStep Output FrontendError))
 
 /--
-An opaque Local Activity suspension. Its work batch and deterministic
-Workflow-time base are observable; only `resumeLocalActivities` can consume
-the retained continuation.
+An opaque Local Activity suspension. Its newly transferred work, deterministic
+Workflow-time base, and immutable heartbeat candidate are observable;
+`resumeLocalActivities` consumes a unique completion subset on the current
+Workflow Task path.
 -/
 structure Suspension (Output FrontendError : Type) where
   private mk ::
   work : Array Workflow.LocalActivity.Work
   workflowTime : Activation.WorkflowTimestamp
+  /--
+  Immutable candidate for a forced Workflow Task completion. For retained
+  execution this is a publishable `SessionResult`; it may be installed only
+  after the heartbeat completion RPC succeeds.
+  -/
+  heartbeatCheckpoint : Option Output
   private continueWith : Array Workflow.LocalActivity.Completion →
     Except (Error FrontendError) (DriveStep Output FrontendError)
 
@@ -245,10 +255,11 @@ private def complete (output : Output) : Drive Output FrontendError :=
 private def suspend
     (work : Array Workflow.LocalActivity.Work)
     (workflowTime : Activation.WorkflowTimestamp)
+    (heartbeatCheckpoint : Option Output)
     (continueWith : Array Workflow.LocalActivity.Completion →
       Except (Error FrontendError) (Drive Output FrontendError)) :
     Drive Output FrontendError :=
-  ⟨DriveStep.suspended work workflowTime fun completions => do
+  ⟨DriveStep.suspended work workflowTime heartbeatCheckpoint fun completions => do
     pure (← continueWith completions).step⟩
 
 private partial def bindStep
@@ -258,8 +269,13 @@ private partial def bindStep
   match step with
   | .complete output => do
       pure (← next output).step
-  | .suspended work workflowTime continueWith =>
-      pure (.suspended work workflowTime fun completions => do
+  | .suspended work workflowTime heartbeatCheckpoint continueWith => do
+      let heartbeatCheckpoint ← heartbeatCheckpoint.mapM fun output => do
+        match (← next output).step with
+        | .complete mapped => pure mapped
+        | .suspended work _ _ _ =>
+            throw (.localActivitiesRequireDriving work.size)
+      pure (.suspended work workflowTime heartbeatCheckpoint fun completions => do
         bindStep (← continueWith completions) next)
 
 private def bind
@@ -272,12 +288,12 @@ private def bind
 def view (drive : Drive Output FrontendError) : View Output FrontendError :=
   match drive.step with
   | .complete output => .complete output
-  | .suspended work workflowTime continueWith =>
-      .suspended ⟨work, workflowTime, continueWith⟩
+  | .suspended work workflowTime heartbeatCheckpoint continueWith =>
+      .suspended ⟨work, workflowTime, heartbeatCheckpoint, continueWith⟩
 
 end Drive
 
-/-- Resume one Engine-owned suspension with its complete execution batch. -/
+/-- Resume one Engine-owned suspension with a unique completion subset. -/
 def resumeLocalActivities
     (suspension : Suspension Output FrontendError)
     (completions : Array Workflow.LocalActivity.Completion) :
@@ -556,6 +572,8 @@ private def encodeCurrentCommands
 private structure ChunkProgress (State : Type) where
   cursor : Cursor State
   current : Bool
+  /-- Whether this physical task opened a frontend activation. -/
+  countActivation : Bool
   startedEventId : Int64
   activation : Activation.WorkflowActivation
   updateDelivery : UpdateBoundary.Delivery
@@ -579,11 +597,15 @@ private def advanceCompletionTime
       else
         current
 
-private def finalizeChunk
-    (progress : ChunkProgress State) :
+private def settleChunk
+    (progress : ChunkProgress State)
+    (allowOutstanding : Bool) :
     Except (Error FrontendError) (Cursor State) := do
   let localFinish ← match
-      Machine.Store.finishLocalActivityActivation progress.store with
+      (if allowOutstanding then
+        Machine.Store.checkpointLocalActivityActivation progress.store
+      else
+        Machine.Store.finishLocalActivityActivation progress.store) with
     | .ok finished => pure finished
     | .error error => throw (.machineFinalization error)
   let (updateState, encodedUpdates) ← match
@@ -625,6 +647,8 @@ private def finalizeChunk
   let introducesLocalActivityIdentityFlag :=
     progress.current && localFinish.created &&
       !cursor.localActivityIdentityChecksEnabled
+  let outstandingLocalActivities :=
+    Machine.Store.outstandingLocalActivityCount finalDrain.store
   pure {
     cursor with
     state := progress.state
@@ -632,7 +656,8 @@ private def finalizeChunk
     pendingCommands := some commands
     pendingReplayLocalActivityMarkerEventIds := localFinish.replayedEventIds
     matchedCommands := cursor.matchedCommands
-    activationCount := cursor.activationCount + 1
+    activationCount := cursor.activationCount +
+      (if progress.countActivation then 1 else 0)
     currentQueryResults :=
       if progress.current then some progress.queryResults
       else cursor.currentQueryResults
@@ -653,9 +678,27 @@ private def finalizeChunk
       else cursor.currentIntroducesLocalActivityIdentityFlag
     updateState
     forceCreateNewWorkflowTask :=
-      if progress.current then progress.forceCreateNewWorkflowTask
+      if progress.current then
+        progress.forceCreateNewWorkflowTask || allowOutstanding
       else cursor.forceCreateNewWorkflowTask
+    localActivityContinuation :=
+      if outstandingLocalActivities == 0 then
+        none
+      else if progress.countActivation then
+        some progress.activation
+      else
+        cursor.localActivityContinuation.orElse (fun _ => some progress.activation)
   }
+
+private def finalizeChunk
+    (progress : ChunkProgress State) :
+    Except (Error FrontendError) (Cursor State) :=
+  settleChunk progress false
+
+private def checkpointChunk
+    (progress : ChunkProgress State) :
+    Except (Error FrontendError) (Cursor State) :=
+  settleChunk progress true
 
 private partial def driveChunk
     (frontend : Frontend State FrontendError)
@@ -669,15 +712,34 @@ private partial def driveChunk
   let drained ← match Machine.Store.drainLocalActivityWork progress.store with
     | .ok drained => pure drained
     | .error error => throw (.machineFinalization error)
-  if drained.work.isEmpty then
+  let outstanding := Machine.Store.outstandingLocalActivityCount drained.store
+  if outstanding == 0 then
     pure (Drive.complete (← finalizeChunk { progress with store := drained.store }))
+  else if !progress.current then
+    -- A replayed physical heartbeat is a checkpoint of the still-open logical
+    -- Local Activity activation, not a new frontend activation.
+    pure (Drive.complete (← checkpointChunk {
+      progress with store := drained.store
+    }))
   else
     let some resume := frontend.resumeLocal
       | throw (.missingLocalActivityResumer progress.startedEventId)
+    let heartbeatCheckpoint ←
+      match checkpointChunk { progress with store := drained.store } with
+      | .ok checkpoint => pure (some checkpoint)
+      | .error (.machineFinalization
+          (.unresolvedLocalActivityCancellationReservation _)) =>
+          -- Pre-dispatch cancellation owns a marker-position reservation until
+          -- its synthetic completion arrives. It is intentionally short-lived;
+          -- exposing a checkpoint which reordered later commands would be
+          -- unsound, so this suspension has no heartbeat candidate yet.
+          pure none
+      | .error error => throw error
     pure (Drive.suspend drained.work progress.workflowTime
+      heartbeatCheckpoint
       fun completions => do
         let store ← match
-            Machine.Store.completeLocalActivities drained.store completions with
+            Machine.Store.completeLocalActivitiesPartial drained.store completions with
           | .ok store => pure store
           | .error error => throw (.machineFinalization error)
         let jobs := Machine.Store.drainJobs store
@@ -701,6 +763,11 @@ private partial def driveChunk
             progress.forceCreateNewWorkflowTask ||
               turn.forceCreateNewWorkflowTask
         })
+
+private def isLocalActivityResumeJob (job : Activation.Job) : Bool :=
+  match job.variant with
+  | .advanceWorkflowTime _ | .resolveLocalActivity _ => true
+  | _ => false
 
 private def applyChunk
     (temporalNamespace : String)
@@ -733,34 +800,134 @@ private def applyChunk
       some task.started_event_id.toNatClampNeg
     else
       none
+  -- Marker-derived Local Activity jobs are indexed from the following
+  -- completion frame. Build validates only jobs sourced inside this physical
+  -- chunk, then the retained logical activation owns those lookahead jobs.
+  let continuedLocalJobs :=
+    if cursor.localActivityContinuation.isSome then
+      jobs.filter isLocalActivityResumeJob
+    else
+      #[]
+  let activationJobs :=
+    if cursor.localActivityContinuation.isSome then
+      jobs.filter fun job => !isLocalActivityResumeJob job
+    else
+      jobs
   let activation ← match ActivationBuilder.build temporalNamespace task chunk
-      jobs sideEffects patches absoluteHistoryLength with
+      activationJobs sideEffects patches absoluteHistoryLength with
     | .ok activation => pure activation
     | .error error => throw (.activationBuilder error)
-  let turn ← match frontend.activate cursor.state drained.store activation with
-    | .ok turn => pure turn
-    | .error error => throw (.frontendFailure (startedEventId chunk) error)
-  if !current && !turn.queryResults.isEmpty then
-    throw (.replayQueryResults (startedEventId chunk)
-      turn.queryResults.size)
+  let activation ←
+    if continuedLocalJobs.isEmpty then
+      pure activation
+    else
+      match activation.appendJobs? continuedLocalJobs with
+      | some activation => pure activation
+      | none => throw (.activationBuilder .unorderedJobs)
   let cursor :=
     if chunk.replayActivation && checkLocalActivityIdentity then
       { cursor with localActivityIdentityChecksEnabled := true }
     else
       cursor
-  driveChunk frontend {
-    cursor
-    current
-    startedEventId := startedEventId chunk
-    activation
-    updateDelivery
-    state := turn.state
-    store := turn.store
-    queryResults := turn.queryResults
-    updateResults := turn.updateResults
-    forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
-    workflowTime := activation.metadata.timestamp
-  }
+  match cursor.localActivityContinuation with
+  | some retainedActivation =>
+      -- A markerless replay waiter becomes live work at the current frontier.
+      -- From that point onward Local Activity resolution must use live
+      -- activation metadata rather than replay-only driver selection.
+      let continuedActivation :=
+        if current && retainedActivation.metadata.replaying then
+          activation
+        else
+          retainedActivation
+      let cursor :=
+        if current && retainedActivation.metadata.replaying then
+          { cursor with localActivityContinuation := some activation }
+        else
+          cursor
+      if jobs.isEmpty && sideEffects.isEmpty && patches.isEmpty then
+        driveChunk frontend {
+          cursor
+          current
+          countActivation := false
+          startedEventId := startedEventId chunk
+          activation := continuedActivation
+          updateDelivery
+          state := cursor.state
+          store := drained.store
+          queryResults := #[]
+          updateResults := #[]
+          forceCreateNewWorkflowTask := false
+          workflowTime := continuedActivation.metadata.timestamp
+        }
+      else if jobs.all isLocalActivityResumeJob && sideEffects.isEmpty &&
+          patches.isEmpty then
+        let some resume := frontend.resumeLocal
+          | throw (.missingLocalActivityResumer (startedEventId chunk))
+        let turn ← match resume cursor.state drained.store
+            continuedActivation jobs with
+          | .ok turn => pure turn
+          | .error error =>
+              throw (.frontendFailure (startedEventId chunk) error)
+        unless turn.queryResults.isEmpty do
+          throw (.localActivityResumeQueryResults (startedEventId chunk)
+            turn.queryResults.size)
+        driveChunk frontend {
+          cursor
+          current
+          countActivation := false
+          startedEventId := startedEventId chunk
+          activation := continuedActivation
+          updateDelivery
+          state := turn.state
+          store := turn.store
+          queryResults := #[]
+          updateResults := turn.updateResults
+          forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
+          workflowTime := continuedActivation.metadata.timestamp
+        }
+      else
+        let turn ← match frontend.activate cursor.state drained.store activation with
+          | .ok turn => pure turn
+          | .error error =>
+              throw (.frontendFailure (startedEventId chunk) error)
+        if !current && !turn.queryResults.isEmpty then
+          throw (.replayQueryResults (startedEventId chunk)
+            turn.queryResults.size)
+        driveChunk frontend {
+          cursor
+          current
+          countActivation := true
+          startedEventId := startedEventId chunk
+          activation
+          updateDelivery
+          state := turn.state
+          store := turn.store
+          queryResults := turn.queryResults
+          updateResults := turn.updateResults
+          forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
+          workflowTime := activation.metadata.timestamp
+        }
+  | none =>
+      let turn ← match frontend.activate cursor.state drained.store activation with
+        | .ok turn => pure turn
+        | .error error => throw (.frontendFailure (startedEventId chunk) error)
+      if !current && !turn.queryResults.isEmpty then
+        throw (.replayQueryResults (startedEventId chunk)
+          turn.queryResults.size)
+      driveChunk frontend {
+        cursor
+        current
+        countActivation := true
+        startedEventId := startedEventId chunk
+        activation
+        updateDelivery
+        state := turn.state
+        store := turn.store
+        queryResults := turn.queryResults
+        updateResults := turn.updateResults
+        forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
+        workflowTime := activation.metadata.timestamp
+      }
 
 private def replaySideEffects
     (firstSequence : Nat)

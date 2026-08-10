@@ -563,6 +563,51 @@ private def testZeroWorkflowTaskCapacityFailsBeforePolling : IO Unit := do
   expectEq (← activityPolls.get) 0
     "zero Local Activity capacity reached Activity polling"
 
+private def testRequiredRetentionConfigurationFailsBeforePolling : IO Unit := do
+  let workflowPolls ← IO.mkRef (0 : Nat)
+  let activityPolls ← IO.mkRef (0 : Nat)
+  let service := baseService
+    (fun _ _ => do
+      workflowPolls.modify (· + 1)
+      pure (.ok none))
+    (fun _ _ => do
+      activityPolls.modify (· + 1)
+      pure (.ok none))
+  let marked : Temporal.Worker.Runtime.WorkflowTaskHandler := {
+    handle := fun _ => pure (.ok { commands := #[completeCommand] })
+    startRetained? := some fun _ =>
+      pure (.error "retained fixture must not be invoked")
+    requiresRetainedWorkflowTasks := true
+  }
+  let required := Temporal.Worker.Runtime.Handlers.ofWorkflowHandler
+    marked (some #[exampleWorkflowType])
+  expect required.requiresRetainedWorkflowTasks
+    "Workflow handler assembly dropped its retained-execution requirement"
+  let configured := fun sticky =>
+    Temporal.Worker.Runtime.Runtime.createForTest service
+      "default" "queue-1" "worker-1" required
+      (maxConcurrentWorkflowTasks := 2) (sticky := sticky)
+  for sticky in #[
+      none,
+      some ({
+        taskQueue := "sticky-worker-1"
+        maxCachedWorkflows := 1
+        pollerCount := 1
+      } : Temporal.Worker.Runtime.StickyConfig)
+    ] do
+    match ← (configured sticky).start with
+    | .ok owner =>
+        owner.requestClose
+        discard <| owner.close
+        fail "required retained execution started with an unsafe cache topology"
+    | .error error =>
+        expectEq error.phase .configuration
+          "required retained execution changed configuration failure phase"
+  expectEq (← workflowPolls.get) 0
+    "required retained execution was rejected after Workflow polling"
+  expectEq (← activityPolls.get) 0
+    "required retained execution reached Activity polling"
+
 private def testPartialWorkflowPollerAllocationDoesNotPoll : IO Unit := do
   let workflowPolls ← IO.mkRef (0 : Nat)
   let workflowHandlers ← IO.mkRef (0 : Nat)
@@ -2929,6 +2974,11 @@ private def testMissingWorkflowResourceSettlesExactTokens : IO Unit := do
     task_token := ByteArray.mk #[0x36, 0x00, 0xfe]
     workflow_execution := some { workflow_id := "" }
   }
+  let blankRun := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x38, 0x00, 0xfc]
+    workflow_execution := some { workflow_id := workflowResourceId }
+  }
   let good := {
     workflowTask with
     task_token := ByteArray.mk #[0x37, 0x00, 0xfd]
@@ -2940,6 +2990,8 @@ private def testMissingWorkflowResourceSettlesExactTokens : IO Unit := do
     else if call == 1 then
       pure (.ok (some blank))
     else if call == 2 then
+      pure (.ok (some blankRun))
+    else if call == 3 then
       pure (.ok (some good))
     else
       workflowRepoll.resolve (some ())
@@ -2976,14 +3028,18 @@ private def testMissingWorkflowResourceSettlesExactTokens : IO Unit := do
   expectEq (← handlerCalls.get) 1
     "a missing Workflow resource reached the user handler"
   let failures ← failedRequests.get
-  expectEq failures.size 2
+  expectEq failures.size 3
     "missing Workflow resources were not each settled exactly once"
   expect (failures[0]!.task_token == missing.task_token)
     "missing Workflow execution changed its opaque task token"
   expect (failures[1]!.task_token == blank.task_token)
     "blank Workflow ID changed its opaque task token"
-  expect (failures.all (·.resource_id.isEmpty))
-    "missing Workflow resources fabricated a response resource ID"
+  expect (failures[2]!.task_token == blankRun.task_token)
+    "blank Workflow run ID changed its opaque task token"
+  expect (failures[0]!.resource_id.isEmpty &&
+      failures[1]!.resource_id.isEmpty &&
+      failures[2]!.resource_id == workflowResourceId)
+    "malformed Workflow identities changed their response resource IDs"
 
 private def testMalformedWorkflowTaskSettlesAndContinues : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -5730,6 +5786,7 @@ def main : IO Unit := do
   testActivitySupervisorSnapshotRejectsInvalidOwnership
   testWorkflowContextCallbackPreferenceAndPropagation
   testZeroWorkflowTaskCapacityFailsBeforePolling
+  testRequiredRetentionConfigurationFailsBeforePolling
   testPartialWorkflowPollerAllocationDoesNotPoll
   testAllWorkflowPollersReachReadinessAndJoin
   testWorkflowPollerStartFailureResolvesReadiness

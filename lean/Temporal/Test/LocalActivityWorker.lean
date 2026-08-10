@@ -1014,6 +1014,569 @@ private def testRetryPreservesScheduleToStartOrigin : IO Unit := do
     "retry Schedule-to-Start timeout reset its scheduling origin"
   closeAdmission admission
 
+private def openStreamingOk
+    (executor : LocalActivity.BatchExecutor)
+    (shutdown : Temporal.Cancellation) : IO LocalActivity.StreamingOwner := do
+  match ← executor.openStream shutdown with
+  | .ok owner => pure owner
+  | .error error => fail s!"opening Local Activity stream failed: {repr error}"
+
+private def streamingDeadline
+    (owner : LocalActivity.StreamingOwner)
+    (afterMilliseconds : Nat := 5_000) : IO Nat := do
+  match ← owner.nowMilliseconds with
+  | .ok current => pure (current + afterMilliseconds)
+  | .error error => fail s!"reading Local Activity stream clock failed: {repr error}"
+
+private def awaitStreamingBuffered
+    (owner : LocalActivity.StreamingOwner) (expected : Nat) : IO Unit := do
+  let mut attempts := 0
+  while attempts < 10_000 do
+    if (← owner.snapshot).bufferedSequences.size == expected then return ()
+    attempts := attempts + 1
+    IO.sleep 1
+  fail s!"Local Activity stream buffer did not reach {expected} completions"
+
+private def awaitStreamingClosing
+    (owner : LocalActivity.StreamingOwner) : IO Unit := do
+  let mut attempts := 0
+  while attempts < 10_000 do
+    let snapshot ← owner.snapshot
+    if snapshot.closing && !snapshot.closed then return ()
+    attempts := attempts + 1
+    IO.sleep 1
+  fail "Local Activity stream did not enter its cleanup join"
+
+private def awaitStreamingCompletion
+    (owner : LocalActivity.StreamingOwner)
+    (context : String) : IO LocalActivity.Completion := do
+  match ← owner.waitUntil (← streamingDeadline owner) with
+  | .ok (.completion completion) => pure completion
+  | .ok .deadline => fail s!"{context} reached its stream deadline"
+  | .ok .closed => fail s!"{context} observed a closed stream"
+  | .error error => fail s!"{context} failed: {repr error}"
+
+private def awaitPolledStreamingCompletion
+    (owner : LocalActivity.StreamingOwner)
+    (context : String) : IO LocalActivity.Completion := do
+  let mut attempts := 0
+  while attempts < 10_000 do
+    match ← owner.poll with
+    | .ok (.completion completion) => return completion
+    | .ok .pending =>
+        attempts := attempts + 1
+        IO.sleep 1
+    | .ok .closed => fail s!"{context} observed a closed stream"
+    | .error error => fail s!"{context} failed: {repr error}"
+  fail s!"{context} did not become pollable"
+
+private def testStreamingOwnerIncrementalObservedOrder : IO Unit := do
+  let firstEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let secondEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let thirdEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseFirst : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseSecond : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseThird : IO.Promise (Option Unit) ← IO.Promise.new
+  let calls ← Std.Mutex.new (#[] : Array String)
+  let registry ← register (handler := fun input _ _ => do
+    calls.atomically do modify (·.push input)
+    if input == "first" then
+      firstEntered.resolve (some ())
+      awaitSignal releaseFirst
+    else if input == "second" then
+      secondEntered.resolve (some ())
+      awaitSignal releaseSecond
+    else if input == "third" then
+      thirdEntered.resolve (some ())
+      awaitSignal releaseThird
+    else
+      pure ()
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := fixedWallEffects)
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  try
+    let current ← streamingDeadline owner (afterMilliseconds := 0)
+    match ← owner.waitUntil current with
+    | .ok .deadline => pure ()
+    | .ok _ => fail "empty Local Activity stream did not reach its deadline"
+    | .error error =>
+        fail s!"empty Local Activity stream deadline failed: {repr error}"
+    match ← owner.submit workflowTime #[
+        .execute (indexedRequest 0 "first"),
+        .execute (indexedRequest 1 "second")
+      ] with
+    | .ok () => pure ()
+    | .error error => fail s!"first stream submission failed: {repr error}"
+    awaitSignal firstEntered
+    awaitSignal secondEntered
+    releaseSecond.resolve (some ())
+    let second ← awaitStreamingCompletion owner "second stream completion"
+    expectEq second.data.seq 2
+      "stream did not publish the first physically completed item"
+    match ← owner.submit workflowTime #[.execute (indexedRequest 2 "third")] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"incremental stream submission failed: {repr error}"
+    awaitSignal thirdEntered
+    releaseThird.resolve (some ())
+    let third ← awaitStreamingCompletion owner "third stream completion"
+    expectEq third.data.seq 3
+      "incremental stream completion changed its sequence"
+    releaseFirst.resolve (some ())
+    let first ← awaitStreamingCompletion owner "first stream completion"
+    expectEq first.data.seq 1
+      "stream did not retain the final physical completion"
+    match ← owner.poll with
+    | .ok .pending => pure ()
+    | .ok _ => fail "drained Local Activity stream was not pending"
+    | .error error => fail s!"drained stream poll failed: {repr error}"
+    let observedCalls ← calls.atomically get
+    expectEq observedCalls.size 3 "stream execution call count"
+    expectEq (observedCalls.filter (· == "first")).size 1
+      "stream executed first work more than once"
+    expectEq (observedCalls.filter (· == "second")).size 1
+      "stream executed second work more than once"
+    expectEq (observedCalls.filter (· == "third")).size 1
+      "stream executed incremental work more than once"
+    let beforeClose ← owner.snapshot
+    expect (beforeClose.valid && beforeClose.acceptedSequences == #[1, 2, 3] &&
+        beforeClose.taskCount == 0 && beforeClose.inFlight == 0)
+      "incremental stream ownership snapshot was invalid"
+    match ← owner.submit workflowTime #[.execute (indexedRequest 3 "fourth")] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"buffered stream submission failed: {repr error}"
+    awaitStreamingBuffered owner 1
+    let buffered ← owner.snapshot
+    expect (buffered.valid && buffered.taskCount == 1 &&
+        buffered.inFlight == 0 && buffered.bufferedSequences == #[4])
+      "buffered stream completion lost its retained task handle"
+    let finalCalls ← calls.atomically get
+    expectEq (finalCalls.filter (· == "fourth")).size 1
+      "buffered stream work did not execute exactly once"
+    match ← owner.cancelAndJoin with
+    | .ok () => pure ()
+    | .error error => fail s!"stream cleanup failed: {repr error}"
+    match ← owner.cancelAndJoin with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"idempotent stream cleanup changed result: {repr error}"
+    match ← owner.poll with
+    | .ok .closed => pure ()
+    | .ok _ => fail "cleaned Local Activity stream was not closed"
+    | .error error => fail s!"closed stream poll failed: {repr error}"
+    let afterClose ← owner.snapshot
+    expect (afterClose.valid && afterClose.closed && afterClose.inFlight == 0 &&
+        afterClose.taskCount == 0)
+      "closed Local Activity stream ownership snapshot was invalid"
+    expect afterClose.bufferedSequences.isEmpty
+      "closed Local Activity stream retained an unconsumed completion"
+    shutdown.cancel
+    match ← owner.poll with
+    | .ok .closed => pure ()
+    | .ok _ => fail "later Worker shutdown reopened a closed stream"
+    | .error error =>
+        fail s!"later Worker shutdown changed closed stream: {repr error}"
+  finally
+    discard <| owner.cancelAndJoin
+
+private def testStreamingOwnerQueuedCancellationAndAdmission : IO Unit := do
+  let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseBody : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyCalls ← Std.Mutex.new (0 : Nat)
+  let beforeStartCalls ← Std.Mutex.new (0 : Nat)
+  let registry ← register (handler := fun input _ _ => do
+    bodyCalls.atomically do modify (· + 1)
+    bodyEntered.resolve (some ())
+    awaitSignal releaseBody
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry (effects := {
+    wallTime := pure (timestampMilliseconds 12_345)
+    beforeStart := fun _ => beforeStartCalls.atomically do modify (· + 1)
+  })
+  let admission ← createAdmission 1
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← match ← executor.openStreamWithAdmission admission shutdown with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"opening admitted Local Activity stream failed: {repr error}"
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
+    | fail "test Workflow time was invalid"
+  let cancelled := {
+    indexedRequest 0 "cancelled" with
+    activity_type := "unregistered.cancelled"
+    cancellation_type := .TRY_CANCEL
+  }
+  try
+    match ← owner.submit workflowTime #[
+        .cancelBeforeStart cancelled,
+        .execute (indexedRequest 1 "execute")
+      ] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"mixed Local Activity stream submission failed: {repr error}"
+    let cancellation ← match ← owner.poll with
+      | .ok (.completion completion) => pure completion
+      | .ok _ => fail "queued cancellation was not published first"
+      | .error error => fail s!"queued cancellation poll failed: {repr error}"
+    expectEq cancellation.data.seq 1
+      "queued cancellation changed its stream sequence"
+    expectRawCancellation cancellation "stream queued cancellation"
+    awaitSignal bodyEntered
+    let current ← streamingDeadline owner (afterMilliseconds := 0)
+    match ← owner.waitUntil current with
+    | .ok .deadline => pure ()
+    | .ok _ => fail "blocked stream execution did not reach its deadline"
+    | .error error => fail s!"stream deadline failed: {repr error}"
+    releaseBody.resolve (some ())
+    let executed ← awaitStreamingCompletion owner "admitted stream execution"
+    expectEq executed.data.seq 2
+      "admitted stream execution changed its sequence"
+    expectEq (← beforeStartCalls.atomically get) 1
+      "queued cancellation entered the admitted start hook"
+    expectEq (← bodyCalls.atomically get) 1
+      "queued cancellation entered the Local Activity registry"
+    let ownerSnapshot ← owner.snapshot
+    expect (ownerSnapshot.valid && ownerSnapshot.taskCount == 0 &&
+        ownerSnapshot.inFlight == 0)
+      "consumed admitted completion retained its task handle"
+    match ← owner.cancelAndJoin with
+    | .ok () => pure ()
+    | .error error => fail s!"admitted stream cleanup failed: {repr error}"
+    let snapshot ← admission.snapshot
+    expect (snapshot.valid && snapshot.activeLeaseIds.isEmpty &&
+        snapshot.waiterTickets.isEmpty)
+      "stream cleanup leaked Local Activity admission ownership"
+  finally
+    discard <| owner.cancelAndJoin
+    discard <| admission.close
+    discard <| admission.awaitDrained
+
+private def testStreamingOwnerFailureIsStickyAndJoinsPeers : IO Unit := do
+  let peerEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let failingEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseFailure : IO.Promise (Option Unit) ← IO.Promise.new
+  let joined ← Std.Mutex.new false
+  let failClock ← Std.Mutex.new false
+  let registry ← register (handler := fun input _ cancellation => do
+    if input == "peer" then
+      peerEntered.resolve (some ())
+      while !(← cancellation.isCancelled) do
+        IO.sleep 0
+      joined.atomically do set true
+      pure (.ok input)
+    else
+      awaitSignal peerEntered
+      failingEntered.resolve (some ())
+      awaitSignal releaseFailure
+      failClock.atomically do set true
+      pure (.ok input))
+  let effects : LocalActivity.Effects := {
+    nowMilliseconds := do
+      if ← failClock.atomically get then
+        throw (IO.userError "clock unavailable")
+      pure 0
+    wallTime := pure (timestampMilliseconds 0)
+    sleepMilliseconds := fun _ => IO.sleep 0
+  }
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := effects)
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  try
+    match ← owner.submit workflowTime #[
+        .execute (indexedRequest 0 "peer"),
+        .execute (indexedRequest 1 "failing")
+      ] with
+    | .ok () => pure ()
+    | .error error => fail s!"failing stream submission raced: {repr error}"
+    awaitSignal failingEntered
+    releaseFailure.resolve (some ())
+    match ← owner.waitUntil 5_000 with
+    | .error .clockFailure => pure ()
+    | .error error => fail s!"stream failure changed error: {repr error}"
+    | .ok _ => fail "stream infrastructure failure resumed with a completion"
+    match ← owner.poll with
+    | .error .clockFailure => pure ()
+    | .error error =>
+        fail s!"stream poll changed its first failure: {repr error}"
+    | .ok _ => fail "stream poll forgot its infrastructure failure"
+    match ← owner.nowMilliseconds with
+    | .error .clockFailure => pure ()
+    | .error error =>
+        fail s!"stream clock changed its first failure: {repr error}"
+    | .ok _ => fail "stream clock forgot its infrastructure failure"
+    match ← owner.cancelAndJoin with
+    | .error .clockFailure => pure ()
+    | .error error => fail s!"stream cleanup changed its failure: {repr error}"
+    | .ok () => fail "stream cleanup forgot its infrastructure failure"
+    expect (← joined.atomically get)
+      "stream cleanup returned before joining its canceled peer"
+    match ← owner.cancelAndJoin with
+    | .error .clockFailure => pure ()
+    | .error error =>
+        fail s!"repeated stream cleanup changed its failure: {repr error}"
+    | .ok () => fail "repeated stream cleanup forgot its failure"
+    let snapshot ← owner.snapshot
+    expect (snapshot.valid && snapshot.closed && snapshot.inFlight == 0 &&
+        snapshot.taskCount == 0 &&
+        snapshot.firstError == some .clockFailure)
+      "failed Local Activity stream ownership snapshot was invalid"
+  finally
+    discard <| owner.cancelAndJoin
+
+private def testStreamingOwnerRejectsDuplicateExecution : IO Unit := do
+  let bodyCalls ← Std.Mutex.new (0 : Nat)
+  let registry ← register (handler := fun input _ _ => do
+    bodyCalls.atomically do modify (· + 1)
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := fixedWallEffects)
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let item := indexedRequest 0 "once"
+  try
+    match ← owner.submit workflowTime #[.execute item] with
+    | .ok () => pure ()
+    | .error error => fail s!"initial stream submission failed: {repr error}"
+    awaitStreamingBuffered owner 1
+    let expired ← streamingDeadline owner (afterMilliseconds := 0)
+    match ← owner.waitUntil expired with
+    | .ok .deadline => pure ()
+    | .ok _ => fail "expired stream deadline consumed a buffered completion"
+    | .error error =>
+        fail s!"expired buffered stream deadline failed: {repr error}"
+    let completion ← awaitStreamingCompletion owner "unique stream execution"
+    expectEq completion.data.seq 1 "unique stream execution sequence"
+    let duplicateError ← match ← owner.submit workflowTime #[.execute item] with
+      | .error error =>
+          match error with
+          | .invalidRequest _ => pure error
+          | _ => fail s!"duplicate stream sequence changed error: {repr error}"
+      | .ok () => fail "duplicate stream sequence was accepted"
+    expectEq (← bodyCalls.atomically get) 1
+      "duplicate stream sequence executed its body again"
+    match ← owner.poll with
+    | .error error => do
+      expectEq error duplicateError
+        "duplicate stream failure was not sticky for polling"
+    | .ok _ => fail "duplicate stream failure was not sticky for polling"
+    match ← owner.cancelAndJoin with
+    | .error error => do
+      expectEq error duplicateError
+        "stream cleanup changed its duplicate failure"
+    | .ok () => fail "stream cleanup forgot its duplicate failure"
+    match ← owner.cancelAndJoin with
+    | .error error => do
+      expectEq error duplicateError
+        "repeated stream cleanup changed its duplicate failure"
+    | .ok () => fail "repeated stream cleanup forgot its duplicate failure"
+    let snapshot ← owner.snapshot
+    expect (snapshot.valid && snapshot.closed &&
+        snapshot.acceptedSequences == #[1] && snapshot.taskCount == 0)
+      "duplicate stream submission changed exact ownership evidence"
+  finally
+    discard <| owner.cancelAndJoin
+
+private def testStreamingOwnerReapsConsumedTaskHandles : IO Unit := do
+  let bodyCalls ← Std.Mutex.new (0 : Nat)
+  let registry ← register (handler := fun input _ _ => do
+    bodyCalls.atomically do modify (· + 1)
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := fixedWallEffects)
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  try
+    for batch in [0:16] do
+      let mut work : Array LocalActivity.Work := #[]
+      for offset in [0:8] do
+        let index := batch * 8 + offset
+        work := work.push (.execute (indexedRequest index s!"item-{index}"))
+      match ← owner.submit workflowTime work with
+      | .ok () => pure ()
+      | .error error =>
+          fail s!"stream handle-reaping submission failed: {repr error}"
+      let mut observed : Array UInt32 := #[]
+      for _ in [0:8] do
+        let completion ←
+          if batch % 2 == 0 then
+            awaitStreamingCompletion owner "stream handle-reaping completion"
+          else
+            awaitPolledStreamingCompletion owner
+              "stream handle-reaping polled completion"
+        observed := observed.push completion.data.seq
+      expectEq observed.eraseDups.size 8
+        "stream handle-reaping batch repeated a completion"
+      let snapshot ← owner.snapshot
+      expect (snapshot.valid && snapshot.taskCount == 0 &&
+          snapshot.inFlight == 0 && snapshot.bufferedSequences.isEmpty)
+        "consumed stream batch accumulated settled task handles"
+    expectEq (← bodyCalls.atomically get) 128
+      "stream handle-reaping execution count"
+    let retained ← owner.snapshot
+    expect (retained.valid && retained.taskCount == 0 &&
+        retained.acceptedSequences.size == 128)
+      "stream handle reaping changed accepted sequence tombstones"
+    match ← owner.cancelAndJoin with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"stream handle-reaping cleanup failed: {repr error}"
+    let closed ← owner.snapshot
+    expect (closed.valid && closed.closed && closed.taskCount == 0)
+      "stream handle-reaping cleanup retained joined tasks"
+  finally
+    discard <| owner.cancelAndJoin
+
+private def testStreamingOwnerReapCloseRace : IO Unit := do
+  let bodyCalls ← Std.Mutex.new (0 : Nat)
+  let registry ← register (handler := fun input _ _ => do
+    bodyCalls.atomically do modify (· + 1)
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := fixedWallEffects)
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  for _ in [0:64] do
+    let shutdown ← Temporal.Cancellation.create
+    let owner ← openStreamingOk executor shutdown
+    match ← owner.submit workflowTime #[.execute (indexedRequest 0 "race")] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"stream reap/close race submission failed: {repr error}"
+    awaitStreamingBuffered owner 1
+    let deadline ← streamingDeadline owner
+    let start : IO.Promise (Option Unit) ← IO.Promise.new
+    let consumer ← IO.asTask (do
+      awaitSignal start
+      owner.waitUntil deadline) Task.Priority.default
+    let closer ← IO.asTask (do
+      awaitSignal start
+      owner.cancelAndJoin) Task.Priority.default
+    start.resolve (some ())
+    match ← IO.wait consumer with
+    | .ok (.ok (.completion completion)) =>
+        expectEq completion.data.seq 1
+          "stream reap/close race changed completion identity"
+    | .ok (.ok .closed) => pure ()
+    | .ok (.ok .deadline) =>
+        fail "stream reap/close race unexpectedly reached its deadline"
+    | .ok (.error error) =>
+        fail s!"stream reap/close race consumer failed: {repr error}"
+    | .error _ => fail "stream reap/close race consumer raised"
+    match ← IO.wait closer with
+    | .ok (.ok ()) => pure ()
+    | .ok (.error error) =>
+        fail s!"stream reap/close race cleanup failed: {repr error}"
+    | .error _ => fail "stream reap/close race cleanup raised"
+    let snapshot ← owner.snapshot
+    expect (snapshot.valid && snapshot.closed && snapshot.taskCount == 0 &&
+        snapshot.inFlight == 0)
+      "stream reap/close race retained a joined task handle"
+  expectEq (← bodyCalls.atomically get) 64
+    "stream reap/close race execution count"
+
+private def testStreamingOwnerShutdownWakesWaiter : IO Unit := do
+  let executor := LocalActivity.BatchExecutor.ofRegistry
+    LocalActivity.Registry.empty (effects := fixedWallEffects)
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  try
+    let waiter ← IO.asTask
+      (owner.waitUntil (← streamingDeadline owner)) Task.Priority.default
+    shutdown.cancel
+    match ← IO.wait waiter with
+    | .ok (.error .shutdown) => pure ()
+    | .ok (.error error) =>
+        fail s!"stream shutdown waiter changed error: {repr error}"
+    | .ok (.ok _) => fail "stream shutdown waiter resumed normally"
+    | .error _ => fail "stream shutdown waiter raised"
+    match ← owner.poll with
+    | .error .shutdown => pure ()
+    | .error error => fail s!"stream shutdown poll changed error: {repr error}"
+    | .ok _ => fail "stream shutdown poll forgot its failure"
+    match ← owner.nowMilliseconds with
+    | .error .shutdown => pure ()
+    | .error error =>
+        fail s!"stream shutdown clock changed error: {repr error}"
+    | .ok _ => fail "stream shutdown clock forgot its failure"
+    match ← owner.cancelAndJoin with
+    | .error .shutdown => pure ()
+    | .error error => fail s!"stream shutdown cleanup changed error: {repr error}"
+    | .ok () => fail "stream shutdown cleanup forgot its failure"
+    let snapshot ← owner.snapshot
+    expect (snapshot.valid && snapshot.closed && snapshot.inFlight == 0 &&
+        snapshot.taskCount == 0)
+      "shutdown Local Activity stream ownership snapshot was invalid"
+  finally
+    discard <| owner.cancelAndJoin
+
+private def testStreamingOwnerCloseSurvivesCallerCancellation : IO Unit := do
+  let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseBody : IO.Promise (Option Unit) ← IO.Promise.new
+  let registry ← register (handler := fun input _ _ => do
+    bodyEntered.resolve (some ())
+    -- Deliberately ignore the supplied cancellation until the test releases
+    -- the body, keeping the close owner inside its exact join.
+    awaitSignal releaseBody
+    pure (.ok input))
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := fixedWallEffects)
+  let shutdown ← Temporal.Cancellation.create
+  let owner ← openStreamingOk executor shutdown
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  try
+    match ← owner.submit workflowTime #[.execute (indexedRequest 0 "blocked")] with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"blocking stream submission failed: {repr error}"
+    awaitSignal bodyEntered
+    let firstClose ← IO.asTask owner.cancelAndJoin Task.Priority.default
+    awaitStreamingClosing owner
+    IO.cancel firstClose
+    let secondClose ← IO.asTask owner.cancelAndJoin Task.Priority.default
+    IO.sleep 10
+    expect (!(← IO.hasFinished firstClose))
+      "canceling the cleanup caller abandoned its exact join"
+    expect (!(← IO.hasFinished secondClose))
+      "concurrent cleanup returned before the exact join"
+    releaseBody.resolve (some ())
+    match ← IO.wait firstClose with
+    | .ok (.ok ()) => pure ()
+    | .ok (.error error) =>
+        fail s!"canceled cleanup caller changed result: {repr error}"
+    | .error _ => fail "canceling the cleanup caller abandoned cleanup"
+    match ← IO.wait secondClose with
+    | .ok (.ok ()) => pure ()
+    | .ok (.error error) =>
+        fail s!"concurrent cleanup caller changed result: {repr error}"
+    | .error _ => fail "concurrent cleanup caller raised"
+    let snapshot ← owner.snapshot
+    expect (snapshot.valid && snapshot.closed && snapshot.inFlight == 0 &&
+        snapshot.taskCount == 0)
+      "caller cancellation corrupted stream cleanup ownership"
+  finally
+    releaseBody.resolve (some ())
+    discard <| owner.cancelAndJoin
+
 private def testBatchRunsConcurrentlyInObservedOrder : IO Unit := do
   let entered ← IO.mkRef (0 : Nat)
   let bothEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -1458,6 +2021,14 @@ def run : IO Unit := do
   testAdmissionQueueCountsTowardScheduleToStart
   testRetryBackoffReleasesAdmission
   testRetryPreservesScheduleToStartOrigin
+  testStreamingOwnerIncrementalObservedOrder
+  testStreamingOwnerQueuedCancellationAndAdmission
+  testStreamingOwnerFailureIsStickyAndJoinsPeers
+  testStreamingOwnerRejectsDuplicateExecution
+  testStreamingOwnerReapsConsumedTaskHandles
+  testStreamingOwnerReapCloseRace
+  testStreamingOwnerShutdownWakesWaiter
+  testStreamingOwnerCloseSurvivesCallerCancellation
   testBatchRunsConcurrentlyInObservedOrder
   testQueuedCancellationSkipsExecution
   testBatchCompletionTimeUsesReportedAttemptRuntime

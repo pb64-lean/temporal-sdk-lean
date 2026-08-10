@@ -51,6 +51,7 @@ inductive Operation where
   | drain
   | complete
   | replay
+  | reachLive
 deriving BEq, DecidableEq, Repr
 
 inductive Error where
@@ -117,6 +118,17 @@ def createReplay (request : Request) : Except Error Machine :=
 
 def isResolved (machine : Machine) : Bool :=
   machine.state == .resolved
+
+/--
+Replay reached the first live Workflow Task without finding a committed marker.
+The Local Activity must therefore be executed again. This transition does not
+cross the worker-ownership boundary; the ordinary drain still performs that
+single transfer.
+-/
+def reachLive (machine : Machine) : Except Error Transition := do
+  unless machine.state == .replayWaiting do
+    throw (.illegalTransition .reachLive machine.state)
+  pure { machine := { machine with state := .queued } }
 
 /--
 Request cancellation without manufacturing nondeterministic completion data.

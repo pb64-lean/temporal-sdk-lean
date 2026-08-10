@@ -46,6 +46,15 @@ private def acquire
   | .ok .closed => fail "cache acquisition unexpectedly observed close"
   | .error error => fail s!"cache acquisition failed: {repr error}"
 
+private def acquireOwned
+    (cache : StringCache) (execution : Execution) :
+    IO (OwnedAcquisition String) := do
+  match ← cache.beginOwned execution with
+  | .ok (.acquired acquisition) => pure acquisition
+  | .ok .saturated => fail "owned cache acquisition unexpectedly saturated"
+  | .ok .closed => fail "owned cache acquisition unexpectedly observed close"
+  | .error error => fail s!"owned cache acquisition failed: {repr error}"
+
 private def expectValid
     (cache : StringCache) (context : String) : IO Snapshot := do
   let snapshot ← cache.snapshot
@@ -57,6 +66,18 @@ private def expectExactEvictions
   expect (actual.size == expected.size &&
       expected.all actual.contains && actual.all expected.contains)
     s!"{context} returned the wrong evictions"
+
+private def ownedEviction
+    (execution : Execution) (session : String) : OwnedEviction String := {
+  execution
+  session
+}
+
+private def expectExactOwnedEvictions
+    (actual expected : Array (OwnedEviction String))
+    (context : String) : IO Unit := do
+  expect (actual == expected)
+    s!"{context} returned the wrong owned evictions: {repr actual}"
 
 private def testCapacityValidation : IO Unit := do
   match ← Cache.create (Session := String) 0 with
@@ -267,6 +288,70 @@ private def testCommitLinearizedAfterCloseReturnsReset : IO Unit := do
   | .error error => fail s!"commit after close failed: {repr error}"
   discard <| expectValid cache "commit after close"
 
+private def testOwnedEvictionValues : IO Unit := do
+  let lruCache ← create 1
+  commitVacant lruCache runA "lru-session-a"
+  let lru ← acquireOwned lruCache runB
+  expect (lru.session.isNone)
+    "owned LRU acquisition inherited the displaced session"
+  expectExactOwnedEvictions lru.evicted
+    #[ownedEviction runA "lru-session-a"] "owned LRU acquisition"
+  match ← lru.lease.rollbackOwned with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted #[] "owned vacant rollback"
+  | .error error => fail s!"owned vacant rollback failed: {repr error}"
+
+  let dropCache ← create 1
+  commitVacant dropCache runA "drop-session-a"
+  let dropped ← acquireOwned dropCache runA
+  expect (dropped.session == some "drop-session-a")
+    "owned drop acquisition lost its prior session"
+  match ← dropped.lease.dropOwned with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted
+        #[ownedEviction runA "drop-session-a"] "owned drop"
+  | .error error => fail s!"owned drop failed: {repr error}"
+
+  let closingCommitCache ← create 1
+  let closingCommit ← acquireOwned closingCommitCache runB
+  match ← closingCommitCache.closeOwned with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted #[] "close with vacant busy lease"
+  | .error error => fail s!"owned close before commit failed: {repr error}"
+  match ← closingCommit.lease.commitOwned "closing-candidate-b" with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted
+        #[ownedEviction runB "closing-candidate-b"] "owned closing commit"
+  | .error error => fail s!"owned closing commit failed: {repr error}"
+
+  let closingRollbackCache ← create 1
+  commitVacant closingRollbackCache runC "closing-prior-c"
+  let closingRollback ← acquireOwned closingRollbackCache runC
+  match ← closingRollbackCache.closeOwned with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted #[] "close with occupied busy lease"
+  | .error error => fail s!"owned close before rollback failed: {repr error}"
+  match ← closingRollback.lease.rollbackOwned with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted
+        #[ownedEviction runC "closing-prior-c"] "owned closing rollback"
+  | .error error => fail s!"owned closing rollback failed: {repr error}"
+
+  let closeCache ← create 2
+  commitVacant closeCache runA "close-session-a"
+  commitVacant closeCache runB "close-session-b"
+  match ← closeCache.closeOwned with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted #[
+        ownedEviction runA "close-session-a",
+        ownedEviction runB "close-session-b"
+      ] "owned close"
+  | .error error => fail s!"owned close failed: {repr error}"
+  match ← closeCache.closeOwned with
+  | .ok evicted =>
+      expectExactOwnedEvictions evicted #[] "repeated owned close"
+  | .error error => fail s!"repeated owned close failed: {repr error}"
+
 def run : IO Unit := do
   testCapacityValidation
   testCommitRollbackDropAndStaleLease
@@ -276,6 +361,7 @@ def run : IO Unit := do
   testExistingMissDoesNotEvict
   testCloseDrainsAndWakesWithoutEvictingBusy
   testCommitLinearizedAfterCloseReturnsReset
+  testOwnedEvictionValues
   IO.println "Temporal Workflow cache tests passed"
 
 end Temporal.Test.WorkflowCache

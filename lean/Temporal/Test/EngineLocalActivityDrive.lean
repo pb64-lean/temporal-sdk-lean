@@ -74,6 +74,16 @@ private def workflowTaskCompleted
   })
 }
 
+private def timerStarted
+    (eventId workflowTaskCompletedEventId : Int64)
+    (timerId : String) : Event := {
+  event eventId Temporal.Proto.eventTimerStarted with
+  attributes := some (.timer_started_event_attributes {
+    timer_id := timerId
+    workflow_task_completed_event_id := workflowTaskCompletedEventId
+  })
+}
+
 private def markerRecorded
     (eventId workflowTaskCompletedEventId : Int64)
     (attributes : Workflow.LocalActivity.RecordMarkerAttributes) : Event := {
@@ -176,6 +186,20 @@ private def stagedWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← LocalActivity.executeOnce (request 3)
   Workflow.quiesce
 
+private def checkpointWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Timer.start {
+    timer_id := "before-local"
+    start_to_fire_timeout := some (duration 60)
+  }
+  let _ ← LocalActivity.executeOnce (request 1)
+  Workflow.quiesce
+
+private def checkpointRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := checkpointWorkflow
+}
+
 private def registration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
@@ -214,6 +238,13 @@ private def markerAttributesAt
   | some _ => fail s!"intent {index} was not a Local Activity marker"
   | none => fail s!"Local Activity marker intent {index} was missing"
 
+private def canonicalMarker
+    (request : Request) (completion : Completion) :
+    IO Workflow.LocalActivity.RecordMarkerAttributes :=
+  match Workflow.LocalActivity.markerAttributes request completion with
+  | .ok attributes => pure attributes
+  | .error error => fail s!"canonical Local Activity marker failed: {repr error}"
+
 private def executableRequests
     (work : Array Workflow.LocalActivity.Work) : IO (Array Request) :=
   work.mapM fun item =>
@@ -236,16 +267,37 @@ private def testStagedLiveDriveAndReplay : IO Unit := do
   expect (firstSuspension.workflowTime.seconds == 1_700_000_000 &&
       firstSuspension.workflowTime.nanos == 123)
     "first suspension did not expose Workflow Task time"
+  let some initialCheckpoint := firstSuspension.heartbeatCheckpoint
+    | fail "first suspension omitted its heartbeat checkpoint"
+  expect (initialCheckpoint.completion.forceCreateNewWorkflowTask &&
+      Machine.Store.outstandingLocalActivityCount initialCheckpoint.finalStore == 2)
+    "heartbeat checkpoint did not force rollover or retain both machines"
 
   let firstRequest := firstRequests[0]!
   let secondRequest := firstRequests[1]!
   let firstCompletion := completion firstRequest "one" 1_700_000_011 800
   let secondCompletion := completion secondRequest "two" 1_700_000_022 900
-  match Engine.resumeLocalActivities firstSuspension #[firstCompletion] with
-  | .error (.machineFinalization (.localActivityOutstanding 2)) => pure ()
+  let partialDrive ← getOk "partial Local Activity delivery failed" <|
+    Engine.resumeLocalActivities firstSuspension #[firstCompletion]
+  let partialSuspension ← match partialDrive.view with
+    | .suspended suspension => pure suspension
+    | .complete _ => fail "partial Local Activity delivery completed the drive"
+  expect partialSuspension.work.isEmpty
+    "partial delivery transferred an already worker-owned Local Activity again"
+  let some partialCheckpoint := partialSuspension.heartbeatCheckpoint
+    | fail "partial delivery omitted its heartbeat checkpoint"
+  expect (partialCheckpoint.completion.forceCreateNewWorkflowTask &&
+      partialCheckpoint.completion.intents.size == 1 &&
+      Machine.Store.outstandingLocalActivityCount partialCheckpoint.finalStore == 1)
+    "partial checkpoint lost its marker or unresolved machine"
+  match Engine.resumeLocalActivities firstSuspension
+      #[firstCompletion, firstCompletion] with
+  | .error (.machineFinalization (.duplicateLocalActivityCompletion seq)) =>
+      expect (seq == firstCompletion.data.seq)
+        "duplicate completion reported the wrong sequence"
   | .error error =>
-      fail s!"partial execution batch produced the wrong error: {repr error}"
-  | .ok _ => fail "a partial Local Activity execution batch was accepted"
+      fail s!"duplicate execution delivery produced the wrong error: {repr error}"
+  | .ok _ => fail "duplicate Local Activity completion delivery was accepted"
 
   let afterFirstBatch ← getOk "exact Local Activity batch did not resume" <|
     Engine.resumeLocalActivities firstSuspension
@@ -320,6 +372,148 @@ private def testStagedLiveDriveAndReplay : IO Unit := do
   match replayed.completion.intents[0]? with
   | some (Command.Intent.completeWorkflow _) => pure ()
   | _ => fail "current activation did not resume past replay quiescence"
+
+private def testCommandBearingHeartbeatCheckpoint : IO Unit := do
+  let driven ← getOk "command-bearing Local Activity drive failed" <|
+    Engine.startSessionDriven "payments" checkpointRegistration.frontend initialTask
+  let suspension ← match driven.view with
+    | .suspended suspension => pure suspension
+    | .complete _ => fail "command-bearing drive did not suspend"
+  let some checkpoint := suspension.heartbeatCheckpoint
+    | fail "command-bearing suspension omitted its checkpoint"
+  expect (checkpoint.completion.forceCreateNewWorkflowTask &&
+      checkpoint.completion.intents.size == 1 &&
+      checkpoint.completion.commands.size == 1 &&
+      checkpoint.completion.coreUsedFlags == #[1] &&
+      Machine.Store.outstandingLocalActivityCount checkpoint.finalStore == 1)
+    "heartbeat checkpoint did not retain commands, flag, and unresolved machine"
+  match checkpoint.completion.intents[0]? with
+  | some (Command.Intent.startTimer attributes) =>
+      expect (attributes.timer_id == "before-local")
+        "heartbeat checkpoint changed its ready Timer command"
+  | _ => fail "heartbeat checkpoint omitted its ready Timer command"
+
+  let replacementTask := task #[
+    workflowTaskCompleted 4 2 3 #[1],
+    timerStarted 5 4 "before-local",
+    workflowTaskScheduled 6,
+    workflowTaskStarted 7 6 1_700_000_030
+  ] 3 7
+  let advanced ← getOk "accepted heartbeat session did not advance" <|
+    Engine.advanceSessionDriven "payments" checkpoint.session replacementTask
+  let replacementSuspension ← match advanced.view with
+    | .suspended suspension => pure suspension
+    | .complete _ => fail "replacement task lost its outstanding Local Activity"
+  expect replacementSuspension.work.isEmpty
+    "replacement task transferred an already worker-owned execution"
+  let some replacementCheckpoint := replacementSuspension.heartbeatCheckpoint
+    | fail "replacement task omitted its heartbeat checkpoint"
+  expect (replacementCheckpoint.activationCount == 0 &&
+      replacementCheckpoint.matchedCommands.map (fun matched => matched.eventId) ==
+        #[5] && replacementCheckpoint.completion.intents.isEmpty)
+    "heartbeat replacement reactivated workflow code or repeated prior commands"
+
+  let requests ← executableRequests suspension.work
+  let resumed ← getOk "replacement task did not accept retained completion" <|
+    Engine.resumeLocalActivities replacementSuspension #[
+      completion requests[0]! "done" 1_700_000_040
+    ]
+  let resumed ← match resumed.view with
+    | .complete result => pure result
+    | .suspended next =>
+        fail s!"retained completion requested {next.work.size} more activities"
+  expect (resumed.completion.intents.size == 1 &&
+      resumed.completion.forceCreateNewWorkflowTask)
+    "retained completion did not emit its marker and quiescence rollover"
+  let _ ← markerAttributesAt resumed.completion.intents 0
+  pure ()
+
+private def testHeartbeatReplayChain : IO Unit := do
+  let assignedRequest := {
+    request 1 with
+    seq := 2
+    attempt := 1
+    original_schedule_time := some (timestamp 1_700_000_000 123)
+  }
+  let completed := completion assignedRequest "done" 1_700_000_090 500
+  let marker ← canonicalMarker assignedRequest completed
+  let history := #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 123,
+    workflowTaskCompleted 4 2 3 #[1],
+    timerStarted 5 4 "before-local",
+    workflowTaskScheduled 6,
+    workflowTaskStarted 7 6 1_700_000_030,
+    workflowTaskCompleted 8 6 7,
+    workflowTaskScheduled 9,
+    workflowTaskStarted 10 9 1_700_000_060,
+    workflowTaskCompleted 11 9 10,
+    markerRecorded 12 11 marker,
+    workflowTaskScheduled 13,
+    workflowTaskStarted 14 13 1_700_000_100
+  ]
+  let driven ← getOk "Local Activity heartbeat-chain replay failed" <|
+    Engine.runDriven "payments" checkpointRegistration.frontend
+      (task history 10 14)
+  let replayed ← match driven.view with
+    | .complete result => pure result
+    | .suspended suspension =>
+        fail s!"heartbeat-chain replay dispatched {suspension.work.size} activities"
+  expect (replayed.activationCount == 2 &&
+      replayed.matchedCommands.map (fun matched => matched.eventId) == #[5])
+    "heartbeat replacements activated the frontend or changed command matching"
+  expect (replayed.completion.intents.size == 1 &&
+      replayed.completion.coreUsedFlags.isEmpty)
+    "heartbeat replay leaked its Local Activity marker or repeated Core flag 1"
+  match replayed.completion.intents[0]? with
+  | some (Command.Intent.completeWorkflow _) => pure ()
+  | _ => fail "heartbeat replay did not resume past explicit quiescence"
+
+private def testHeartbeatCrashRedispatch : IO Unit := do
+  let history := #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 123,
+    workflowTaskCompleted 4 2 3 #[1],
+    timerStarted 5 4 "before-local",
+    workflowTaskScheduled 6,
+    workflowTaskStarted 7 6 1_700_000_030,
+    workflowTaskCompleted 8 6 7,
+    workflowTaskScheduled 9,
+    workflowTaskStarted 10 9 1_700_000_060
+  ]
+  let driven ← getOk "markerless heartbeat replay failed" <|
+    Engine.runDriven "payments" checkpointRegistration.frontend
+      (task history 7 10)
+  let suspension ← match driven.view with
+    | .suspended suspension => pure suspension
+    | .complete _ => fail "markerless replay did not redispatch at the live frontier"
+  let requests ← executableRequests suspension.work
+  expect (requests.size == 1 && requests[0]!.seq == 2 &&
+      requests[0]!.activity_id == "activity-1")
+    "crash redispatch changed or duplicated the retained Local Activity"
+  let some checkpoint := suspension.heartbeatCheckpoint
+    | fail "crash redispatch omitted its current-task checkpoint"
+  expect (checkpoint.activationCount == 1 &&
+      checkpoint.completion.intents.isEmpty &&
+      checkpoint.completion.forceCreateNewWorkflowTask &&
+      Machine.Store.outstandingLocalActivityCount checkpoint.finalStore == 1)
+    "crash redispatch reactivated workflow code or repeated prior commands"
+  let resumed ← getOk "crash redispatch completion failed" <|
+    Engine.resumeLocalActivities suspension #[
+      completion requests[0]! "redispatched" 1_700_000_070
+    ]
+  let resumed ← match resumed.view with
+    | .complete result => pure result
+    | .suspended next =>
+        fail s!"crash redispatch requested {next.work.size} extra activities"
+  expect (resumed.activationCount == 1 &&
+      resumed.completion.intents.size == 1 &&
+      resumed.completion.forceCreateNewWorkflowTask)
+    "crash redispatch completion changed activation ownership or marker output"
+  let _ ← markerAttributesAt resumed.completion.intents 0
+  pure ()
 
 private def testQueuedCancellationDriveAndReplay : IO Unit := do
   let cases : Array (String × Workflow.LocalActivity.CancellationType × Bool) := #[
@@ -399,6 +593,9 @@ private def testQueuedCancellationDriveAndReplay : IO Unit := do
 
 def main : IO Unit := do
   testStagedLiveDriveAndReplay
+  testCommandBearingHeartbeatCheckpoint
+  testHeartbeatReplayChain
+  testHeartbeatCrashRedispatch
   testQueuedCancellationDriveAndReplay
   IO.println "Engine Local Activity drive tests passed"
 

@@ -173,6 +173,19 @@ private def testReplay : IO Unit := do
         "replay changed the marker result"
   | _ => fail "replay did not resolve as completed"
 
+private def testReplayReachesLive : IO Unit := do
+  let machine ← getOk "live-frontier replay creation" (createReplay request)
+  let queued ← getOk "live-frontier transition" (reachLive machine)
+  expect (queued.machine.state == .queued && queued.work.isNone)
+    "replay waiter did not queue without crossing worker ownership"
+  let admitted ← getOk "live-frontier drain" (drain queued.machine)
+  expect (admitted.machine.state == .executing)
+    "redispatched replay waiter did not become worker-owned"
+  expectError
+    (reachLive admitted.machine)
+    (.illegalTransition .reachLive .executing)
+    "duplicate live-frontier transition"
+
 private def testReplayIdentity : IO Unit := do
   let machine ← getOk "identity replay creation" (createReplay request)
   let mismatched : Recorded :=
@@ -343,6 +356,7 @@ private def testValidation : IO Unit := do
 def main : IO Unit := do
   testLiveCompletion
   testReplay
+  testReplayReachesLive
   testReplayIdentity
   testDuplicateTransitions
   testCancellationBeforeStart
