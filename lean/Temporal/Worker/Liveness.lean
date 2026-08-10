@@ -113,17 +113,24 @@ inductive Error where
   | supervisorException
 deriving BEq, DecidableEq, Repr
 
-private def systemSleepMilliseconds (milliseconds : Nat) : IO Unit := do
+private def systemSleepMilliseconds
+    (milliseconds : Nat) (cancellation : Cancellation) : IO Unit := do
   let sleeper ← (Std.Async.Sleep.mk
     (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
   discard <| (Std.Async.Selectable.one #[
-    Std.Async.Selectable.case sleeper.selector fun _ => pure ()
+    Std.Async.Selectable.case sleeper.selector fun _ => pure (),
+    Std.Async.Selectable.case cancellation.selector fun _ => pure ()
   ]).block
 
-/-- Replaceable clock, timer, and reporting seams for deterministic tests. -/
+/--
+Replaceable clock, timer, and reporting seams for deterministic tests. A
+custom sleep must return when its cancellation is signaled; the timer owner
+joins that exact action before returning from a competing event.
+-/
 structure Effects where
   nowMilliseconds : IO Nat := IO.monoMsNow
-  sleepMilliseconds : Nat → IO Unit := systemSleepMilliseconds
+  sleepMilliseconds : Nat → Cancellation → IO Unit :=
+    systemSleepMilliseconds
   reportHeartbeatFailure : String → IO Unit := fun detail => do
     try IO.eprintln detail catch _ => pure ()
   /-- Post-allocation seam; production leaves this as the no-op default. -/
@@ -341,9 +348,10 @@ private def waitEvent
     | none =>
         pure (Except.ok (← (Std.Async.Selectable.one choices).block))
     | some delay =>
+        let timerCancellation ← Cancellation.create
         let timerDone ← Cancellation.create
         let timerTask ← IO.asTask
-          (try effects.sleepMilliseconds delay
+          (try effects.sleepMilliseconds delay timerCancellation
            finally timerDone.cancel)
           Task.Priority.dedicated
         let event? : Except IO.Error WaitEvent ← try
@@ -354,7 +362,7 @@ private def waitEvent
           pure (Except.error error)
         match event? with
         | .error error =>
-          if !(← IO.hasFinished timerTask) then IO.cancel timerTask
+          timerCancellation.cancel
           discard <| IO.wait timerTask
           pure (Except.error error)
         | .ok event =>
@@ -363,7 +371,7 @@ private def waitEvent
             | .ok _ => pure (Except.ok event)
             | .error error => pure (Except.error error)
           else
-            if !(← IO.hasFinished timerTask) then IO.cancel timerTask
+            timerCancellation.cancel
             discard <| IO.wait timerTask
             pure (Except.ok event)
   catch error =>

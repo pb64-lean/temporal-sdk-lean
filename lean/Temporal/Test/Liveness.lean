@@ -66,6 +66,39 @@ private def testNoUnsolicitedHeartbeat : IO Unit := do
   expectEq (← calls.get) 0
     "the Worker emitted an unsolicited Activity heartbeat"
 
+/--
+A completed body must cancel and join its real native deadline timer without
+waiting for the effective 4.5-second buffered start-to-close deadline. The
+accepted heartbeat forces supervision into `waitEvent` before the body is
+allowed to return.
+-/
+private def testCompletedBodyCancelsRealTimerPromptly : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let sendStarted : IO.Promise (Option Unit) ← IO.Promise.new
+  let started ← IO.monoMsNow
+  let result : Except Error (Settlement Unit String String) ← execute shutdown
+    (fun _ => do
+      sendStarted.resolve (some ())
+      pure (.ok successfulHeartbeat))
+    (fun record _ _ => do
+      expect (← record ())
+        "the real-timer body could not publish its first heartbeat"
+      awaitSignal sendStarted
+      pure (.ok "done"))
+    (startToCloseTimeoutMilliseconds := some 500)
+    (localTimeoutBufferMilliseconds := 4_000)
+  let elapsed := (← IO.monoMsNow) - started
+  match result with
+  | .ok settlement =>
+      expectBodyOk settlement.body "done"
+        "canceling the real timer changed the completed body result"
+      expect (!settlement.suppressSettlement)
+        "canceling the real timer suppressed a legal terminal settlement"
+  | .error error =>
+      fail s!"real-timer completion failed supervision: {repr error}"
+  expect (elapsed < 2_000)
+    s!"completed Activity waited {elapsed} ms for its canceled deadline timer"
+
 /-- The aggregation interval follows Core's default, ratio, and maximum. -/
 private def testHeartbeatThrottleDerivation : IO Unit := do
   expectEq defaultLocalActivityTimeoutBufferMilliseconds 5_000
@@ -104,7 +137,7 @@ private def testFirstHeartbeatIsImmediateAndNonblocking : IO Unit := do
       awaitSignal sendStarted
       pure (.ok "done"))
     {
-      sleepMilliseconds := fun _ =>
+      sleepMilliseconds := fun _ _ =>
         fail "the first heartbeat was delayed behind a throttle timer"
     }
   match result with
@@ -244,7 +277,7 @@ private def testRapidHeartbeatsCoalesceLatest : IO Unit := do
       pure (.ok "done"))
     {
       nowMilliseconds := clock.get
-      sleepMilliseconds := fun milliseconds => do
+      sleepMilliseconds := fun milliseconds _ => do
         delays.modify (·.push milliseconds)
         clock.modify (· + milliseconds)
         IO.sleep 1
@@ -361,7 +394,7 @@ private def testCancellationCleanupHeartbeatIsSent : IO Unit := do
       pure (.error "acknowledged"))
     {
       nowMilliseconds := clock.get
-      sleepMilliseconds := fun milliseconds => do
+      sleepMilliseconds := fun milliseconds _ => do
         clock.modify (· + milliseconds)
         IO.sleep 1
     }
@@ -477,7 +510,7 @@ private def testHeartbeatTimeoutInterruptsAndJoinsBody : IO Unit := do
       pure (.error "timed out"))
     {
       nowMilliseconds := clock.get
-      sleepMilliseconds := fun milliseconds => do
+      sleepMilliseconds := fun milliseconds _ => do
         delays.modify (·.push milliseconds)
         clock.modify (· + milliseconds)
     }
@@ -526,7 +559,7 @@ private def testHeartbeatCompletionResetsBufferedTimeout : IO Unit := do
       pure (.error "timed out after reset"))
     {
       nowMilliseconds := clock.get
-      sleepMilliseconds := fun milliseconds => do
+      sleepMilliseconds := fun milliseconds _ => do
         delays.modify (·.push milliseconds)
         clock.modify (· + milliseconds)
       beforeSupervise := awaitSignal bodyRecorded
@@ -566,7 +599,7 @@ private def testStartToCloseTimeoutInterruptsAndJoinsBody : IO Unit := do
       pure (.error "start-to-close timed out"))
     {
       nowMilliseconds := clock.get
-      sleepMilliseconds := fun milliseconds => do
+      sleepMilliseconds := fun milliseconds _ => do
         delays.modify (·.push milliseconds)
         clock.modify (· + milliseconds)
     }
@@ -671,6 +704,7 @@ private def testPostAllocationExceptionCancelsAndJoinsBody : IO Unit := do
 
 def run : IO Unit := do
   testNoUnsolicitedHeartbeat
+  testCompletedBodyCancelsRealTimerPromptly
   testHeartbeatThrottleDerivation
   testFirstHeartbeatIsImmediateAndNonblocking
   testAcceptedFirstHeartbeatPrecedesSettlement

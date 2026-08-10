@@ -5125,7 +5125,7 @@ private abbrev RegistryContext := Temporal.Worker.Runtime.ActivityContext
 private abbrev EnvelopePayloads := Temporal.Payloads.Payloads
 
 private def fastLiveness : Temporal.Worker.Liveness.Effects :=
-  { sleepMilliseconds := fun _ => IO.sleep 1 }
+  { sleepMilliseconds := fun _ _ => IO.sleep 1 }
 
 private def echoDecode (input : EnvelopePayloads) : Except Temporal.Payloads.Error String :=
   Temporal.Payloads.stringAt input.payloads 0 "value"
