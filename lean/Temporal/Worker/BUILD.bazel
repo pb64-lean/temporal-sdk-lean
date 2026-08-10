@@ -95,6 +95,7 @@ lean_library(
     name = "workflow_engine",
     srcs = ["WorkflowEngine.lean"],
     deps = [
+        ":local_activity",
         ":runtime",
         "//lean/Temporal:identifiers",
         "//lean/Temporal/Workflow:task_failure",
@@ -117,6 +118,7 @@ lean_library(
         "//lean/Temporal:payloads",
         "//lean/Temporal/Proto:sdk_core_activity_result_lean_proto",
         "//lean/Temporal/Proto:sdk_core_workflow_commands_lean_proto",
+        "//lean/Temporal/Workflow:activation",
         "//lean/Temporal/Workflow:local_activity",
     ],
     strip_module_prefix = "lean",

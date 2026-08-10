@@ -1,4 +1,5 @@
 import Temporal.Identifiers
+import Temporal.Worker.LocalActivity
 import Temporal.Worker.Runtime
 import Temporal.Workflow.API
 import Temporal.Workflow.TaskFailure
@@ -21,6 +22,8 @@ abbrev TaskFailure := Temporal.Workflow.TaskFailure.TaskFailure
 structure Config (State FrontendError : Type) where
   temporalNamespace : String
   frontend : Temporal.Workflow.Engine.Frontend State FrontendError
+  /-- Worker-owned execution for live Local Activity suspensions. -/
+  localActivities : Option Temporal.Worker.LocalActivity.BatchExecutor := none
 
 private def fallbackFailure (detail : String) : TaskFailure := {
   kind := .handler
@@ -47,22 +50,91 @@ private def workflowReply
     result.completion.forceCreateNewWorkflowTask
 }
 
+private def localActivityFailure
+    (error : Temporal.Worker.LocalActivity.Error) : TaskFailure :=
+  let detail := s!"Local Activity batch execution failed: {repr error}"
+  match Temporal.Workflow.TaskFailure.handler detail with
+  | .ok failure => failure
+  | .error conversionError =>
+      fallbackFailure s!"{detail}; failure conversion failed: {repr conversionError}"
+
+private partial def drive [Repr FrontendError]
+    (executor : Option Temporal.Worker.LocalActivity.BatchExecutor)
+    (shutdown : Temporal.Cancellation)
+    (driven : Temporal.Workflow.Engine.Drive Output FrontendError) :
+    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError Output) := do
+  match driven.view with
+  | .complete output => pure (.ok output)
+  | .suspended suspension =>
+      let some executor := executor
+        | let error : Temporal.Workflow.Engine.Error FrontendError :=
+            .localActivitiesRequireDriving suspension.requests.size
+          return .error (.taskFailure (classify error))
+      let completions ← match ← executor.execute shutdown
+          suspension.workflowTime suspension.requests with
+        | .ok completions => pure completions
+        | .error error =>
+            return .error (.taskFailure (localActivityFailure error))
+      match Temporal.Workflow.Engine.resumeLocalActivities suspension
+          completions with
+      | .ok next => drive executor shutdown next
+      | .error error => pure (.error (.taskFailure (classify error)))
+
+private def runWorkflow [Repr FrontendError]
+    (config : Config State FrontendError)
+    (shutdown : Temporal.Cancellation)
+    (task : Temporal.Workflow.Engine.WorkflowTask) :
+    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
+      (Temporal.Workflow.Engine.Result State)) := do
+  match Temporal.Workflow.Engine.runDriven config.temporalNamespace
+      config.frontend task with
+  | .error error => pure (.error (.taskFailure (classify error)))
+  | .ok driven => drive config.localActivities shutdown driven
+
+private def startWorkflow [Repr FrontendError]
+    (config : Config State FrontendError)
+    (shutdown : Temporal.Cancellation)
+    (task : Temporal.Workflow.Engine.WorkflowTask) :
+    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
+      (Temporal.Workflow.Engine.SessionResult State FrontendError)) := do
+  match Temporal.Workflow.Engine.startSessionDriven config.temporalNamespace
+      config.frontend task with
+  | .error error => pure (.error (.taskFailure (classify error)))
+  | .ok driven => drive config.localActivities shutdown driven
+
+private def withFreshShutdown
+    (action : Temporal.Cancellation → IO α) : IO α := do
+  let shutdown ← Temporal.Cancellation.create
+  action shutdown
+
+private def advanceRetained [Repr FrontendError]
+    (config : Config State FrontendError)
+    (session : IO.Ref (Temporal.Workflow.Engine.Session State FrontendError))
+    (shutdown : Temporal.Cancellation)
+    (task : Temporal.Workflow.Engine.WorkflowTask) :
+    IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
+      Temporal.Worker.Runtime.RetainedWorkflowAttempt) := do
+  let current ← session.get
+  let result ← match Temporal.Workflow.Engine.advanceSessionDriven
+      config.temporalNamespace current task with
+    | .error error => pure (.error (.taskFailure (classify error)))
+    | .ok driven => drive config.localActivities shutdown driven
+  match result with
+  | .error error => pure (.error error)
+  | .ok result => pure (.ok {
+      reply := workflowReply result.toResult
+      publish := session.set result.session
+    })
+
 private def retainedWorkflow [Repr FrontendError]
     (config : Config State FrontendError)
     (session : IO.Ref
       (Temporal.Workflow.Engine.Session State FrontendError)) :
     Temporal.Worker.Runtime.RetainedWorkflow := {
-  advance := fun task => do
-    let current ← session.get
-    match Temporal.Workflow.Engine.advanceSession config.temporalNamespace
-        current task with
-    | .error error =>
-        pure (.error (.taskFailure (classify error)))
-    | .ok result =>
-        pure (.ok {
-          reply := workflowReply result.toResult
-          publish := session.set result.session
-        })
+  advance := fun task => withFreshShutdown fun shutdown =>
+    advanceRetained config session shutdown task
+  advanceWithContext? := some fun context =>
+    advanceRetained config session context.shutdown context.task
   query := fun task => do
     let current ← session.get
     match Temporal.Workflow.Engine.querySession config.temporalNamespace
@@ -74,15 +146,26 @@ private def retainedWorkflow [Repr FrontendError]
 /-- Build the exact callback installed in `Runtime.Handlers`. -/
 def handler [Repr FrontendError]
     (config : Config State FrontendError) : WorkflowTaskHandler := {
-  handle := fun task =>
-    match Temporal.Workflow.Engine.run config.temporalNamespace
-        config.frontend task with
-    | .error error => pure (.error (.taskFailure (classify error)))
+  handle := fun task => withFreshShutdown fun shutdown => do
+    match ← runWorkflow config shutdown task with
+    | .error error => pure (.error error)
     | .ok result => pure (.ok (workflowReply result))
-  startRetained? := some fun task =>
-    match Temporal.Workflow.Engine.startSession config.temporalNamespace
-        config.frontend task with
-    | .error error => pure (.error (.taskFailure (classify error)))
+  handleWithContext? := some fun context => do
+    match ← runWorkflow config context.shutdown context.task with
+    | .error error => pure (.error error)
+    | .ok result => pure (.ok (workflowReply result))
+  startRetained? := some fun task => withFreshShutdown fun shutdown => do
+    match ← startWorkflow config shutdown task with
+    | .error error => pure (.error error)
+    | .ok result => do
+        let session ← IO.mkRef result.session
+        pure (.ok {
+          reply := workflowReply result.toResult
+          retained := retainedWorkflow config session
+        })
+  startRetainedWithContext? := some fun context => do
+    match ← startWorkflow config context.shutdown context.task with
+    | .error error => pure (.error error)
     | .ok result => do
         let session ← IO.mkRef result.session
         pure (.ok {
@@ -115,16 +198,27 @@ namespace and deterministic execution.
 structure Registry where
   private mk ::
   private temporalNamespace : String
+  private localActivities : Option Temporal.Worker.LocalActivity.BatchExecutor
   private entries : Array Entry
 
 namespace Registry
 
 /-- Create an empty registry for one safe Temporal namespace. -/
-def create? (temporalNamespace : String) : Option Registry :=
+def create?
+    (temporalNamespace : String)
+    (localActivities : Option Temporal.Worker.LocalActivity.BatchExecutor := none) :
+    Option Registry :=
   if Temporal.Identifiers.isSafeNonBlank temporalNamespace then
-    some (.mk temporalNamespace #[])
+    some (.mk temporalNamespace localActivities #[])
   else
     none
+
+/-- Create a namespace-bound registry with live Local Activity execution. -/
+def createWithLocalActivities?
+    (temporalNamespace : String)
+    (localActivities : Temporal.Worker.LocalActivity.BatchExecutor) :
+    Option Registry :=
+  create? temporalNamespace (some localActivities)
 
 /-- Workflow type names in deterministic registration order. -/
 def names (registry : Registry) : Array String :=
@@ -144,7 +238,8 @@ def registerOpaqueHandler?
       registry.entries.any (·.workflowType == workflowType) then
     none
   else
-    some (.mk registry.temporalNamespace <| registry.entries.push {
+    some (.mk registry.temporalNamespace registry.localActivities <|
+      registry.entries.push {
       workflowType
       handler := workflowHandler
     })
@@ -161,6 +256,7 @@ def registerFrontend? [Repr FrontendError]
   registry.registerOpaqueHandler? workflowType <| handler {
     temporalNamespace := registry.temporalNamespace
     frontend
+    localActivities := registry.localActivities
   }
 
 /--
@@ -218,6 +314,13 @@ private def workflowTaskHandler (registry : Registry) : WorkflowTaskHandler := {
     match entryForTask registry task with
     | .error error => pure (.error error)
     | .ok entry => entry.handler.handle task
+  handleWithContext? := some fun context =>
+    match entryForTask registry context.task with
+    | .error error => pure (.error error)
+    | .ok entry =>
+        match entry.handler.handleWithContext? with
+        | some handle => handle context
+        | none => entry.handler.handle context.task
   startRetained? :=
     if registry.entries.all (·.handler.startRetained?.isSome) then
       some fun task =>
@@ -227,6 +330,22 @@ private def workflowTaskHandler (registry : Registry) : WorkflowTaskHandler := {
             match entry.handler.startRetained? with
             | some start => start task
             | none => pure (.error (.message
+                "Temporal Workflow definition cannot retain execution state"))
+    else
+      none
+  startRetainedWithContext? :=
+    if registry.entries.all fun entry =>
+        entry.handler.startRetainedWithContext?.isSome ||
+          entry.handler.startRetained?.isSome then
+      some fun context =>
+        match entryForTask registry context.task with
+        | .error error => pure (.error error)
+        | .ok entry =>
+            match entry.handler.startRetainedWithContext?,
+                entry.handler.startRetained? with
+            | some start, _ => start context
+            | none, some start => start context.task
+            | none, none => pure (.error (.message
                 "Temporal Workflow definition cannot retain execution state"))
     else
       none

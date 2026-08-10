@@ -131,6 +131,14 @@ instance : Coe Temporal.Workflow.TaskFailure.TaskFailure WorkflowHandlerError :=
   ⟨WorkflowHandlerError.taskFailure⟩
 
 /--
+Runtime-owned context supplied to Workflow Task callbacks that need to observe
+worker shutdown without taking ownership of the shutdown signal.
+-/
+structure WorkflowTaskContext where
+  task : WorkflowTask
+  shutdown : Temporal.Cancellation
+
+/--
 One candidate retained execution produced by an immutable Workflow Engine
 session. `publish` is deliberately separate from interpretation: the runtime
 calls it only after Temporal accepts the corresponding Workflow Task
@@ -151,6 +159,10 @@ structure RetainedWorkflow where
       IO (Except WorkflowHandlerError RetainedWorkflowAttempt)
   /-- Evaluate a direct legacy Query against this immutable cached snapshot. -/
   query : WorkflowTask → IO (Except WorkflowHandlerError WorkflowReply)
+  /-- Shutdown-aware retained advancement, preferred when supplied. -/
+  advanceWithContext? : Option
+    (WorkflowTaskContext →
+      IO (Except WorkflowHandlerError RetainedWorkflowAttempt)) := none
 
 /-- A first retained attempt paired with the session it may publish. -/
 structure RetainedWorkflowStart extends RetainedWorkflowAttempt where
@@ -214,6 +226,14 @@ structure Handlers where
     (WorkflowTask → IO (Except WorkflowHandlerError RetainedWorkflowStart)) :=
       none
   activity : ActivityContext → IO (Except String ActivityReply)
+  /-- Shutdown-aware Workflow Task callback, preferred when supplied. -/
+  workflowWithContext? : Option
+    (WorkflowTaskContext →
+      IO (Except WorkflowHandlerError WorkflowReply)) := none
+  /-- Shutdown-aware exact-session entry point, preferred when supplied. -/
+  startRetainedWithContext? : Option
+    (WorkflowTaskContext →
+      IO (Except WorkflowHandlerError RetainedWorkflowStart)) := none
 
 /-!
 ## Workflow-task handler seam
@@ -232,6 +252,14 @@ structure WorkflowTaskHandler where
   startRetained? : Option
     (WorkflowTask → IO (Except WorkflowHandlerError RetainedWorkflowStart)) :=
       none
+  /-- Shutdown-aware handler, preferred by the runtime when supplied. -/
+  handleWithContext? : Option
+    (WorkflowTaskContext →
+      IO (Except WorkflowHandlerError WorkflowReply)) := none
+  /-- Shutdown-aware retained-session handler, preferred when supplied. -/
+  startRetainedWithContext? : Option
+    (WorkflowTaskContext →
+      IO (Except WorkflowHandlerError RetainedWorkflowStart)) := none
 
 namespace WorkflowTaskHandler
 
@@ -439,7 +467,9 @@ def Handlers.ofRegistry
   pollerMode := .workflowAndActivity
   supportedWorkflowTypes
   workflow := workflowHandler.handle
+  workflowWithContext? := workflowHandler.handleWithContext?
   startRetained? := workflowHandler.startRetained?
+  startRetainedWithContext? := workflowHandler.startRetainedWithContext?
   activity := registry.dispatch
 }
 
@@ -467,7 +497,9 @@ def Handlers.ofWorkflowHandler
   pollerMode := .workflowOnly
   supportedWorkflowTypes
   workflow := workflowHandler.handle
+  workflowWithContext? := workflowHandler.handleWithContext?
   startRetained? := workflowHandler.startRetained?
+  startRetainedWithContext? := workflowHandler.startRetainedWithContext?
   activity := fun _ => pure (.error
     "a Workflow-only worker cannot handle Activity Tasks")
 }
@@ -2866,27 +2898,41 @@ private def commitPrepared
         "Workflow cache preparation lost its candidate ownership"))
 
 private def rawWorkflowAttempt
-    (runtime : Runtime) (task : WorkflowTask) :
+    (runtime : Runtime) (shutdown : Temporal.Cancellation)
+    (task : WorkflowTask) :
     IO (Except WorkflowHandlerError WorkflowReply) := do
-  try runtime.handlers.workflow task
+  try
+    match runtime.handlers.workflowWithContext? with
+    | some workflow => workflow { task, shutdown }
+    | none => runtime.handlers.workflow task
   catch _ => pure (.error "workflow handler threw unexpectedly")
 
 private def retainedStart
-    (runtime : Runtime) (task : WorkflowTask) :
+    (runtime : Runtime) (shutdown : Temporal.Cancellation)
+    (task : WorkflowTask) :
     IO (Except WorkflowHandlerError
       (RetainedWorkflowAttempt × RetainedWorkflow)) := do
-  let some start := runtime.handlers.startRetained?
-    | return .error "Workflow handler omitted retained execution support"
-  let result ← try start task
+  let result ← try
+    match runtime.handlers.startRetainedWithContext? with
+    | some start => start { task, shutdown }
+    | none =>
+        match runtime.handlers.startRetained? with
+        | some start => start task
+        | none => pure (.error
+            "Workflow handler omitted retained execution support")
     catch _ => pure (.error "retained Workflow handler threw unexpectedly")
   pure (result.map fun started =>
     ({ reply := started.reply, publish := started.publish }, started.retained))
 
 private def retainedAdvance
-    (retained : RetainedWorkflow) (task : WorkflowTask) :
+    (retained : RetainedWorkflow) (shutdown : Temporal.Cancellation)
+    (task : WorkflowTask) :
     IO (Except WorkflowHandlerError
       (RetainedWorkflowAttempt × RetainedWorkflow)) := do
-  let result ← try retained.advance task
+  let result ← try
+    match retained.advanceWithContext? with
+    | some advance => advance { task, shutdown }
+    | none => retained.advance task
     catch _ => pure (.error "retained Workflow handler threw unexpectedly")
   pure (result.map fun attempt => (attempt, retained))
 
@@ -2896,7 +2942,7 @@ private def prepareWorkflow
   let execution? := cacheExecution? task.workflow_execution
   match runtime.workflowCache, execution? with
   | none, _ | _, none =>
-      pure (.ok ((← rawWorkflowAttempt runtime task).map fun reply => {
+      pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown task).map fun reply => {
         task, reply
       }))
   | some cache, some execution =>
@@ -2913,7 +2959,7 @@ private def prepareWorkflow
             match ← fetchHistoryFromStart runtime signals task with
             | .ok task => pure task
             | .error error => return .error error
-          pure (.ok ((← rawWorkflowAttempt runtime task).map fun reply => {
+          pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown task).map fun reply => {
             task, reply, execution := some execution
           }))
       resetStickyExecutions runtime acquisition.evicted
@@ -2931,10 +2977,10 @@ private def prepareWorkflow
       let attemptResult ← match acquisition.session with
         | some retained =>
             if completeHistoryPresent task then
-              retainedStart runtime task
+              retainedStart runtime signals.shutdown task
             else
-              retainedAdvance retained task
-        | none => retainedStart runtime task
+              retainedAdvance retained signals.shutdown task
+        | none => retainedStart runtime signals.shutdown task
       match attemptResult with
       | .error handlerError =>
           match ← rollbackWorkflowCacheLease runtime acquisition.lease with
@@ -2956,7 +3002,7 @@ private def prepareLegacyQuery
   let execution? := cacheExecution? task.workflow_execution
   match runtime.workflowCache, execution? with
   | none, _ | _, none =>
-      pure (.ok ((← rawWorkflowAttempt runtime task).map fun reply => {
+      pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown task).map fun reply => {
         task, reply
       }))
   | some cache, some execution =>
@@ -2972,12 +3018,12 @@ private def prepareLegacyQuery
             match ← fetchHistoryFromStart runtime signals task with
             | .ok task => pure task
             | .error error => return .error error
-          pure (.ok ((← rawWorkflowAttempt runtime task).map fun reply => {
+          pure (.ok ((← rawWorkflowAttempt runtime signals.shutdown task).map fun reply => {
             task, reply, execution := some execution
           }))
       let queryResult ←
         if completeHistoryPresent task then
-          rawWorkflowAttempt runtime task
+          rawWorkflowAttempt runtime signals.shutdown task
         else
           try acquisition.session.query task
           catch _ => pure (.error
@@ -3579,7 +3625,8 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     | none => false
     | some sticky =>
         !runtime.handlers.pollerMode.pollsWorkflow ||
-          runtime.handlers.startRetained?.isNone ||
+          (runtime.handlers.startRetained?.isNone &&
+            runtime.handlers.startRetainedWithContext?.isNone) ||
           !Temporal.Identifiers.isSafeNonBlank sticky.taskQueue ||
           sticky.taskQueue.toUTF8.size >
             Temporal.Worker.Connection.maximumTaskQueueBytes ||

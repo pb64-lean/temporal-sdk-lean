@@ -7,6 +7,10 @@ open Temporal.Workflow
 private def fail (detail : String) : IO α :=
   throw (IO.userError detail)
 
+private def awaitSignal (signal : IO.Promise (Option Unit)) : IO Unit := do
+  let some (some ()) ← IO.wait signal.result?
+    | fail "test synchronization promise was dropped"
+
 private abbrev EventType :=
   _root_.temporal.api.enums.v1.EventType
 
@@ -83,6 +87,70 @@ private def stringCodec : Temporal.Payloads.Codec String := {
       throw (.payloadCount "workflow input" 1 payloads.payloads.size)
     Temporal.Payloads.stringAt payloads.payloads 0 "workflow input"
 }
+
+private def localActivityRequest
+    (includeTimeout : Bool := true)
+    (activityId : String := "adapter-local-activity")
+    (argument : String := "hello") : Temporal.Workflow.LocalActivity.Request := {
+  activity_id := activityId
+  activity_type := "adapter.echo"
+  arguments := (stringCodec.encode argument).payloads
+  start_to_close_timeout :=
+    if includeTimeout then some { seconds := 30 } else none
+}
+
+private def localActivityRegistration
+    (request : Temporal.Workflow.LocalActivity.Request :=
+      localActivityRequest) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let _ ← LocalActivity.executeOnce request
+    Workflow.quiesce
+}
+
+private def retainedLocalActivityRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let _ ← LocalActivity.executeOnce (localActivityRequest
+      (activityId := "adapter-local-activity-1") (argument := "first"))
+    Workflow.quiesce
+    let _ ← LocalActivity.executeOnce (localActivityRequest
+      (activityId := "adapter-local-activity-2") (argument := "second"))
+    Workflow.quiesce
+}
+
+private def localActivityMarkerAttributes
+    (reply : Temporal.Worker.Runtime.WorkflowReply) :
+    IO Temporal.Workflow.LocalActivity.RecordMarkerAttributes := do
+  let some command := reply.commands[0]?
+    | fail "Local Activity reply omitted its marker command"
+  match command.attributes with
+  | some (.record_marker_command_attributes attributes) => pure attributes
+  | _ => fail "Local Activity reply did not begin with a marker command"
+
+private def localActivityMarker
+    (reply : Temporal.Worker.Runtime.WorkflowReply) :
+    IO Temporal.Workflow.LocalActivity.Completion := do
+  let attributes ← localActivityMarkerAttributes reply
+  let markerEvent : History.Event := {
+    event_id := 5
+    event_type := Temporal.Proto.eventMarkerRecorded
+    attributes := some (.marker_recorded_event_attributes {
+      marker_name := attributes.marker_name
+      details := attributes.details
+      workflow_task_completed_event_id := 4
+      header := attributes.header
+      failure := attributes.failure
+    })
+  }
+  let indexed ← match Temporal.Workflow.LocalActivity.index 4 #[markerEvent] with
+    | .ok indexed => pure indexed
+    | .error error => fail s!"Worker marker was not canonical: {repr error}"
+  let some recorded := indexed[0]?
+    | fail "Worker marker index was empty"
+  pure recorded.completion
 
 private def registeredTask
     (workflowType : String)
@@ -240,6 +308,139 @@ private def testSuccessfulAdaptation : IO Unit := do
         fail "empty Engine completion changed at the Worker seam"
   | .error _ => fail "valid Engine task failed"
 
+private def testDrivenLocalActivityAdaptation : IO Unit := do
+  let calls ← IO.mkRef (0 : Nat)
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun input _ _ => do
+          calls.modify (· + 1)
+          pure (.ok (input ++ "-result"))) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (effects := {
+      nowMilliseconds := pure 0
+      wallTime := pure { seconds := 1_800_000_000 }
+      sleepMilliseconds := fun _ => IO.sleep 0
+    })
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := localActivityRegistration.frontend
+    localActivities := some executor
+  }
+  let reply ← match ← installed.handle currentTask with
+    | .ok reply => pure reply
+    | .error _ => fail "driven Local Activity failed"
+  unless (← calls.get) == 1 && reply.commands.size == 1 &&
+      reply.coreUsedFlags == #[1] && reply.forceCreateNewWorkflowTask do
+    fail "Worker adapter changed Local Activity execution or completion metadata"
+  let completion ← localActivityMarker reply
+  unless completion.data.seq == 1 && completion.data.attempt == 1 &&
+      completion.data.activity_id == "adapter-local-activity" &&
+      completion.data.activity_type == "adapter.echo" do
+    fail "Worker adapter changed Local Activity marker identity"
+  let some completeTime := completion.data.complete_time
+    | fail "Worker adapter omitted Local Activity completion time"
+  unless completeTime.seconds == 1_700_000_000 &&
+      completeTime.nanos == 0 do
+    fail s!"Worker adapter completion time was {completeTime.seconds}:{completeTime.nanos}"
+  match completion.result.status with
+  | some (.completed success) =>
+      let some payload := success.result
+        | fail "Local Activity success omitted its payload"
+      match stringCodec.decode { payloads := #[payload] } with
+      | .ok "hello-result" => pure ()
+      | .ok other => fail s!"Local Activity result changed to '{other}'"
+      | .error error => fail s!"Local Activity result codec failed: {repr error}"
+  | _ => fail "Local Activity success became a non-success marker"
+
+private def testLocalActivityFailureBoundary : IO Unit := do
+  let applicationExecutor :=
+    Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+      Temporal.Worker.LocalActivity.Registry.empty
+      (effects := {
+        nowMilliseconds := pure 0
+        wallTime := pure { seconds := 1_800_000_000 }
+      })
+  let application := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := localActivityRegistration.frontend
+    localActivities := some applicationExecutor
+  }
+  let applicationReply ← match ← application.handle currentTask with
+    | .ok reply => pure reply
+    | .error _ =>
+        fail "ordinary Local Activity failure failed its Workflow Task"
+  let completion ← localActivityMarker applicationReply
+  match completion.result.status with
+  | some (.failed failed) =>
+      let some failure := failed.failure
+        | fail "unregistered Local Activity omitted its Failure"
+      match failure.failure_info with
+      | some (.application_failure_info info) =>
+          unless info.«type» == "LocalActivityNotRegistered" &&
+              info.non_retryable do
+            fail "unregistered Local Activity changed its application failure"
+      | _ => fail "unregistered Local Activity lost application failure info"
+  | _ => fail "unregistered Local Activity did not produce a failure marker"
+
+  let infrastructure := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := (localActivityRegistration
+      (localActivityRequest (includeTimeout := false))).frontend
+    localActivities := some applicationExecutor
+  }
+  match ← infrastructure.handle currentTask with
+  | .error (.taskFailure failure) =>
+      unless failure.kind == .handler &&
+          failure.detail.contains "invalidRequest" do
+        fail "Local Activity infrastructure failure lost handler classification"
+  | .error _ => fail "Local Activity infrastructure failure changed its channel"
+  | .ok _ => fail "invalid Local Activity request fabricated a marker reply"
+
+private def testLocalActivityObservesWorkerShutdown : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let joined ← IO.mkRef false
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun input _ cancellation => do
+          entered.resolve (some ())
+          while !(← cancellation.isCancelled) do
+            IO.sleep 0
+          joined.set true
+          pure (.ok input)) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (effects := {
+      nowMilliseconds := pure 0
+      wallTime := pure { seconds := 1_800_000_000 }
+      sleepMilliseconds := fun _ => IO.sleep 0
+    })
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := localActivityRegistration.frontend
+    localActivities := some executor
+  }
+  let some handle := installed.handleWithContext?
+    | fail "Workflow Engine handler omitted its shutdown-aware callback"
+  let shutdown ← Temporal.Cancellation.create
+  let task ← IO.asTask (handle { task := currentTask, shutdown })
+    Task.Priority.dedicated
+  awaitSignal entered
+  shutdown.cancel
+  match ← IO.wait task with
+  | .error _ => fail "shutdown-aware Workflow handler task threw"
+  | .ok (.error (.taskFailure failure)) =>
+      unless failure.kind == .handler && failure.detail.contains "shutdown" do
+        fail "Worker shutdown lost its Local Activity task classification"
+  | .ok (.error _) => fail "Worker shutdown changed its handler error channel"
+  | .ok (.ok _) => fail "Worker shutdown fabricated a Local Activity marker"
+  unless ← joined.get do
+    fail "Worker shutdown returned before joining its Local Activity body"
+
 private def incrementalTask
     (completedId previousScheduledId previousStartedId
       scheduledId startedId : Int64) : History.WorkflowTask := {
@@ -273,6 +474,47 @@ private def incrementalTask
   ] }
 }
 
+private def localActivityIncrementalTask
+    (marker : Temporal.Workflow.LocalActivity.RecordMarkerAttributes) :
+    History.WorkflowTask := {
+  currentTask with
+  previous_started_event_id := 3
+  started_event_id := 7
+  history := some { events := #[
+    {
+      event 4 Temporal.Proto.eventWorkflowTaskCompleted with
+      attributes := some (.workflow_task_completed_event_attributes {
+        scheduled_event_id := 2
+        started_event_id := 3
+        sdk_metadata := some { core_used_flags := #[1] }
+      })
+    },
+    {
+      event 5 Temporal.Proto.eventMarkerRecorded with
+      attributes := some (.marker_recorded_event_attributes {
+        marker_name := marker.marker_name
+        details := marker.details
+        workflow_task_completed_event_id := 4
+        header := marker.header
+        failure := marker.failure
+      })
+    },
+    {
+      event 6 Temporal.Proto.eventWorkflowTaskScheduled with
+      attributes := some (.workflow_task_scheduled_event_attributes {
+        attempt := 1
+      })
+    },
+    {
+      event 7 Temporal.Proto.eventWorkflowTaskStarted with
+      event_time := some { seconds := 1_700_000_007 }
+      attributes := some (.workflow_task_started_event_attributes {
+        scheduled_event_id := 6
+      })
+    }
+  ] }
+}
+
 private def testRetainedAdaptationPublication : IO Unit := do
   let installed := Temporal.Worker.WorkflowEngine.handler {
     temporalNamespace := "default"
@@ -296,6 +538,82 @@ private def testRetainedAdaptationPublication : IO Unit := do
   match ← started.retained.advance secondDelta with
   | .ok _ => pure ()
   | .error _ => fail "published retained candidate was not cache-visible"
+
+private def testDrivenRetainedLocalActivityTransactionality : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let failExecutionClock ← IO.mkRef false
+  let clockReads ← IO.mkRef (0 : Nat)
+  let localRegistry ← match
+      Temporal.Worker.LocalActivity.Registry.empty.register
+        "adapter.echo" stringCodec stringCodec
+        (fun input context _ => do
+          calls.modify (·.push context.request.activity_id)
+          pure (.ok input)) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let executor := Temporal.Worker.LocalActivity.BatchExecutor.ofRegistry
+    localRegistry (effects := {
+      nowMilliseconds := do
+        if ← failExecutionClock.get then
+          let read ← clockReads.modifyGet fun count =>
+            let next := count + 1
+            (next, next)
+          if read >= 4 then
+            throw (IO.userError "execution clock unavailable")
+        pure 0
+      wallTime := pure { seconds := 1_800_000_000 }
+      sleepMilliseconds := fun _ => IO.sleep 0
+    })
+  let installed := Temporal.Worker.WorkflowEngine.handler {
+    temporalNamespace := "default"
+    frontend := retainedLocalActivityRegistration.frontend
+    localActivities := some executor
+  }
+  let some start := installed.startRetainedWithContext?
+    | fail "driven handler omitted contextual retained start"
+  let shutdown ← Temporal.Cancellation.create
+  let started ← match ← start { task := currentTask, shutdown } with
+    | .ok started => pure started
+    | .error _ => fail "driven retained Local Activity start failed"
+  let firstCompletion ← localActivityMarker started.reply
+  unless firstCompletion.data.seq == 1 &&
+      firstCompletion.data.activity_id == "adapter-local-activity-1" do
+    fail "retained start changed its first Local Activity marker"
+  let marker ← localActivityMarkerAttributes started.reply
+  let delta := localActivityIncrementalTask marker
+  let some advance := started.retained.advanceWithContext?
+    | fail "driven retained session omitted contextual advance"
+  clockReads.set 0
+  failExecutionClock.set true
+  match ← advance { task := delta, shutdown } with
+  | .error (.taskFailure failure) =>
+      unless failure.kind == .handler && failure.detail.contains "clockFailure" do
+        fail "retained Local Activity executor failure lost classification"
+  | .error _ => fail "retained Local Activity executor failure changed channel"
+  | .ok _ => fail "retained Local Activity executor failure produced a candidate"
+  failExecutionClock.set false
+  let candidate ← match ← advance { task := delta, shutdown } with
+    | .ok candidate => pure candidate
+    | .error _ => fail "retained Local Activity retry did not use the old session"
+  let secondCompletion ← localActivityMarker candidate.reply
+  unless secondCompletion.data.seq == 2 &&
+      secondCompletion.data.activity_id == "adapter-local-activity-2" do
+    fail "retained advance changed its second Local Activity marker"
+  match ← advance { task := delta, shutdown } with
+  | .ok _ => pure ()
+  | .error _ => fail "unpublished driven candidate became session-visible"
+  candidate.publish
+  match ← advance { task := delta, shutdown } with
+  | .error (.taskFailure _) => pure ()
+  | .error _ => fail "published driven session changed failure channel"
+  | .ok _ => fail "published driven session accepted its old History delta"
+  unless (← calls.get) == #[
+      "adapter-local-activity-1",
+      "adapter-local-activity-2",
+      "adapter-local-activity-2",
+      "adapter-local-activity-2"
+    ] do
+    fail "retained Local Activity attempts crossed a failed or unpublished session"
 
 private def testProtocolMessageAdaptation : IO Unit := do
   let request := updateRequest "update-1"
@@ -583,7 +901,11 @@ private def testWorkflowRegistryExactInvocation : IO Unit := do
 
 def run : IO Unit := do
   testSuccessfulAdaptation
+  testDrivenLocalActivityAdaptation
+  testLocalActivityFailureBoundary
+  testLocalActivityObservesWorkerShutdown
   testRetainedAdaptationPublication
+  testDrivenRetainedLocalActivityTransactionality
   testProtocolMessageAdaptation
   testPatchCapabilityAdaptation
   testTypedFailureAdaptation

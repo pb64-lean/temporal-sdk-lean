@@ -450,6 +450,77 @@ private def baseService
   getHistoryPage := fun _ _ => pure (.ok {})
 }
 
+private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
+  let delivered ← IO.mkRef false
+  let legacyCalls ← IO.mkRef (0 : Nat)
+  let contextCalls ← IO.mkRef (0 : Nat)
+  let observedShutdown ← IO.mkRef
+    (none : Option Temporal.Cancellation)
+  let completed : IO.Promise (Option Unit) ← IO.Promise.new
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let pollWorkflow := fun cancellation _ => do
+    if !(← delivered.get) then
+      delivered.set true
+      pure (.ok (some workflowTask))
+    else
+      repolled.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService pollWorkflow
+    (fun _ _ => fail "a Workflow-only worker polled Activities")
+  let workerService : Service := {
+    base with
+    completeWorkflowTask := fun _ => do
+      completed.resolve (some ())
+      pure (.ok {})
+  }
+  let handler : Temporal.Worker.Runtime.WorkflowTaskHandler := {
+    handle := fun _ => do
+      legacyCalls.modify (· + 1)
+      pure (.error "contextual Workflow handling used its legacy fallback")
+    handleWithContext? := some fun context => do
+      contextCalls.modify (· + 1)
+      expect (context.task.task_token == workflowTask.task_token)
+        "Workflow context changed the polled task"
+      expect (!(← context.shutdown.isCancelled))
+        "Workflow context received an already-canceled shutdown signal"
+      observedShutdown.set (some context.shutdown)
+      pure (.ok { commands := #[completeCommand] })
+    startRetainedWithContext? := some fun _ =>
+      pure (.error "non-sticky fixture unexpectedly started a retained session")
+  }
+  let workflowOnly := Temporal.Worker.Runtime.Handlers.ofWorkflowHandler
+    handler (some #[exampleWorkflowType])
+  let withActivities := Temporal.Worker.Runtime.Handlers.ofRegistry
+    (some #[exampleWorkflowType]) handler
+    Temporal.Worker.Runtime.Registry.empty
+  expect workflowOnly.workflowWithContext?.isSome
+    "Workflow-only assembly dropped the contextual callback"
+  expect workflowOnly.startRetainedWithContext?.isSome
+    "Workflow-only assembly dropped the contextual retained-start callback"
+  expect withActivities.workflowWithContext?.isSome
+    "Workflow-and-Activity assembly dropped the contextual callback"
+  expect withActivities.startRetainedWithContext?.isSome
+    "Workflow-and-Activity assembly dropped the contextual retained-start callback"
+  let owner ← match ← (runtime workerService workflowOnly).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"contextual Workflow worker start failed: {repr error}"
+  awaitSignal completed
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"contextual Workflow worker close failed: {repr error}"
+  expectEq (← contextCalls.get) 1
+    "contextual Workflow callback was not invoked exactly once"
+  expectEq (← legacyCalls.get) 0
+    "contextual Workflow callback invoked its legacy fallback"
+  let some shutdown ← observedShutdown.get
+    | fail "contextual Workflow callback lost its shutdown signal"
+  expect (← shutdown.isCancelled)
+    "worker close did not cancel the Workflow Task context"
+
 private def testZeroWorkflowTaskCapacityFailsBeforePolling : IO Unit := do
   let workflowPolls ← IO.mkRef (0 : Nat)
   let activityPolls ← IO.mkRef (0 : Nat)
@@ -5642,6 +5713,7 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
 
 def main : IO Unit := do
   testActivitySupervisorSnapshotRejectsInvalidOwnership
+  testWorkflowContextCallbackPreferenceAndPropagation
   testZeroWorkflowTaskCapacityFailsBeforePolling
   testPartialWorkflowPollerAllocationDoesNotPoll
   testAllWorkflowPollersReachReadinessAndJoin

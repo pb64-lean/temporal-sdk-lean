@@ -15,6 +15,10 @@ private def expectEq [BEq α] [Repr α]
   unless actual == expected do
     fail s!"{detail}: expected {repr expected}, got {repr actual}"
 
+private def awaitSignal (signal : IO.Promise (Option Unit)) : IO Unit := do
+  let some (some ()) ← IO.wait signal.result?
+    | fail "test synchronization promise was dropped"
+
 private def stringCodec : Payloads.Codec String := {
   encode := fun value => { payloads := #[Payloads.stringPayload value] }
   decode := fun payloads => do
@@ -660,6 +664,330 @@ private def testHandlerExceptionIsStructured : IO Unit := do
   expectEq (applicationNonRetryable? completion) (some true)
     "handler exception retryability"
 
+private def testBatchRunsConcurrentlyInObservedOrder : IO Unit := do
+  let entered ← IO.mkRef (0 : Nat)
+  let bothEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let registry ← register (handler := fun input _ _ => do
+    let count ← entered.modifyGet fun count =>
+      let next := count + 1
+      (next, next)
+    if count == 2 then
+      bothEntered.resolve (some ())
+    awaitSignal bothEntered
+    if input == "first" then
+      IO.sleep 50
+    pure (.ok input))
+  let first := {
+    request with
+    seq := 1
+    activity_id := "local-activity-1"
+    arguments := (stringCodec.encode "first").payloads
+  }
+  let second := {
+    request with
+    seq := 2
+    activity_id := "local-activity-2"
+    arguments := (stringCodec.encode "second").payloads
+  }
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let shutdown ← Temporal.Cancellation.create
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := fixedWallEffects)
+  match ← executor.execute shutdown workflowTime #[first, second] with
+  | .error error => fail s!"concurrent batch failed: {repr error}"
+  | .ok completions =>
+      expectEq (← entered.get) 2 "concurrent batch admission count"
+      expectEq (completions.map (·.data.seq)) #[2, 1]
+        "batch did not preserve observed completion order"
+
+private def testBatchCompletionTimeUsesReportedAttemptRuntime : IO Unit := do
+  let clock ← IO.mkRef (0 : Nat)
+  let registry ← register (handler := fun input context _ => do
+    if context.attempt == 1 then
+      clock.modify (· + 40)
+      pure (.error (retryingFailureAfter "RetryOnce" 5))
+    else
+      clock.modify (· + 25)
+      pure (.ok input))
+  let effects : LocalActivity.Effects := {
+    nowMilliseconds := clock.get
+    wallTime := pure (timestampMilliseconds 0)
+    sleepMilliseconds := fun milliseconds => do
+      if milliseconds == 5 then clock.modify (· + milliseconds)
+      IO.sleep 0
+    beforeStart := fun attempt =>
+      if attempt == 2 then clock.modify (· + 10) else pure ()
+  }
+  let task := {
+    request with
+    retry_policy := some (retryPolicy (initial := 5))
+  }
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 990_000_000
+    | fail "test Workflow time was invalid"
+  let shutdown ← Temporal.Cancellation.create
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (config := { pollIntervalMilliseconds := 100 }) (effects := effects)
+  let completion ← match ← executor.execute shutdown workflowTime #[task] with
+    | .ok completions =>
+        let some completion := completions[0]?
+          | fail "reported-attempt batch omitted its completion"
+        pure completion
+    | .error error => fail s!"reported-attempt batch failed: {repr error}"
+  expectEq completion.data.attempt 2
+    "reported-attempt batch changed the successful attempt"
+  let some completeTime := completion.data.complete_time
+    | fail "worker-driven completion omitted deterministic completion time"
+  expectEq completeTime.seconds 101
+    "completion time included an earlier local retry"
+  expectEq completeTime.nanos 15_000_000
+    "completion time did not use final-attempt monotonic runtime"
+
+private def testBatchTimeoutFreezesRuntimeBeforeCleanup : IO Unit := do
+  let clock ← IO.mkRef (0 : Nat)
+  let joined ← IO.mkRef false
+  let registry ← register (handler := fun input _ cancellation => do
+    while !(← cancellation.isCancelled) do
+      IO.sleep 0
+    clock.modify (· + 1000)
+    joined.set true
+    pure (.ok input))
+  let task := {
+    request with
+      start_to_close_timeout := some (durationMilliseconds 5)
+      retry_policy := some (retryPolicy (maximumAttempts := 1))
+  }
+  let effects : LocalActivity.Effects := {
+    nowMilliseconds := clock.get
+    wallTime := pure (timestampMilliseconds 0)
+    sleepMilliseconds := fun milliseconds => do
+      clock.modify (· + milliseconds)
+      IO.sleep 0
+  }
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let shutdown ← Temporal.Cancellation.create
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (config := { pollIntervalMilliseconds := 5 }) (effects := effects)
+  let completion ← match ← executor.execute shutdown workflowTime #[task] with
+    | .ok completions =>
+        let some completion := completions[0]?
+          | fail "timeout batch omitted its completion"
+        pure completion
+    | .error error => fail s!"timeout batch failed: {repr error}"
+  expect ((timeoutType? completion).map (·.toInt32) == some (1 : Int32))
+    "timeout batch changed the timeout type"
+  expect (← joined.get) "timeout batch returned before cancellation cleanup"
+  expectEq (← clock.get) 1005
+    "timeout cleanup did not exercise the delayed clock path"
+  let some completeTime := completion.data.complete_time
+    | fail "timeout batch omitted deterministic completion time"
+  expectEq completeTime.seconds 100
+    "timeout completion time included cleanup seconds"
+  expectEq completeTime.nanos 5_000_000
+    "timeout completion time included cancellation cleanup latency"
+
+private def testBatchScheduleCloseRetryUsesZeroRuntime : IO Unit := do
+  let clock ← IO.mkRef (0 : Nat)
+  let attempts ← IO.mkRef (#[] : Array UInt32)
+  let sleeps ← IO.mkRef (#[] : Array Nat)
+  let attemptFailed : IO.Promise (Option Unit) ← IO.Promise.new
+  let postFailureYields ← IO.mkRef (0 : Nat)
+  let registry ← register (handler := fun input context _ => do
+    attempts.modify (·.push context.attempt)
+    clock.set 3
+    attemptFailed.resolve (some ())
+    if context.attempt == 1 then
+      pure (.error (retryingFailureAfter "RetryPastClose" 2000))
+    else
+      pure (.ok input))
+  let task := {
+    request with
+      schedule_to_close_timeout := some (durationMilliseconds 1000)
+      retry_policy := some (retryPolicy (initial := 2000))
+  }
+  let effects : LocalActivity.Effects := {
+    nowMilliseconds := clock.get
+    wallTime := pure (timestampMilliseconds 0)
+    sleepMilliseconds := fun milliseconds => do
+      if ← attemptFailed.isResolved then
+        let yielded ← postFailureYields.modifyGet fun count =>
+          let next := count + 1
+          (next, next)
+        if yielded > 2 then
+          sleeps.modify (·.push milliseconds)
+          clock.modify (· + milliseconds)
+      IO.sleep 0
+  }
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let shutdown ← Temporal.Cancellation.create
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := effects)
+  let completion ← match ← executor.execute shutdown workflowTime #[task] with
+    | .ok completions =>
+        let some completion := completions[0]?
+          | fail "schedule-close batch omitted its completion"
+        pure completion
+    | .error error => fail s!"schedule-close batch failed: {repr error}"
+  expect ((timeoutType? completion).map (·.toInt32) == some (3 : Int32))
+    "retry past close changed the timeout type"
+  let some completeTime := completion.data.complete_time
+    | fail "schedule-close batch omitted deterministic completion time"
+  expectEq completeTime.seconds 100
+    "schedule-close retry reused the failed attempt runtime"
+  expectEq completeTime.nanos 0
+    "schedule-close retry did not use Core's zero runtime"
+  expectEq (← attempts.get) #[1]
+    "schedule-close retry started another attempt after its deadline"
+  expectEq ((← sleeps.get).foldl (· + ·) 0) 997
+    "local retry did not consume the remaining schedule-close budget"
+  expectEq (← clock.get) 1000
+    "local retry reported schedule-close before its deadline"
+
+private def testBatchDurableBackoffPrecedesFutureScheduleClose : IO Unit := do
+  let clock ← IO.mkRef (0 : Nat)
+  let registry ← register (handler := fun _ _ _ => do
+    clock.set 3
+    pure (.error (retryingFailureAfter "DurablePastClose" 10)))
+  let task := {
+    request with
+      schedule_to_close_timeout := some (durationMilliseconds 8)
+      local_retry_threshold := some (durationMilliseconds 2)
+      retry_policy := some (retryPolicy (initial := 10))
+  }
+  let effects : LocalActivity.Effects := {
+    nowMilliseconds := clock.get
+    wallTime := pure (timestampMilliseconds 0)
+  }
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let shutdown ← Temporal.Cancellation.create
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := effects)
+  let completion ← match ← executor.execute shutdown workflowTime #[task] with
+    | .ok completions =>
+        let some completion := completions[0]?
+          | fail "durable-backoff batch omitted its completion"
+        pure completion
+    | .error error => fail s!"durable-backoff batch failed: {repr error}"
+  expectEq (applicationType? completion) (some "DurablePastClose")
+    "future schedule-close replaced the durable attempt failure"
+  match completion.data.backoff with
+  | some backoff =>
+      expectEq backoff.seconds 0 "durable retry backoff seconds"
+      expectEq backoff.nanos 10_000_000 "durable retry backoff nanos"
+  | none => fail "future schedule-close removed the durable retry backoff"
+  expectEq (← clock.get) 3
+    "durable retry waited for schedule-close instead of yielding to Workflow"
+  let some completeTime := completion.data.complete_time
+    | fail "durable-backoff batch omitted deterministic completion time"
+  expectEq completeTime.seconds 100
+    "durable backoff changed the attempt completion seconds"
+  expectEq completeTime.nanos 3_000_000
+    "durable backoff lost the failed attempt runtime"
+
+private def testBatchPreCancelledFastPath : IO Unit := do
+  let wallTimeCalled ← IO.mkRef false
+  let shutdown ← Temporal.Cancellation.create
+  shutdown.cancel
+  let executor := LocalActivity.BatchExecutor.ofRegistry
+    LocalActivity.Registry.empty (effects := {
+      wallTime := do
+        wallTimeCalled.set true
+        pure (timestampMilliseconds 0)
+    })
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  match ← executor.execute shutdown workflowTime #[request "missing"] with
+  | .error .shutdown => pure ()
+  | .error error => fail s!"pre-cancelled batch changed error: {repr error}"
+  | .ok _ => fail "pre-cancelled unknown activity produced a marker"
+  expect (!(← wallTimeCalled.get))
+    "pre-cancelled batch evaluated a fast path before shutdown"
+
+private def testBatchFailureCancelsAndJoinsPeers : IO Unit := do
+  let peerEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let joined ← IO.mkRef false
+  let failClock ← IO.mkRef false
+  let registry ← register (handler := fun input _ cancellation => do
+    if input == "peer" then
+      peerEntered.resolve (some ())
+      while !(← cancellation.isCancelled) do
+        IO.sleep 0
+      joined.set true
+      pure (.ok input)
+    else
+      awaitSignal peerEntered
+      failClock.set true
+      pure (.ok input))
+  let peer := {
+    request with
+    seq := 1
+    activity_id := "local-activity-peer"
+    arguments := (stringCodec.encode "peer").payloads
+  }
+  let failing := {
+    request with
+    seq := 2
+    activity_id := "local-activity-failing"
+    arguments := (stringCodec.encode "failing").payloads
+  }
+  let effects : LocalActivity.Effects := {
+    nowMilliseconds := do
+      if ← failClock.get then
+        throw (IO.userError "clock unavailable")
+      pure 0
+    wallTime := pure (timestampMilliseconds 0)
+    sleepMilliseconds := fun _ => IO.sleep 0
+  }
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let shutdown ← Temporal.Cancellation.create
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry
+    (effects := effects)
+  match ← executor.execute shutdown workflowTime #[peer, failing] with
+  | .error .clockFailure => pure ()
+  | .error error => fail s!"batch peer failure changed error: {repr error}"
+  | .ok _ => fail "batch clock failure resumed with partial completions"
+  expect (← joined.get)
+    "batch infrastructure failure returned before its peer was canceled and joined"
+
+private def testBatchOwnerCancellationJoinsBodies : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let joined ← IO.mkRef false
+  let registry ← register (handler := fun input _ cancellation => do
+    entered.resolve (some ())
+    while !(← cancellation.isCancelled) do
+      IO.sleep 0
+    joined.set true
+    pure (.ok input))
+  let some workflowTime :=
+      Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
+    | fail "test Workflow time was invalid"
+  let shutdown ← Temporal.Cancellation.create
+  let executor := LocalActivity.BatchExecutor.ofRegistry registry (effects := {
+    nowMilliseconds := pure 0
+    wallTime := pure (timestampMilliseconds 0)
+    sleepMilliseconds := fun _ => IO.sleep 0
+  })
+  let owner ← IO.asTask
+    (executor.execute shutdown workflowTime #[request]) Task.Priority.dedicated
+  awaitSignal entered
+  IO.cancel owner
+  match ← IO.wait owner with
+  | .error _ => pure ()
+  | .ok _ => fail "cancelled batch owner returned normally"
+  expect (← joined.get)
+    "cancelled batch owner released before joining its Local Activity body"
+
 def run : IO Unit := do
   testRegistryTypedSuccessAndNormalization
   testBoundaryFailuresAreTerminal
@@ -676,6 +1004,14 @@ def run : IO Unit := do
   testTimerFailureStillJoins
   testOtherInfrastructureFailures
   testHandlerExceptionIsStructured
+  testBatchRunsConcurrentlyInObservedOrder
+  testBatchCompletionTimeUsesReportedAttemptRuntime
+  testBatchTimeoutFreezesRuntimeBeforeCleanup
+  testBatchScheduleCloseRetryUsesZeroRuntime
+  testBatchDurableBackoffPrecedesFutureScheduleClose
+  testBatchPreCancelledFastPath
+  testBatchFailureCancelsAndJoinsPeers
+  testBatchOwnerCancellationJoinsBodies
   IO.println "Temporal Local Activity worker tests passed"
 
 end Temporal.Test.LocalActivityWorker

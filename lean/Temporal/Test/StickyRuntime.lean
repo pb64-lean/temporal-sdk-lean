@@ -112,7 +112,10 @@ private def testTransactionalStickyAdvance : IO Unit := do
   let rawCalls ← IO.mkRef (0 : Nat)
   let startCalls ← IO.mkRef (0 : Nat)
   let advanceCalls ← IO.mkRef (0 : Nat)
+  let legacyAdvanceCalls ← IO.mkRef (0 : Nat)
   let queryCalls ← IO.mkRef (0 : Nat)
+  let observedShutdown ← IO.mkRef
+    (none : Option Temporal.Cancellation)
   let normalCalls ← IO.mkRef (0 : Nat)
   let stickyCalls ← IO.mkRef (0 : Nat)
   let completions ← IO.mkRef (#[] : Array CompletionRequest)
@@ -131,9 +134,18 @@ private def testTransactionalStickyAdvance : IO Unit := do
   let allowSecondResponse : IO.Promise (Option Unit) ← IO.Promise.new
   let stickyRepoll : IO.Promise (Option Unit) ← IO.Promise.new
   let retained : Temporal.Worker.Runtime.RetainedWorkflow := {
-    advance := fun task => do
+    advance := fun _ => do
+      legacyAdvanceCalls.modify (· + 1)
+      pure (.error "contextual advance fell back to the legacy callback")
+    advanceWithContext? := some fun context => do
       advanceCalls.modify (· + 1)
-      expect (task.task_token == delta.task_token)
+      expect (!(← context.shutdown.isCancelled))
+        "retained advance received an already-canceled shutdown signal"
+      let some startShutdown ← observedShutdown.get
+        | fail "retained start did not record its shutdown signal"
+      expect (← Temporal.Cancellation.same startShutdown context.shutdown)
+        "retained start and advance received different shutdown signals"
+      expect (context.task.task_token == delta.task_token)
         "sticky advance changed the task token"
       expectEq (← generation.get) 1
         "unacknowledged initial state reached sticky advance"
@@ -159,9 +171,12 @@ private def testTransactionalStickyAdvance : IO Unit := do
     handle := fun _ => do
       rawCalls.modify (· + 1)
       pure (.error "retained work crossed the non-sticky handler")
-    startRetained? := some fun task => do
+    startRetainedWithContext? := some fun context => do
       startCalls.modify (· + 1)
-      expect (task.task_token == initial.task_token)
+      expect (!(← context.shutdown.isCancelled))
+        "retained start received an already-canceled shutdown signal"
+      observedShutdown.set (some context.shutdown)
+      expect (context.task.task_token == initial.task_token)
         "retained start changed the normal task token"
       pure (.ok {
         reply := { commands := #[] }
@@ -257,6 +272,8 @@ private def testTransactionalStickyAdvance : IO Unit := do
     "initial Workflow state was retained more than once"
   expectEq (← advanceCalls.get) 1
     "sticky delta did not advance exactly once"
+  expectEq (← legacyAdvanceCalls.get) 0
+    "contextual sticky advance invoked its legacy fallback"
   expectEq (← queryCalls.get) 1
     "sticky legacy Query did not use the retained session exactly once"
   expectEq (← normalCalls.get) 2
@@ -290,6 +307,10 @@ private def testTransactionalStickyAdvance : IO Unit := do
     "shutdown did not reset the one resident Workflow session"
   expectEq (resetRequests[0]!.execution.map (·.run_id)) (some "run-1")
     "cache shutdown reset the wrong Workflow run"
+  let some shutdown ← observedShutdown.get
+    | fail "contextual retained execution lost its shutdown signal"
+  expect (← shutdown.isCancelled)
+    "worker close did not cancel the retained Workflow context"
 
 private def testCacheMissFetchesFullHistoryAndHonorsServerReset : IO Unit := do
   let partialTask := workflowTask #[0x11, 0x00, 0x12] #[2] 1 2
