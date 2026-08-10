@@ -455,7 +455,7 @@ structure Options where
   requestEagerExecution : Bool := true
   useWorkflowBuildId : Bool := false
   priority : Option Priority := none
-  cancellationPolicy : Machine.Activity.CancellationPolicy := .tryCancel
+  cancellationPolicy : Machine.Activity.CancellationPolicy := .TRY_CANCEL
   cancellationScope : CancellationScope := .inherit
 
 structure Handle where

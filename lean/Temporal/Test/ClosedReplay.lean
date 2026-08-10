@@ -219,7 +219,7 @@ private def changedFrontend : Frontend Unit String := {
     unless startedEventId == 3 do
       throw "changed Workflow reached a later replay activation"
     let allocation ← fromStore "changed Activity allocation failed" <|
-      Machine.Store.createActivity store .tryCancel {
+      Machine.Store.createActivity store .TRY_CANCEL {
         activity_id := "changed"
         activity_type := some { name := "ChangedActivity" }
       }

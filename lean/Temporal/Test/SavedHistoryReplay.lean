@@ -269,7 +269,7 @@ private def changedRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
   workflow := fun _ => do
-    let _ ← Activity.start .tryCancel {
+    let _ ← Activity.start .TRY_CANCEL {
       activity_id := "changed"
       activity_type := some { name := "ChangedActivity" }
     }

@@ -158,6 +158,7 @@ lean_library(
     deps = [
         ":activation",
         ":command",
+        "//lean/Temporal/Proto:sdk_core_workflow_commands_lean_proto",
     ],
     strip_module_prefix = "lean",
 )

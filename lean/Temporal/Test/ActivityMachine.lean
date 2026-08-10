@@ -208,7 +208,7 @@ private def expectCanceledJob
   | _ => fail s!"{detail}: wrong Activity resolution"
 
 private def testScheduleAndStableIdentity : IO Unit := do
-  let machine ← fresh .tryCancel
+  let machine ← fresh .TRY_CANCEL
   expectState machine .commandPending "new Activity"
   let sent ← getOk "schedule command failed" machine.sendSchedule
   expectState sent.machine .scheduled "sent Activity"
@@ -247,7 +247,7 @@ private def testScheduleAndStableIdentity : IO Unit := do
     "missing Activity type on replay"
 
 private def testCancelBeforeSend : IO Unit := do
-  for policy in #[.tryCancel, .waitCancellationCompleted, .abandon] do
+  for policy in #[.TRY_CANCEL, .WAIT_CANCELLATION_COMPLETED, .ABANDON] do
     let machine ← fresh policy
     let transition ← getOk "cancel-before-send failed"
       (machine.requestCancellation)
@@ -262,7 +262,7 @@ private def testCancelBeforeSend : IO Unit := do
     | none => fail "cancel-before-send omitted its resolution"
 
 private def testCancellationPolicies : IO Unit := do
-  for policy in #[.tryCancel, .waitCancellationCompleted, .abandon] do
+  for policy in #[.TRY_CANCEL, .WAIT_CANCELLATION_COMPLETED, .ABANDON] do
     let machine ← scheduled policy
     let transition ← getOk "canceling a scheduled Activity failed"
       machine.requestCancellation
@@ -277,11 +277,11 @@ private def testCancellationPolicies : IO Unit := do
         expect (cancellation.startedEventId.isNone &&
           cancellation.requestEventId.isNone)
           "scheduled cancellation invented History references"
-        expect (cancellation.requestCommandSent == (policy != .abandon))
+        expect (cancellation.requestCommandSent == (policy != .ABANDON))
           "cancellation recorded the wrong command disposition"
     | _ => fail "cancellation did not retain cancel-requested state"
 
-    if policy == .abandon then
+    if policy == .ABANDON then
       expect transition.commands.isEmpty
         "abandon emitted a cancellation request"
     else
@@ -293,7 +293,7 @@ private def testCancellationPolicies : IO Unit := do
             "cancellation request used the wrong scheduled event ID"
       | _ => fail "Activity cancellation emitted the wrong command"
 
-    if policy == .waitCancellationCompleted then
+    if policy == .WAIT_CANCELLATION_COMPLETED then
       expect transition.jobs.isEmpty
         "wait-cancellation-completed resolved before server confirmation"
       expect (!transition.machine.resolutionDelivered)
@@ -308,7 +308,7 @@ private def testCancellationPolicies : IO Unit := do
           expectCanceledJob job none 0 0 "" none "immediate cancellation"
       | none => fail "immediate cancellation omitted its resolution"
 
-  for policy in #[.tryCancel, .abandon] do
+  for policy in #[.TRY_CANCEL, .ABANDON] do
     let running ← active policy
     let details := cancellationDetails "synthetic cancellation"
     let transition ← getOk "canceling a started Activity failed"
@@ -322,7 +322,7 @@ private def testCancellationPolicies : IO Unit := do
           "started immediate cancellation"
     | none => fail "started immediate cancellation omitted its resolution"
 
-  let waiting ← active .waitCancellationCompleted
+  let waiting ← active .WAIT_CANCELLATION_COMPLETED
   let requested ← getOk "requesting wait-policy cancellation failed"
     waiting.requestCancellation
   let recorded ← getOk "recording cancellation request failed"
@@ -400,7 +400,7 @@ private def expectRaceResolution
   | _, _ => fail s!"late {repr race}: wrong Activity resolution"
 
 private def testTerminalRacesAfterCancellation : IO Unit := do
-  for policy in #[.tryCancel, .waitCancellationCompleted, .abandon] do
+  for policy in #[.TRY_CANCEL, .WAIT_CANCELLATION_COMPLETED, .ABANDON] do
     for race in #[.completion, .failure, .timeout] do
       let running ← active policy
       let requested ← getOk "preparing cancellation race failed"
@@ -408,7 +408,7 @@ private def testTerminalRacesAfterCancellation : IO Unit := do
       let terminal ← getOk s!"late {repr race} was rejected"
         (applyRace race requested.machine)
       expectState terminal.machine .terminal s!"late {repr race}"
-      if policy == .waitCancellationCompleted then
+      if policy == .WAIT_CANCELLATION_COMPLETED then
         expect (terminal.jobs.size == 1)
           s!"wait policy did not resolve from late {repr race}"
         match terminal.jobs[0]? with
@@ -419,7 +419,7 @@ private def testTerminalRacesAfterCancellation : IO Unit := do
           s!"immediate policy resolved twice after late {repr race}"
 
   -- A start may race with cancellation while the Activity is only scheduled.
-  let scheduledMachine ← scheduled .tryCancel
+  let scheduledMachine ← scheduled .TRY_CANCEL
   let requested ← getOk "canceling before Activity start failed"
     scheduledMachine.requestCancellation
   let started ← getOk "Activity start race was rejected"
@@ -436,19 +436,19 @@ private def testTerminalRacesAfterCancellation : IO Unit := do
     "try-cancel start race delivered a duplicate resolution"
 
 private def testReferenceValidation : IO Unit := do
-  let sent ← commandSent .tryCancel
+  let sent ← commandSent .TRY_CANCEL
   expectError
     (sent.applyScheduled 0 scheduledAttributes)
     (.invalidEventId .scheduled 0)
     "nonpositive ActivityTaskScheduled event ID"
 
-  let durable ← scheduled .tryCancel
+  let durable ← scheduled .TRY_CANCEL
   expectError
     (durable.applyStarted 11 (startedAttributes (scheduledEventId := 9)))
     (.scheduledReferenceMismatch .started 10 9)
     "ActivityTaskStarted schedule reference"
 
-  let running ← active .tryCancel
+  let running ← active .TRY_CANCEL
   expectError
     (running.applyCompleted 20
       (completedAttributes (scheduledEventId := 9)))
@@ -497,23 +497,33 @@ private def testReferenceValidation : IO Unit := do
 
 private def testDuplicateAndIllegalTransitions : IO Unit := do
   expectError
-    (Machine.create operationSeq .tryCancel {
+    (Machine.create operationSeq (.«Unknown.Value» 99) scheduleAttributes)
+    (.invalidCancellationPolicy 99)
+    "unknown Activity cancellation policy"
+  let validPolicyMachine ← fresh .TRY_CANCEL
+  expectError
+    ({ validPolicyMachine with policy := .«Unknown.Value» 100 }).requestCancellation
+    (.invalidCancellationPolicy 100)
+    "unknown retained Activity cancellation policy"
+
+  expectError
+    (Machine.create operationSeq .TRY_CANCEL {
       activity_type := some { name := "example.Activity" }
     })
     (.invalidSchedule (.missingIdentity .activityId))
     "invalid schedule command"
 
-  let freshMachine ← fresh .tryCancel
+  let freshMachine ← fresh .TRY_CANCEL
   expectError
     (freshMachine.applyScheduled 10 scheduledAttributes)
     (.illegalTransition (.applyEvent .scheduled) .commandPending)
     "schedule event before command"
-  let sent ← commandSent .tryCancel
+  let sent ← commandSent .TRY_CANCEL
   expectError sent.sendSchedule .duplicateScheduleCommand
     "duplicate schedule command"
   expectError sent.requestCancellation .scheduleEventNotRecorded
     "Workflow cancellation during the between-activation server round-trip"
-  let durable ← scheduled .tryCancel
+  let durable ← scheduled .TRY_CANCEL
   expectError
     (durable.applyScheduled 10 scheduledAttributes)
     (.duplicateEvent .scheduled)
@@ -523,7 +533,7 @@ private def testDuplicateAndIllegalTransitions : IO Unit := do
     (.illegalTransition (.applyEvent .completed) .scheduled)
     "completion before start"
 
-  let running ← active .tryCancel
+  let running ← active .TRY_CANCEL
   expectError
     (running.applyStarted 11 startedAttributes)
     (.duplicateEvent .started)
@@ -569,7 +579,7 @@ private def testDuplicateAndIllegalTransitions : IO Unit := do
     (.duplicateEvent .cancelRequested)
     "duplicate cancel-requested event"
 
-  let abandoned ← active .abandon
+  let abandoned ← active .ABANDON
   let abandonedRequested ← getOk "abandon cancellation failed"
     abandoned.requestCancellation
   expectError

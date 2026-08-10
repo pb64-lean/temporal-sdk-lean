@@ -372,7 +372,7 @@ private def jobSeq (job : Activation.Job) : Activation.OperationSeq :=
 
 private def testGlobalSequenceAndCommandOrder : IO Unit := do
   let activity ← getOk "Activity allocation failed"
-    (createActivity empty .tryCancel activityAttributes)
+    (createActivity empty .TRY_CANCEL activityAttributes)
   let timer ← getOk "Timer allocation failed"
     (createTimer activity.store timerAttributes)
   let child ← getOk "Child allocation failed"
@@ -405,7 +405,7 @@ private def testGlobalSequenceAndCommandOrder : IO Unit := do
 
 private def testUpdateAcceptanceReservations : IO Unit := do
   let activity ← getOk "Activity allocation failed"
-    (createActivity empty .tryCancel activityAttributes)
+    (createActivity empty .TRY_CANCEL activityAttributes)
   let store ← getOk "Update acceptance reservation failed"
     (reserveUpdateAcceptance activity.store "update-1")
   let timer ← getOk "post-admission Timer allocation failed"
@@ -455,7 +455,7 @@ private def testUpdateAcceptanceReservations : IO Unit := do
   let store ← getOk "earlier Update completion reservation failed"
     (reserveUpdateCompletion empty "update-a")
   let activity ← getOk "intervening Activity allocation failed"
-    (createActivity store .tryCancel
+    (createActivity store .TRY_CANCEL
       (activityAttributes "activity-between-updates"))
   let store ← getOk "later Update acceptance reservation failed"
     (reserveUpdateAcceptance activity.store "update-b")
@@ -541,7 +541,7 @@ private def testUpdateAcceptanceReservationErrors : IO Unit := do
 
 private def testStartElisionAndLocalJobs : IO Unit := do
   let activity ← getOk "Activity allocation failed"
-    (createActivity empty .tryCancel activityAttributes)
+    (createActivity empty .TRY_CANCEL activityAttributes)
   let timer ← getOk "Timer allocation failed"
     (createTimer activity.store timerAttributes)
   let child ← getOk "Child allocation failed"
@@ -571,7 +571,7 @@ private def testRootCancellationScopesAndOrder : IO Unit := do
   let signal ← getOk "inherited Signal allocation failed"
     (createExternalSignal empty (signalAttributes "root-signal"))
   let detachedActivity ← getOk "detached Activity allocation failed"
-    (createActivity signal.store .tryCancel
+    (createActivity signal.store .TRY_CANCEL
       (activityAttributes "detached-activity") .detached)
   let child ← getOk "inherited Child allocation failed"
     (createChild detachedActivity.store (childAttributes "root-child"))
@@ -580,7 +580,7 @@ private def testRootCancellationScopesAndOrder : IO Unit := do
   let timer ← getOk "inherited Timer allocation failed"
     (createTimer externalCancel.store (timerAttributes "root-timer"))
   let activity ← getOk "inherited Activity allocation failed"
-    (createActivity timer.store .tryCancel
+    (createActivity timer.store .TRY_CANCEL
       (activityAttributes "root-activity"))
   let detachedSignal ← getOk "detached Signal allocation failed"
     (createExternalSignal activity.store
@@ -623,7 +623,7 @@ private def testRootCancellationScopesAndOrder : IO Unit := do
     "root cancellation did not preserve the Child cancellation reason"
 
   let pendingActivity ← getOk "pending Activity allocation failed"
-    (createActivity empty .tryCancel
+    (createActivity empty .TRY_CANCEL
       (activityAttributes "pending-root-activity"))
   let sent ← getOk "pending Activity finalization failed"
     (finalizeCommands pendingActivity.store)
@@ -652,7 +652,7 @@ private def testRootCancellationScopesAndOrder : IO Unit := do
 
 private def testActivityAndTimerRouting : IO Unit := do
   let activity ← getOk "Activity allocation failed"
-    (createActivity empty .tryCancel activityAttributes)
+    (createActivity empty .TRY_CANCEL activityAttributes)
   let timer ← getOk "Timer allocation failed"
     (createTimer activity.store timerAttributes)
   let finalized ← getOk "Activity/Timer finalization failed"
@@ -976,10 +976,10 @@ private def testTerminalOrderAndCorrelation : IO Unit := do
 
 private def testDuplicateIdsAndMissingRoutes : IO Unit := do
   let firstActivity ← getOk "first Activity allocation failed"
-    (createActivity empty .tryCancel
+    (createActivity empty .TRY_CANCEL
       (activityAttributes "activity-1" "ActivityA"))
   let secondActivity ← getOk "reused Activity ID allocation failed"
-    (createActivity firstActivity.store .tryCancel
+    (createActivity firstActivity.store .TRY_CANCEL
       (activityAttributes "activity-1" "ActivityB"))
   let finalizedActivities ← getOk "reused Activity ID finalization failed"
     (finalizeCommands secondActivity.store)
@@ -1001,7 +1001,7 @@ private def testDuplicateIdsAndMissingRoutes : IO Unit := do
     "reused Activity IDs did not route by their scheduled event IDs"
 
   let thirdActivity ← getOk "terminal Activity ID reuse failed"
-    (createActivity drained.store .tryCancel
+    (createActivity drained.store .TRY_CANCEL
       (activityAttributes "activity-1" "ActivityC"))
   let finalizedThird ← getOk "terminal Activity ID reuse finalization failed"
     (finalizeCommands thirdActivity.store)
@@ -1015,10 +1015,10 @@ private def testDuplicateIdsAndMissingRoutes : IO Unit := do
     "terminal Activity ID reuse was routed to an older retained machine"
 
   let orderedFirst ← getOk "ordered Activity allocation failed"
-    (createActivity empty .tryCancel
+    (createActivity empty .TRY_CANCEL
       (activityAttributes "activity-a" "ActivityA"))
   let orderedSecond ← getOk "second ordered Activity allocation failed"
-    (createActivity orderedFirst.store .tryCancel
+    (createActivity orderedFirst.store .TRY_CANCEL
       (activityAttributes "activity-b" "ActivityB"))
   let orderedFinalized ← getOk "ordered Activity finalization failed"
     (finalizeCommands orderedSecond.store)

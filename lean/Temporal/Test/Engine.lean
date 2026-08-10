@@ -251,7 +251,7 @@ private def happyFrontend : Frontend HappyState String := {
               throw "Query identity changed"
         | _ => throw "Query job was not appended last"
       let allocation ← fromStore "Activity allocation failed" <|
-        Machine.Store.createActivity store .tryCancel activityAttributes
+        Machine.Store.createActivity store .TRY_CANCEL activityAttributes
       pure {
         state := {
           state with
@@ -326,7 +326,7 @@ private def changedFrontend : Frontend Unit String := {
   activate := fun _ store activation => do
     if activation.metadata.replaying then
       let allocation ← fromStore "changed Activity allocation failed" <|
-        Machine.Store.createActivity store .tryCancel
+        Machine.Store.createActivity store .TRY_CANCEL
           (activityAttributes "changed")
       pure { state := (), store := allocation.store }
     else
@@ -1020,7 +1020,7 @@ private def sessionFrontend : Frontend SessionState String := {
                   throw "retained Timer resolution changed"
             | _ => throw "retained Timer resolution changed family"
             let allocation ← fromStore "retained Activity allocation failed" <|
-              Machine.Store.createActivity store .tryCancel activityAttributes
+              Machine.Store.createActivity store .TRY_CANCEL activityAttributes
             pure {
               state := {
                 state with

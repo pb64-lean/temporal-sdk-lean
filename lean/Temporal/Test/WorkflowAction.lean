@@ -78,7 +78,7 @@ private def kind : Command.Intent → Kind
 private def testOrderedInterpretationAndElision : IO Unit := do
   let store ← getOk "scheduler actions failed" <| applyAll
     Machine.Store.empty #[
-      .createActivity (seq 1) .tryCancel activity,
+      .createActivity (seq 1) .TRY_CANCEL activity,
       .createTimer (seq 2) timer,
       .createChild (seq 3) child .detached .TRY_CANCEL,
       .createExternalSignal (seq 4) signal,
@@ -112,7 +112,7 @@ private def testOrderedInterpretationAndElision : IO Unit := do
   | none => fail "Timer cancellation omitted its local job"
 
 private def testSequenceMismatchFailsClosed : IO Unit := do
-  match apply Machine.Store.empty (.createActivity (seq 9) .tryCancel activity) with
+  match apply Machine.Store.empty (.createActivity (seq 9) .TRY_CANCEL activity) with
   | .error (.operationSequenceMismatch .activity expected actual) =>
       expect (expected == seq 9 && actual == seq 1)
         "sequence mismatch lost its exact allocation evidence"
@@ -122,7 +122,7 @@ private def testSequenceMismatchFailsClosed : IO Unit := do
 private def testRootCancellationScopePlumbing : IO Unit := do
   let detached ← getOk "detached Activity action failed" <|
     apply Machine.Store.empty
-      (.createActivity (seq 1) .tryCancel activity .detached)
+      (.createActivity (seq 1) .TRY_CANCEL activity .detached)
   let canceled ← getStoreOk "root cancellation failed" <|
     Machine.Store.cancelRootOperations detached { reason := "requested" }
   let store ← getOk "late inherited Timer action failed" <|

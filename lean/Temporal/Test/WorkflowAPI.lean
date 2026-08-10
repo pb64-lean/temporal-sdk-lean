@@ -436,7 +436,7 @@ private def updateCommandKind? : Command.Intent → Option UpdateCommandKind
 private def orderingWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← Timer.start timerAttributes
   Workflow.recordMarker markerAttributes
-  let _ ← Activity.start .tryCancel activityAttributes
+  let _ ← Activity.start .TRY_CANCEL activityAttributes
   Workflow.upsertSearchAttributes searchAttributes
   let _ ← Child.start childAttributes
   Workflow.modifyProperties propertiesAttributes
@@ -1633,7 +1633,7 @@ private def typedOptionsWorkflow (_ : Unit) : Workflow Unit := do
     requestEagerExecution := false
     useWorkflowBuildId := true
     priority := some typedActivityPriority
-    cancellationPolicy := .abandon
+    cancellationPolicy := .ABANDON
   }
   let _ ← Timer.start timerAttributes
   let _ ← Activity.startTyped typedActivityDefinition "default-input" {
@@ -1642,7 +1642,7 @@ private def typedOptionsWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← Activity.startTyped typedActivityDefinition "wait-input" {
     closeTimeouts := .scheduleToClose (duration 21 6)
     activityId := "wait-id"
-    cancellationPolicy := .waitCancellationCompleted
+    cancellationPolicy := .WAIT_CANCELLATION_COMPLETED
   }
   Workflow.quiesce
 
@@ -1653,7 +1653,7 @@ private def typedOptionsRegistration : Registered Unit Unit := {
 }
 
 private def explicitRawQueueWorkflow (_ : Unit) : Workflow Unit := do
-  let _ ← Activity.start .tryCancel {
+  let _ ← Activity.start .TRY_CANCEL {
     activity_id := "raw-id"
     activity_type := some { name := "RawActivity" }
     task_queue := some { name := "raw-activity-queue" }
@@ -1779,9 +1779,9 @@ private def testTypedActivityOptions : IO Unit := do
     | fail "default Activity machine was omitted"
   let some waitingMachine := result.finalStore.activities[2]?
     | fail "wait-cancellation Activity machine was omitted"
-  expect (configuredMachine.machine.policy == .abandon &&
-      defaultMachine.machine.policy == .tryCancel &&
-      waitingMachine.machine.policy == .waitCancellationCompleted)
+  expect (configuredMachine.machine.policy == .ABANDON &&
+      defaultMachine.machine.policy == .TRY_CANCEL &&
+      waitingMachine.machine.policy == .WAIT_CANCELLATION_COMPLETED)
     "typed Activity cancellation policies changed"
 
   let raw ← getOk "explicit raw Activity queue projection failed" <|
@@ -2011,7 +2011,7 @@ private def localCancellationWorkflow (_ : Unit) : Workflow String := do
   unless timerResult == .canceled do
     Workflow.failMessage "Timer cancellation did not resolve"
 
-  let activity ← Activity.start .tryCancel activityAttributes
+  let activity ← Activity.start .TRY_CANCEL activityAttributes
   Activity.cancel activity
   requireActivityCanceled (← Activity.await activity)
 

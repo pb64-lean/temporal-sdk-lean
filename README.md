@@ -51,6 +51,9 @@ failed, timed-out, and canceled results without collapsing their Failure
 metadata. The `OrFail` variants propagate non-success results as Workflow
 failures. Generated Activity IDs are decimal global operation sequences;
 explicit IDs may be reused, as Temporal permits.
+Server Activity cancellation uses SDK Core's generated policy type: the
+language default is `TRY_CANCEL`, while `WAIT_CANCELLATION_COMPLETED` waits for
+the recorded terminal Activity event and `ABANDON` sends no cancellation.
 
 Combined Workflow/Activity Workers also reserve shared Activity capacity
 before requesting same-queue eager execution. The per-Workflow-Task

@@ -1,3 +1,4 @@
+import Coresdk.WorkflowCommands.workflow_commands
 import Temporal.Workflow.Activation
 import Temporal.Workflow.Command
 
@@ -45,16 +46,13 @@ abbrev TimedOutAttributes :=
 abbrev CanceledAttributes :=
   _root_.temporal.api.history.v1.ActivityTaskCanceledEventAttributes
 
-inductive CancellationPolicy where
-  | tryCancel
-  | waitCancellationCompleted
-  | abandon
-deriving BEq, DecidableEq, Repr
+abbrev CancellationPolicy :=
+  _root_.coresdk.workflow_commands.ActivityCancellationType
 
 structure CancelState where
   scheduledEventId : EventId
   startedEventId : Option EventId
-  /-- False only for `abandon`, which never sends a cancel command. -/
+  /-- False only for `ABANDON`, which never sends a cancel command. -/
   requestCommandSent : Bool
   /-- The durable `ACTIVITY_TASK_CANCEL_REQUESTED` event, once observed. -/
   requestEventId : Option EventId := none
@@ -104,6 +102,7 @@ deriving BEq, DecidableEq, Repr
 
 inductive Error where
   | invalidSchedule (error : Command.Error)
+  | invalidCancellationPolicy (value : Int32)
   | invalidEventId (kind : EventKind) (value : Int64)
   | duplicateScheduleCommand
   | duplicateCancellation
@@ -141,6 +140,8 @@ namespace Machine
 def create
     (seq : OperationSeq) (policy : CancellationPolicy)
     (schedule : ScheduleAttributes) : Except Error Machine := do
+  unless policy.isKnown do
+    throw (.invalidCancellationPolicy policy.toInt32)
   match Command.validate (.scheduleActivity schedule) with
   | .error error => throw (.invalidSchedule error)
   | .ok () => pure { seq, policy, schedule }
@@ -250,12 +251,14 @@ def sendSchedule (machine : Machine) : Except Error Step :=
 /--
 Request cancellation from Workflow code.  Before `sendSchedule`, every policy
 elides the schedule and resolves locally.  After the schedule is durable,
-`tryCancel` resolves while sending a request, `waitCancellationCompleted`
-defers resolution, and `abandon` resolves without sending a request.
+`TRY_CANCEL` resolves while sending a request, `WAIT_CANCELLATION_COMPLETED`
+defers resolution, and `ABANDON` resolves without sending a request.
 -/
 def requestCancellation
     (machine : Machine) (details : Option Payloads := none) :
     Except Error Step := do
+  unless machine.policy.isKnown do
+    throw (.invalidCancellationPolicy machine.policy.toInt32)
   match machine.state with
   | .commandPending =>
       pure <| resolve machine (.terminal none) none
@@ -273,7 +276,7 @@ where
       (machine : Machine) (scheduledEventId : EventId)
       (startedEventId : Option EventId) (details : Option Payloads) :
       Except Error Step := do
-    let sendsRequest := machine.policy != .abandon
+    let sendsRequest := machine.policy != .ABANDON
     let nextState := .cancelRequested {
       scheduledEventId
       startedEventId
@@ -286,7 +289,7 @@ where
         }]
       else
         #[]
-    if machine.policy == .waitCancellationCompleted then
+    if machine.policy == .WAIT_CANCELLATION_COMPLETED then
       pure {
         machine := { machine with state := nextState }
         commands
