@@ -1134,6 +1134,8 @@ structure Runtime where
   maxConcurrentLocalActivities : Nat := 100
   /-- Number of Activity long polls owned concurrently by this Worker. -/
   maxConcurrentActivityPollers : Nat := 1
+  /-- Optional server-managed dispatch limit for this Activity task queue. -/
+  taskQueueActivitiesPerSecond : Option Float := none
   /-- Enable server-advised normal Workflow poll scaling from this minimum. -/
   workflowPollerScalingMinimum : Option Nat := none
   /-- Enable server-advised Activity poll scaling from this minimum. -/
@@ -1211,7 +1213,8 @@ def Runtime.ofConnection
     (maxEagerActivityReservationsPerWorkflowTask : Nat := 3)
     (deployment : Option WorkerDeploymentConfig := none)
     (workflowPollerScalingMinimum : Option Nat := none)
-    (activityPollerScalingMinimum : Option Nat := none) : Runtime := {
+    (activityPollerScalingMinimum : Option Nat := none)
+    (taskQueueActivitiesPerSecond : Option Float := none) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -1226,6 +1229,7 @@ def Runtime.ofConnection
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
+  taskQueueActivitiesPerSecond
   workflowPollerScalingMinimum
   activityPollerScalingMinimum
   maxConcurrentNexusPollers
@@ -1263,7 +1267,8 @@ def Runtime.createForTest
       Temporal.Transport.defaultMaxMessageBytes)
     (deployment : Option WorkerDeploymentConfig := none)
     (workflowPollerScalingMinimum : Option Nat := none)
-    (activityPollerScalingMinimum : Option Nat := none) : Runtime := {
+    (activityPollerScalingMinimum : Option Nat := none)
+    (taskQueueActivitiesPerSecond : Option Float := none) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -1281,6 +1286,7 @@ def Runtime.createForTest
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
+  taskQueueActivitiesPerSecond
   workflowPollerScalingMinimum
   activityPollerScalingMinimum
   maxConcurrentNexusPollers
@@ -2271,6 +2277,9 @@ private def activityPollRequest
   poller_group_id := pollerGroupId
   identity := runtime.identity
   worker_instance_key := runtime.identity
+  task_queue_metadata := runtime.taskQueueActivitiesPerSecond.map fun rate => {
+    max_tasks_per_second := some { value := rate }
+  }
   deployment_options := runtime.deployment.map (·.options)
 }
 
@@ -5134,6 +5143,9 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       runtime.maxConcurrentActivities == 0 ||
       runtime.maxConcurrentActivityPollers == 0 ||
       runtime.maxConcurrentActivityPollers > runtime.maxConcurrentActivities ||
+      (match runtime.taskQueueActivitiesPerSecond with
+        | none => false
+        | some rate => !rate.isFinite || rate <= 0.0) ||
       (runtime.handlers.nexus.isSome &&
         runtime.maxConcurrentNexusPollers == 0) ||
       runtime.defaultActivityHeartbeatThrottleMilliseconds == 0 ||

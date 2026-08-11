@@ -8462,6 +8462,58 @@ private def testServerAdvisedWorkflowPollerScaling : IO Unit := do
   expectEq (← blockedPolls.get) 0
     "scaled Workflow pollers were not joined on shutdown"
 
+private def testActivityTaskQueueRateReachesPollMetadata : IO Unit := do
+  let observed : IO.Promise (Option Float) ← IO.Promise.new
+  let pollActivity := fun cancellation request => do
+    observed.resolve <| request.task_queue_metadata >>= (·.max_tasks_per_second) |>.map (·.value)
+    Temporal.Cancellation.wait cancellation
+    pure (.error cancelled)
+  let service := baseService
+    (fun _ _ => fail "Activity rate test unexpectedly polled Workflows")
+    pollActivity
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .activityOnly
+  }
+  let configured := {
+    runtime service activityOnly with
+    taskQueueActivitiesPerSecond := some 2.5
+  }
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"Activity rate test failed to start: {repr error}"
+  let some (some rate) ← IO.wait observed.result?
+    | fail "Activity poll omitted task-queue rate metadata"
+  expectEq rate 2.5
+    "Activity poll changed the configured task-queue dispatch rate"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"Activity rate test failed to close: {repr error}"
+
+private def testInvalidActivityTaskQueueRatesFailBeforePolling : IO Unit := do
+  for rate in #[0.0, -1.0, (1.0 / 0.0 : Float), (0.0 / 0.0 : Float)] do
+    let polls ← IO.mkRef (0 : Nat)
+    let service := baseService
+      (fun _ _ => fail "invalid Activity rate unexpectedly polled Workflows")
+      (fun _ _ => do
+        polls.modify (· + 1)
+        pure (.ok none))
+    let activityOnly : Temporal.Worker.Runtime.Handlers := {
+      handlers with pollerMode := .activityOnly
+    }
+    let configured := {
+      runtime service activityOnly with
+      taskQueueActivitiesPerSecond := some rate
+    }
+    match ← configured.start with
+    | .ok owner =>
+        discard <| owner.close
+        fail s!"invalid Activity task-queue rate was accepted: {repr rate}"
+    | .error error =>
+        expectEq error.phase .configuration
+          "invalid Activity rate changed its failure phase"
+    expectEq (← polls.get) 0
+      "invalid Activity task-queue rate reached the service"
+
 private def testServerAdvisedActivityPollerScaling : IO Unit := do
   let pollCalls ← IO.mkRef (0 : Nat)
   let blockedPolls ← IO.mkRef (0 : Nat)
@@ -8515,6 +8567,8 @@ def main : IO Unit := do
   testAllWorkflowPollersReachReadinessAndJoin
   testServerAdvisedWorkflowPollerScaling
   testServerAdvisedActivityPollerScaling
+  testActivityTaskQueueRateReachesPollMetadata
+  testInvalidActivityTaskQueueRatesFailBeforePolling
   testWorkflowPollerStartFailureResolvesReadiness
   testConcurrentWorkflowCapacityAllowsPeerProgress
   testWorkflowCapacityOneBackpressuresPolling
