@@ -218,6 +218,12 @@ exact advanced escape hatch without implicit defaulting.
 A shared `Workflow.Definition` supplies one authoritative Workflow type name and
 input/result codecs to Client starts, Worker registration, and typed Child
 invocation. Codec-backed `Registered` and `StatefulRegistered` Workflow
+registrations may additionally select `workflowWithStart?` to receive the
+canonical replayed `WorkflowStart`, including its persisted Header. The
+`ContextPropagation.Propagator` API converts typed application context to and
+from those canonical Header payload fields, validates field identities, and
+requires an explicit preserve/overwrite choice when propagated fields collide
+with caller-supplied values; rejection is the default.
 completion follows Temporal's singular result contract: zero encoded payloads
 become an absent result, one is preserved, and more than one fails the Workflow
 Task before emitting a completion command.

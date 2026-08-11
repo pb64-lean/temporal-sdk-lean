@@ -52,10 +52,12 @@ private def event (eventId : Int64) (eventType : EventType) : Event := {
 }
 
 private def workflowStarted
-    (input : Option Activation.Payloads := none) : Event := {
+    (input : Option Activation.Payloads := none)
+    (header : Option Activation.Header := none) : Event := {
   event 1 Temporal.Proto.eventWorkflowExecutionStarted with
   attributes := some (.workflow_execution_started_event_attributes {
     input
+    header
     workflow_type := some { name := "PublicWorkflow" }
     original_execution_run_id := "run-1"
     first_execution_run_id := "run-1"
@@ -3654,6 +3656,36 @@ private def failingRegistration : Registered Unit String := {
   workflow := failingWorkflow
 }
 
+private def startAwareRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fun _ => pure "legacy-entry-point"
+  workflowWithStart? := some fun start _ => do
+    let some header := start.headers
+      | Workflow.failMessage "start Header was absent"
+    let some payload := header.fields["trace-id"]?
+      | Workflow.failMessage "trace-id was absent"
+    match Temporal.Payloads.stringAt #[payload] 0 "trace-id" with
+    | .ok value => pure value
+    | .error error => Workflow.failMessage s!"trace-id was invalid: {repr error}"
+}
+
+private def testStartAwareRegistration : IO Unit := do
+  let header : Activation.Header := {
+    fields := (Std.HashMap.emptyWithCapacity 1).insert
+      "trace-id" (Temporal.Payloads.stringPayload "trace-from-history")
+  }
+  let startAwareTask := task #[
+    workflowStarted none (some header),
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 7
+  ] 3
+  let result ← getOk "start-aware registration was rejected" <|
+    Engine.run "payments" startAwareRegistration.frontend startAwareTask
+  expect ((← terminalString result.completion.intents
+      "start-aware registration") == "trace-from-history")
+    "registered Workflow did not receive the persisted start Header"
+
 private def testExplicitFailureAndDecodeFailure : IO Unit := do
   let result ← getOk "explicit public Workflow failure was rejected" <|
     Engine.run "payments" failingRegistration.frontend firstTask
@@ -4679,6 +4711,7 @@ def runTests : IO Unit := do
   testInvalidTypedChildOptions
   testTypedChildOrFail
   testChildCancellationPolicies
+  testStartAwareRegistration
   testExplicitFailureAndDecodeFailure
   testRootTerminalOperations
   testRawContinueAsNewIgnoresTypedDefaults

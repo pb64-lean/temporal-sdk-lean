@@ -26,6 +26,16 @@ lean_test(
 )
 
 lean_test(
+    name = "context_propagation_test",
+    srcs = ["ContextPropagation.lean"],
+    deps = [
+        "//lean/Temporal:context_propagation",
+        "//lean/Temporal:payloads",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "failure_test",
     srcs = ["Failure.lean"],
     deps = ["//lean/Temporal:failure"],

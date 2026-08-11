@@ -10,6 +10,7 @@ lean_library(
     deps = [
         "//lean/Temporal:activity",
         "//lean/Temporal:cancellation",
+        "//lean/Temporal:context_propagation",
         "//lean/Temporal:failure",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:json",

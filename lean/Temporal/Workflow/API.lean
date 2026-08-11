@@ -1915,6 +1915,9 @@ structure StatefulRegistered (Input Shared Result : Type) where
   inputCodec : Payloads.Codec Input
   resultCodec : Payloads.Codec Result
   workflow : Input → StatefulWorkflowStart Shared Result
+  /-- Optional start-aware entry point for replay-safe Header extraction. -/
+  workflowWithStart? : Option
+    (Activation.WorkflowStart → Input → StatefulWorkflowStart Shared Result) := none
   query : Option (StatefulQueryHandler Shared) := none
   update : Option (StatefulUpdateHandler Shared) := none
   asyncUpdate : Option (StatefulAsyncUpdateHandler Shared) := none
@@ -1933,6 +1936,9 @@ structure Registered (Input Result : Type) where
   inputCodec : Payloads.Codec Input
   resultCodec : Payloads.Codec Result
   workflow : Input → Workflow Result
+  /-- Optional start-aware entry point for replay-safe Header extraction. -/
+  workflowWithStart? : Option
+    (Activation.WorkflowStart → Input → Workflow Result) := none
   query : Option QueryHandler := none
   update : Option UpdateHandler := none
   /-- Retained accept-now/complete-later handler; takes precedence over `update`. -/
@@ -1966,7 +1972,10 @@ def definition
     let arguments := start.arguments.getD { payloads := #[] }
     let input ← registered.inputCodec.decode arguments
       |>.mapError RegistrationError.inputDecode
-    pure ((registered.workflow input).run fun result =>
+    let workflow := registered.workflowWithStart?
+      |>.map (fun startAware => startAware start input)
+      |>.getD (registered.workflow input)
+    pure (workflow.run fun result =>
       .done (.value (registered.resultCodec.encode result)))
   driver := Internal.driver { provider := registered.sideEffectProvider }
   driverForActivation := some fun activation => Internal.driver {
@@ -2120,7 +2129,9 @@ def definition
     let arguments := start.arguments.getD { payloads := #[] }
     let input ← registered.inputCodec.decode arguments
       |>.mapError RegistrationError.inputDecode
-    let initialized := registered.workflow input
+    let initialized := registered.workflowWithStart?
+      |>.map (fun startAware => startAware start input)
+      |>.getD (registered.workflow input)
     pure {
       shared := initialized.state
       program := initialized.workflow.run fun result =>
