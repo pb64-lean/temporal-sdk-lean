@@ -84,6 +84,13 @@ structure SideEffectMarker where
   sequence : Nat
   value : Payloads
 
+/-- One keyed mutable value change recorded by the following History chunk. -/
+structure MutableSideEffectMarker where
+  sequence : Nat
+  id : String
+  skipCount : Nat
+  value : Payloads
+
 /-- One `core_patch` decision recorded by the following History chunk. -/
 structure PatchMarker where
   id : String
@@ -483,6 +490,7 @@ structure WorkflowActivation where
   jobs : Array Job
   sideEffects : Array SideEffectMarker
   patches : Array PatchMarker := #[]
+  mutableSideEffects : Array MutableSideEffectMarker := #[]
 
 namespace WorkflowActivation
 
@@ -493,10 +501,11 @@ attempted to cross a durable History ordering boundary.
 def create?
     (metadata : Metadata) (jobs : Array Job)
     (sideEffects : Array SideEffectMarker := #[])
-    (patches : Array PatchMarker := #[]) :
+    (patches : Array PatchMarker := #[])
+    (mutableSideEffects : Array MutableSideEffectMarker := #[]) :
     Option WorkflowActivation :=
   if jobsInEventOrder jobs then
-    some (.mk metadata jobs sideEffects patches)
+    some (.mk metadata jobs sideEffects patches mutableSideEffects)
   else
     none
 
@@ -504,7 +513,7 @@ def appendJobs?
     (activation : WorkflowActivation) (jobs : Array Job) :
     Option WorkflowActivation :=
   create? activation.metadata (activation.jobs ++ jobs)
-    activation.sideEffects activation.patches
+    activation.sideEffects activation.patches activation.mutableSideEffects
 
 /--
 Refresh only physical-task metadata while retaining the exact logical
@@ -514,6 +523,7 @@ def withMetadata
     (activation : WorkflowActivation) (metadata : Metadata) :
     WorkflowActivation :=
   .mk metadata activation.jobs activation.sideEffects activation.patches
+    activation.mutableSideEffects
 
 end WorkflowActivation
 

@@ -224,6 +224,13 @@ Local Activities should therefore be classified as a later feature even though t
 
 The SDK needs a marker subsystem capable of recognizing SDK-owned marker names, decoding their details, replaying them without re-running the associated nondeterministic operation, and preserving compatibility with old marker formats.
 
+The deterministic Workflow API provides both positional Side Effects and keyed
+Mutable Side Effects. A Mutable Side Effect records its initial value and only
+records again when the caller's equality predicate reports a change. Its
+per-ID value and skipped-call count remain scheduler state across Workflow
+Tasks; replay consumes canonical `id`, `data`, and `skipCount` marker details
+without invoking live capture or equality code.
+
 For a production SDK, code-evolution facilities are particularly important because deployed Workflows may live through multiple application and SDK releases. Without some patch/version facility, ordinary source-code evolution can readily introduce nondeterminism.
 
 ## 11. Payloads, failures and headers are protocol semantics, not just ergonomics

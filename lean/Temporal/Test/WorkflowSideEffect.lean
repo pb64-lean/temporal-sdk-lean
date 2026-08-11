@@ -117,6 +117,21 @@ private def timerStarted (eventId : Int64) : Event := {
   })
 }
 
+private def timerFired (eventId startedEventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventTimerFired with
+  attributes := some (.timer_fired_event_attributes {
+    timer_id := "timer-1"
+    started_event_id := startedEventId
+  })
+}
+
+private def mutableSideEffectMarker
+    (eventId workflowTaskCompletedEventId : Int64)
+    (id : String) (skipCount : Nat) (value : Activation.Payloads) : Event :=
+  let attributes := MutableSideEffect.markerAttributes id skipCount value
+  markerRecorded eventId workflowTaskCompletedEventId attributes.marker_name
+    attributes.details
+
 private def task
     (events : Array Event)
     (previousStartedEventId currentStartedEventId : Int64) :
@@ -347,6 +362,224 @@ private def testProviderFailureFailsTask : IO Unit := do
   | .error error => fail s!"provider failure error changed: {repr error}"
   | .ok _ => fail "provider failure selected an application terminal"
 
+private def mutableWorkflow (replaySnapshots : Bool) (_ : Unit) : Workflow String := do
+  let snapshot := fun value : String => fun _ =>
+    if replaySnapshots then panic! "replay evaluated a Mutable Side Effect snapshot"
+    else value
+  let equals := fun left right : String =>
+    if replaySnapshots then panic! "replay evaluated Mutable Side Effect equality"
+    else left == right
+  let first ← Workflow.mutableSideEffect "dynamic-config" stringCodec
+    (snapshot "one") equals
+  let resolution ← Timer.sleep timerAttributes
+  unless resolution == .fired do
+    Workflow.failMessage "Mutable Side Effect Timer did not fire"
+  let unchanged ← Workflow.mutableSideEffect "dynamic-config" stringCodec
+    (snapshot "one") equals
+  let changed ← Workflow.mutableSideEffect "dynamic-config" stringCodec
+    (snapshot "two") equals
+  Workflow.quiesce
+  pure s!"{first}|{unchanged}|{changed}"
+
+private def mutableCaptureRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := mutableWorkflow false
+}
+
+private def rejectingMutableProvider : MutableSideEffect.Provider := {
+  capture := fun _ _ => throw "replay invoked Mutable Side Effect provider"
+}
+
+private def mutableReplayRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := mutableWorkflow true
+  mutableSideEffectProvider := rejectingMutableProvider
+}
+
+private def mutableFirstDeltaTask : Engine.WorkflowTask :=
+  task #[
+    workflowTaskCompleted 4 2 3,
+    mutableSideEffectMarker 5 4 "dynamic-config" 0
+      (stringCodec.encode "one"),
+    timerStarted 6,
+    timerFired 7 6,
+    workflowTaskScheduled 8,
+    workflowTaskStarted 9 8 1_700_000_100
+  ] 3 9
+
+private def mutableSecondDeltaTask : Engine.WorkflowTask :=
+  task #[
+    workflowTaskCompleted 10 8 9,
+    mutableSideEffectMarker 11 10 "dynamic-config" 1
+      (stringCodec.encode "two"),
+    workflowTaskScheduled 12,
+    workflowTaskStarted 13 12 1_700_000_200
+  ] 9 13
+
+private def mutableFullTask : Engine.WorkflowTask :=
+  task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000,
+    workflowTaskCompleted 4 2 3,
+    mutableSideEffectMarker 5 4 "dynamic-config" 0
+      (stringCodec.encode "one"),
+    timerStarted 6,
+    timerFired 7 6,
+    workflowTaskScheduled 8,
+    workflowTaskStarted 9 8 1_700_000_100,
+    workflowTaskCompleted 10 8 9,
+    mutableSideEffectMarker 11 10 "dynamic-config" 1
+      (stringCodec.encode "two"),
+    workflowTaskScheduled 12,
+    workflowTaskStarted 13 12 1_700_000_200
+  ] 9 13
+
+private def mutableMarkerProjection
+    (intent : Command.Intent) : IO (String × Nat × String) := do
+  let .recordMarker attributes := intent
+    | fail "Mutable Side Effect emitted a non-marker command"
+  expect (attributes.marker_name == MutableSideEffect.markerName)
+    "Mutable Side Effect used the wrong marker name"
+  let indexed ← match MutableSideEffect.index 4 #[markerRecorded 5 4
+      attributes.marker_name attributes.details] with
+    | .ok markers => pure markers
+    | .error error => fail s!"Mutable Side Effect marker was invalid: {repr error}"
+  let some marker := indexed[0]?
+    | fail "Mutable Side Effect marker was not indexed"
+  let value ← match stringCodec.decode marker.value with
+    | .ok value => pure value
+    | .error error => fail s!"Mutable Side Effect value was invalid: {repr error}"
+  pure (marker.id, marker.skipCount, value)
+
+private def testMutableSideEffectStickyAndFullReplay : IO Unit := do
+  let started ← getOk "Mutable Side Effect session start failed" <|
+    Registered.startSession mutableCaptureRegistration "payments" firstTask
+  expect (started.completion.intents.size == 2)
+    "initial Mutable Side Effect changed its command count"
+  let some initialIntent := started.completion.intents[0]?
+    | fail "initial Mutable Side Effect marker was omitted"
+  let initialMarker ← mutableMarkerProjection initialIntent
+  expect (initialMarker == ("dynamic-config", 0, "one"))
+    "initial Mutable Side Effect marker changed"
+
+  let changed ← getOk "Mutable Side Effect sticky change failed" <|
+    Registered.advanceSession "payments" started.session mutableFirstDeltaTask
+  expect (changed.completion.intents.size == 1 &&
+      changed.completion.forceCreateNewWorkflowTask)
+    "unchanged Mutable Side Effect emitted a marker or lost quiescence"
+  let some changedIntent := changed.completion.intents[0]?
+    | fail "changed Mutable Side Effect marker was omitted"
+  let changedMarker ← mutableMarkerProjection changedIntent
+  expect (changedMarker == ("dynamic-config", 1, "two"))
+    "changed Mutable Side Effect did not preserve its skipped-call count"
+
+  let sticky ← getOk "Mutable Side Effect sticky completion failed" <|
+    Registered.advanceSession "payments" changed.session mutableSecondDeltaTask
+  let replayed ← getOk "Mutable Side Effect full replay failed" <|
+    Engine.run "payments" mutableReplayRegistration.frontend mutableFullTask
+  expect (changed.matchedCommands.map (·.eventId) == #[5, 6] &&
+      sticky.matchedCommands.map (·.eventId) == #[11] &&
+      replayed.matchedCommands.map (·.eventId) == #[5, 6, 11] &&
+      sticky.completion.intents.size == 1 &&
+      replayed.completion.intents.size == 1)
+    "Mutable Side Effect command replay diverged across retained and full state"
+  for (label, result) in #[
+      ("sticky", sticky.completion.intents),
+      ("full replay", replayed.completion.intents)] do
+    let some intent := result[0]?
+      | fail s!"{label} Mutable Side Effect omitted completion"
+    let attributes ← match intent with
+      | .completeWorkflow attributes => pure attributes
+      | _ => fail s!"{label} Mutable Side Effect selected the wrong terminal"
+    let some payloads := attributes.result
+      | fail s!"{label} Mutable Side Effect omitted result"
+    let value ← match stringCodec.decode payloads with
+      | .ok value => pure value
+      | .error error => fail s!"{label} result was invalid: {repr error}"
+    expect (value == "one|one|two")
+      s!"{label} Mutable Side Effect returned the wrong durable values"
+
+private def interleavedMutableWorkflow
+    (replaying : Bool) (_ : Unit) : Workflow Unit := do
+  let snapshot := fun value : String => fun _ =>
+    if replaying then panic! "interleaved replay evaluated a snapshot" else value
+  let equals := fun left right : String =>
+    if replaying then panic! "interleaved replay evaluated equality"
+    else left == right
+  let _ ← Workflow.mutableSideEffect "a" stringCodec (snapshot "one") equals
+  let _ ← Workflow.mutableSideEffect "b" stringCodec (snapshot "x") equals
+  let _ ← Workflow.mutableSideEffect "a" stringCodec (snapshot "one") equals
+  let _ ← Workflow.mutableSideEffect "b" stringCodec (snapshot "y") equals
+  Workflow.quiesce
+
+private def interleavedCaptureRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := interleavedMutableWorkflow false
+}
+
+private def interleavedReplayRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := interleavedMutableWorkflow true
+  mutableSideEffectProvider := rejectingMutableProvider
+}
+
+private def testInterleavedMutableSideEffectIds : IO Unit := do
+  let current ← getOk "interleaved Mutable Side Effect capture failed" <|
+    Engine.run "payments" interleavedCaptureRegistration.frontend firstTask
+  expect (current.completion.intents.size == 3)
+    "unchanged interleaved Mutable Side Effect emitted a marker"
+  let projections ← current.completion.intents.mapM mutableMarkerProjection
+  expect (projections == #[
+      ("a", 0, "one"), ("b", 0, "x"), ("b", 0, "y")])
+    "interleaved Mutable Side Effect marker order changed"
+  let history := replayTask #[
+    mutableSideEffectMarker 5 4 "a" 0 (stringCodec.encode "one"),
+    mutableSideEffectMarker 6 4 "b" 0 (stringCodec.encode "x"),
+    mutableSideEffectMarker 7 4 "b" 0 (stringCodec.encode "y")
+  ] 8 9
+  let replayed ← getOk "interleaved Mutable Side Effect replay failed" <|
+    Engine.run "payments" interleavedReplayRegistration.frontend history
+  expect (replayed.matchedCommands.map (·.eventId) == #[5, 6, 7] &&
+      replayed.completion.intents.size == 1 &&
+      !replayed.completion.forceCreateNewWorkflowTask)
+    "interleaved Mutable Side Effect IDs did not replay exactly"
+
+private def maskedMutableWorkflow (_ : Unit) : Workflow Unit := do
+  Workflow.recordMarker (MutableSideEffect.markerAttributes
+    "dynamic-config" 0 (stringCodec.encode "one"))
+  Workflow.quiesce
+
+private def maskedMutableRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := maskedMutableWorkflow
+}
+
+private def testMutableSideEffectLedgerValidation : IO Unit := do
+  let malformed := replayTask #[markerRecorded 5 4
+    MutableSideEffect.markerName
+    ((Std.HashMap.emptyWithCapacity 2)
+      |>.insert MutableSideEffect.idKey (stringCodec.encode "dynamic-config")
+      |>.insert MutableSideEffect.valueKey (stringCodec.encode "one"))
+  ] 6 7
+  match Engine.run "payments" mutableReplayRegistration.frontend malformed with
+  | .error (.mutableSideEffectLedger (.malformedSkipCount 5)) => pure ()
+  | .error error => fail s!"malformed Mutable Side Effect error changed: {repr error}"
+  | .ok _ => fail "malformed Mutable Side Effect marker was accepted"
+
+  let unused := replayTask #[mutableSideEffectMarker 5 4
+    "dynamic-config" 0 (stringCodec.encode "one")] 6 7
+  match Engine.run "payments" maskedMutableRegistration.frontend unused with
+  | .error (.frontendFailure 3
+      (.mutableSideEffectLedgerConsumptionMismatch 2 1)) => pure ()
+  | .error error => fail s!"unused Mutable Side Effect error changed: {repr error}"
+  | .ok _ => fail "raw marker masked a deleted Mutable Side Effect call"
+
 def runTests : IO Unit := do
   testCurrentCaptureAndReplayBypass
   testMissingAndWrongNameFailTask
@@ -354,6 +587,9 @@ def runTests : IO Unit := do
   testExactLedgerConsumption
   testOutOfOrderLedgerFailsReplay
   testProviderFailureFailsTask
+  testMutableSideEffectStickyAndFullReplay
+  testInterleavedMutableSideEffectIds
+  testMutableSideEffectLedgerValidation
   IO.println "Temporal deterministic side-effect marker tests passed"
 
 end Temporal.Test.WorkflowSideEffect

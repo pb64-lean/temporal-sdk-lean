@@ -128,6 +128,7 @@ def build
     (jobs : Array Job)
     (sideEffects : Array SideEffectMarker := #[])
     (patches : Array PatchMarker := #[])
+    (mutableSideEffects : Array MutableSideEffectMarker := #[])
     (absoluteHistoryLength : Option Nat := none) :
     Except Error WorkflowActivation := do
   let _compatibilityHistoryLength := absoluteHistoryLength
@@ -162,7 +163,8 @@ def build
     targetWorkerDeploymentVersionChanged :=
       boundary.targetWorkerDeploymentVersionChanged
   }
-  match WorkflowActivation.create? metadata jobs sideEffects patches with
+  match WorkflowActivation.create? metadata jobs sideEffects patches
+      mutableSideEffects with
   | some activation => pure activation
   | none => throw .unorderedJobs
 

@@ -474,8 +474,12 @@ creates the capability required to wait for the later result. Child-owned
 external cancellation acknowledgments remain internal and never appear as a
 second user-visible external-cancellation operation.
 The layer also provides generic marker/Search Attribute/Memo commands,
-replay-safe side effects, and durable `patched`/`deprecatePatch` code-evolution
-decisions with current and legacy Temporal marker compatibility. A live
+replay-safe Side Effects, keyed Mutable Side Effects, and durable
+`patched`/`deprecatePatch` code-evolution decisions. Mutable Side Effects
+record the first value and later changes, reuse equal values without growing
+History, and retain exact `id`/`data`/`skipCount` replay state across sticky and
+full-history execution. Marker handling preserves current and legacy Temporal
+compatibility where applicable. A live
 Workflow Task handler adapter, production closed-history replay, and a
 lower-level scripted command-matching replayer are available. Offline replay
 accepts an explicitly bounded canonical protobuf encoding of

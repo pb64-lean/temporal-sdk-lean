@@ -59,6 +59,7 @@ import Temporal.Workflow.Machine.Nexus
 import Temporal.Workflow.Machine.Store
 import Temporal.Workflow.Machine.Terminal
 import Temporal.Workflow.Machine.Timer
+import Temporal.Workflow.MutableSideEffect
 import Temporal.Workflow.Patch
 import Temporal.Workflow.ProtoReplay
 import Temporal.Workflow.QueryBoundary
@@ -148,6 +149,8 @@ Typed Search Attribute keys cover every indexed value family, canonical
 metadata-checked reads, initial values, and deterministic set/unset upserts.
 Typed Memo keys provide one-Payload values and deterministic set/delete
 upserts; Continue-As-New inherits the merged current Memo state.
+Mutable Side Effects retain keyed dynamic values, record only changes, and
+replay skipped calls without invoking live capture or equality code.
 They can long-poll configured time-skipping fast-forward outcomes against the
 exact result run with caller cancellation and strict response correlation.
 Exact-run History can be paged or boundedly collected in forward or

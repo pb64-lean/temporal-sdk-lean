@@ -1,6 +1,7 @@
 import Temporal.Workflow.ActivationBuilder
 import Temporal.Workflow.Command
 import Temporal.Workflow.Machine.Store
+import Temporal.Workflow.MutableSideEffect
 import Temporal.Workflow.Patch
 import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.Replay
@@ -137,6 +138,7 @@ inductive Error (FrontendError : Type) where
   | commandReplay (error : Replay.Error)
   | sdkMetadata (error : SdkMetadata.Error)
   | sideEffectLedger (error : SideEffect.Error)
+  | mutableSideEffectLedger (error : MutableSideEffect.Error)
   | patchLedger (error : Patch.Error)
   | missingReplayLookahead (startedEventId : Int64)
   | localActivityLedger (error : Workflow.LocalActivity.Error)
@@ -940,6 +942,7 @@ private def applyChunk
     (chunk : TaskChunk.Chunk)
     (sideEffects : Array Activation.SideEffectMarker)
     (patches : Array Activation.PatchMarker)
+    (mutableSideEffects : Array Activation.MutableSideEffectMarker)
     (localActivities : Array Workflow.LocalActivity.Recorded := #[])
     (checkLocalActivityIdentity : Bool := false) :
     Except (Error FrontendError) (Drive (Cursor State) FrontendError) := do
@@ -971,7 +974,7 @@ private def applyChunk
     else
       jobs
   let activation ← match ActivationBuilder.build temporalNamespace task chunk
-      activationJobs sideEffects patches with
+      activationJobs sideEffects patches mutableSideEffects with
     | .ok activation => pure activation
     | .error error => throw (.activationBuilder error)
   let activation ←
@@ -1116,6 +1119,34 @@ private def replaySideEffectsFromTail
   | .ok indexed => pure indexed
   | .error error => throw (.sideEffectLedger error)
 
+private def replayMutableSideEffects
+    (chunk : TaskChunk.Chunk)
+    (following : List TaskChunk.Chunk) :
+    Except (Error FrontendError)
+      (Array Activation.MutableSideEffectMarker) := do
+  if !chunk.replayActivation then
+    pure #[]
+  else
+    let some nextChunk := following.head?
+      | throw (.missingReplayLookahead (startedEventId chunk))
+    let some completedEventId := firstWorkflowTaskCompletedId? nextChunk
+      | throw (.missingWorkflowTaskCompletion
+          (firstEventId nextChunk) (startedEventId nextChunk))
+    match MutableSideEffect.index completedEventId nextChunk.events with
+    | .ok markers => pure markers
+    | .error error => throw (.mutableSideEffectLedger error)
+
+private def replayMutableSideEffectsFromTail
+    (chunk : TaskChunk.Chunk) (events : Array History.Event) :
+    Except (Error FrontendError)
+      (Array Activation.MutableSideEffectMarker) := do
+  let some completedEventId := firstWorkflowTaskCompletedIdIn? events
+    | throw (.missingWorkflowTaskCompletion
+        (events[0]?.map (·.event_id) |>.getD 0) (startedEventId chunk))
+  match MutableSideEffect.index completedEventId events with
+  | .ok markers => pure markers
+  | .error error => throw (.mutableSideEffectLedger error)
+
 private def replayPatches
     (chunk : TaskChunk.Chunk)
     (following : List TaskChunk.Chunk) :
@@ -1211,6 +1242,7 @@ private def applyChunks
         nextRecordedSideEffectSequence := indexed.nextSequence
       }
       let patches ← replayPatches chunk following
+      let mutableSideEffects ← replayMutableSideEffects chunk following
       let localActivities ← replayLocalActivities
         cursor.idAndTypeChecksEnabled chunk following
       let updateDelivery ←
@@ -1226,7 +1258,8 @@ private def applyChunks
           | .ok delivery => pure delivery
           | .error error => throw (.updateDelivery error)
       let driven ← applyChunk temporalNamespace task delivery updateDelivery
-        frontend cursor chunk indexed.markers patches localActivities.recorded
+        frontend cursor chunk indexed.markers patches mutableSideEffects
+          localActivities.recorded
           localActivities.checkIdentity
       Drive.bind driven fun cursor =>
         applyChunks temporalNamespace task delivery frontend following cursor
@@ -1334,6 +1367,7 @@ private partial def applyQueryReplayChunks
         nextRecordedSideEffectSequence := indexed.nextSequence
       }
       let patches ← replayPatchesFromTail chunk lookahead
+      let mutableSideEffects ← replayMutableSideEffectsFromTail chunk lookahead
       let localActivities ← replayLocalActivitiesFromTail
         cursor.idAndTypeChecksEnabled chunk lookahead
       let updateDelivery ← match UpdateBoundary.fromFollowingEvents lookahead
@@ -1341,7 +1375,8 @@ private partial def applyQueryReplayChunks
         | .ok delivery => pure delivery
         | .error error => throw (.updateDelivery error)
       let driven ← applyChunk temporalNamespace task delivery updateDelivery
-        frontend cursor chunk indexed.markers patches localActivities.recorded
+        frontend cursor chunk indexed.markers patches mutableSideEffects
+          localActivities.recorded
           localActivities.checkIdentity
       let cursor ← requireCompletedDrive driven
       applyQueryReplayChunks temporalNamespace task delivery frontend tail

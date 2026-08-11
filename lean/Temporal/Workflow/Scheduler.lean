@@ -201,6 +201,15 @@ inductive StatefulStep (Program Action Result Shared : Type) where
       (family : OperationFamily) (resume : OperationSeq → Program)
   /-- Allocate one deterministic side-effect call-site sequence. -/
   | allocateSideEffect (resume : Nat → Program)
+  /-- Resolve one keyed Mutable Side Effect against run-scoped state. -/
+  | resolveMutableSideEffect
+      (id : String) (replaying : Bool)
+      (markers : Array Activation.MutableSideEffectMarker)
+      (resolveLive : Option Activation.Payloads →
+        Except DriverAbort (Activation.Payloads × Bool))
+      (resume : Activation.Payloads → Except DriverAbort Program)
+      (record : Nat → Activation.Payloads → Action)
+      (onAbort : DriverAbort → Program)
   /-- Consume one value from the run-scoped deterministic random stream. -/
   | randomUInt64 (resume : UInt64 → Program)
   /-- Memoize one code-evolution decision for the lifetime of this run. -/
@@ -262,6 +271,14 @@ inductive Step (Program Action Result : Type) where
   | allocateOperation
       (family : OperationFamily) (resume : OperationSeq → Program)
   | allocateSideEffect (resume : Nat → Program)
+  | resolveMutableSideEffect
+      (id : String) (replaying : Bool)
+      (markers : Array Activation.MutableSideEffectMarker)
+      (resolveLive : Option Activation.Payloads →
+        Except DriverAbort (Activation.Payloads × Bool))
+      (resume : Activation.Payloads → Except DriverAbort Program)
+      (record : Nat → Activation.Payloads → Action)
+      (onAbort : DriverAbort → Program)
   | randomUInt64 (resume : UInt64 → Program)
   | resolvePatch
       (id : String) (candidate : Bool)
@@ -320,6 +337,8 @@ def toStateful
   | .emit action next => .emit action next
   | .allocateOperation family resume => .allocateOperation family resume
   | .allocateSideEffect resume => .allocateSideEffect resume
+  | .resolveMutableSideEffect id replaying markers resolveLive resume record onAbort =>
+      .resolveMutableSideEffect id replaying markers resolveLive resume record onAbort
   | .randomUInt64 resume => .randomUInt64 resume
   | .resolvePatch id candidate resume => .resolvePatch id candidate resume
   | .trackOperation kind seq next => .trackOperation kind seq next
@@ -354,6 +373,8 @@ def toStateless :
   | .emit action next => .emit action next
   | .allocateOperation family resume => .allocateOperation family resume
   | .allocateSideEffect resume => .allocateSideEffect resume
+  | .resolveMutableSideEffect id replaying markers resolveLive resume record onAbort =>
+      .resolveMutableSideEffect id replaying markers resolveLive resume record onAbort
   | .randomUInt64 resume => .randomUInt64 resume
   | .resolvePatch id candidate resume => .resolvePatch id candidate resume
   | .trackOperation kind seq next => .trackOperation kind seq next
@@ -566,6 +587,12 @@ structure PatchDecision where
   enabled : Bool
 deriving BEq, DecidableEq, Repr
 
+/-- Last durable value and unrecorded call count for one Mutable Side Effect ID. -/
+structure MutableSideEffectDecision where
+  id : String
+  value : Activation.Payloads
+  skipCount : Nat
+
 structure Scheduler (Program Result : Type) where
   private mk ::
   ready : List (Fiber Program)
@@ -573,6 +600,8 @@ structure Scheduler (Program Result : Type) where
   nextFiberValue : Nat
   nextOperationValue : Nat
   nextSideEffectValue : Nat
+  mutableSideEffectDecisions : List MutableSideEffectDecision
+  nextMutableSideEffectMarkerSequence : Nat
   randomGenerator : Random.Generator
   notifiedPatches : List String
   patchDecisions : List PatchDecision
@@ -624,6 +653,8 @@ def create
     nextFiberValue := 1
     nextOperationValue := 1
     nextSideEffectValue := 1
+    mutableSideEffectDecisions := []
+    nextMutableSideEffectMarkerSequence := 1
     randomGenerator := Random.Generator.seed randomnessSeed
     notifiedPatches := []
     patchDecisions := []
@@ -711,6 +742,26 @@ private def findWhere (predicate : α → Bool) : List α → Option α
   | [] => none
   | item :: rest =>
       if predicate item then some item else findWhere predicate rest
+
+private def mutableSideEffectDecision?
+    (scheduler : Scheduler Program Result) (id : String) :
+    Option MutableSideEffectDecision :=
+  findWhere (fun decision : MutableSideEffectDecision => decision.id == id)
+    scheduler.mutableSideEffectDecisions
+
+private def setMutableSideEffectDecision
+    (scheduler : Scheduler Program Result)
+    (decision : MutableSideEffectDecision) : Scheduler Program Result := {
+  scheduler with
+  mutableSideEffectDecisions :=
+    scheduler.mutableSideEffectDecisions.filter (fun current =>
+      current.id != decision.id) ++ [decision]
+}
+
+private def mutableSideEffectMarker?
+    (markers : Array Activation.MutableSideEffectMarker)
+    (sequence : Nat) : Option Activation.MutableSideEffectMarker :=
+  markers.find? fun marker => marker.sequence == sequence
 
 /-- Retain every patch marker notification observed anywhere in this run. -/
 def observePatches
@@ -1315,6 +1366,64 @@ private def applyStatefulStep
       }
       pure (enqueue scheduler { fiber with program := resume sequence }, shared,
         actions)
+  | .resolveMutableSideEffect id replaying markers resolveLive resume record
+      onAbort =>
+      let prior := mutableSideEffectDecision? scheduler id
+      let priorValue := prior.map (·.value)
+      let priorSkipCount := prior.map (·.skipCount) |>.getD 0
+      let nextMarker := mutableSideEffectMarker? markers
+        scheduler.nextMutableSideEffectMarkerSequence
+      let resolution : Except DriverAbort
+          (Activation.Payloads × Bool × Nat) :=
+        if replaying then
+          match nextMarker with
+          | some marker =>
+              if marker.id == id && marker.skipCount == priorSkipCount then
+                pure (marker.value, true, marker.skipCount)
+              else if marker.id == id && marker.skipCount < priorSkipCount then
+                throw (.nondeterminism
+                  s!"mutable side effect '{id}' passed its recorded call")
+              else
+                match prior with
+                | some prior => pure (prior.value, false, priorSkipCount)
+                | none => throw (.nondeterminism
+                    s!"mutable side effect '{id}' has no recorded value")
+          | none =>
+              match prior with
+              | some prior => pure (prior.value, false, priorSkipCount)
+              | none => throw (.nondeterminism
+                  s!"mutable side effect '{id}' has no recorded value")
+        else do
+          let (value, shouldRecord) ← resolveLive priorValue
+          pure (value, shouldRecord, priorSkipCount)
+      match resolution with
+      | .error abort =>
+          pure (enqueueFront scheduler {
+            fiber with program := onAbort abort
+          }, shared, actions)
+      | .ok (value, shouldRecord, markerSkipCount) =>
+          match resume value with
+          | .error abort =>
+              pure (enqueueFront scheduler {
+                fiber with program := onAbort abort
+              }, shared, actions)
+          | .ok next =>
+              let decision : MutableSideEffectDecision := {
+                id
+                value
+                skipCount := if shouldRecord then 0 else priorSkipCount + 1
+              }
+              let scheduler := setMutableSideEffectDecision scheduler decision
+              let scheduler := if replaying && shouldRecord then {
+                scheduler with
+                nextMutableSideEffectMarkerSequence :=
+                  scheduler.nextMutableSideEffectMarkerSequence + 1
+              } else scheduler
+              let actions := if shouldRecord then
+                actions.push (record markerSkipCount value)
+              else actions
+              pure (enqueue scheduler { fiber with program := next }, shared,
+                actions)
   | .randomUInt64 resume =>
       let (value, randomGenerator) := scheduler.randomGenerator.nextUInt64
       let scheduler := { scheduler with randomGenerator }
@@ -1785,6 +1894,7 @@ def beginActivationAt
       quiescent := []
       prioritizedRetainedRoots := []
       yieldedFibers := []
+      nextMutableSideEffectMarkerSequence := 1
     }
     priorReady := scheduler.ready
     priorQuiescent := scheduler.quiescent

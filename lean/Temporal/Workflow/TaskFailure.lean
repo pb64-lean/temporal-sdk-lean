@@ -56,6 +56,7 @@ instance : FrontendErrorClassification
         some .nondeterminism
     | .sideEffectLedgerSequenceMismatch _ _ => some .nondeterminism
     | .sideEffectLedgerConsumptionMismatch _ _ => some .nondeterminism
+    | .mutableSideEffectLedgerConsumptionMismatch _ _ => some .nondeterminism
     | _ => none
 
 structure TaskFailure where
@@ -244,6 +245,7 @@ def ofEngineError [Repr FrontendError]
         s!"Unsupported Workflow SDK metadata: {repr metadataError}"
   | .machineHistory machineError => fromMachineHistoryError machineError
   | .sideEffectLedger _
+  | .mutableSideEffectLedger _
   | .patchLedger _
   | .localActivityLedger _
   | .missingReplayLookahead _ => malformedHistory detail

@@ -266,6 +266,7 @@ lean_library(
         ":sdk_metadata",
         ":semantic_history",
         ":side_effect",
+        ":mutable_side_effect",
         ":task_chunk",
         ":update_boundary",
     ],
@@ -301,6 +302,19 @@ lean_library(
         ":activation",
         ":command",
         ":history",
+        "//lean/Temporal:payloads",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "mutable_side_effect",
+    srcs = ["MutableSideEffect.lean"],
+    deps = [
+        ":activation",
+        ":command",
+        ":history",
+        "//lean/Temporal:identifiers",
         "//lean/Temporal:payloads",
     ],
     strip_module_prefix = "lean",
@@ -360,6 +374,7 @@ lean_library(
         ":cancellation_scope",
         ":definition",
         ":deterministic",
+        ":mutable_side_effect",
         ":proto_replay",
         ":side_effect",
         "//lean/Temporal:activity",

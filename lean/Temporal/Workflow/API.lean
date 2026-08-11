@@ -8,6 +8,7 @@ import Temporal.Workflow.CancellationScope
 import Temporal.Workflow.Deterministic
 import Temporal.Workflow.Definition
 import Temporal.Workflow.ProtoReplay
+import Temporal.Workflow.MutableSideEffect
 import Temporal.Workflow.SideEffect
 
 namespace Temporal.Workflow
@@ -83,6 +84,13 @@ inductive Program (Shared : Type := Unit) where
       (snapshot : Unit → Activation.Payloads)
       (resume : Activation.Payloads →
         Except Payloads.Error (Program Shared))
+  | mutableSideEffect
+      (id : String)
+      (snapshot : Unit → Activation.Payloads)
+      (changed : Activation.Payloads → Activation.Payloads →
+        Except Payloads.Error Bool)
+      (resume : Activation.Payloads →
+        Except Payloads.Error (Program Shared))
   | patch
       (id : String) (deprecated : Bool)
       (resume : Bool → Program Shared)
@@ -155,6 +163,8 @@ structure Context where
   replaying : Bool := false
   markers : Array Activation.SideEffectMarker := #[]
   provider : SideEffect.Provider := SideEffect.Provider.pure
+  mutableMarkers : Array Activation.MutableSideEffectMarker := #[]
+  mutableProvider : MutableSideEffect.Provider := MutableSideEffect.Provider.pure
   workflowTaskQueue : String := ""
   workflowContext : Option Temporal.Workflow.Context := none
   interceptors : Array Interceptor := #[]
@@ -236,6 +246,29 @@ def statefulDriver
               | .ok next =>
                   .emit (.emitImmediate (.recordMarker
                     (SideEffect.markerAttributes payloads))) next
+    | .mutableSideEffect id snapshot changed resume =>
+        .resolveMutableSideEffect id context.replaying context.mutableMarkers
+          (fun prior => do
+            let candidate ← match context.mutableProvider.capture id snapshot with
+              | .ok value => pure value
+              | .error detail => throw (.handlerFailure
+                  s!"mutable side effect '{id}': capture provider failed: {detail}")
+            match prior with
+            | none => pure (candidate, true)
+            | some previous =>
+                let differs ← match changed candidate previous with
+                  | .ok value => pure value
+                  | .error error => throw (.malformedData
+                      s!"mutable side effect '{id}': comparison failed: {repr error}")
+                if differs then pure (candidate, true)
+                else pure (previous, false))
+          (fun payloads => match resume payloads with
+            | .ok next => pure next
+            | .error error => throw (.malformedData
+                s!"mutable side effect '{id}': data is invalid: {repr error}"))
+          (fun skipCount payloads => .emitImmediate (.recordMarker
+            (MutableSideEffect.markerAttributes id skipCount payloads)))
+          .abort
     | .patch id deprecated resume =>
         .resolvePatch id (!context.replaying) fun resolution =>
           let next := resume resolution.enabled
@@ -436,6 +469,27 @@ def sideEffect
   ⟨fun next => .sideEffect
     (fun _ => codec.encode (snapshot ()))
     (fun payloads => (codec.decode payloads).map next)⟩
+
+/--
+Read one dynamically captured value under a stable ID. The first value and
+each value for which `equals` returns `false` are recorded; unchanged calls
+reuse the preceding durable value without adding History. Replay never invokes
+the snapshot, provider, or equality predicate.
+-/
+def mutableSideEffect
+    (id : String) (codec : Payloads.Codec α)
+    (snapshot : Unit → α) (equals : α → α → Bool) :
+    StatefulWorkflow Shared α :=
+  if !Temporal.Identifiers.isSafeNonBlank id then
+    ⟨fun _ => .abort (.malformedData s!"invalid mutable side effect ID: '{id}'")⟩
+  else
+    ⟨fun next => .mutableSideEffect id
+      (fun _ => codec.encode (snapshot ()))
+      (fun candidate previous => do
+        let candidate ← codec.decode candidate
+        let previous ← codec.decode previous
+        Except.ok (!(equals candidate previous)))
+      (fun payloads => (codec.decode payloads).map next)⟩
 
 /--
 Return whether this execution uses `id`.  A new execution records the
@@ -2329,6 +2383,8 @@ structure StatefulRegistered (Input Shared Result : Type) where
   update : Option (StatefulUpdateHandler Shared) := none
   asyncUpdate : Option (StatefulAsyncUpdateHandler Shared) := none
   sideEffectProvider : SideEffect.Provider := SideEffect.Provider.pure
+  mutableSideEffectProvider : MutableSideEffect.Provider :=
+    MutableSideEffect.Provider.pure
   schedulerConfig : Scheduler.Config := {}
   maxLocalTurns : Nat := 100
   /-- Override the worker's default Worker Deployment behavior for this type. -/
@@ -2353,6 +2409,8 @@ structure Registered (Input Result : Type) where
   /-- Retained accept-now/complete-later handler; takes precedence over `update`. -/
   asyncUpdate : Option AsyncUpdateHandler := none
   sideEffectProvider : SideEffect.Provider := SideEffect.Provider.pure
+  mutableSideEffectProvider : MutableSideEffect.Provider :=
+    MutableSideEffect.Provider.pure
   schedulerConfig : Scheduler.Config := {}
   maxLocalTurns : Nat := 100
   /-- Override the worker's default Worker Deployment behavior for this type. -/
@@ -2397,12 +2455,15 @@ def definition
           s!"Workflow result payload-codec encoding failed: {repr error}"))
   driver := Internal.driver {
     provider := registered.sideEffectProvider
+    mutableProvider := registered.mutableSideEffectProvider
     interceptors := registered.interceptors
   }
   driverForActivation := some fun activation => Internal.driver {
     replaying := activation.metadata.replaying
     markers := activation.sideEffects
     provider := registered.sideEffectProvider
+    mutableMarkers := activation.mutableSideEffects
+    mutableProvider := registered.mutableSideEffectProvider
     workflowTaskQueue := activation.metadata.workflowTaskQueue
     workflowContext := some activation.metadata.workflowContext
     interceptors := registered.interceptors
@@ -2586,12 +2647,15 @@ def definition
     }
   driver := Internal.statefulDriver {
     provider := registered.sideEffectProvider
+    mutableProvider := registered.mutableSideEffectProvider
     interceptors := registered.interceptors
   }
   driverForActivation := some fun activation => Internal.statefulDriver {
     replaying := activation.metadata.replaying
     markers := activation.sideEffects
     provider := registered.sideEffectProvider
+    mutableMarkers := activation.mutableSideEffects
+    mutableProvider := registered.mutableSideEffectProvider
     workflowTaskQueue := activation.metadata.workflowTaskQueue
     workflowContext := some activation.metadata.workflowContext
     interceptors := registered.interceptors

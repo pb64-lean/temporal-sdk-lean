@@ -178,8 +178,11 @@ inductive Error (DefinitionError : Type) where
   | action (error : Action.Error)
   | sideEffectLedgerSequenceMismatch (expected actual : Nat)
   | sideEffectLedgerConsumptionMismatch (expectedNext actualNext : Nat)
+  | mutableSideEffectLedgerConsumptionMismatch
+      (expectedNext actualNext : Nat)
   | invalidQuerySnapshotActivation
-      (hasWorkflowStart : Bool) (nonQueryJobs sideEffects patches : Nat)
+      (hasWorkflowStart : Bool)
+      (nonQueryJobs sideEffects patches mutableSideEffects : Nat)
   | invalidLocalActivityResumeJob
   | unknownRetainedUpdateExit (fiberId : Scheduler.FiberId)
   | localTurnLimitExceeded (limit : Nat)
@@ -637,10 +640,11 @@ private def activate
   if activation.metadata.workflowTaskStartedEventId.isNone then
     unless !classified.start.isSome && classified.schedulerJobs.isEmpty &&
         classified.updates.isEmpty &&
-        activation.sideEffects.isEmpty && activation.patches.isEmpty do
+        activation.sideEffects.isEmpty && activation.patches.isEmpty &&
+        activation.mutableSideEffects.isEmpty do
       throw (.invalidQuerySnapshotActivation classified.start.isSome
         classified.schedulerJobs.size activation.sideEffects.size
-        activation.patches.size)
+        activation.patches.size activation.mutableSideEffects.size)
     let some scheduler := state.scheduler
       | throw .missingWorkflowStart
     let some shared := state.shared
@@ -689,6 +693,12 @@ private def activate
     unless settled.scheduler.nextSideEffectValue == expectedSideEffectEnd do
       throw (.sideEffectLedgerConsumptionMismatch expectedSideEffectEnd
         settled.scheduler.nextSideEffectValue)
+    let expectedMutableSideEffectEnd := activation.mutableSideEffects.size + 1
+    unless settled.scheduler.nextMutableSideEffectMarkerSequence ==
+        expectedMutableSideEffectEnd do
+      throw (.mutableSideEffectLedgerConsumptionMismatch
+        expectedMutableSideEffectEnd
+        settled.scheduler.nextMutableSideEffectMarkerSequence)
   let queryResults ← answerQueries definition settled.scheduler settled.shared
     classified.queries
   let (store, terminalSelected) ← selectTerminal definition

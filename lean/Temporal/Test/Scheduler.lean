@@ -177,6 +177,7 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .emit _ _
   | .allocateOperation _ _
   | .allocateSideEffect _
+  | .resolveMutableSideEffect _ _ _ _ _ _ _
   | .randomUInt64 _
   | .resolvePatch _ _ _
   | .trackOperation _ _ _
