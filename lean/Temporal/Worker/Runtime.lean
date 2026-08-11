@@ -225,6 +225,12 @@ structure ActivityContext where
   explicit empty `Payloads` value before invoking an Activity handler.
   -/
   task : ActivityTask
+  /-- Namespace authority used by the Worker which owns this task. -/
+  temporalNamespace : String := ""
+  /-- Task Queue from which this Worker received the Activity. -/
+  taskQueue : String := ""
+  /-- Worker identity sent on Activity settlement and heartbeat RPCs. -/
+  workerIdentity : String := ""
   shutdown : Temporal.Cancellation
   /-- Fresh cancellation authority owned by this exact Activity execution. -/
   cancellation : Temporal.Cancellation
@@ -486,6 +492,7 @@ did not authorize it and suppresses replies for tokens known to be gone.
 -/
 private def superviseActivity
     (task : ActivityTask)
+    (temporalNamespace taskQueue workerIdentity : String)
     (shutdown : Temporal.Cancellation)
     (sendHeartbeat : HeartbeatSender)
     (body : ActivityContext → IO (Except String ActivityReply))
@@ -501,6 +508,9 @@ private def superviseActivity
     (fun record cancellationInfo cancellation =>
       body {
         task
+        temporalNamespace
+        taskQueue
+        workerIdentity
         shutdown
         cancellation
         cancellationInfo
@@ -3314,7 +3324,8 @@ private def handleActivityTask
           pure (.error .notFound)
         else
           pure (.error (.other s!"{repr error}"))
-  let settlement ← superviseActivity task signals.shutdown sendHeartbeat
+  let settlement ← superviseActivity task runtime.temporalNamespace
+    runtime.taskQueue runtime.identity signals.shutdown sendHeartbeat
     (fun context => do
       try runtime.handlers.activity context
       catch _ => pure (.error "activity handler threw unexpectedly"))

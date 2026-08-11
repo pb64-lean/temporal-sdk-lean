@@ -5478,6 +5478,10 @@ private def testOrdinaryAbsentActivityInputIsCanonicalized : IO Unit := do
     pollerMode := .activityOnly
     activity := fun context => do
       handlerCalls.modify (· + 1)
+      expect (context.temporalNamespace == "default" &&
+          context.taskQueue == "queue-1" &&
+          context.workerIdentity == "worker-1")
+        "ordinary Activity context lost its Worker routing identity"
       expect (context.task.task_token == exact.task_token)
         "ordinary zero-argument Activity changed its task token"
       let some input := context.task.input
