@@ -254,6 +254,95 @@ private def testAddressAndProviderFailuresAreOwnerFree : IO Unit := do
   expectEq (← channels.get) 0
     "an access-provider failure allocated a transport channel"
 
+private def testClientPluginsConfigureAndIntercept : IO Unit := do
+  let providerCalls ← IO.mkRef 0
+  let channels ← IO.mkRef (#[] : Array Temporal.Transport.Configuration)
+  let probes ← IO.mkRef 0
+  let observed ← IO.mkRef (#[] : Array String)
+  let interceptor : Temporal.ClientInterceptor.Interceptor := {
+    before := fun operation => do
+      observed.modify (·.push s!"before:{repr operation}")
+      pure (.ok ())
+    after := fun operation outcome =>
+      observed.modify (·.push s!"after:{repr operation}:{repr outcome}")
+  }
+  let plugins : Array Connection.Plugin := #[
+    {
+      name := "identity"
+      configure := fun access => .ok {
+        access with
+        identity := "plugin-client@test"
+        defaultTaskQueue := "plugin-queue"
+      }
+    },
+    {
+      name := "telemetry"
+      configure := fun access =>
+        if access.identity == "plugin-client@test" then
+          .ok { access with maxSendMessageBytes := 7 * 1024 * 1024 }
+        else
+          .error "prior plugin refinement was not visible"
+      interceptors := #[interceptor]
+    }
+  ]
+  let owner ← match ← Connection.createWithHooks
+      (provider providerCalls) (successfulHooks channels probes)
+      (plugins := plugins) with
+    | .ok owner => pure owner
+    | .error error => fail s!"Client plugin acquisition failed: {repr error}"
+  expectEq owner.pluginNames #["identity", "telemetry"]
+    "Client owner lost ordered plugin identity"
+  expectEq owner.config.identity "plugin-client@test"
+    "Client plugin did not refine the Client identity"
+  expectEq owner.config.defaultTaskQueue "plugin-queue"
+    "Client plugin did not refine the default Task Queue"
+  expectEq owner.maxSendMessageBytes (7 * 1024 * 1024)
+    "Client plugin refinement did not reach transport configuration"
+  closeOwner owner
+  let cancellation ← Temporal.Cancellation.create
+  discard <| owner.client.countWorkflowExecutions cancellation
+  let events ← observed.get
+  expect (events.size == 2 &&
+      events[0]!.startsWith "before:" && events[0]!.contains "count" &&
+      events[1]!.startsWith "after:" && events[1]!.contains "failed")
+    s!"Client plugin interceptor did not surround the configured RPC: {repr events}"
+
+private def testClientPluginRejectionIsOwnerFree : IO Unit := do
+  let providerCalls ← IO.mkRef 0
+  let channels ← IO.mkRef 0
+  let hooks : Connection.CreationHooks := {
+    createChannel := fun configuration => do
+      channels.modify (· + 1)
+      Temporal.Transport.SharedChannel.create configuration
+  }
+  let duplicate : Array Connection.Plugin := #[
+    { name := "same" }, { name := "same" }
+  ]
+  match ← Connection.createWithHooks (provider providerCalls) hooks
+      (plugins := duplicate) with
+  | .error .invalidPlugins => pure ()
+  | .error error => fail s!"duplicate plugins were reclassified: {repr error}"
+  | .ok owner =>
+      closeOwner owner
+      fail "duplicate Client plugins were accepted"
+  expectEq (← providerCalls.get) 0
+    "invalid plugin names consulted the access provider"
+  let rejecting : Array Connection.Plugin := #[{
+    name := "rejecting"
+    configure := fun _ => .error "configuration refused"
+  }]
+  match ← Connection.createWithHooks (provider providerCalls) hooks
+      (plugins := rejecting) with
+  | .error (.pluginConfiguration "rejecting" "configuration refused") => pure ()
+  | .error error => fail s!"plugin rejection was reclassified: {repr error}"
+  | .ok owner =>
+      closeOwner owner
+      fail "rejecting Client plugin produced an owner"
+  expectEq (← providerCalls.get) 1
+    "plugin configuration did not use exactly one acquired Access value"
+  expectEq (← channels.get) 0
+    "plugin configuration rejection allocated a channel"
+
 private def testChannelCreationFailureIsOwnerFree : IO Unit := do
   let probes ← IO.mkRef 0
   let hooks : Connection.CreationHooks := {
@@ -486,6 +575,8 @@ def main : IO Unit := do
   testIndependentAcquisitionsConsultProvider
   testInvalidConfigurationIsOwnerFree
   testAddressAndProviderFailuresAreOwnerFree
+  testClientPluginsConfigureAndIntercept
+  testClientPluginRejectionIsOwnerFree
   testChannelCreationFailureIsOwnerFree
   testInitializationFailuresCleanUp
   testInvalidProbeIdentityCleansUp

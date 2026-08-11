@@ -400,6 +400,12 @@ ordinary shutdown stops every instance exactly once in reverse order, with
 extension failures isolated as Worker supervisor failures. Start callbacks
 share the immutable SDK-owned Worker instance key and routing identity.
 
+Client connection plugins are validated before access exchange, refine the
+immutable acquired configuration in declaration order before transport
+allocation, and contribute ordered RPC interceptors. Configuration failure is
+owner-free, while successful connection owners retain plugin identity for
+diagnostics.
+
 Worker Deployment management additionally covers conflict-token-fenced manager
 ownership, canonical version metadata mutation, and server-scaled compute
 configuration. Compute groups can be validated without mutation and then

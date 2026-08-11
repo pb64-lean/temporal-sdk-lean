@@ -54,6 +54,17 @@ credential-refresh seam; rotating credentials belong in `Access.credentials`.
 abbrev AccessProvider := IO (Except String Access)
 
 /--
+Client extension applied before transport allocation. Plugins refine immutable
+connection options in declaration order and contribute ordered RPC
+interceptors to the resulting high-level Client. Configuration rejection is
+owner-free and performs no channel effect.
+-/
+structure Plugin where
+  name : String
+  configure : Access → Except String Access := pure
+  interceptors : Array Temporal.ClientInterceptor.Interceptor := #[]
+
+/--
 Deterministic construction seams with production-equivalent defaults.
 `probeNamespaceIdentity` runs only after the exact channel has been allocated.
 It can return probe evidence or failure but cannot substitute the Client or
@@ -106,6 +117,8 @@ instance : Repr InitializationCleanupOwner where
 
 inductive Error where
   | access (detail : String)
+  | invalidPlugins
+  | pluginConfiguration (name detail : String)
   | invalidAddress
   /--
   Owner-free acquisition failure. For `.client`, this includes Config
@@ -152,6 +165,8 @@ structure Owner where
   endpointIdentity : String
   maxSendMessageBytes : Nat
   maxReceiveMessageBytes : Nat
+  /-- Validated plugin identities in declaration order. -/
+  pluginNames : Array String
   private channel :
     Temporal.Transport.SharedChannel Grpc.Client.Connection
 
@@ -204,6 +219,18 @@ private def refinedConfiguration
     maxReceiveMessageBytes := access.maxReceiveMessageBytes
   }
 
+private def validPlugins (plugins : Array Plugin) : Bool :=
+  let names := plugins.map (fun plugin => plugin.name)
+  names.all Temporal.Identifiers.isSafeNonBlank &&
+    names.eraseDups.size == names.size
+
+private def configureAccess
+    (plugins : Array Plugin) (initial : Access) : Except Error Access :=
+  plugins.foldlM (fun access plugin =>
+    match plugin.configure access with
+    | .ok configured => pure configured
+    | .error detail => throw (.pluginConfiguration plugin.name detail)) initial
+
 private def cleanupOwner
     (channel : Temporal.Transport.SharedChannel Grpc.Client.Connection) :
     InitializationCleanupOwner := {
@@ -250,16 +277,22 @@ def createWithHooks
     (requestIds : Temporal.Client.RequestIdGenerator :=
       Temporal.Client.RequestIdGenerator.random)
     (startEffects : Temporal.ExactStart.Effects :=
-      Temporal.Client.defaultStartEffects) :
+      Temporal.Client.defaultStartEffects)
+    (plugins : Array Plugin := #[]) :
     IO (Except Error Owner) := do
+  unless validPlugins plugins do
+    return .error .invalidPlugins
   let accessResult : Except String Access ← try
     provider
   catch _ =>
     pure (Except.error
       "the Temporal Client access provider raised unexpectedly")
-  let access ← match accessResult with
+  let providedAccess ← match accessResult with
     | Except.ok access => pure access
     | Except.error detail => return .error (.access detail)
+  let access ← match configureAccess plugins providedAccess with
+    | .ok access => pure access
+    | .error error => return .error error
   let clientConfig := access.clientConfig
   match Temporal.Client.Config.validate clientConfig with
   | Except.error error =>
@@ -281,9 +314,10 @@ def createWithHooks
     Temporal.WorkflowClient.Client.ofSharedChannel channel
   let initialized : Except IO.Error
       (Except Temporal.Client.Error Temporal.Client.Client) ← try
+    let interceptors := plugins.flatMap (fun plugin => plugin.interceptors)
     pure (Except.ok (← Temporal.Client.Client.createWithNamespaceProbe
       workflowClient clientConfig requestIds
-      (hooks.probeNamespaceIdentity workflowClient) startEffects))
+      (hooks.probeNamespaceIdentity workflowClient) startEffects interceptors))
   catch error =>
     pure (Except.error error)
   let client ← match initialized with
@@ -301,6 +335,7 @@ def createWithHooks
     endpointIdentity := configuration.endpoint.canonicalIdentity
     maxSendMessageBytes := configuration.maxSendMessageBytes
     maxReceiveMessageBytes := configuration.maxReceiveMessageBytes
+    pluginNames := plugins.map (fun plugin => plugin.name)
     channel
   })
 
@@ -310,8 +345,9 @@ def create
     (requestIds : Temporal.Client.RequestIdGenerator :=
       Temporal.Client.RequestIdGenerator.random)
     (startEffects : Temporal.ExactStart.Effects :=
-      Temporal.Client.defaultStartEffects) :
+      Temporal.Client.defaultStartEffects)
+    (plugins : Array Plugin := #[]) :
     IO (Except Error Owner) :=
-  createWithHooks provider {} requestIds startEffects
+  createWithHooks provider {} requestIds startEffects plugins
 
 end Temporal.Client.Connection

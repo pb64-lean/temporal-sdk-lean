@@ -283,6 +283,13 @@ phase, and terminal success or failure. Sink exceptions are isolated from SDK
 results. Deterministic Workflow instrumentation stays in the pure interceptor
 chain so replay never performs an external telemetry side effect.
 
+Standalone Client connections accept ordered, uniquely named plugins. Each
+plugin immutably refines the acquired endpoint and Client options before any
+transport allocation, sees every earlier refinement, and contributes ordered
+RPC interceptors to the resulting Client. Invalid names, duplicate names, and
+configuration rejection are owner-free; successful owners retain the ordered
+plugin identities for diagnostics.
+
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,
 registration and dispatch, graceful shutdown, and reconnect supervision. The
