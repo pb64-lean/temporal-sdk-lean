@@ -8381,6 +8381,130 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
       | _ => fail "the live Worker changed the Nexus cancellation variant"
   | _ => fail "the live Worker changed the Nexus schedule variant"
 
+private def testServerAdvisedWorkflowPollerScaling : IO Unit := do
+  let pollCalls ← IO.mkRef (0 : Nat)
+  let blockedPolls ← IO.mkRef (0 : Nat)
+  let postScaleDownPolls ← IO.mkRef (0 : Nat)
+  let completionCount ← IO.mkRef (0 : Nat)
+  let scaled : IO.Promise (Option Unit) ← IO.Promise.new
+  let firstCompleted : IO.Promise (Option Unit) ← IO.Promise.new
+  let secondCompleted : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseScaleDown : IO.Promise (Option Unit) ← IO.Promise.new
+  let releasePeers : IO.Promise (Option Unit) ← IO.Promise.new
+  let gated : IO.Promise (Option Unit) ← IO.Promise.new
+  let first := { workflowTask with
+    poller_scaling_decision := some { poll_request_delta_suggestion := 2 }
+  }
+  let second := {
+    workflowTask with
+    task_token := ByteArray.mk #[0x51, 0x00, 0x52]
+    poller_scaling_decision := some { poll_request_delta_suggestion := -2 }
+  }
+  let pollWorkflow := fun cancellation _ => do
+    let call ← pollCalls.modifyGet fun current => (current, current + 1)
+    if call == 0 then
+      pure (.ok (some first))
+    else if call == 1 then
+      awaitSignal releaseScaleDown
+      pure (.ok (some second))
+    else if call <= 3 then
+      let active ← blockedPolls.modifyGet fun current =>
+        let next := current + 1
+        (next, next)
+      if active == 2 then scaled.resolve (some ())
+      awaitSignal releasePeers
+      blockedPolls.modify (· - 1)
+      pure (.ok none)
+    else
+      let active ← postScaleDownPolls.modifyGet fun current =>
+        let next := current + 1
+        (next, next)
+      if active == 1 then gated.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      postScaleDownPolls.modify (· - 1)
+      pure (.error cancelled)
+  let base := baseService pollWorkflow
+    (fun _ _ => fail "Workflow poller scaling unexpectedly polled Activities")
+  let service : Service := {
+    base with
+    completeWorkflowTask := fun _ => do
+      let count ← completionCount.modifyGet fun current =>
+        let next := current + 1
+        (next, next)
+      if count == 1 then firstCompleted.resolve (some ())
+      if count == 2 then secondCompleted.resolve (some ())
+      pure (.ok {})
+  }
+  let workflowOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .workflowOnly
+  }
+  let configured := {
+    runtime service workflowOnly {} 512 3 with
+    workflowPollerScalingMinimum := some 1
+  }
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"Workflow poller scaling start failed: {repr error}"
+  awaitSignal firstCompleted
+  awaitSignal scaled
+  expectEq (← blockedPolls.get) 2
+    "server advice did not activate the surplus Workflow pollers"
+  releaseScaleDown.resolve (some ())
+  awaitSignal secondCompleted
+  releasePeers.resolve (some ())
+  awaitSignal gated
+  IO.sleep 50
+  expectEq (← postScaleDownPolls.get) 1
+    "negative server advice did not gate surplus Workflow pollers"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"Workflow poller scaling close failed: {repr error}"
+  expectEq (← blockedPolls.get) 0
+    "scaled Workflow pollers were not joined on shutdown"
+
+private def testServerAdvisedActivityPollerScaling : IO Unit := do
+  let pollCalls ← IO.mkRef (0 : Nat)
+  let blockedPolls ← IO.mkRef (0 : Nat)
+  let scaled : IO.Promise (Option Unit) ← IO.Promise.new
+  let first : Temporal.WorkerClient.PollActivityResponse := {
+    poller_scaling_decision := some { poll_request_delta_suggestion := 2 }
+  }
+  let pollActivity := fun cancellation _ => do
+    let call ← pollCalls.modifyGet fun current => (current, current + 1)
+    if call == 0 then
+      pure (.ok (some first))
+    else
+      let active ← blockedPolls.modifyGet fun current =>
+        let next := current + 1
+        (next, next)
+      if active == 3 then scaled.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      blockedPolls.modify (· - 1)
+      pure (.error cancelled)
+  let base := baseService
+    (fun _ _ => fail "Activity poller scaling unexpectedly polled Workflows")
+    pollActivity
+  let service : Service := base
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .activityOnly
+  }
+  let configured := {
+    runtime service activityOnly {} 512 1 with
+    maxConcurrentActivityPollers := 3
+    activityPollerScalingMinimum := some 1
+  }
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"Activity poller scaling start failed: {repr error}"
+  awaitSignal scaled
+  expectEq (← blockedPolls.get) 3
+    "server advice did not activate all bounded Activity pollers"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"Activity poller scaling close failed: {repr error}"
+  expectEq (← blockedPolls.get) 0
+    "scaled Activity pollers were not joined on shutdown"
+
 def main : IO Unit := do
   testActivitySupervisorSnapshotRejectsInvalidOwnership
   testWorkflowContextCallbackPreferenceAndPropagation
@@ -8389,6 +8513,8 @@ def main : IO Unit := do
   testRequiredRetentionConfigurationFailsBeforePolling
   testPartialWorkflowPollerAllocationDoesNotPoll
   testAllWorkflowPollersReachReadinessAndJoin
+  testServerAdvisedWorkflowPollerScaling
+  testServerAdvisedActivityPollerScaling
   testWorkflowPollerStartFailureResolvesReadiness
   testConcurrentWorkflowCapacityAllowsPeerProgress
   testWorkflowCapacityOneBackpressuresPolling

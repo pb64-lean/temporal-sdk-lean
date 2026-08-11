@@ -684,6 +684,17 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
           response.poller_groups_info.map (·.version) == some 8)
         "workflow poll discarded its routing-only response"
   | _ => fail "workflow poll discarded a routing-only response"
+  h.workflowResponse.set {
+    poller_scaling_decision := some { poll_request_delta_suggestion := 2 }
+  }
+  match ← pollWorkflowTask client (← Temporal.Cancellation.create)
+      workflowPollRequest with
+  | .ok (some response) =>
+      expect (response.task_token.isEmpty &&
+          response.poller_scaling_decision.map
+            (·.poll_request_delta_suggestion) == some 2)
+        "workflow poll discarded its scaling-only response"
+  | _ => fail "workflow poll discarded a scaling-only response"
   h.workflowResponse.set { task_token := ByteArray.mk #[1] }
   match ← pollWorkflowTask client (← Temporal.Cancellation.create)
       workflowPollRequest with
@@ -712,6 +723,17 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
           response.poller_groups_info.map (·.version) == some 9)
         "activity poll discarded its routing-only response"
   | _ => fail "activity poll discarded a routing-only response"
+  h.activityResponse.set {
+    poller_scaling_decision := some { poll_request_delta_suggestion := -1 }
+  }
+  match ← pollActivityTask client (← Temporal.Cancellation.create)
+      activityPollRequest with
+  | .ok (some response) =>
+      expect (response.task_token.isEmpty &&
+          response.poller_scaling_decision.map
+            (·.poll_request_delta_suggestion) == some (-1))
+        "activity poll discarded its scaling-only response"
+  | _ => fail "activity poll discarded a scaling-only response"
   h.activityResponse.set { task_token := ByteArray.mk #[2] }
   match ← pollActivityTask client (← Temporal.Cancellation.create)
       activityPollRequest with

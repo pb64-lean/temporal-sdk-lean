@@ -151,6 +151,7 @@ lean_library(
         ":local_activity_admission",
         ":nexus",
         ":poller_groups",
+        ":poller_scaling",
         ":workflow_task_completion",
         ":workflow_cache",
         "//lean/Temporal:activity",

@@ -8,6 +8,7 @@ import Temporal.Worker.Liveness
 import Temporal.Worker.LocalActivityAdmission
 import Temporal.Worker.Nexus
 import Temporal.Worker.PollerGroups
+import Temporal.Worker.PollerScaling
 import Temporal.Worker.WorkflowCache
 import Temporal.Worker.WorkflowTaskCompletion
 import Temporal.Workflow.QueryBoundary
@@ -1133,6 +1134,10 @@ structure Runtime where
   maxConcurrentLocalActivities : Nat := 100
   /-- Number of Activity long polls owned concurrently by this Worker. -/
   maxConcurrentActivityPollers : Nat := 1
+  /-- Enable server-advised normal Workflow poll scaling from this minimum. -/
+  workflowPollerScalingMinimum : Option Nat := none
+  /-- Enable server-advised Activity poll scaling from this minimum. -/
+  activityPollerScalingMinimum : Option Nat := none
   /-- Number of Nexus long polls and maximum concurrent Nexus handlers. -/
   maxConcurrentNexusPollers : Nat := 1
   /-- Maximum concurrently polled or executing Workflow Tasks. -/
@@ -1172,6 +1177,12 @@ structure Runtime where
   /-- Process-lifetime routing state for Nexus polls. -/
   private nexusPollerGroups : Option
     Temporal.Worker.PollerGroups.Router := none
+  private workflowPollerScaling : Option
+    Temporal.Worker.PollerScaling.Controller := none
+  private activityPollerScaling : Option
+    Temporal.Worker.PollerScaling.Controller := none
+  private workflowPollerScalingIndex : Nat := 0
+  private activityPollerScalingIndex : Nat := 0
 
 /--
 Build a production runtime over one connection owner.  The immutable server
@@ -1198,7 +1209,9 @@ def Runtime.ofConnection
     (localActivityTimeoutBufferMilliseconds : Nat :=
       Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds)
     (maxEagerActivityReservationsPerWorkflowTask : Nat := 3)
-    (deployment : Option WorkerDeploymentConfig := none) : Runtime := {
+    (deployment : Option WorkerDeploymentConfig := none)
+    (workflowPollerScalingMinimum : Option Nat := none)
+    (activityPollerScalingMinimum : Option Nat := none) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -1213,6 +1226,8 @@ def Runtime.ofConnection
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
+  workflowPollerScalingMinimum
+  activityPollerScalingMinimum
   maxConcurrentNexusPollers
   maxConcurrentWorkflowTasks
   defaultActivityHeartbeatThrottleMilliseconds
@@ -1246,7 +1261,9 @@ def Runtime.createForTest
     (workflowTaskCompletionSizeLimitError : Nat := 0)
     (workflowTaskCompletionMaximumRequestBytes : Nat :=
       Temporal.Transport.defaultMaxMessageBytes)
-    (deployment : Option WorkerDeploymentConfig := none) : Runtime := {
+    (deployment : Option WorkerDeploymentConfig := none)
+    (workflowPollerScalingMinimum : Option Nat := none)
+    (activityPollerScalingMinimum : Option Nat := none) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -1264,6 +1281,8 @@ def Runtime.createForTest
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
+  workflowPollerScalingMinimum
+  activityPollerScalingMinimum
   maxConcurrentNexusPollers
   maxConcurrentWorkflowTasks
   defaultActivityHeartbeatThrottleMilliseconds
@@ -1321,6 +1340,29 @@ private def normalWorkflowPollerCount (runtime : Runtime) : Nat :=
   match runtime.sticky with
   | none => runtime.maxConcurrentWorkflowTasks
   | some sticky => runtime.maxConcurrentWorkflowTasks - sticky.pollerCount
+
+private def createScalingController
+    (minimum : Option Nat) (maximum : Nat) :
+    IO (Except Error (Option Temporal.Worker.PollerScaling.Controller)) := do
+  let some minimum := minimum | return .ok none
+  match ← Temporal.Worker.PollerScaling.Controller.create minimum maximum with
+  | .ok controller => pure (.ok (some controller))
+  | .error _ => pure (.error (.localFailure .configuration
+      "Temporal poller scaling bounds are invalid"))
+
+private def Runtime.ensurePollerScalingControllers
+    (runtime : Runtime) : IO (Except Error Runtime) := do
+  let workflow ← createScalingController runtime.workflowPollerScalingMinimum
+    (normalWorkflowPollerCount runtime)
+  let activity ← createScalingController runtime.activityPollerScalingMinimum
+    runtime.maxConcurrentActivityPollers
+  match workflow, activity with
+  | .ok workflow, .ok activity => pure (.ok {
+      runtime with
+      workflowPollerScaling := workflow
+      activityPollerScaling := activity
+    })
+  | .error error, _ | _, .error error => pure (.error error)
 
 private def ensureRouter
     (enabled : Bool) (maximum : Nat)
@@ -4092,6 +4134,12 @@ private partial def workflowLoop
     readiness.resolve (.error (.localFailure .workflowPoll
       "Temporal workflow poller stopped before its first poll"))
     return .ok ()
+  if let some scaling := runtime.workflowPollerScaling then
+    if !(← scaling.active runtime.workflowPollerScalingIndex) then
+      readiness.resolve (.ok ())
+      IO.sleep 10
+      return ← workflowLoop runtime signals activities readiness
+        localDeadlineStreak
   let reservation ← match ← reservePollerGroup
       "Temporal workflow poll" (workflowPollerGroupRouter? runtime) with
     | .ok reservation => pure reservation
@@ -4152,6 +4200,9 @@ private partial def workflowLoop
       | .error error => pure (.error error)
       | .ok () => workflowLoop runtime signals activities readiness .clear
   | .ok (some task) =>
+      if let some scaling := runtime.workflowPollerScaling then
+        if let some decision := task.poller_scaling_decision then
+          discard <| scaling.apply decision
       -- Capture the local start before routing, pagination, or handler
       -- dispatch consumes any of this Workflow Task's timeout budget.
       let ingestionTimeMilliseconds ← IO.monoMsNow
@@ -4162,7 +4213,7 @@ private partial def workflowLoop
         match routing with
         | .error error => return .error error
         | .ok () =>
-            if update.isSome then
+            if update.isSome || task.poller_scaling_decision.isSome then
               return ← workflowLoop runtime signals activities readiness .clear
             else
               return .error (.localFailure .workflowPoll
@@ -4492,6 +4543,12 @@ private partial def activityLoop
     readiness.resolve (.error (.localFailure .activityPoll
       "Temporal activity poller stopped before its first poll"))
     return .ok ()
+  if let some scaling := runtime.activityPollerScaling then
+    if !(← scaling.active runtime.activityPollerScalingIndex) then
+      readiness.resolve (.ok ())
+      IO.sleep 10
+      return ← activityLoop runtime signals activities readiness
+        localDeadlineStreak
   let admission ← activities.reserve
   let slot ← match admission with
     | .admitted slot => pure slot
@@ -4572,6 +4629,9 @@ private partial def activityLoop
       | .error error => pure (.error error)
       | .ok () => activityLoop runtime signals activities readiness .clear
   | .ok (some task) =>
+      if let some scaling := runtime.activityPollerScaling then
+        if let some decision := task.poller_scaling_decision then
+          discard <| scaling.apply decision
       let update := activityPollerGroupUpdate? task
       let routing ← settlePollerGroup
         "Temporal activity poll" reservation update
@@ -4579,7 +4639,7 @@ private partial def activityLoop
         match ← finishActivityPollReservation activities slot routing with
         | .error error => return .error error
         | .ok () =>
-            if update.isSome then
+            if update.isSome || task.poller_scaling_decision.isSome then
               return ← activityLoop runtime signals activities readiness .clear
             else
               return .error (.localFailure .activityPoll
@@ -4810,14 +4870,26 @@ private def spawnWorkflowPollers
     pollerIndex := pollerIndex + 1
     let pollRuntime :=
       match runtime.sticky with
-      | none => { runtime with workflowPollKind := .normal }
+      | none => {
+          runtime with
+          workflowPollKind := .normal
+          workflowPollerScalingIndex := index
+        }
       | some sticky =>
           let normalPollers :=
             runtime.maxConcurrentWorkflowTasks - sticky.pollerCount
           if index < normalPollers then
-            { runtime with workflowPollKind := .normal }
+            {
+              runtime with
+              workflowPollKind := .normal
+              workflowPollerScalingIndex := index
+            }
           else
-            { runtime with workflowPollKind := .sticky sticky }
+            {
+              runtime with
+              workflowPollKind := .sticky sticky
+              workflowPollerScaling := none
+            }
     let spawned : Except IO.Error PollTask ← try
       pure (Except.ok (← runtime.effects.spawnWorkflowPoller index
         (supervised activities
@@ -4862,6 +4934,7 @@ private def spawnActivityPollers
   for readiness in readinesses do
     let index := pollerIndex
     pollerIndex := pollerIndex + 1
+    let pollRuntime := { runtime with activityPollerScalingIndex := index }
     let spawned : Except IO.Error PollTask ← try
       pure (Except.ok (← runtime.effects.spawnActivityPoller index
         (supervised activities
@@ -4879,7 +4952,7 @@ private def spawnActivityPollers
                     s!"Temporal activity poller {index + 1} start observation failed"))
                 match observed with
                 | .ok () =>
-                    activityLoop runtime signals activities readiness
+                    activityLoop pollRuntime signals activities readiness
                 | .error error =>
                     readiness.resolve (.error error)
                     pure (.error error)))))
@@ -5632,6 +5705,9 @@ the same fail-closed retry and namespace checks without owning a real socket.
 -/
 def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
   let runtime ← match ← runtime.ensurePollerGroupRouters with
+    | .ok runtime => pure runtime
+    | .error error => return .error error
+  let runtime ← match ← runtime.ensurePollerScalingControllers with
     | .ok runtime => pure runtime
     | .error error => return .error error
   match runtime.connection with

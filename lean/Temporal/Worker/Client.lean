@@ -286,7 +286,8 @@ def pollWorkflowTask
     | .ok response => pure response
     | .error error => return .error error
   if response.task_token.isEmpty && response.poller_groups_info.isNone &&
-      response.poller_group_infos.isEmpty then
+      response.poller_group_infos.isEmpty &&
+      response.poller_scaling_decision.isNone then
     pure (.ok none)
   else
     pure (.ok (some response))
@@ -304,7 +305,8 @@ def pollActivityTask
     | .ok response => pure response
     | .error error => return .error error
   if response.task_token.isEmpty && response.poller_groups_info.isNone &&
-      response.poller_group_infos.isEmpty then
+      response.poller_group_infos.isEmpty &&
+      response.poller_scaling_decision.isNone then
     pure (.ok none)
   else
     pure (.ok (some response))
