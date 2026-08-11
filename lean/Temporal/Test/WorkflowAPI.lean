@@ -3885,6 +3885,9 @@ private def contextInitialHistory : Array Event := #[
         workflow_id := "root-id", run_id := "root-run"
       }
       retry_policy := some { maximum_attempts := 6 }
+      priority := some {
+        priority_key := 2, fairness_key := "tenant-a", fairness_weight := 3.5
+      }
     })
   },
   workflowTaskScheduled 2,
@@ -3937,6 +3940,10 @@ private def renderStableContext
     toString (context.parentWorkflowExecution.map fun execution => execution.workflow_id),
     toString (context.rootWorkflowExecution.map fun execution => execution.run_id),
     toString (context.retryPolicy.map fun policy => policy.maximum_attempts),
+    toString (context.priority.map fun priority : Activation.Priority =>
+      priority.priority_key),
+    toString (context.priority.map fun priority : Activation.Priority =>
+      priority.fairness_key),
     toString context.historyLength,
     toString context.historySizeBytes,
     toString context.continueAsNewSuggested,
@@ -3968,6 +3975,9 @@ private def expectedInitialContext
     workflow_id := "root-id", run_id := "root-run"
   }
   retryPolicy := some { maximum_attempts := 6 }
+  priority := some {
+    priority_key := 2, fairness_key := "tenant-a", fairness_weight := 3.5
+  }
   isReplaying
   historyLength := 3
   historySizeBytes := 0
@@ -4000,6 +4010,9 @@ private def expectedCurrentContext : Temporal.Workflow.Context := {
     workflow_id := "root-id", run_id := "root-run"
   }
   retryPolicy := some { maximum_attempts := 6 }
+  priority := some {
+    priority_key := 2, fairness_key := "tenant-a", fairness_weight := 3.5
+  }
   isReplaying := false
   historyLength := 8
   historySizeBytes := 8192

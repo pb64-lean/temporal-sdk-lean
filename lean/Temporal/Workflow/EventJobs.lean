@@ -65,6 +65,7 @@ private def workflowStarted (event : Event) : Except Error Job := do
       parentWorkflowNamespace := attributes.parent_workflow_namespace
       parentWorkflowExecution := attributes.parent_workflow_execution
       rootWorkflowExecution := attributes.root_workflow_execution
+      priority := attributes.priority
       properties := {
         memo := attributes.memo
         retryPolicy := attributes.retry_policy

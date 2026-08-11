@@ -77,6 +77,9 @@ private def richStart : Event := {
     root_workflow_execution := some {
       workflow_id := "root-workflow", run_id := "root-run"
     }
+    priority := some {
+      priority_key := 2, fairness_key := "tenant-a", fairness_weight := 3.5
+    }
     memo := some richMemo
     retry_policy := some richRetryPolicy
     search_attributes := some richSearchAttributes
@@ -247,6 +250,11 @@ private def testRichStartPropertiesProjection : IO Unit := do
       expectEq (value.rootWorkflowExecution.map fun execution => execution.run_id)
         (some "root-run")
         "projected start changed the root execution"
+      expectEq (value.priority.map fun priority : Priority => priority.priority_key)
+        (some 2)
+        "projected start changed the priority key"
+      expectEq (value.priority.map fun priority : Priority => priority.fairness_key)
+        (some "tenant-a") "projected start changed the fairness key"
   | _ => fail "rich Workflow start became another job family"
 
 private def testMalformedDirectEvents : IO Unit := do

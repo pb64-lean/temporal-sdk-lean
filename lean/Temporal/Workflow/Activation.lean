@@ -23,6 +23,7 @@ abbrev Header := _root_.temporal.api.common.v1.Header
 abbrev Failure := _root_.temporal.api.failure.v1.Failure
 abbrev Memo := _root_.temporal.api.common.v1.Memo
 abbrev RetryPolicy := _root_.temporal.api.common.v1.RetryPolicy
+abbrev Priority := _root_.temporal.api.common.v1.Priority
 abbrev SearchAttributes := _root_.temporal.api.common.v1.SearchAttributes
 abbrev WorkflowExecution :=
   _root_.temporal.api.common.v1.WorkflowExecution
@@ -55,6 +56,13 @@ private instance : BEq RetryPolicy where
 
 private instance : Repr RetryPolicy where
   reprPrec _ _ := Std.Format.text "RetryPolicy(...)"
+
+private instance : BEq Priority where
+  beq := protobufBEq _root_.temporal.api.common.v1.Priority.encode
+
+private instance : Repr Priority where
+  reprPrec value _ := Std.Format.text
+    s!"Priority({value.priority_key},{value.fairness_key},{value.fairness_weight})"
 
 /-- Stable numeric rendering for the canonical open protobuf enum. -/
 private instance : Repr SuggestContinueAsNewReason where
@@ -235,6 +243,7 @@ structure WorkflowStart where
   parentWorkflowNamespace : String := ""
   parentWorkflowExecution : Option WorkflowExecution := none
   rootWorkflowExecution : Option WorkflowExecution := none
+  priority : Option Priority := none
   properties : WorkflowStartProperties := {}
 
 structure WorkflowSignal where
@@ -454,6 +463,7 @@ structure WorkflowContext where
   parentWorkflowExecution : Option WorkflowExecution := none
   rootWorkflowExecution : Option WorkflowExecution := none
   retryPolicy : Option RetryPolicy := none
+  priority : Option Priority := none
   isReplaying : Bool
   /-- Event ID of the most recently processed History event. -/
   historyLength : Nat
@@ -489,6 +499,7 @@ structure Metadata where
   parentWorkflowExecution : Option WorkflowExecution := none
   rootWorkflowExecution : Option WorkflowExecution := none
   retryPolicy : Option RetryPolicy := none
+  priority : Option Priority := none
   historyLength : Nat := 0
   historySizeBytes : UInt64 := 0
   continueAsNewSuggested : Bool := false
@@ -515,6 +526,7 @@ def Metadata.workflowContext (metadata : Metadata) : WorkflowContext := {
   parentWorkflowExecution := metadata.parentWorkflowExecution
   rootWorkflowExecution := metadata.rootWorkflowExecution
   retryPolicy := metadata.retryPolicy
+  priority := metadata.priority
   isReplaying := metadata.replaying
   historyLength := metadata.historyLength
   historySizeBytes := metadata.historySizeBytes
@@ -544,6 +556,7 @@ def Metadata.withWorkflowStart
       parentWorkflowExecution := start.parentWorkflowExecution
       rootWorkflowExecution := start.rootWorkflowExecution
       retryPolicy := start.properties.retryPolicy
+      priority := start.priority
     }
 
 private def orderedFrom : Option EventId → List Job → Bool
