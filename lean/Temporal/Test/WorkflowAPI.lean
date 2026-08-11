@@ -147,18 +147,21 @@ private def markerRecorded
 }
 
 private def timerStarted
-    (eventId workflowTaskCompletedEventId : Int64) : Event := {
+    (eventId workflowTaskCompletedEventId : Int64)
+    (timerId : String := "timer-1") : Event := {
   event eventId Temporal.Proto.eventTimerStarted with
   attributes := some (.timer_started_event_attributes {
-    timer_id := "timer-1"
+    timer_id := timerId
     workflow_task_completed_event_id := workflowTaskCompletedEventId
   })
 }
 
-private def timerFired (eventId startedEventId : Int64) : Event := {
+private def timerFired
+    (eventId startedEventId : Int64)
+    (timerId : String := "timer-1") : Event := {
   event eventId Temporal.Proto.eventTimerFired with
   attributes := some (.timer_fired_event_attributes {
-    timer_id := "timer-1"
+    timer_id := timerId
     started_event_id := startedEventId
   })
 }
@@ -602,6 +605,78 @@ private def testOperationOrdering : IO Unit := do
     "public operations did not share one scheduler allocation sequence"
   expect result.completion.forceCreateNewWorkflowTask
     "explicit quiescence did not request another Workflow Task"
+
+private def durationTimerWorkflow (_ : Unit) : Workflow Unit := do
+  let resolution ← Timer.sleepFor { seconds := 2, nanos := 3 }
+    .detached
+  match resolution with
+  | .fired => pure ()
+  | .canceled => Workflow.failMessage "duration Timer was canceled"
+
+private def durationTimerRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := durationTimerWorkflow
+}
+
+private def testDurationTimerAPI : IO Unit := do
+  let initial ← getOk "duration Timer start failed" <|
+    Engine.run "payments" durationTimerRegistration.frontend firstTask
+  let some intent := initial.completion.intents[0]?
+    | fail "duration Timer omitted its start command"
+  match intent with
+  | .startTimer attributes =>
+      let timeoutMatches := match attributes.start_to_fire_timeout with
+        | some timeout => timeout.seconds == 2 && timeout.nanos == 3
+        | none => false
+      expect (attributes.timer_id == "temporal-lean-timer-1" && timeoutMatches)
+        "duration Timer changed its deterministic ID or timeout"
+  | _ => fail "duration Timer emitted the wrong command family"
+  match initial.finalStore.timers[0]? with
+  | some entry =>
+      expect (entry.cancellationScope == .detached)
+        "duration Timer lost its cancellation scope"
+  | none => fail "duration Timer omitted its operation machine"
+
+  let replayTask := {
+    task #[
+      workflowStarted,
+      workflowTaskScheduled 2,
+      workflowTaskStarted 3 2 1_700_000_000 7,
+      workflowTaskCompleted 4 2 3,
+      timerStarted 5 4 "temporal-lean-timer-1",
+      timerFired 6 5 "temporal-lean-timer-1",
+      workflowTaskScheduled 7,
+      workflowTaskStarted 8 7 1_700_000_100 8
+    ] 8 with previous_started_event_id := 3
+  }
+  let replayed ← getOk "duration Timer replay failed" <|
+    Engine.run "payments" durationTimerRegistration.frontend replayTask
+  expect (replayed.matchedCommands.map (·.eventId) == #[5] &&
+      replayed.completion.intents.map commandKind == #[.terminal])
+    "duration Timer did not preserve its generated identity across replay"
+
+  let expectInvalid
+      (label : String) (workflow : Workflow Unit) : IO Unit :=
+    let registration : Registered Unit Unit := {
+      inputCodec := unitCodec
+      resultCodec := unitCodec
+      workflow := fun _ => workflow
+    }
+    match Engine.run "payments" registration.frontend firstTask with
+    | .error (.frontendFailure 3
+        (.scheduler (.driverAbort (.handlerFailure detail)))) =>
+        expect (detail.contains "Timer" &&
+            (detail.contains "duration" || detail.contains "timeout"))
+          s!"{label}: validation provenance changed"
+    | .error error => fail s!"{label}: validation error changed: {repr error}"
+    | .ok _ => fail s!"{label}: invalid Timer allocated an operation"
+  expectInvalid "zero duration Timer" do
+    let _ ← Timer.startFor {}
+    Workflow.quiesce
+  expectInvalid "non-canonical duration Timer" do
+    let _ ← Timer.startFor { seconds := 1, nanos := 1_000_000_000 }
+    Workflow.quiesce
 
 private def typedSearchAttributeWorkflow (_ : Unit) : Workflow Unit := do
   let tenant ← match Temporal.SearchAttributes.keywordKey "Tenant" with
@@ -5609,6 +5684,7 @@ private def testFiberTaskProcessingErrors : IO Unit := do
 
 def runTests : IO Unit := do
   testOperationOrdering
+  testDurationTimerAPI
   testTypedSearchAttributeWorkflowAPI
   testImmediateCommandValidation
   testDeterministicRandomLanguageAPI

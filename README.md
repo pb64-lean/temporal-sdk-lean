@@ -409,7 +409,9 @@ operations, markers, and terminal lifecycles; its canonical protocol boundary
 covers retained Workflow Update admission, rejection, acceptance, and
 completion across Workflow Tasks.  The public Workflow layer provides
 deterministic time, run-seeded `UInt64` randomness and UUIDv4 generation,
-suspension, typed operation handles, Signals, Queries, synchronous and
+suspension, duration-based durable sleep with SDK-owned replay-stable Timer
+identities and pre-allocation duration validation, typed operation handles,
+Signals, Queries, synchronous and
 asynchronous Updates, and typed application state whose atomic transitions are
 scheduled and replayed with Workflow fibers. Workflow reset histories replace
 the random stream from the canonical new-run seed before later jobs resume.

@@ -770,18 +770,53 @@ end Fiber
 
 namespace Timer
 
+abbrev Duration := _root_.google.protobuf.Duration
+
 structure Handle where
   private mk ::
   seq : Activation.OperationSeq
 deriving BEq, Repr
 
+private def positiveCanonicalDuration (duration : Duration) : Bool :=
+  duration.seconds >= 0 && duration.seconds <= 315_576_000_000 &&
+    duration.nanos >= 0 && duration.nanos < 1_000_000_000 &&
+    (duration.seconds < 315_576_000_000 || duration.nanos == 0) &&
+    (duration.seconds > 0 || duration.nanos > 0)
+
+private def invalidOptions (detail : String) : StatefulWorkflow Shared α :=
+  ⟨fun _ => .abort (.handlerFailure detail)⟩
+
 def start
     (attributes : Command.StartTimerAttributes)
     (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Handle :=
-  ⟨fun next =>
-    .allocateOperation .timer fun seq =>
-      .emit (.createTimer seq attributes cancellationScope) (next ⟨seq⟩)⟩
+  match Command.validate (.startTimer attributes) with
+  | .error error => invalidOptions s!"Timer options are invalid: {repr error}"
+  | .ok () =>
+      ⟨fun next =>
+        .allocateOperation .timer fun seq =>
+          .emit (.createTimer seq attributes cancellationScope) (next ⟨seq⟩)⟩
+
+/--
+Start a durable Timer for one positive duration. The protocol Timer ID is
+derived from the deterministic operation sequence and is therefore stable
+across full and sticky replay without becoming application-owned state.
+-/
+def startFor
+    (duration : Duration)
+    (cancellationScope : CancellationScope := .inherit) :
+    StatefulWorkflow Shared Handle :=
+  if !positiveCanonicalDuration duration then
+    invalidOptions
+      "Timer duration must be a positive canonical protobuf duration"
+  else
+    ⟨fun next =>
+      .allocateOperation .timer fun seq =>
+        let attributes : Command.StartTimerAttributes := {
+          timer_id := s!"temporal-lean-timer-{seq.value}"
+          start_to_fire_timeout := some duration
+        }
+        .emit (.createTimer seq attributes cancellationScope) (next ⟨seq⟩)⟩
 
 def cancel (handle : Handle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelTimer handle.seq) (next ())⟩
@@ -795,6 +830,14 @@ def sleep
     (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Activation.TimerResolution := do
   let handle ← start attributes cancellationScope
+  await handle
+
+/-- Sleep for one validated durable duration using an SDK-owned Timer ID. -/
+def sleepFor
+    (duration : Duration)
+    (cancellationScope : CancellationScope := .inherit) :
+    StatefulWorkflow Shared Activation.TimerResolution := do
+  let handle ← startFor duration cancellationScope
   await handle
 
 end Timer
