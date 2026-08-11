@@ -745,6 +745,22 @@ def getMemo (key : Temporal.Memo.Key α) : StatefulWorkflow Shared (Option α) :
     | .error error => .abort (.malformedData
         s!"current Memo '{key.name}' is invalid: {repr error}")⟩
 
+/--
+Return map keys in caller-defined deterministic order. Workflow code must not
+branch on `Std.HashMap` enumeration order because that order is not a durable
+language contract.
+-/
+def deterministicKeysWith
+    [BEq Key] [Hashable Key]
+    (entries : Std.HashMap Key Value) (less : Key → Key → Bool) : Array Key :=
+  (entries.toList.map (·.1) |>.mergeSort less).toArray
+
+/-- Return map keys in deterministic ascending `Ord` order. -/
+def deterministicKeys
+    [BEq Key] [Hashable Key] [Ord Key]
+    (entries : Std.HashMap Key Value) : Array Key :=
+  deterministicKeysWith entries fun left right => compare left right == .lt
+
 def yieldNow : StatefulWorkflow Shared Unit :=
   ⟨fun next => .yieldNow (next ())⟩
 

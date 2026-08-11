@@ -950,6 +950,19 @@ private def testMalformedCurrentMemo : IO Unit := do
 private def invalidMarkerWorkflow (_ : Unit) : Workflow Unit := do
   Workflow.recordMarker {}
 
+private def testDeterministicMapKeys : IO Unit := do
+  let first := (Std.HashMap.emptyWithCapacity 4 : Std.HashMap String Nat)
+    |>.insert "charlie" 3 |>.insert "alpha" 1 |>.insert "bravo" 2
+  let second := (Std.HashMap.emptyWithCapacity 4 : Std.HashMap String Nat)
+    |>.insert "bravo" 2 |>.insert "charlie" 3 |>.insert "alpha" 1
+  let expected := #["alpha", "bravo", "charlie"]
+  expect (Workflow.deterministicKeys first == expected &&
+      Workflow.deterministicKeys second == expected)
+    "deterministic map keys depended on HashMap insertion order"
+  expect (Workflow.deterministicKeysWith first (fun left right => right < left) ==
+      #["charlie", "bravo", "alpha"])
+    "custom deterministic map key ordering was ignored"
+
 private def invalidMarkerRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
@@ -8411,6 +8424,7 @@ def runTests : IO Unit := do
   testCurrentMemoWorkflowAPI
   testMalformedCurrentMemo
   testImmediateCommandValidation
+  testDeterministicMapKeys
   testDeterministicRandomLanguageAPI
   testSynchronousWorkflowUpdate
   testTypedUpdateConversionFailures
