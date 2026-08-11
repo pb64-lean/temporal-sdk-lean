@@ -181,6 +181,18 @@ abbrev CountWorkersRequest :=
   _root_.temporal.api.workflowservice.v1.CountWorkersRequest
 abbrev CountWorkersResponse :=
   _root_.temporal.api.workflowservice.v1.CountWorkersResponse
+abbrev DescribeTaskQueueRequest :=
+  _root_.temporal.api.workflowservice.v1.DescribeTaskQueueRequest
+abbrev DescribeTaskQueueResponse :=
+  _root_.temporal.api.workflowservice.v1.DescribeTaskQueueResponse
+abbrev ListTaskQueuePartitionsRequest :=
+  _root_.temporal.api.workflowservice.v1.ListTaskQueuePartitionsRequest
+abbrev ListTaskQueuePartitionsResponse :=
+  _root_.temporal.api.workflowservice.v1.ListTaskQueuePartitionsResponse
+abbrev UpdateTaskQueueConfigRequest :=
+  _root_.temporal.api.workflowservice.v1.UpdateTaskQueueConfigRequest
+abbrev UpdateTaskQueueConfigResponse :=
+  _root_.temporal.api.workflowservice.v1.UpdateTaskQueueConfigResponse
 abbrev HeartbeatActivityByIdRequest :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest
 abbrev HeartbeatActivityByIdResponse :=
@@ -348,6 +360,7 @@ inductive Error where
   | invalidWorkflowRuleResponse
   | invalidWorkerVisibilityRequest
   | invalidWorkerVisibilityResponse
+  | invalidTaskQueueRequest
   | invalidHistoryResponse
   | invalidRawHistory
   | unsupportedHistoryEncoding (encoding : Int32)
@@ -1510,6 +1523,39 @@ def countWorkers
   invoke client Temporal.Proto.countWorkersMethod
     _root_.temporal.api.workflowservice.v1.CountWorkersRequest.encode
     _root_.temporal.api.workflowservice.v1.CountWorkersResponse.decode
+    none (some cancellation) request
+
+def describeTaskQueue
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DescribeTaskQueueRequest) :
+    IO (Except Error DescribeTaskQueueResponse) := do
+  if request.«namespace».isEmpty || !request.task_queue.any (fun queue => !queue.name.isEmpty) then
+    return .error .invalidTaskQueueRequest
+  invoke client Temporal.Proto.describeTaskQueueMethod
+    _root_.temporal.api.workflowservice.v1.DescribeTaskQueueRequest.encode
+    _root_.temporal.api.workflowservice.v1.DescribeTaskQueueResponse.decode
+    none (some cancellation) request
+
+def listTaskQueuePartitions
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ListTaskQueuePartitionsRequest) :
+    IO (Except Error ListTaskQueuePartitionsResponse) := do
+  if request.«namespace».isEmpty || !request.task_queue.any (fun queue => !queue.name.isEmpty) then
+    return .error .invalidTaskQueueRequest
+  invoke client Temporal.Proto.listTaskQueuePartitionsMethod
+    _root_.temporal.api.workflowservice.v1.ListTaskQueuePartitionsRequest.encode
+    _root_.temporal.api.workflowservice.v1.ListTaskQueuePartitionsResponse.decode
+    none (some cancellation) request
+
+def updateTaskQueueConfig
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : UpdateTaskQueueConfigRequest) :
+    IO (Except Error UpdateTaskQueueConfigResponse) := do
+  if request.«namespace».isEmpty || request.identity.isEmpty || request.task_queue.isEmpty then
+    return .error .invalidTaskQueueRequest
+  invoke client Temporal.Proto.updateTaskQueueConfigMethod
+    _root_.temporal.api.workflowservice.v1.UpdateTaskQueueConfigRequest.encode
+    _root_.temporal.api.workflowservice.v1.UpdateTaskQueueConfigResponse.decode
     none (some cancellation) request
 
 def heartbeatActivityById
@@ -2714,6 +2760,18 @@ structure Service where
     Temporal.Cancellation → CountWorkersRequest →
       IO (Except Error CountWorkersResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  describeTaskQueue :
+    Temporal.Cancellation → DescribeTaskQueueRequest →
+      IO (Except Error DescribeTaskQueueResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  listTaskQueuePartitions :
+    Temporal.Cancellation → ListTaskQueuePartitionsRequest →
+      IO (Except Error ListTaskQueuePartitionsResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  updateTaskQueueConfig :
+    Temporal.Cancellation → UpdateTaskQueueConfigRequest →
+      IO (Except Error UpdateTaskQueueConfigResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   heartbeatActivityById :
     Temporal.Cancellation → HeartbeatActivityByIdRequest →
       IO (Except Error HeartbeatActivityByIdResponse) :=
@@ -2907,6 +2965,9 @@ def Client.service (client : Client) : Service := {
   listWorkers := WorkflowClient.listWorkers client
   describeWorker := WorkflowClient.describeWorker client
   countWorkers := WorkflowClient.countWorkers client
+  describeTaskQueue := WorkflowClient.describeTaskQueue client
+  listTaskQueuePartitions := WorkflowClient.listTaskQueuePartitions client
+  updateTaskQueueConfig := WorkflowClient.updateTaskQueueConfig client
   heartbeatActivityById := WorkflowClient.heartbeatActivityById client
   completeActivityById := WorkflowClient.completeActivityById client
   failActivityById := WorkflowClient.failActivityById client

@@ -123,6 +123,9 @@ service surface.
 Namespace administration exposes generated Register, name/ID Describe,
 Update, legacy Deprecate, and bounded opaque-token List operations without
 copying configuration, replication, archival, or filter schemas.
+Task Queue management exposes generated Describe diagnostics, partition
+ownership, and queue/fairness rate-limit configuration updates with Client
+namespace and identity ownership.
 The Client also manages modern Worker Deployments and versions with canonical
 conflict-token routing and bounded opaque-token pagination.
 Workflow handles additionally provide idempotent pause and unpause control with

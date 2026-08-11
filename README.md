@@ -177,6 +177,12 @@ or weakly consistent Describe by name, Describe by immutable ID, Update, and
 the server's legacy Deprecate operation are available with caller-owned
 cancellation. Namespace listing supports one-page access and bounded
 collection while preserving opaque continuation tokens.
+Task Queue operations expose canonical Describe diagnostics for Workflow,
+Activity, and Nexus queues, including optional backlog/rate statistics and
+effective configuration. Partition listing retains server ownership metadata,
+while configuration updates preserve generated queue-wide and fairness-key
+rate-limit mutations and inject the Client's namespace and identity. These
+operations share caller cancellation and Client interception.
 
 `PayloadCodec.Chain` provides the raw envelope layer required by compression,
 encryption, and external codec implementations. Encoding applies named stages

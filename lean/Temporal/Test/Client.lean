@@ -3003,6 +3003,72 @@ private def testNamespaceManagementLifecycle : IO Unit := do
   expect ((← registrations.get).size == 1 && (← ids.calls.get) == 0)
     "invalid Namespace request reached transport or consumed a request ID"
 
+private def testTaskQueueManagement : IO Unit := do
+  let h ← harness [started "unused"]
+  let descriptions ← IO.mkRef (#[] : Array Temporal.WorkflowClient.DescribeTaskQueueRequest)
+  let partitions ← IO.mkRef (#[] : Array Temporal.WorkflowClient.ListTaskQueuePartitionsRequest)
+  let updates ← IO.mkRef (#[] : Array Temporal.WorkflowClient.UpdateTaskQueueConfigRequest)
+  let service : Service := {
+    h.service with
+    describeTaskQueue := fun _ request => do
+      descriptions.modify (·.push request)
+      pure (.ok { stats := some { approximate_backlog_count := 3 } })
+    listTaskQueuePartitions := fun _ request => do
+      partitions.modify (·.push request)
+      pure (.ok {
+        workflow_task_queue_partitions := #[{ key := "0", owner_host_name := "host-a" }]
+      })
+    updateTaskQueueConfig := fun _ request => do
+      updates.modify (·.push request)
+      pure (.ok {})
+  }
+  let ids ← generator []
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error => fail s!"Task Queue management client failed: {repr error}"
+  let cancellation ← Temporal.Cancellation.create
+  match ← client.describeTaskQueue cancellation "payments-default"
+      Temporal.Proto.taskQueueTypeActivity true true with
+  | .ok response => do
+      expect (response.stats.any (·.approximate_backlog_count == 3))
+        "Task Queue Describe changed stats"
+  | .error error => fail s!"Task Queue Describe failed: {repr error}"
+  let describeLog ← descriptions.get
+  expect (describeLog[0]?.any fun request =>
+      request.«namespace» == "payments" && request.report_stats && request.report_config &&
+        request.task_queue.any (·.name == "payments-default") &&
+        request.task_queue_type == Temporal.Proto.taskQueueTypeActivity)
+    "Task Queue Describe lost namespace, type, or reporting flags"
+  match ← client.listTaskQueuePartitions cancellation "payments-default" with
+  | .ok response => do
+      expect (response.workflow_task_queue_partitions.size == 1)
+        "Task Queue partition listing lost metadata"
+  | .error error => fail s!"Task Queue partitions failed: {repr error}"
+  expect ((← partitions.get)[0]?.any fun request =>
+      request.«namespace» == "payments" &&
+        request.task_queue.any (·.name == "payments-default"))
+    "Task Queue partition listing lost namespace or queue"
+  match ← client.updateTaskQueueConfig cancellation {
+      «namespace» := "caller-must-not-control-this"
+      identity := "caller-must-not-control-this"
+      task_queue := "payments-default"
+      task_queue_type := Temporal.Proto.taskQueueTypeActivity
+      unset_fairness_weight_overrides := #["tenant-a"]
+    } with
+  | .ok _ => pure ()
+  | .error error => fail s!"Task Queue config update failed: {repr error}"
+  expect ((← updates.get)[0]?.any fun request =>
+      request.«namespace» == "payments" && request.identity == "lean-client@test" &&
+        request.task_queue == "payments-default" &&
+        request.unset_fairness_weight_overrides == #["tenant-a"])
+    "Task Queue config update lost SDK ownership or generated mutation fields"
+  match ← client.describeTaskQueue cancellation " " with
+  | .error (.invalidTaskQueueOptions _) => pure ()
+  | .error error => fail s!"invalid Task Queue Describe returned {repr error}"
+  | .ok _ => fail "invalid Task Queue Describe reached transport"
+  expect ((← descriptions.get).size == 1 && (← ids.calls.get) == 0)
+    "invalid Task Queue request reached transport or consumed a request ID"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -3024,6 +3090,7 @@ def run : IO Unit := do
   testWorkflowRuleLifecycle
   testWorkerVisibilityLifecycle
   testNamespaceManagementLifecycle
+  testTaskQueueManagement
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

@@ -342,6 +342,12 @@ replication records for Register and Update, supports consistent Describe by
 name or immutable ID, and exposes the server's legacy Deprecate operation.
 Filtered listing is cancellation-aware, bounded, and opaque-token preserving;
 all namespace lifecycle calls participate in Client interception.
+Task Queue discovery uses canonical Describe responses for pollers, backlog
+statistics, deployment routing, and effective configuration, and exposes
+partition ownership without reconstructing the API schema. Configuration
+updates retain generated queue and fairness-key rate-limit mutations while
+pinning namespace and operator identity to the Client; each operation is
+cancellation-aware and intercepted.
 
 The central architectural conclusion is that **Tier 3 is an engine project, not primarily an SDK API project**. The language-facing `workflow.sleep()`, `execute_activity()`, decorators/annotations and handles are comparatively thin. The difficult artifact underneath them is:
 

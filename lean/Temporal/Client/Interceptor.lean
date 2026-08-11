@@ -60,6 +60,9 @@ inductive Operation where
   | listWorkers
   | describeWorker
   | countWorkers
+  | describeTaskQueue
+  | listTaskQueuePartitions
+  | updateTaskQueueConfig
   | heartbeatActivity
   | completeActivity
   | failActivity
@@ -308,6 +311,15 @@ def intercept
   countWorkers := fun cancellation request =>
     invoke interceptors .countWorkers clientReject
       (service.countWorkers cancellation request)
+  describeTaskQueue := fun cancellation request =>
+    invoke interceptors .describeTaskQueue clientReject
+      (service.describeTaskQueue cancellation request)
+  listTaskQueuePartitions := fun cancellation request =>
+    invoke interceptors .listTaskQueuePartitions clientReject
+      (service.listTaskQueuePartitions cancellation request)
+  updateTaskQueueConfig := fun cancellation request =>
+    invoke interceptors .updateTaskQueueConfig clientReject
+      (service.updateTaskQueueConfig cancellation request)
   heartbeatActivityById := fun cancellation request =>
     invoke interceptors .heartbeatActivity clientReject
       (service.heartbeatActivityById cancellation request)

@@ -3465,6 +3465,53 @@ private def testNamespaceMethodsUseCanonicalTransport : IO Unit := do
       "deprecate:payments"]
     "Namespace methods did not use canonical RPC bindings"
 
+private def testTaskQueueMethodsUseCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect cancellation.isSome "Task Queue RPC lost caller cancellation"
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes | .error _ => return .error .requestEncoding
+      let response ←
+        if method == Temporal.Proto.describeTaskQueueMethod then
+          match _root_.temporal.api.workflowservice.v1.DescribeTaskQueueRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"describe:{request.task_queue.map (fun queue => queue.name) |>.getD ""}")
+              pure (_root_.temporal.api.workflowservice.v1.DescribeTaskQueueResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.listTaskQueuePartitionsMethod then
+          match _root_.temporal.api.workflowservice.v1.ListTaskQueuePartitionsRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"partitions:{request.task_queue.map (fun queue => queue.name) |>.getD ""}")
+              pure (_root_.temporal.api.workflowservice.v1.ListTaskQueuePartitionsResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.updateTaskQueueConfigMethod then
+          match _root_.temporal.api.workflowservice.v1.UpdateTaskQueueConfigRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"update:{request.task_queue}")
+              pure (_root_.temporal.api.workflowservice.v1.UpdateTaskQueueConfigResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else return .error .requestEncoding
+      match response with
+      | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+      | .error _ => pure (.error .responseDecoding)
+  }
+  let cancellation ← Temporal.Cancellation.create
+  expectClientOk "Task Queue Describe transport failed" <|
+    WorkflowClient.describeTaskQueue client cancellation {
+      «namespace» := "default", task_queue := some { name := "payments" }
+    }
+  expectClientOk "Task Queue partitions transport failed" <|
+    WorkflowClient.listTaskQueuePartitions client cancellation {
+      «namespace» := "default", task_queue := some { name := "payments" }
+    }
+  expectClientOk "Task Queue config update transport failed" <|
+    WorkflowClient.updateTaskQueueConfig client cancellation {
+      «namespace» := "default", identity := "client", task_queue := "payments"
+    }
+  expectEq (← calls.get) #["describe:payments", "partitions:payments", "update:payments"]
+    "Task Queue methods did not use canonical RPC bindings"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3496,6 +3543,7 @@ def run : IO Unit := do
   testWorkflowRuleMethodsUseCanonicalTransport
   testWorkerVisibilityMethodsUseCanonicalTransport
   testNamespaceMethodsUseCanonicalTransport
+  testTaskQueueMethodsUseCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

@@ -164,6 +164,15 @@ abbrev describeWorkerMethod : Grpc.MethodName :=
 abbrev countWorkersMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.CountWorkersMethod
 
+abbrev describeTaskQueueMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.DescribeTaskQueueMethod
+
+abbrev listTaskQueuePartitionsMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ListTaskQueuePartitionsMethod
+
+abbrev updateTaskQueueConfigMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.UpdateTaskQueueConfigMethod
+
 abbrev recordActivityTaskHeartbeatByIdMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.RecordActivityTaskHeartbeatByIdMethod
 

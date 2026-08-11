@@ -291,6 +291,9 @@ private def testStandaloneActivityCoverage : IO Unit := do
     listNamespaces := fun _ _ => pure (.ok {})
     updateNamespace := fun _ _ => pure (.ok {})
     deprecateNamespace := fun _ _ => pure (.ok ())
+    describeTaskQueue := fun _ _ => pure (.ok {})
+    listTaskQueuePartitions := fun _ _ => pure (.ok {})
+    updateTaskQueueConfig := fun _ _ => pure (.ok {})
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.startActivityExecution cancellation {}).isOk
@@ -369,8 +372,14 @@ private def testStandaloneActivityCoverage : IO Unit := do
     "intercepted Namespace Update lost success"
   expect (← service.deprecateNamespace cancellation {}).isOk
     "intercepted Namespace Deprecate lost success"
+  expect (← service.describeTaskQueue cancellation {}).isOk
+    "intercepted Task Queue Describe lost success"
+  expect (← service.listTaskQueuePartitions cancellation {}).isOk
+    "intercepted Task Queue partitions lost success"
+  expect (← service.updateTaskQueueConfig cancellation {}).isOk
+    "intercepted Task Queue config update lost success"
   let observed ← events.get
-  expect (observed.size == 76)
+  expect (observed.size == 82)
     "standalone execution calls did not all traverse both interceptor phases"
   for operation in #[
       "startActivityExecution", "describeActivityExecution",
@@ -388,7 +397,8 @@ private def testStandaloneActivityCoverage : IO Unit := do
       "deleteWorkflowRule", "listWorkflowRules", "triggerWorkflowRule",
       "recordWorkerHeartbeat", "listWorkers", "describeWorker", "countWorkers",
       "registerNamespace", "describeNamespace", "listNamespaces",
-      "updateNamespace", "deprecateNamespace"] do
+      "updateNamespace", "deprecateNamespace", "describeTaskQueue",
+      "listTaskQueuePartitions", "updateTaskQueueConfig"] do
     expect (observed.contains
       s!"trace:before:Temporal.ClientInterceptor.Operation.{operation}")
       s!"standalone Activity operation {operation} bypassed interception"

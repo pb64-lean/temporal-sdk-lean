@@ -117,6 +117,13 @@ abbrev NamespaceFilter := _root_.temporal.api.namespace.v1.NamespaceFilter
 abbrev RegisterNamespaceRequest := Temporal.WorkflowClient.RegisterNamespaceRequest
 abbrev UpdateNamespaceRequest := Temporal.WorkflowClient.UpdateNamespaceRequest
 abbrev UpdateNamespaceResponse := Temporal.WorkflowClient.UpdateNamespaceResponse
+abbrev TaskQueueType := _root_.temporal.api.enums.v1.TaskQueueType
+abbrev TaskQueueDescription := Temporal.WorkflowClient.DescribeTaskQueueResponse
+abbrev TaskQueuePartitions := Temporal.WorkflowClient.ListTaskQueuePartitionsResponse
+abbrev UpdateTaskQueueConfigRequest :=
+  Temporal.WorkflowClient.UpdateTaskQueueConfigRequest
+abbrev UpdateTaskQueueConfigResponse :=
+  Temporal.WorkflowClient.UpdateTaskQueueConfigResponse
 
 inductive Field where
   | temporalNamespace
@@ -225,6 +232,7 @@ inductive Error where
   | invalidNamespacePageLimit (maximumPages : Nat)
   | namespacePageLimitExceeded (maximumPages : Nat)
   | invalidNamespaceManagementRequest (detail : String)
+  | invalidTaskQueueOptions (detail : String)
   | invalidActivityOptions (detail : String)
   | invalidActivityOutcome
   | activityFailureDecoding (error : Temporal.Failure.Error)
@@ -238,6 +246,7 @@ inductive Error where
   | workflowRule (error : ClientError)
   | workerVisibility (error : ClientError)
   | namespaceManagement (error : ClientError)
+  | taskQueue (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
@@ -1753,6 +1762,7 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .invalidWorkflowRuleResponse
   | .invalidWorkerVisibilityRequest
   | .invalidWorkerVisibilityResponse
+  | .invalidTaskQueueRequest
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false
@@ -3491,6 +3501,50 @@ def deprecateNamespace
     } with
   | .ok () => pure (.ok ())
   | .error error => pure (.error (.namespaceManagement error))
+
+def describeTaskQueue
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (taskQueue : String)
+    (taskQueueType : TaskQueueType := Temporal.Proto.taskQueueTypeWorkflow)
+    (reportStats := false) (reportConfig := false) :
+    IO (Except Error TaskQueueDescription) := do
+  unless Temporal.Identifiers.isSafeNonBlank taskQueue do
+    return .error (.invalidTaskQueueOptions "Task Queue name is invalid")
+  match ← client.service.describeTaskQueue cancellation {
+      «namespace» := client.config.temporalNamespace
+      task_queue := some { name := taskQueue }
+      task_queue_type := taskQueueType
+      report_stats := reportStats
+      report_config := reportConfig
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.taskQueue error))
+
+def listTaskQueuePartitions
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (taskQueue : String) : IO (Except Error TaskQueuePartitions) := do
+  unless Temporal.Identifiers.isSafeNonBlank taskQueue do
+    return .error (.invalidTaskQueueOptions "Task Queue name is invalid")
+  match ← client.service.listTaskQueuePartitions cancellation {
+      «namespace» := client.config.temporalNamespace
+      task_queue := some { name := taskQueue }
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.taskQueue error))
+
+def updateTaskQueueConfig
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : UpdateTaskQueueConfigRequest) :
+    IO (Except Error UpdateTaskQueueConfigResponse) := do
+  unless Temporal.Identifiers.isSafeNonBlank request.task_queue do
+    return .error (.invalidTaskQueueOptions "Task Queue name is invalid")
+  let request := { request with
+    «namespace» := client.config.temporalNamespace
+    identity := client.config.identity
+  }
+  match ← client.service.updateTaskQueueConfig cancellation request with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.taskQueue error))
 
 /-- Publish one canonical heartbeat snapshot for a Worker grouping. -/
 def recordWorkerHeartbeat
