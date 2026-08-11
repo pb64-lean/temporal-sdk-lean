@@ -56,12 +56,17 @@ private def workflowStarted (event : Event) : Except Error Job := do
       originalExecutionRunId := attributes.original_execution_run_id
       firstExecutionRunId := attributes.first_execution_run_id
       continuedExecutionRunId := attributes.continued_execution_run_id
+      initiator := attributes.initiator
+      identity := attributes.identity
       attempt := attributes.attempt.toNatClampNeg
       workflowStartTime := event.event_time.bind WorkflowTimestamp.ofProto?
+      workflowExecutionExpirationTime :=
+        attributes.workflow_execution_expiration_time.bind WorkflowTimestamp.ofProto?
       workflowExecutionTimeout := attributes.workflow_execution_timeout
       workflowRunTimeout := attributes.workflow_run_timeout
       workflowTaskTimeout := attributes.workflow_task_timeout
       cronSchedule := attributes.cron_schedule
+      firstWorkflowTaskBackoff := attributes.first_workflow_task_backoff
       parentWorkflowNamespace := attributes.parent_workflow_namespace
       parentWorkflowExecution := attributes.parent_workflow_execution
       rootWorkflowExecution := attributes.root_workflow_execution

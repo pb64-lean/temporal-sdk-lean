@@ -3885,11 +3885,17 @@ private def contextInitialHistory : Array Event := #[
       original_execution_run_id := "run-original"
       first_execution_run_id := "run-first"
       continued_execution_run_id := "run-previous"
+      initiator := .CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE
+      identity := "starter-client"
       attempt := 4
+      workflow_execution_expiration_time := some {
+        seconds := 1_700_207_500, nanos := 500
+      }
       workflow_execution_timeout := some { seconds := 7200 }
       workflow_run_timeout := some { seconds := 900 }
       workflow_task_timeout := some { seconds := 15 }
       cron_schedule := "15 * * * *"
+      first_workflow_task_backoff := some { seconds := 45 }
       parent_workflow_namespace := "parent-space"
       parent_workflow_execution := some {
         workflow_id := "parent-id", run_id := "parent-run"
@@ -3941,14 +3947,20 @@ private def renderStableContext
     context.originalExecutionRunId,
     context.firstExecutionRunId,
     context.continuedExecutionRunId,
+    toString context.initiator.toInt32,
+    context.identity,
     toString context.attempt,
     toString (Option.map
       (fun timestamp : Activation.WorkflowTimestamp => timestamp.seconds)
       context.workflowStartTime),
+    toString (Option.map
+      (fun timestamp : Activation.WorkflowTimestamp => timestamp.seconds)
+      context.workflowExecutionExpirationTime),
     toString (context.workflowExecutionTimeout.map fun duration => duration.seconds),
     toString (context.workflowRunTimeout.map fun duration => duration.seconds),
     toString (context.workflowTaskTimeout.map fun duration => duration.seconds),
     context.cronSchedule,
+    toString (context.firstWorkflowTaskBackoff.map fun duration => duration.seconds),
     context.parentWorkflowNamespace,
     toString (context.parentWorkflowExecution.map fun execution => execution.workflow_id),
     toString (context.rootWorkflowExecution.map fun execution => execution.run_id),
@@ -3974,12 +3986,17 @@ private def expectedInitialContext
   originalExecutionRunId := "run-original"
   firstExecutionRunId := "run-first"
   continuedExecutionRunId := "run-previous"
+  initiator := .CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE
+  identity := "starter-client"
   attempt := 4
   workflowStartTime := Activation.WorkflowTimestamp.ofParts? 1_700_200_300 400
+  workflowExecutionExpirationTime :=
+    Activation.WorkflowTimestamp.ofParts? 1_700_207_500 500
   workflowExecutionTimeout := some { seconds := 7200 }
   workflowRunTimeout := some { seconds := 900 }
   workflowTaskTimeout := some { seconds := 15 }
   cronSchedule := "15 * * * *"
+  firstWorkflowTaskBackoff := some { seconds := 45 }
   parentWorkflowNamespace := "parent-space"
   parentWorkflowExecution := some {
     workflow_id := "parent-id", run_id := "parent-run"
@@ -4009,12 +4026,17 @@ private def expectedCurrentContext : Temporal.Workflow.Context := {
   originalExecutionRunId := "run-original"
   firstExecutionRunId := "run-first"
   continuedExecutionRunId := "run-previous"
+  initiator := .CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE
+  identity := "starter-client"
   attempt := 4
   workflowStartTime := Activation.WorkflowTimestamp.ofParts? 1_700_200_300 400
+  workflowExecutionExpirationTime :=
+    Activation.WorkflowTimestamp.ofParts? 1_700_207_500 500
   workflowExecutionTimeout := some { seconds := 7200 }
   workflowRunTimeout := some { seconds := 900 }
   workflowTaskTimeout := some { seconds := 15 }
   cronSchedule := "15 * * * *"
+  firstWorkflowTaskBackoff := some { seconds := 45 }
   parentWorkflowNamespace := "parent-space"
   parentWorkflowExecution := some {
     workflow_id := "parent-id", run_id := "parent-run"

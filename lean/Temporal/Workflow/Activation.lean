@@ -30,6 +30,8 @@ abbrev WorkflowExecution :=
 abbrev Duration := _root_.google.protobuf.Duration
 abbrev SuggestContinueAsNewReason :=
   _root_.temporal.api.enums.v1.SuggestContinueAsNewReason
+abbrev ContinueAsNewInitiator :=
+  _root_.temporal.api.enums.v1.ContinueAsNewInitiator
 
 private def protobufBEq
     (encode : α → Except ε ByteArray) (left right : α) : Bool :=
@@ -68,6 +70,10 @@ private instance : Repr Priority where
 private instance : Repr SuggestContinueAsNewReason where
   reprPrec reason _ := Std.Format.text
     s!"SuggestContinueAsNewReason({reason.toInt32})"
+
+private instance : Repr ContinueAsNewInitiator where
+  reprPrec initiator _ := Std.Format.text
+    s!"ContinueAsNewInitiator({initiator.toInt32})"
 
 /-- The canonical SDK Core result delivered for one Local Activity. -/
 abbrev LocalActivityResolution :=
@@ -234,12 +240,21 @@ structure WorkflowStart where
   originalExecutionRunId : String
   firstExecutionRunId : String
   continuedExecutionRunId : String := ""
+  /-- Why the preceding run created this run, when it is a continuation. -/
+  initiator : ContinueAsNewInitiator :=
+    .CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED
+  /-- Identity of the Client which originally started this run. -/
+  identity : String := ""
   attempt : Nat
   workflowStartTime : Option WorkflowTimestamp := none
+  /-- Absolute expiration shared by every run in this execution chain. -/
+  workflowExecutionExpirationTime : Option WorkflowTimestamp := none
   workflowExecutionTimeout : Option Duration := none
   workflowRunTimeout : Option Duration := none
   workflowTaskTimeout : Option Duration := none
   cronSchedule : String := ""
+  /-- Delay before this run's first Workflow Task becomes eligible. -/
+  firstWorkflowTaskBackoff : Option Duration := none
   parentWorkflowNamespace : String := ""
   parentWorkflowExecution : Option WorkflowExecution := none
   rootWorkflowExecution : Option WorkflowExecution := none
@@ -452,13 +467,18 @@ structure WorkflowContext where
   firstExecutionRunId : String := ""
   /-- Immediately preceding run when this run followed Continue-As-New. -/
   continuedExecutionRunId : String := ""
+  initiator : ContinueAsNewInitiator :=
+    .CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED
+  identity : String := ""
   /-- One-based Workflow execution attempt recorded by event 1. -/
   attempt : Nat := 1
   workflowStartTime : Option WorkflowTimestamp := none
+  workflowExecutionExpirationTime : Option WorkflowTimestamp := none
   workflowExecutionTimeout : Option Duration := none
   workflowRunTimeout : Option Duration := none
   workflowTaskTimeout : Option Duration := none
   cronSchedule : String := ""
+  firstWorkflowTaskBackoff : Option Duration := none
   parentWorkflowNamespace : String := ""
   parentWorkflowExecution : Option WorkflowExecution := none
   rootWorkflowExecution : Option WorkflowExecution := none
@@ -490,12 +510,17 @@ structure Metadata where
   originalExecutionRunId : String := ""
   firstExecutionRunId : String := ""
   continuedExecutionRunId : String := ""
+  initiator : ContinueAsNewInitiator :=
+    .CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED
+  identity : String := ""
   workflowAttempt : Nat := 1
   workflowStartTime : Option WorkflowTimestamp := none
+  workflowExecutionExpirationTime : Option WorkflowTimestamp := none
   workflowExecutionTimeout : Option Duration := none
   workflowRunTimeout : Option Duration := none
   workflowTaskTimeout : Option Duration := none
   cronSchedule : String := ""
+  firstWorkflowTaskBackoff : Option Duration := none
   parentWorkflowNamespace : String := ""
   parentWorkflowExecution : Option WorkflowExecution := none
   rootWorkflowExecution : Option WorkflowExecution := none
@@ -519,12 +544,16 @@ def Metadata.workflowContext (metadata : Metadata) : WorkflowContext := {
   originalExecutionRunId := metadata.originalExecutionRunId
   firstExecutionRunId := metadata.firstExecutionRunId
   continuedExecutionRunId := metadata.continuedExecutionRunId
+  initiator := metadata.initiator
+  identity := metadata.identity
   attempt := metadata.workflowAttempt
   workflowStartTime := metadata.workflowStartTime
+  workflowExecutionExpirationTime := metadata.workflowExecutionExpirationTime
   workflowExecutionTimeout := metadata.workflowExecutionTimeout
   workflowRunTimeout := metadata.workflowRunTimeout
   workflowTaskTimeout := metadata.workflowTaskTimeout
   cronSchedule := metadata.cronSchedule
+  firstWorkflowTaskBackoff := metadata.firstWorkflowTaskBackoff
   parentWorkflowNamespace := metadata.parentWorkflowNamespace
   parentWorkflowExecution := metadata.parentWorkflowExecution
   rootWorkflowExecution := metadata.rootWorkflowExecution
@@ -550,12 +579,16 @@ def Metadata.withWorkflowStart
       originalExecutionRunId := start.originalExecutionRunId
       firstExecutionRunId := start.firstExecutionRunId
       continuedExecutionRunId := start.continuedExecutionRunId
+      initiator := start.initiator
+      identity := start.identity
       workflowAttempt := start.attempt
       workflowStartTime := start.workflowStartTime
+      workflowExecutionExpirationTime := start.workflowExecutionExpirationTime
       workflowExecutionTimeout := start.workflowExecutionTimeout
       workflowRunTimeout := start.workflowRunTimeout
       workflowTaskTimeout := start.workflowTaskTimeout
       cronSchedule := start.cronSchedule
+      firstWorkflowTaskBackoff := start.firstWorkflowTaskBackoff
       parentWorkflowNamespace := start.parentWorkflowNamespace
       parentWorkflowExecution := start.parentWorkflowExecution
       rootWorkflowExecution := start.rootWorkflowExecution
