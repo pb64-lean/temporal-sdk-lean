@@ -184,6 +184,68 @@
         "compatibility with other Temporal server versions",
         "a broad replay corpus or cross-version release matrix"
       ]
+    },
+    {
+      "id": "temporal-sdk-go-a8750ab-activity",
+      "file": "temporal-sdk-go-a8750ab-activity.history.pb.hex",
+      "wireType": "temporal.api.history.v1.History",
+      "encoding": "lowercase-hex-of-protobuf-binary",
+      "decodedBytes": 1329,
+      "sourceBinarySha256": "1feaabf43566454991749b7c30328b64c9747182cd3f492bd334f02563604e8b",
+      "transformation": "Lossless lowercase hexadecimal of deterministic canonical protobuf binary; decoding removes ASCII whitespace only.",
+      "source": {
+        "project": "temporalio/sdk-go",
+        "repositoryUrl": "https://github.com/temporalio/sdk-go",
+        "commit": "a8750ab4caa9470a1f74f05956deebc7eda5e916",
+        "sdkName": "temporal-go",
+        "sdkVersionRecordedInHistory": "1.47.0",
+        "apiDependency": "go.temporal.io/api v1.63.4",
+        "goVersion": "1.26.5"
+      },
+      "capture": {
+        "kind": "live-cross-sdk-execute-save-replay",
+        "capturedAt": "2026-08-11T08:16:44-04:00",
+        "producerSdk": "temporal-go 1.47.0 at a8750ab4caa9470a1f74f05956deebc7eda5e916",
+        "serverVersion": "1.31.1",
+        "clusterId": "e3e722b3-2b2a-4662-a4a8-df06008a178c",
+        "persistence": "PostgreSQL",
+        "visibility": "PostgreSQL",
+        "historyPageCount": 1,
+        "cleanup": "The exact completed execution was deleted after successful History encoding and hashing.",
+        "method": "A disposable Go SDK Worker executed one server Activity on the local default namespace, fetched every event through GetWorkflowHistory, encoded temporal.api.history.v1.History with deterministic google.golang.org/protobuf marshaling, printed its SHA-256 and hex, and deleted the exact run."
+      },
+      "workflow": {
+        "type": "LeanConformanceGoActivityA8750ab",
+        "taskQueue": "temporal-sdk-lean-conformance",
+        "workerIdentity": "2778297@bill-nixos-beta@",
+        "activityId": "go-activity",
+        "activityType": "LeanConformanceGoActivityHandlerA8750ab",
+        "semantics": "schedule one Activity with a ten-second Start-To-Close timeout, await successful completion, then complete the Workflow"
+      },
+      "replayEnvelope": {
+        "namespace": "default",
+        "workflowId": "temporal-sdk-lean-conformance-go-activity-a8750ab-20260811",
+        "runId": "019ff0c0-f272-7b86-ae7f-dd1ba739f99d",
+        "identitySource": "The exact execution came from the Go SDK ExecuteWorkflow result; start-event workflow, first-run, and original-run fields independently corroborate the workflow and run IDs."
+      },
+      "expected": {
+        "activationCount": 2,
+        "terminalEventId": 11,
+        "matchedCommandEventIds": [5, 11],
+        "matchedCommandKinds": ["scheduleActivity", "completeWorkflow"]
+      },
+      "evidence": [
+        "full deterministic Engine replay of a live Activity history produced by the Go SDK",
+        "Activity scheduling, resolution, and terminal-command interoperability with temporal-go 1.47.0",
+        "compatibility with Temporal server 1.31.1 using PostgreSQL persistence and visibility",
+        "changed Lean Workflow code is rejected as nondeterministic against the Go-produced Activity history"
+      ],
+      "notEvidence": [
+        "backward compatibility with a released temporal-sdk-lean version",
+        "interoperability for command families other than Timer, Activity, and Workflow completion",
+        "compatibility with other Temporal server versions",
+        "a broad replay corpus or cross-version release matrix"
+      ]
     }
   ]
 }
