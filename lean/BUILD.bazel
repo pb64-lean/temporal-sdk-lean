@@ -45,6 +45,7 @@ lean_library(
         "//lean/Temporal/Worker:workflow_cache",
         "//lean/Temporal/Worker:workflow_engine",
         "//lean/Temporal/Worker:workflow_task_completion",
+        "//lean/Temporal/Worker:worker_commands",
         "//lean/Temporal/Workflow:activation",
         "//lean/Temporal/Workflow:activation_builder",
         "//lean/Temporal/Workflow:activity_machine",

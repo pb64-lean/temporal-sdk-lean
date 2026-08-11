@@ -12,6 +12,7 @@ import Temporal.Worker.PollerGroups
 import Temporal.Worker.PollerScaling
 import Temporal.Worker.WorkflowCache
 import Temporal.Worker.WorkflowTaskCompletion
+import Temporal.Worker.WorkerCommands
 import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.SdkMetadata
 import Temporal.Workflow.TaskFailure
@@ -503,6 +504,7 @@ private def superviseActivity
     (task : ActivityTask)
     (temporalNamespace taskQueue workerIdentity : String)
     (shutdown : Temporal.Cancellation)
+    (serverCancellation : Temporal.Cancellation)
     (sendHeartbeat : HeartbeatSender)
     (body : ActivityContext → IO (Except String ActivityReply))
     (effects : Temporal.Worker.Liveness.Effects := {})
@@ -531,6 +533,7 @@ private def superviseActivity
               "cannot heartbeat a settled Temporal Activity"))
       })
     effects
+    (serverCancellation := some serverCancellation)
     (heartbeatTimeoutMilliseconds :=
       durationMilliseconds? task.heartbeat_timeout)
     (startToCloseTimeoutMilliseconds :=
@@ -1134,6 +1137,8 @@ structure Runtime where
   temporalNamespace : String
   taskQueue : String
   identity : String
+  /-- Namespace/client-shared routing for commands targeting active Activities. -/
+  workerCommands : Option Temporal.Worker.WorkerCommands.Registry := none
   /-- Namespace-unique SDK-owned identity for this Worker instance. -/
   workerInstanceKey : String := ""
   /-- Period between Worker heartbeat snapshots when the namespace supports it. -/
@@ -1256,6 +1261,7 @@ def Runtime.ofConnection
   temporalNamespace := connection.temporalNamespace
   taskQueue := connection.taskQueue
   identity := connection.identity
+  workerCommands := some connection.workerCommands
   workerHeartbeatIntervalMilliseconds
   deployment
   handlers
@@ -3444,15 +3450,32 @@ private def handleActivityTask
           pure (.error .notFound)
         else
           pure (.error (.other s!"{repr error}"))
-  let settlement ← superviseActivity task runtime.temporalNamespace
-    runtime.taskQueue runtime.identity signals.shutdown sendHeartbeat
-    (fun context => do
-      try runtime.handlers.activity context
-      catch _ => pure (.error "activity handler threw unexpectedly"))
-    runtime.handlers.activityLivenessEffects
-    runtime.defaultActivityHeartbeatThrottleMilliseconds
-    runtime.maximumActivityHeartbeatThrottleMilliseconds
-    runtime.localActivityTimeoutBufferMilliseconds
+  let some workerCommands := runtime.workerCommands
+    | return .error (.localFailure .supervisor
+        "Temporal Worker Command routing was not initialized")
+  let serverCancellation ← Temporal.Cancellation.create
+  let registration ←
+    match ← workerCommands.register task.task_token serverCancellation with
+    | .ok registration => pure registration
+    | .error .emptyTaskToken =>
+        return .error (.localFailure .activityPoll
+          "Temporal returned an activity task without a task token")
+    | .error .duplicateTaskToken =>
+        return .error (.localFailure .supervisor
+          "Temporal delivered an Activity task token already owned locally")
+  let settlement ← try
+    superviseActivity task runtime.temporalNamespace
+      runtime.taskQueue runtime.identity signals.shutdown serverCancellation
+      sendHeartbeat
+      (fun context => do
+        try runtime.handlers.activity context
+        catch _ => pure (.error "activity handler threw unexpectedly"))
+      runtime.handlers.activityLivenessEffects
+      runtime.defaultActivityHeartbeatThrottleMilliseconds
+      runtime.maximumActivityHeartbeatThrottleMilliseconds
+      runtime.localActivityTimeoutBufferMilliseconds
+  finally
+    registration.unregister
   unless settlement.suppressSettlement do
     settleActivityOrAbandon runtime task resourceId settlement.reply
       settlement.lastHeartbeatDetails
@@ -5413,7 +5436,25 @@ private def joinOwnedWithHeartbeat
   discard <| shutdownNotifier.sendOnce
   pure result
 
+private def Runtime.ensureWorkerCommands
+    (runtime : Runtime) : IO (Except Error Runtime) := do
+  if runtime.workerCommands.isSome then
+    return .ok runtime
+  let registry? : Except IO.Error Temporal.Worker.WorkerCommands.Registry ← try
+    pure (Except.ok (← Temporal.Worker.WorkerCommands.Registry.create))
+  catch error =>
+    pure (Except.error error)
+  match registry? with
+  | Except.ok registry => pure (Except.ok {
+      runtime with workerCommands := some registry
+    })
+  | Except.error _ => pure (Except.error (.localFailure .supervisor
+      "could not allocate the Temporal Worker Command registry"))
+
 private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
+  let runtime ← match ← runtime.ensureWorkerCommands with
+    | .ok runtime => pure runtime
+    | .error error => return .error error
   let runtime ← match ← runtime.ensureAutoEnrolledPollerScaling with
     | .ok runtime => pure runtime
     | .error error => return .error error

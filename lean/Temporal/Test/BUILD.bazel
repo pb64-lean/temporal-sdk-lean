@@ -102,6 +102,13 @@ lean_test(
 )
 
 lean_test(
+    name = "worker_commands_test",
+    srcs = ["WorkerCommands.lean"],
+    deps = ["//lean/Temporal/Worker:worker_commands"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "rpc_details_test",
     srcs = ["RpcDetails.lean"],
     deps = ["//lean/Temporal/Worker:rpc_details"],

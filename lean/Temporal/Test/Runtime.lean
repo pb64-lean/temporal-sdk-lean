@@ -7606,6 +7606,79 @@ private def testRegistryManagedHeartbeatCancellationEvidence : IO Unit := do
   expectEq (← failed.get) 0
     "an authorized canceled body was failed"
 
+/-- A process-shared Worker Command reaches the exact supervised Activity. -/
+private def testWorkerCommandCancelsExactActivity : IO Unit := do
+  let delivered ← IO.mkRef false
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let observedInfo ← IO.mkRef
+    (none : Option Temporal.Worker.Runtime.ActivityCancellationInfo)
+  let exact := {
+    registryTask "EchoActivity" (some (echoInput "command-cancel")) with
+    task_token := ByteArray.mk #[0x91, 0x00, 0xa7]
+  }
+  let base := baseService
+    (fun _ _ => fail "a command-cancellation test polled Workflow Tasks")
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some exact))
+      else
+        repolled.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+  let canceledRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest)
+  let service : Service := {
+    base with
+    cancelActivityTask := fun request => do
+      canceledRequests.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let registry := Temporal.Worker.Runtime.Registry.empty
+  let some registry := registry.register?
+      "EchoActivity" echoDecode echoEncode
+      (fun (_ : String) context cancellation => do
+        bodyEntered.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        observedInfo.set (← context.cancellationInfo)
+        pure (.error (.canceled none) :
+          Except Temporal.Payloads.ActivityError String))
+    | fail "command-cancellation registration was rejected"
+  let commands ← Temporal.Worker.WorkerCommands.Registry.create
+  let configured := {
+    runtime service (Temporal.Worker.Runtime.Handlers.ofActivityRegistry registry)
+      with workerCommands := some commands
+  }
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"command-cancellation worker start failed: {repr error}"
+  awaitSignal bodyEntered
+  expect (← commands.cancel exact.task_token)
+    "the active Activity task token was not claimed"
+  awaitSignal settled
+  expect (!(← commands.cancel exact.task_token))
+    "a settled Activity task token remained registered"
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"command-cancellation worker close failed: {repr error}"
+  let some info := ← observedInfo.get
+    | fail "the command cancellation did not publish provenance"
+  expectEq info.primary
+    Temporal.Worker.Liveness.CancellationReason.serverCancelled
+    "the command cancellation changed provenance"
+  let cancellations ← canceledRequests.get
+  expectEq cancellations.size 1
+    "the command-cancelled Activity did not settle exactly once"
+  expect (cancellations[0]!.task_token == exact.task_token)
+    "the command-cancelled settlement changed the task token"
+
 /-!
 The first heartbeat stays in flight while the body records two successors.
 The server's cancellation response must preserve the newest successor for the
@@ -9092,6 +9165,7 @@ def main : IO Unit := do
   testAsyncActivityHandoffSuppressesWorkerSettlement
   testRegistrySendsNoUnsolicitedHeartbeat
   testRegistryManagedHeartbeatCancellationEvidence
+  testWorkerCommandCancelsExactActivity
   testRegistryCanceledFlushesLatestPendingHeartbeat
   testRegistryHeartbeatNotFoundSuppressesSettlement
   testRegistryCancellationPreservesBodyCompletion

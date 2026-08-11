@@ -1,6 +1,7 @@
 import Temporal.Identifiers
 import Temporal.Client.WorkflowClient
 import Temporal.Worker.Client
+import Temporal.Worker.WorkerCommands
 
 /-!
 # Worker connection owner
@@ -206,6 +207,8 @@ structure Owner where
   endpointIdentity : String
   taskQueue : String
   identity : String
+  /-- Process-shared routing for server commands targeting active Activities. -/
+  workerCommands : Temporal.Worker.WorkerCommands.Registry
   /-- Actual outbound request-message ceiling applied to both owned channels. -/
   maxSendMessageBytes : Nat
   private workflowChannel :
@@ -353,6 +356,13 @@ def createWithHooks
   let configuration ← match refinedConfiguration access with
     | .ok configuration => pure configuration
     | .error error => return .error error
+  let workerCommandsResult : Except IO.Error
+      Temporal.Worker.WorkerCommands.Registry ← try
+    pure (Except.ok (← Temporal.Worker.WorkerCommands.Registry.create))
+  catch error =>
+    pure (Except.error error)
+  let Except.ok workerCommands := workerCommandsResult
+    | return .error .initialization
   let workflowChannelResult : Except IO.Error
       (Temporal.Transport.SharedChannel Grpc.Client.Connection) ←
     try
@@ -410,6 +420,7 @@ def createWithHooks
         endpointIdentity := configuration.endpoint.canonicalIdentity
         taskQueue
         identity := identityPrefix ++ nonce
+        workerCommands
         maxSendMessageBytes := configuration.maxSendMessageBytes
         workflowChannel
         workerChannel

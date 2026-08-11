@@ -76,6 +76,13 @@ lean_library(
 )
 
 lean_library(
+    name = "worker_commands",
+    srcs = ["WorkerCommands.lean"],
+    deps = ["//lean/Temporal:cancellation"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "local_activity_admission",
     srcs = ["LocalActivityAdmission.lean"],
     deps = [
@@ -111,6 +118,7 @@ lean_library(
     srcs = ["Connection.lean"],
     deps = [
         ":client",
+        ":worker_commands",
         "//lean/Temporal:identifiers",
         "//lean/Temporal/Client:workflow_client",
         "//lean/Temporal/Transport:channel",
@@ -164,6 +172,7 @@ lean_library(
         ":poller_groups",
         ":poller_scaling",
         ":workflow_task_completion",
+        ":worker_commands",
         ":workflow_cache",
         "//lean/Temporal:activity",
         "//lean/Temporal:identifiers",
