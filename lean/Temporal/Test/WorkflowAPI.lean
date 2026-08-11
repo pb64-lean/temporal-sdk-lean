@@ -6101,6 +6101,58 @@ private def testDeterministicSemaphore : IO Unit := do
     "permit owner failed:waiter admitted"
     semaphoreOwnerFailureRegistration.frontend
 
+private def waitGroupWorkflow (_ : Unit) : Workflow String := do
+  let waitGroup ← WaitGroup.create 2
+  let first ← Fiber.spawn stringCodec do
+    Workflow.yieldNow
+    WaitGroup.done waitGroup
+    pure "first"
+  let second ← Fiber.spawn stringCodec do
+    WaitGroup.done waitGroup
+    pure "second"
+  WaitGroup.wait waitGroup
+  let firstValue ← Fiber.joinOrFail first
+  let secondValue ← Fiber.joinOrFail second
+  pure s!"{firstValue}:{secondValue}"
+
+private def reusableWaitGroupWorkflow (_ : Unit) : Workflow String := do
+  let waitGroup ← WaitGroup.create 1
+  let left ← Fiber.spawn stringCodec do
+    WaitGroup.wait waitGroup
+    pure "left"
+  let right ← Fiber.spawn stringCodec do
+    WaitGroup.wait waitGroup
+    pure "right"
+  Workflow.yieldNow
+  WaitGroup.done waitGroup
+  let leftValue ← Fiber.joinOrFail left
+  let rightValue ← Fiber.joinOrFail right
+  WaitGroup.add waitGroup
+  let final ← Fiber.spawn stringCodec do
+    WaitGroup.done waitGroup
+    pure "reused"
+  WaitGroup.wait waitGroup
+  let finalValue ← Fiber.joinOrFail final
+  pure s!"{leftValue}:{rightValue}:{finalValue}"
+
+private def waitGroupRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := waitGroupWorkflow
+}
+
+private def reusableWaitGroupRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := reusableWaitGroupWorkflow
+}
+
+private def testDeterministicWaitGroup : IO Unit := do
+  expectCompletedString "wait group fan-in" "first:second"
+    waitGroupRegistration
+  expectCompletedString "wait group waiter fan-out and reuse"
+    "left:right:reused" reusableWaitGroupRegistration
+
 private def rendezvousChannelWorkflow (_ : Unit) : Workflow String := do
   let channel ← Channel.create stringCodec
   let empty ← Channel.tryReceive channel
@@ -6421,6 +6473,26 @@ private def invalidSemaphoreWeightRegistration : Registered Unit Unit := {
   workflow := invalidSemaphoreWeightWorkflow
 }
 
+private def zeroWaitGroupDeltaWorkflow (_ : Unit) : Workflow Unit := do
+  let waitGroup ← WaitGroup.create
+  WaitGroup.add waitGroup 0
+
+private def waitGroupUnderflowWorkflow (_ : Unit) : Workflow Unit := do
+  let waitGroup ← WaitGroup.create 1
+  WaitGroup.done waitGroup 2
+
+private def zeroWaitGroupDeltaRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := zeroWaitGroupDeltaWorkflow
+}
+
+private def waitGroupUnderflowRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := waitGroupUnderflowWorkflow
+}
+
 private def duplicateChannelSelectWorkflow (_ : Unit) : Workflow Unit := do
   let channel ← Channel.create unitCodec
   let _ ← Channel.receiveFirst channel channel
@@ -6497,6 +6569,16 @@ private def testFiberTaskProcessingErrors : IO Unit := do
       (.scheduler (.duplicateChannelClose _))) => pure ()
   | .error error => fail s!"duplicate channel close error changed: {repr error}"
   | .ok _ => fail "duplicate channel close did not fail task processing"
+  match Engine.run "payments" zeroWaitGroupDeltaRegistration.frontend firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.invalidWaitGroupDelta _ 0))) => pure ()
+  | .error error => fail s!"zero wait-group delta error changed: {repr error}"
+  | .ok _ => fail "zero wait-group delta did not fail task processing"
+  match Engine.run "payments" waitGroupUnderflowRegistration.frontend firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.waitGroupUnderflow _ 2 1))) => pure ()
+  | .error error => fail s!"wait-group underflow error changed: {repr error}"
+  | .ok _ => fail "wait-group underflow did not fail task processing"
 
 def runTests : IO Unit := do
   testOperationOrdering
@@ -6561,6 +6643,7 @@ def runTests : IO Unit := do
   testFiberJoinFirst
   testDeterministicMutex
   testDeterministicSemaphore
+  testDeterministicWaitGroup
   testDeterministicChannels
   testChannelReceiveFirst
   testChannelClose

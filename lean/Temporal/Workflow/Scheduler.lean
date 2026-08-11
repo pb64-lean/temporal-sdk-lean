@@ -39,6 +39,11 @@ structure SemaphoreId where
   value : Nat
 deriving BEq, DecidableEq, Repr
 
+/-- A scheduler-owned deterministic wait-group identifier. -/
+structure WaitGroupId where
+  value : Nat
+deriving BEq, DecidableEq, Repr
+
 /-- A scheduler-owned deterministic channel identifier. -/
 structure ChannelId where
   value : Nat
@@ -215,6 +220,10 @@ inductive Error where
       (semaphoreId : SemaphoreId) (weight capacity : Nat)
   | semaphoreReleaseByNonOwner
       (semaphoreId : SemaphoreId) (fiberId : FiberId) (weight held : Nat)
+  | unknownWaitGroup (waitGroupId : WaitGroupId)
+  | invalidWaitGroupDelta (waitGroupId : WaitGroupId) (delta : Nat)
+  | waitGroupUnderflow
+      (waitGroupId : WaitGroupId) (delta remaining : Nat)
   | unknownChannel (channelId : ChannelId)
   | emptyChannelSelect
   | duplicateChannelSelectTarget (channelId : ChannelId)
@@ -280,6 +289,13 @@ inductive StatefulStep (Program Action Result Shared : Type) where
       (semaphoreId : SemaphoreId) (weight : Nat) (resume : Bool → Program)
   | releaseSemaphore
       (semaphoreId : SemaphoreId) (weight : Nat) (next : Program)
+  | allocateWaitGroup
+      (initial : Nat) (resume : WaitGroupId → Program)
+  | addWaitGroup
+      (waitGroupId : WaitGroupId) (delta : Nat) (next : Program)
+  | doneWaitGroup
+      (waitGroupId : WaitGroupId) (delta : Nat) (next : Program)
+  | waitWaitGroup (waitGroupId : WaitGroupId) (next : Program)
   | allocateChannel (capacity : Nat) (resume : ChannelId → Program)
   | sendChannel
       (channelId : ChannelId) (value : Result)
@@ -389,6 +405,13 @@ inductive Step (Program Action Result : Type) where
       (semaphoreId : SemaphoreId) (weight : Nat) (resume : Bool → Program)
   | releaseSemaphore
       (semaphoreId : SemaphoreId) (weight : Nat) (next : Program)
+  | allocateWaitGroup
+      (initial : Nat) (resume : WaitGroupId → Program)
+  | addWaitGroup
+      (waitGroupId : WaitGroupId) (delta : Nat) (next : Program)
+  | doneWaitGroup
+      (waitGroupId : WaitGroupId) (delta : Nat) (next : Program)
+  | waitWaitGroup (waitGroupId : WaitGroupId) (next : Program)
   | allocateChannel (capacity : Nat) (resume : ChannelId → Program)
   | sendChannel
       (channelId : ChannelId) (value : Result)
@@ -479,6 +502,12 @@ def toStateful
       .tryAcquireSemaphore semaphoreId weight resume
   | .releaseSemaphore semaphoreId weight next =>
       .releaseSemaphore semaphoreId weight next
+  | .allocateWaitGroup initial resume => .allocateWaitGroup initial resume
+  | .addWaitGroup waitGroupId delta next =>
+      .addWaitGroup waitGroupId delta next
+  | .doneWaitGroup waitGroupId delta next =>
+      .doneWaitGroup waitGroupId delta next
+  | .waitWaitGroup waitGroupId next => .waitWaitGroup waitGroupId next
   | .allocateChannel capacity resume => .allocateChannel capacity resume
   | .sendChannel channelId value next onClosed =>
       .sendChannel channelId value next onClosed
@@ -541,6 +570,12 @@ def toStateless :
       .tryAcquireSemaphore semaphoreId weight resume
   | .releaseSemaphore semaphoreId weight next =>
       .releaseSemaphore semaphoreId weight next
+  | .allocateWaitGroup initial resume => .allocateWaitGroup initial resume
+  | .addWaitGroup waitGroupId delta next =>
+      .addWaitGroup waitGroupId delta next
+  | .doneWaitGroup waitGroupId delta next =>
+      .doneWaitGroup waitGroupId delta next
+  | .waitWaitGroup waitGroupId next => .waitWaitGroup waitGroupId next
   | .allocateChannel capacity resume => .allocateChannel capacity resume
   | .sendChannel channelId value next onClosed =>
       .sendChannel channelId value next onClosed
@@ -769,6 +804,12 @@ structure SemaphoreState (Program : Type) where
   grants : List SemaphoreGrant := []
   waiters : List (SemaphoreWaiter Program) := []
 
+/-- One deterministic counter and the fibers waiting for it to reach zero. -/
+structure WaitGroupState (Program : Type) where
+  id : WaitGroupId
+  remaining : Nat := 0
+  waiters : List (Fiber Program) := []
+
 structure ChannelSender (Program Result : Type) where
   fiberId : FiberId
   value : Result
@@ -830,6 +871,8 @@ structure Scheduler (Program Result : Type) where
   handlerWaiters : List (Fiber Program)
   nextSemaphoreValue : Nat
   semaphores : List (SemaphoreState Program)
+  nextWaitGroupValue : Nat
+  waitGroups : List (WaitGroupState Program)
   nextChannelValue : Nat
   channels : List (ChannelState Program Result)
   nextOperationValue : Nat
@@ -891,6 +934,8 @@ def create
     handlerWaiters := []
     nextSemaphoreValue := 1
     semaphores := []
+    nextWaitGroupValue := 1
+    waitGroups := []
     nextChannelValue := 1
     channels := []
     nextOperationValue := 1
@@ -1773,6 +1818,63 @@ private def releaseFiberSemaphores
       admitSemaphoreWaiters scheduler semaphore
   ) scheduler
 
+private def waitGroupState?
+    (scheduler : Scheduler Program Result) (waitGroupId : WaitGroupId) :
+    Option (WaitGroupState Program) :=
+  findWhere (fun waitGroup : WaitGroupState Program =>
+    waitGroup.id == waitGroupId) scheduler.waitGroups
+
+private def replaceWaitGroup
+    (scheduler : Scheduler Program Result)
+    (replacement : WaitGroupState Program) : Scheduler Program Result := {
+  scheduler with
+  waitGroups := scheduler.waitGroups.map fun waitGroup =>
+    if waitGroup.id == replacement.id then replacement else waitGroup
+}
+
+private def addWaitGroup
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (waitGroupId : WaitGroupId) (delta : Nat) (next : Program) :
+    Except Error (Scheduler Program Result) := do
+  let some waitGroup := waitGroupState? scheduler waitGroupId
+    | throw (.unknownWaitGroup waitGroupId)
+  if delta == 0 then throw (.invalidWaitGroupDelta waitGroupId delta)
+  pure <| enqueue (replaceWaitGroup scheduler { waitGroup with
+    remaining := waitGroup.remaining + delta
+  }) { fiber with program := next }
+
+private def doneWaitGroup
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (waitGroupId : WaitGroupId) (delta : Nat) (next : Program) :
+    Except Error (Scheduler Program Result) := do
+  let some waitGroup := waitGroupState? scheduler waitGroupId
+    | throw (.unknownWaitGroup waitGroupId)
+  if delta == 0 then throw (.invalidWaitGroupDelta waitGroupId delta)
+  if delta > waitGroup.remaining then
+    throw (.waitGroupUnderflow waitGroupId delta waitGroup.remaining)
+  let remaining := waitGroup.remaining - delta
+  let scheduler := replaceWaitGroup scheduler { waitGroup with
+    remaining
+    waiters := if remaining == 0 then [] else waitGroup.waiters
+  }
+  if remaining == 0 then
+    let scheduler := waitGroup.waiters.foldl enqueue scheduler
+    pure <| enqueue scheduler { fiber with program := next }
+  else pure <| enqueue scheduler { fiber with program := next }
+
+private def waitWaitGroup
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (waitGroupId : WaitGroupId) (next : Program) :
+    Except Error (Scheduler Program Result) := do
+  let some waitGroup := waitGroupState? scheduler waitGroupId
+    | throw (.unknownWaitGroup waitGroupId)
+  if waitGroup.remaining == 0 then
+    pure <| enqueue scheduler { fiber with program := next }
+  else
+    pure <| replaceWaitGroup scheduler { waitGroup with
+      waiters := waitGroup.waiters ++ [{ fiber with program := next }]
+    }
+
 private def channelState?
     (scheduler : Scheduler Program Result) (channelId : ChannelId) :
     Option (ChannelState Program Result) :=
@@ -2077,6 +2179,7 @@ private def finishFiber
       mutexes := []
       handlerWaiters := []
       semaphores := []
+      waitGroups := []
       channels := []
       signalWaiters := []
       signalBuffer := []
@@ -2287,6 +2390,29 @@ private def applyStatefulStep
       pure (scheduler, shared, actions)
   | .releaseSemaphore semaphoreId weight next => do
       let scheduler ← releaseSemaphore scheduler fiber semaphoreId weight next
+      pure (scheduler, shared, actions)
+  | .allocateWaitGroup initial resume =>
+      let waitGroupId : WaitGroupId := {
+        value := scheduler.nextWaitGroupValue
+      }
+      let scheduler := {
+        scheduler with
+        nextWaitGroupValue := scheduler.nextWaitGroupValue + 1
+        waitGroups := scheduler.waitGroups ++ [{
+          id := waitGroupId
+          remaining := initial
+        }]
+      }
+      pure (enqueue scheduler { fiber with program := resume waitGroupId },
+        shared, actions)
+  | .addWaitGroup waitGroupId delta next => do
+      let scheduler ← addWaitGroup scheduler fiber waitGroupId delta next
+      pure (scheduler, shared, actions)
+  | .doneWaitGroup waitGroupId delta next => do
+      let scheduler ← doneWaitGroup scheduler fiber waitGroupId delta next
+      pure (scheduler, shared, actions)
+  | .waitWaitGroup waitGroupId next => do
+      let scheduler ← waitWaitGroup scheduler fiber waitGroupId next
       pure (scheduler, shared, actions)
   | .allocateChannel capacity resume =>
       let channelId : ChannelId := { value := scheduler.nextChannelValue }

@@ -104,6 +104,8 @@ Scheduler-owned Workflow mutexes provide FIFO acquisition, nonblocking probes,
 owner validation, and failure-safe handoff without host synchronization.
 Weighted Workflow semaphores provide FIFO non-barging admission, nonblocking
 probes, owner-checked release, and failure-safe permit reclamation.
+Deterministic Workflow wait groups coordinate dynamically sized fiber work,
+wake every zero-count waiter, and reject invalid counter transitions.
 Typed Workflow channels provide FIFO rendezvous or bounded buffering with
 deterministic backpressure and nonblocking send/receive probes.
 Pairwise typed channel selection provides stable ready-order ties and removes

@@ -436,6 +436,9 @@ Weighted `Semaphore` values provide deterministic bounded concurrency. Permit
 requests are positive and capacity-bounded, queued requests cannot be bypassed
 by later smaller requests, `tryAcquire` never parks, releases are owner-checked,
 and fiber termination reclaims every permit owned by that fiber.
+Scheduler-owned `WaitGroup` values coordinate dynamically sized fan-out and
+fan-in. Any number of fibers can wait for zero, completed groups can be reused,
+and zero deltas or counter underflow fail deterministic task processing.
 Codec-backed `Channel` values carry typed streams between Workflow fibers.
 Capacity zero uses synchronous rendezvous; positive capacities provide bounded
 FIFO buffering and sender backpressure. `trySend` and `tryReceive` expose the

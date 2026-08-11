@@ -139,6 +139,16 @@ inductive Program (Shared : Type := Unit) where
   | releaseSemaphore
       (semaphoreId : Scheduler.SemaphoreId) (weight : Nat)
       (next : Program Shared)
+  | allocateWaitGroup
+      (initial : Nat) (resume : Scheduler.WaitGroupId → Program Shared)
+  | addWaitGroup
+      (waitGroupId : Scheduler.WaitGroupId) (delta : Nat)
+      (next : Program Shared)
+  | doneWaitGroup
+      (waitGroupId : Scheduler.WaitGroupId) (delta : Nat)
+      (next : Program Shared)
+  | waitWaitGroup
+      (waitGroupId : Scheduler.WaitGroupId) (next : Program Shared)
   | allocateChannel
       (capacity : Nat) (resume : Scheduler.ChannelId → Program Shared)
   | sendChannel
@@ -370,6 +380,12 @@ def statefulDriver
         .tryAcquireSemaphore semaphoreId weight resume
     | .releaseSemaphore semaphoreId weight next =>
         .releaseSemaphore semaphoreId weight next
+    | .allocateWaitGroup initial resume => .allocateWaitGroup initial resume
+    | .addWaitGroup waitGroupId delta next =>
+        .addWaitGroup waitGroupId delta next
+    | .doneWaitGroup waitGroupId delta next =>
+        .doneWaitGroup waitGroupId delta next
+    | .waitWaitGroup waitGroupId next => .waitWaitGroup waitGroupId next
     | .allocateChannel capacity resume => .allocateChannel capacity resume
     | .sendChannel channelId value next onClosed =>
         .sendChannel channelId value next onClosed
@@ -988,6 +1004,34 @@ def withPermit
   pure value
 
 end Semaphore
+
+namespace WaitGroup
+
+/-- A scheduler-owned deterministic fan-out/fan-in counter. -/
+structure Handle where
+  private mk ::
+  id : Scheduler.WaitGroupId
+deriving BEq, Repr
+
+/-- Allocate a wait group with an optional initial work count. -/
+def create (initial : Nat := 0) : StatefulWorkflow Shared Handle :=
+  ⟨fun next => .allocateWaitGroup initial fun id => next ⟨id⟩⟩
+
+/-- Add a positive amount of work before launching the corresponding tasks. -/
+def add
+    (handle : Handle) (delta : Nat := 1) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .addWaitGroup handle.id delta (next ())⟩
+
+/-- Mark a positive amount of registered work complete. -/
+def done
+    (handle : Handle) (delta : Nat := 1) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .doneWaitGroup handle.id delta (next ())⟩
+
+/-- Park until the registered work count reaches zero. -/
+def wait (handle : Handle) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .waitWaitGroup handle.id (next ())⟩
+
+end WaitGroup
 
 namespace Channel
 
