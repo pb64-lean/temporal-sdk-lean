@@ -101,6 +101,12 @@ to Temporal's generated `SearchAttributes` message with canonical JSON and
 registered-type metadata, and typed reads reject mismatched envelopes. Initial
 attributes exclude unsets by construction; `Workflow.upsertTypedSearchAttributes`
 supports explicit canonical null-envelope removal as well as typed sets.
+`Temporal.Memo` similarly binds safe field names to application codecs while
+enforcing Memo's one-Payload boundary. `Workflow.upsertMemo` emits canonical
+property-modification commands for typed sets and protobuf-default-Payload
+deletions. The engine retains the resulting current Memo across Workflow Tasks,
+and omitted Continue-As-New Memo inherits that post-upsert state rather than
+the original event-1 snapshot.
 Typed Signal-With-Start uses the canonical single RPC with independently
 converted Workflow and Signal inputs. It fixes running-ID conflicts to `USE_EXISTING`,
 closed-ID reuse to `ALLOW_DUPLICATE`, and returns an exact-run handle; ambiguous

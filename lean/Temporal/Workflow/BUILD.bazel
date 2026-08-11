@@ -364,6 +364,7 @@ lean_library(
         ":side_effect",
         "//lean/Temporal:activity",
         "//lean/Temporal:identifiers",
+        "//lean/Temporal:memo",
         "//lean/Temporal:nexus",
         "//lean/Temporal:payloads",
         "//lean/Temporal:search_attributes",

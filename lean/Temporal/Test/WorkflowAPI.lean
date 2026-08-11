@@ -4500,6 +4500,39 @@ private def typedContinuingRegistration
   workflow := typedContinuingWorkflow options
 }
 
+private def expectTypedContinueInput
+    (attributes : Command.ContinueAsNewAttributes)
+    (expected : String) (detail : String) : IO Unit := do
+  let some input := attributes.input
+    | fail s!"{detail}: target input was omitted"
+  let decoded ← match continueAsNewInputCodec.decode input with
+    | .ok value => pure value
+    | .error error => fail s!"{detail}: target input was invalid: {repr error}"
+  let wireValue ← match stringCodec.decode input with
+    | .ok value => pure value
+    | .error error => fail s!"{detail}: target wire input was invalid: {repr error}"
+  expect (decoded == expected && wireValue == s!"next:{expected}")
+    s!"{detail}: target Definition input codec was not used"
+
+private def memoContinuingWorkflow (_ : Unit) : Workflow Unit := do
+  let currentKey ← match Temporal.Memo.key "current-note" stringCodec with
+    | .ok key => pure key
+    | .error error => Workflow.failMessage s!"Memo key failed: {repr error}"
+  let oldKey ← match Temporal.Memo.key "start-note" stringCodec with
+    | .ok key => pure key
+    | .error error => Workflow.failMessage s!"Memo key failed: {repr error}"
+  let current ← match currentKey.value "current-memo" with
+    | .ok value => pure value
+    | .error error => Workflow.failMessage s!"Memo value failed: {repr error}"
+  Workflow.upsertMemo #[current.update, oldKey.unset]
+  Workflow.continueAsNewTyped continueAsNewDefinition "memo-input" {}
+
+private def memoContinuingRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := memoContinuingWorkflow
+}
+
 private def continuedAttributes
     (intents : Array Command.Intent) (detail : String) :
     IO Command.ContinueAsNewAttributes := do
@@ -4508,6 +4541,167 @@ private def continuedAttributes
   match intent with
   | .continueAsNew attributes => pure attributes
   | _ => fail s!"{detail}: terminal intent changed family"
+
+private def testTypedMemoUpsertAndContinueInheritance : IO Unit := do
+  let result ← getOk "typed Memo Continue-As-New failed" <|
+    Engine.run "payments" memoContinuingRegistration.frontend
+      continueAsNewFirstTask
+  expect (result.completion.intents.size == 2)
+    "typed Memo upsert changed the command count"
+  let some first := result.completion.intents[0]?
+    | fail "typed Memo upsert command was omitted"
+  match first with
+  | .modifyWorkflowProperties attributes =>
+      let some memo := attributes.upserted_memo
+        | fail "typed Memo upsert omitted its generated Memo"
+      let some current := memo.fields.get? "current-note"
+        | fail "typed Memo upsert omitted its set"
+      let some old := memo.fields.get? "start-note"
+        | fail "typed Memo upsert omitted its deletion"
+      expect (current.data == (Payloads.stringPayload "current-memo").data &&
+          Temporal.Memo.isUnsetPayload old)
+        "typed Memo upsert changed its set or deletion Payload"
+  | _ => fail "typed Memo upsert emitted the wrong command"
+  let some second := result.completion.intents[1]?
+    | fail "typed Memo Continue-As-New command was omitted"
+  let attributes ← match second with
+    | .continueAsNew attributes => pure attributes
+    | _ => fail "typed Memo Continue-As-New changed command family"
+  let some memo := attributes.memo
+    | fail "typed Memo Continue-As-New omitted current Memo"
+  let some current := memo.fields.get? "current-note"
+    | fail "typed Memo Continue-As-New lost its current field"
+  expect (memo.fields.size == 1 &&
+      current.data == (Payloads.stringPayload "current-memo").data &&
+      !memo.fields.contains "start-note")
+    "typed Memo Continue-As-New did not inherit post-upsert state"
+
+private def continueAsNewCurrentMemoUpdate :
+    Command.ModifyWorkflowPropertiesAttributes := {
+  upserted_memo := some {
+    fields := (Std.HashMap.emptyWithCapacity 2)
+      |>.insert "current-note" (Payloads.stringPayload "current-memo")
+      |>.insert "start-note" {}
+  }
+}
+
+private def continueAsNewMemoModifiedRecorded : Event := {
+  event 5 Temporal.Proto.eventWorkflowPropertiesModified with
+  attributes := some (.workflow_properties_modified_event_attributes {
+    workflow_task_completed_event_id := 4
+    upserted_memo := continueAsNewCurrentMemoUpdate.upserted_memo
+  })
+}
+
+private def continueAsNewMemoWorkflowTaskCompleted : Event := {
+  event 4 Temporal.Proto.eventWorkflowTaskCompleted with
+  attributes := some (.workflow_task_completed_event_attributes {
+    scheduled_event_id := 2
+    started_event_id := 3
+  })
+}
+
+private def delayedMemoContinuingWorkflow (_ : Unit) : Workflow Unit := do
+  let currentKey ← match Temporal.Memo.key "current-note" stringCodec with
+    | .ok key => pure key
+    | .error error => Workflow.failMessage s!"Memo key failed: {repr error}"
+  let oldKey ← match Temporal.Memo.key "start-note" stringCodec with
+    | .ok key => pure key
+    | .error error => Workflow.failMessage s!"Memo key failed: {repr error}"
+  let current ← match currentKey.value "current-memo" with
+    | .ok value => pure value
+    | .error error => Workflow.failMessage s!"Memo value failed: {repr error}"
+  Workflow.upsertMemo #[current.update, oldKey.unset]
+  let resolution ← Timer.sleep timerAttributes
+  unless resolution == .fired do
+    Workflow.failMessage "Memo Continue-As-New Timer did not fire"
+  Workflow.continueAsNewTyped continueAsNewDefinition "memo-after-timer" {}
+
+private def delayedMemoContinuingRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := delayedMemoContinuingWorkflow
+}
+
+private def continueAsNewMemoInitialTask : Engine.WorkflowTask :=
+  onContinueAsNewTaskQueue (task #[
+    continueAsNewWorkflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_001_400 7
+  ] 3)
+
+private def continueAsNewMemoDeltaTask : Engine.WorkflowTask :=
+  let current := task #[
+    continueAsNewMemoWorkflowTaskCompleted,
+    continueAsNewMemoModifiedRecorded,
+    timerStarted 6 4,
+    timerFired 7 6,
+    workflowTaskScheduled 8,
+    workflowTaskStarted 9 8 1_700_001_500 8
+  ] 9
+  onContinueAsNewTaskQueue { current with previous_started_event_id := 3 }
+
+private def continueAsNewMemoFullTask : Engine.WorkflowTask :=
+  let current := task #[
+    continueAsNewWorkflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_001_400 7,
+    continueAsNewMemoWorkflowTaskCompleted,
+    continueAsNewMemoModifiedRecorded,
+    timerStarted 6 4,
+    timerFired 7 6,
+    workflowTaskScheduled 8,
+    workflowTaskStarted 9 8 1_700_001_500 8
+  ] 9
+  onContinueAsNewTaskQueue { current with previous_started_event_id := 3 }
+
+private def expectCurrentMemo
+    (attributes : Command.ContinueAsNewAttributes)
+    (detail : String) : IO Unit := do
+  let some memo := attributes.memo
+    | fail s!"{detail}: current Memo was omitted"
+  let some current := memo.fields.get? "current-note"
+    | fail s!"{detail}: current Memo lost its replacement field"
+  expect (memo.fields.size == 1 &&
+      current.data == (Payloads.stringPayload "current-memo").data &&
+      !memo.fields.contains "start-note")
+    s!"{detail}: current Memo was not reconstructed exactly"
+
+private def testTypedMemoLedgerAcrossWorkflowTasks : IO Unit := do
+  let started ← getOk "typed Memo session start failed" <|
+    Registered.startSession delayedMemoContinuingRegistration "payments"
+      continueAsNewMemoInitialTask
+  expect (started.completion.intents.map commandKind == #[.properties, .timer])
+    "typed Memo setup did not emit its update before its Timer"
+  let sticky ← getOk "typed Memo sticky advance failed" <|
+    Registered.advanceSession "payments" started.session
+      continueAsNewMemoDeltaTask
+  let replayed ← getOk "typed Memo full replay failed" <|
+    Engine.run "payments" delayedMemoContinuingRegistration.frontend
+      continueAsNewMemoFullTask
+  expect (sticky.completion.intents.map commandKind == #[.terminal] &&
+      replayed.completion.intents.map commandKind == #[.terminal] &&
+      sticky.matchedCommands.map (·.eventId) == #[5, 6] &&
+      replayed.matchedCommands.map (·.eventId) == #[5, 6])
+    "typed Memo replay diverged across sticky and full history"
+  let stickyAttributes ← continuedAttributes sticky.completion.intents
+    "sticky typed Memo Continue-As-New"
+  let replayedAttributes ← continuedAttributes replayed.completion.intents
+    "full-replay typed Memo Continue-As-New"
+  expectTypedContinueInput stickyAttributes "memo-after-timer"
+    "sticky typed Memo Continue-As-New"
+  expectTypedContinueInput replayedAttributes "memo-after-timer"
+    "full-replay typed Memo Continue-As-New"
+  expectCurrentMemo stickyAttributes "sticky typed Memo Continue-As-New"
+  expectCurrentMemo replayedAttributes "full-replay typed Memo Continue-As-New"
+  let stickyBytes ← encodedCommands
+    "sticky typed Memo Continue-As-New did not encode"
+    sticky.completion.commands
+  let replayedBytes ← encodedCommands
+    "full-replay typed Memo Continue-As-New did not encode"
+    replayed.completion.commands
+  expect (stickyBytes == replayedBytes)
+    "typed Memo Continue-As-New diverged across replay modes"
 
 private def testRawContinueAsNewIgnoresTypedDefaults : IO Unit := do
   let result ← getOk "raw Continue-As-New on rich start failed" <|
@@ -4585,20 +4779,6 @@ private def expectStartSearchAttributes
       tenant.data == (Payloads.stringPayload "start-tenant").data &&
       region.data == (Payloads.stringPayload "start-region").data)
     s!"{detail}: inherited Search Attributes changed"
-
-private def expectTypedContinueInput
-    (attributes : Command.ContinueAsNewAttributes)
-    (expected : String) (detail : String) : IO Unit := do
-  let some input := attributes.input
-    | fail s!"{detail}: target input was omitted"
-  let decoded ← match continueAsNewInputCodec.decode input with
-    | .ok value => pure value
-    | .error error => fail s!"{detail}: target input was invalid: {repr error}"
-  let wireValue ← match stringCodec.decode input with
-    | .ok value => pure value
-    | .error error => fail s!"{detail}: target wire input was invalid: {repr error}"
-  expect (decoded == expected && wireValue == s!"next:{expected}")
-    s!"{detail}: target Definition input codec was not used"
 
 private def testTypedContinueAsNewStartDefaults : IO Unit := do
   let result ← getOk "typed Continue-As-New defaults failed" <|
@@ -5353,6 +5533,8 @@ def runTests : IO Unit := do
   testExplicitFailureAndDecodeFailure
   testRootTerminalOperations
   testRawContinueAsNewIgnoresTypedDefaults
+  testTypedMemoUpsertAndContinueInheritance
+  testTypedMemoLedgerAcrossWorkflowTasks
   testTypedContinueAsNewStartDefaults
   testTypedContinueAsNewOverrides
   testInvalidTypedContinueAsNewOptions

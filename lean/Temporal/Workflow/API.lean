@@ -1,5 +1,6 @@
 import Temporal.Activity
 import Temporal.Identifiers
+import Temporal.Memo
 import Temporal.Nexus
 import Temporal.Payloads
 import Temporal.SearchAttributes
@@ -476,6 +477,13 @@ def modifyProperties
     StatefulWorkflow Shared Unit :=
   ⟨fun next =>
     .emit (.emitImmediate (.modifyWorkflowProperties attributes)) (next ())⟩
+
+/-- Set or delete typed Memo fields in deterministic Workflow order. -/
+def upsertMemo
+    (updates : Array Temporal.Memo.Update) : StatefulWorkflow Shared Unit :=
+  modifyProperties {
+    upserted_memo := some (Temporal.Memo.ofUpdates updates)
+  }
 
 end Workflow
 

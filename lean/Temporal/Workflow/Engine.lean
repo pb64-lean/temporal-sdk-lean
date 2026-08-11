@@ -191,6 +191,9 @@ private structure Cursor (State : Type) where
   /-- Initial Search Attributes plus every deterministic language upsert. -/
   currentSearchAttributes :
     Std.HashMap String _root_.temporal.api.common.v1.Payload := {}
+  /-- Initial Memo plus every deterministic language upsert or deletion. -/
+  currentMemo :
+    Std.HashMap String _root_.temporal.api.common.v1.Payload := {}
 
 /--
 Opaque deterministic state retained after an open Workflow Task. A session is
@@ -539,6 +542,7 @@ private def observeWorkflowStartLedger
     workflowStart := some start
     currentSearchAttributes :=
       start.properties.searchAttributes.map (·.indexed_fields) |>.getD {}
+    currentMemo := start.properties.memo.map (·.fields) |>.getD {}
   }
 
 private def isPatchMarkerIntent : Command.Intent → Bool
@@ -585,14 +589,37 @@ private def observeSearchAttributeCommands
         | some update => mergeSearchAttributeFields current update.indexed_fields
     | _ => current) current
 
+private def mergeMemoFields
+    (current update :
+      Std.HashMap String _root_.temporal.api.common.v1.Payload) :
+    Std.HashMap String _root_.temporal.api.common.v1.Payload :=
+  update.toList.foldl (fun fields (key, value) =>
+    if value.metadata.isEmpty && value.data.isEmpty then fields.erase key
+    else fields.insert key value) current
+
+private def observeMemoCommands
+    (current : Std.HashMap String _root_.temporal.api.common.v1.Payload)
+    (commands : Array Command.Intent) :
+    Std.HashMap String _root_.temporal.api.common.v1.Payload :=
+  commands.foldl (fun current command => match command with
+    | .modifyWorkflowProperties attributes =>
+        match attributes.upserted_memo with
+        | none => current
+        | some update => mergeMemoFields current update.fields
+    | _ => current) current
+
 private structure ContinueAsNewMaterialization where
   commands : Array Command.Intent := #[]
   currentSearchAttributes :
+    Std.HashMap String _root_.temporal.api.common.v1.Payload
+  currentMemo :
     Std.HashMap String _root_.temporal.api.common.v1.Payload
 
 private def materializeContinueAsNewDefaults
     (properties : Option Activation.WorkflowStartProperties)
     (currentSearchAttributes :
+      Std.HashMap String _root_.temporal.api.common.v1.Payload)
+    (currentMemo :
       Std.HashMap String _root_.temporal.api.common.v1.Payload)
     (currentTaskQueue : String)
     (commands : Array Command.Intent) :
@@ -607,7 +634,7 @@ private def materializeContinueAsNewDefaults
         let some properties := properties
           | throw .missingWorkflowStartLedger
         let memo := if request.memo.isEmpty then
-          properties.memo.map (·.fields) |>.getD {}
+          state.currentMemo
         else
           request.memo
         let retryPolicy := request.retry_policy.orElse fun _ =>
@@ -631,6 +658,7 @@ private def materializeContinueAsNewDefaults
         }
     | _ => pure { state with commands := state.commands.push command }) {
       currentSearchAttributes
+      currentMemo
     }
 
 private def recordPatchIds
@@ -759,12 +787,13 @@ private def settleChunk
       deduplicated.any isSearchAttributesIntent))
   let currentSearchAttributes := observeSearchAttributeCommands
     cursor.currentSearchAttributes deduplicated
+  let currentMemo := observeMemoCommands cursor.currentMemo deduplicated
   let commands := if patchCompatibilityActive then
     deduplicated.map sanitizeReservedPatchUpsert
   else
     deduplicated
   let materialized ← materializeContinueAsNewDefaults
-    (cursor.workflowStart.map (·.properties)) currentSearchAttributes
+    (cursor.workflowStart.map (·.properties)) currentSearchAttributes currentMemo
     progress.activation.metadata.workflowTaskQueue commands
   let commands := materialized.commands
   let patchBaseIds := cursor.patchIds
@@ -819,6 +848,7 @@ private def settleChunk
       else
         cursor.localActivityContinuation.orElse (fun _ => some progress.activation)
     currentSearchAttributes := materialized.currentSearchAttributes
+    currentMemo := materialized.currentMemo
   }
 
 private def finalizeChunk

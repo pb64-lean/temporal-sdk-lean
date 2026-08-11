@@ -76,6 +76,16 @@ lean_library(
 )
 
 lean_library(
+    name = "memo",
+    srcs = ["Memo.lean"],
+    deps = [
+        ":identifiers",
+        ":payloads",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "search_attributes",
     srcs = ["SearchAttributes.lean"],
     deps = [

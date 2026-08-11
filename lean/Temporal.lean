@@ -1,4 +1,5 @@
 import Temporal.Json
+import Temporal.Memo
 import Temporal.Nexus
 import Temporal.Activity
 import Temporal.Cancellation
@@ -145,6 +146,8 @@ They can update mutable running-execution options through typed canonical field
 selection while preserving generated option and response records.
 Typed Search Attribute keys cover every indexed value family, canonical
 metadata-checked reads, initial values, and deterministic set/unset upserts.
+Typed Memo keys provide one-Payload values and deterministic set/delete
+upserts; Continue-As-New inherits the merged current Memo state.
 They can long-poll configured time-skipping fast-forward outcomes against the
 exact result run with caller cancellation and strict response correlation.
 Exact-run History can be paged or boundedly collected in forward or

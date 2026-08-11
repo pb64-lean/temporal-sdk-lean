@@ -364,6 +364,10 @@ produce the generated canonical message used across Client, Schedule,
 standalone execution, Child, and Continue-As-New options. Reads verify both
 encoding and registered-type metadata; deterministic Workflow upserts support
 typed sets and explicit canonical null-envelope unsets.
+Typed Memo keys enforce the singular value boundary shared by initial options
+and deterministic property updates. Workflow Memo upserts use the canonical
+default Payload for deletion, and the engine carries the merged current Memo
+into Continue-As-New when no explicit replacement is supplied.
 Task Queue discovery uses canonical Describe responses for pollers, backlog
 statistics, deployment routing, and effective configuration, and exposes
 partition ownership without reconstructing the API schema. Configuration
