@@ -9313,6 +9313,9 @@ private def testAutoscalingCapabilityReclaimsEmptyPollers : IO Unit := do
   | .error error => fail s!"empty-poll autoscaling Worker close failed: {repr error}"
 
 private def runWorkerCommandCapabilityCase (supported : Bool) : IO Unit := do
+  let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowCalls ← IO.mkRef (0 : Nat)
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
   let activityCalls ← IO.mkRef (0 : Nat)
@@ -9321,9 +9324,19 @@ private def runWorkerCommandCapabilityCase (supported : Bool) : IO Unit := do
   let nexusCalls ← IO.mkRef (0 : Nat)
   let nexusRequest ← IO.mkRef
     (none : Option Temporal.WorkerClient.PollNexusRequest)
+  let activityRequest ← IO.mkRef
+    (none : Option Temporal.WorkerClient.PollActivityRequest)
+  let workflowRequest ← IO.mkRef
+    (none : Option Temporal.WorkerClient.PollWorkflowRequest)
   let base := baseService
-    (fun _ _ => fail "an Activity-only command capability test polled Workflows")
-    (blockingActivityPoll activityEntered activityExited activityCalls)
+    (fun cancellation request => do
+      workflowRequest.set (some request)
+      blockingWorkflowPoll workflowEntered workflowExited workflowCalls
+        cancellation request)
+    (fun cancellation request => do
+      activityRequest.set (some request)
+      (blockingActivityPoll activityEntered activityExited activityCalls)
+        cancellation request)
   let service : Service := {
     base with
     pollNexusTask := fun cancellation request => do
@@ -9334,11 +9347,8 @@ private def runWorkerCommandCapabilityCase (supported : Bool) : IO Unit := do
       nexusExited.resolve (some ())
       pure (.error cancelled)
   }
-  let activityOnly : Temporal.Worker.Runtime.Handlers := {
-    handlers with pollerMode := .activityOnly
-  }
   let configured := Temporal.Worker.Runtime.Runtime.createForTest service
-    "default" "queue-1" "worker-1" activityOnly
+    "default" "queue-1" "worker-1" handlers
     (workerCommandsSupported := supported)
   let owner ← match ← configured.start with
     | .ok owner => pure owner
@@ -9348,7 +9358,21 @@ private def runWorkerCommandCapabilityCase (supported : Bool) : IO Unit := do
   | .ok () => pure ()
   | .error error =>
       fail s!"Worker Command capability poller failed readiness: {repr error}"
+  awaitSignal workflowEntered
   awaitSignal activityEntered
+  let some workflowPoll := ← workflowRequest.get
+    | fail "the main Workflow poll request was not captured"
+  let some mainPoll := ← activityRequest.get
+    | fail "the main Activity poll request was not captured"
+  let expectedControlQueue :=
+    if supported then
+      Temporal.Worker.WorkerCommandPoller.taskQueue "default" "worker-1"
+    else
+      ""
+  expectEq workflowPoll.worker_control_task_queue expectedControlQueue
+    "the Worker Command capability changed Workflow control routing"
+  expectEq mainPoll.worker_control_task_queue expectedControlQueue
+    "the Worker Command capability changed Activity control routing"
   if supported then
     awaitSignal nexusEntered
     let some request := ← nexusRequest.get
@@ -9368,6 +9392,7 @@ private def runWorkerCommandCapabilityCase (supported : Bool) : IO Unit := do
   | .ok () => pure ()
   | .error error =>
       fail s!"Worker Command capability case failed to close: {repr error}"
+  awaitSignal workflowExited
   awaitSignal activityExited
   if supported then awaitSignal nexusExited
   expectEq (← nexusCalls.get) (if supported then 1 else 0)

@@ -2519,6 +2519,13 @@ private def nexusPollerGroupUpdate?
       else
         some { legacy := some response.poller_group_infos }
 
+private def workerControlTaskQueue (runtime : Runtime) : String :=
+  if runtime.workerCommandsSupported then
+    Temporal.Worker.WorkerCommandPoller.taskQueue
+      runtime.temporalNamespace runtime.identity
+  else
+    ""
+
 private def workflowPollRequest
     (runtime : Runtime) (pollerGroupId : String) :
     _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest := {
@@ -2536,6 +2543,7 @@ private def workflowPollRequest
   poller_group_id := pollerGroupId
   identity := runtime.identity
   worker_instance_key := runtime.workerInstanceKey
+  worker_control_task_queue := workerControlTaskQueue runtime
   deployment_options := runtime.deployment.map (·.options)
 }
 
@@ -2550,6 +2558,7 @@ private def activityPollRequest
   poller_group_id := pollerGroupId
   identity := runtime.identity
   worker_instance_key := runtime.workerInstanceKey
+  worker_control_task_queue := workerControlTaskQueue runtime
   task_queue_metadata := runtime.taskQueueActivitiesPerSecond.map fun rate => {
     max_tasks_per_second := some { value := rate }
   }
