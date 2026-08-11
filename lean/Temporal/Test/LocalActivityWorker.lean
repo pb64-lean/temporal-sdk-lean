@@ -1016,6 +1016,14 @@ private def testRetryBackoffReleasesAdmission : IO Unit := do
   | .error _ => fail "retried batch task raised"
   expectEq (← attempts.atomically get) #[1, 2]
     "Local Activity retry did not reacquire for its next attempt"
+  let metrics ← admission.heartbeatMetrics
+  expect (metrics.totalProcessed == 3 && metrics.totalFailed == 1 &&
+      metrics.intervalProcessed == 3 && metrics.intervalFailed == 1)
+    "Local Activity admission changed attempt throughput accounting"
+  let nextMetrics ← admission.heartbeatMetrics
+  expect (nextMetrics.totalProcessed == 3 && nextMetrics.totalFailed == 1 &&
+      nextMetrics.intervalProcessed == 0 && nextMetrics.intervalFailed == 0)
+    "Local Activity heartbeat did not consume only interval throughput"
   let settled ← admission.snapshot
   expect (settled.valid && settled.activeLeaseIds.isEmpty &&
       settled.waiterTickets.isEmpty)

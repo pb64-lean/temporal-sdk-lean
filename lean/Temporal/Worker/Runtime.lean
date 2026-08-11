@@ -5561,6 +5561,9 @@ private def workerHeartbeat
     | none => pure none
     | some admission => some <$> admission.snapshot
   let localActivity ← localActivity
+  let localActivityTaskMetrics ← match runtime.localActivityAdmission with
+    | none => pure {}
+    | some admission => admission.heartbeatMetrics
   let workflowCacheSize ← match runtime.workflowCache with
     | none => pure 0
     | some cache => do
@@ -5674,6 +5677,12 @@ private def workerHeartbeat
       current_used_slots := boundedInt32 snapshot.activeLeaseIds.size
       slot_supplier_kind := runtime.localActivitySlotSupplier.map (·.kind) |>.getD
         "Fixed"
+      total_processed_tasks := boundedInt32 localActivityTaskMetrics.totalProcessed
+      total_failed_tasks := boundedInt32 localActivityTaskMetrics.totalFailed
+      last_interval_processed_tasks :=
+        boundedInt32 localActivityTaskMetrics.intervalProcessed
+      last_interval_failure_tasks :=
+        boundedInt32 localActivityTaskMetrics.intervalFailed
     }
     nexus_task_slots_info := some {
       current_available_slots := nexusAvailable

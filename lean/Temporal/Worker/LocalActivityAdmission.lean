@@ -34,6 +34,14 @@ structure Snapshot where
   closing : Bool
 deriving BEq, Repr
 
+/-- Process-lifetime and since-heartbeat Local Activity attempt counters. -/
+structure MetricsSnapshot where
+  totalProcessed : Nat := 0
+  totalFailed : Nat := 0
+  intervalProcessed : Nat := 0
+  intervalFailed : Nat := 0
+deriving BEq, Repr
+
 namespace Snapshot
 
 private def unique (values : Array Nat) : Bool :=
@@ -103,6 +111,7 @@ structure Admission where
   private slotSupplier : Option Temporal.Worker.SlotSupplier.Supplier
   private taskQueue : String
   private workerIdentity : String
+  private metrics : IO.Ref MetricsSnapshot
 
 /-- Exact authority for one counted Local Activity execution slot. -/
 structure Lease where
@@ -242,7 +251,7 @@ def create
     else
       pure (.ok (.mk capacity
         (← Std.Mutex.new state) (← IO.mkRef ()) (← IO.Promise.new) rateLimiter
-        slotSupplier taskQueue workerIdentity))
+        slotSupplier taskQueue workerIdentity (← IO.mkRef {})))
 
 /-- Capability identity without exposing the mutex or rendering local state. -/
 def same (left right : Admission) : BaseIO Bool :=
@@ -252,6 +261,11 @@ def same (left right : Admission) : BaseIO Bool :=
 def snapshot (admission : Admission) : IO Snapshot :=
   admission.state.atomically do
     pure (← get).snapshot
+
+/-- Atomically snapshot cumulative counters and consume the current interval. -/
+def heartbeatMetrics (admission : Admission) : IO MetricsSnapshot :=
+  admission.metrics.modifyGet fun snapshot =>
+    (snapshot, { snapshot with intervalProcessed := 0, intervalFailed := 0 })
 
 private def begin (admission : Admission) : IO AcquireDecision := do
   let wake ← Temporal.Cancellation.create
@@ -569,6 +583,19 @@ namespace Lease
 /-- Atomically release this lease's exact counted capacity. -/
 def release (lease : Lease) : IO (Except Error Unit) :=
   releaseLease lease
+
+/-- Release one executed attempt and publish its terminal outcome exactly once. -/
+def releaseProcessed (lease : Lease) (failed : Bool) : IO (Except Error Unit) := do
+  let result ← releaseLease lease
+  match result with
+  | .ok () => lease.admission.metrics.modify fun snapshot => {
+        totalProcessed := snapshot.totalProcessed + 1
+        totalFailed := snapshot.totalFailed + if failed then 1 else 0
+        intervalProcessed := snapshot.intervalProcessed + 1
+        intervalFailed := snapshot.intervalFailed + if failed then 1 else 0
+      }
+  | .error _ => pure ()
+  pure result
 
 end Lease
 

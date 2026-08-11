@@ -654,25 +654,29 @@ private def acquireAttemptLease
   | .error error => pure (.error (admissionError error))
 
 /-- Run one admitted attempt and release its exact lease on every exit path. -/
+private def attemptDispatchFailed : Except Error AttemptDispatch → Bool
+  | .ok (.waited (.body (.succeeded _) _ _)) => false
+  | _ => true
+
 private def withAttemptLease
     (lease : Option Temporal.Worker.LocalActivityAdmission.Lease)
-    (action : IO (Except Error α)) : IO (Except Error α) := do
+    (action : IO (Except Error AttemptDispatch)) :
+    IO (Except Error AttemptDispatch) := do
   let some lease := lease | return ← action
-  let releaseFailed ← IO.mkRef false
-  let result ←
-    try
-      action
-    finally
-      try
-        match ← lease.release with
-        | .ok () => pure ()
-        | .error _ => releaseFailed.set true
-      catch _ =>
-        releaseFailed.set true
-  if ← releaseFailed.get then
-    pure (.error .admissionFailure)
-  else
-    pure result
+  let outcome : Except IO.Error (Except Error AttemptDispatch) ← try
+    pure (Except.ok (← action))
+  catch error => pure (Except.error error)
+  let failed := match outcome with
+    | .ok result => attemptDispatchFailed result
+    | .error _ => true
+  let released : Except Temporal.Worker.LocalActivityAdmission.Error Unit ← try
+    lease.releaseProcessed failed
+  catch _ => pure (Except.error .closed)
+  match released with
+  | .error _ => pure (.error .admissionFailure)
+  | .ok () => match outcome with
+      | .ok result => pure result
+      | .error error => throw error
 
 private def joinBody
     (task : Task (Except IO.Error AttemptResult)) : IO AttemptResult := do
