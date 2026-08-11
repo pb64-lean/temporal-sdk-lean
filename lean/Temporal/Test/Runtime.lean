@@ -8810,6 +8810,12 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
     {
       workerHostName := pure "host-1"
       workerProcessId := pure 42
+      workerSystemInfo := pure {
+        name := "Linux"
+        release := "6.1-test"
+        version := "test-kernel"
+        machine := "x86_64"
+      }
       reportWorkerHeartbeatFailure := fun detail => reports.modify (·.push detail)
     }
     (workerHeartbeatsSupported := true)
@@ -8834,7 +8840,11 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
   expect (request.«namespace» == "default" && request.identity == "worker-1" &&
       request.resource_id == "worker-1" && request.worker_heartbeat.size == 1)
     "Worker heartbeat changed its canonical request ownership"
-  let heartbeat := request.worker_heartbeat[0]!
+  let some heartbeat := requests.findSome? fun request =>
+      request.worker_heartbeat.find? fun heartbeat =>
+        heartbeat.activity_poller_info.any
+          (·.last_successful_poll_time.isSome)
+    | fail "Worker heartbeat never published Activity poll success"
   expect (heartbeat.worker_instance_key == "instance-1" &&
       heartbeat.worker_identity == "worker-1" &&
       heartbeat.host_info.any (fun host =>
@@ -8845,7 +8855,6 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       heartbeat.sdk_version == Temporal.Worker.Capabilities.sdkVersion &&
       heartbeat.status == .WORKER_STATUS_RUNNING &&
       heartbeat.start_time.isSome && heartbeat.heartbeat_time.isSome &&
-      heartbeat.elapsed_since_last_heartbeat.isNone &&
       heartbeat.total_sticky_cache_hit == 0 &&
       heartbeat.total_sticky_cache_miss == 0 &&
       heartbeat.current_sticky_cache_size == 0 &&
@@ -8855,8 +8864,15 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       heartbeat.environment.any fun environment =>
         environment.runtimes.size == 1 &&
           environment.runtimes[0]!.type == .RUNTIME_TYPE_NATIVE &&
-          environment.runtimes[0]!.version == Lean.versionString)
+          environment.runtimes[0]!.version == Lean.versionString &&
+          match environment.platform.bind (·.variant) with
+          | some (.linux linux) =>
+              linux.version == "6.1-test" &&
+                linux.architecture == .ARCHITECTURE_AMD64
+          | _ => false)
     "Worker heartbeat changed its identity or SDK envelope"
+  expect requests[0]!.worker_heartbeat[0]!.elapsed_since_last_heartbeat.isNone
+    "initial Worker heartbeat unexpectedly reported a prior interval"
   expect (requests[1]!.worker_heartbeat[0]!.elapsed_since_last_heartbeat.isSome)
     "successive Worker heartbeat omitted elapsed time"
   expect (heartbeat.activity_task_slots_info.any fun slots =>

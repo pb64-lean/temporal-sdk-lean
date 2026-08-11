@@ -965,6 +965,9 @@ structure Effects where
   workerHostName : IO String := Std.Async.System.getHostName
   /-- Process identity sampled for canonical Worker heartbeat visibility. -/
   workerProcessId : IO UInt32 := do pure (← IO.Process.getPID)
+  /-- Operating-system identity sampled for canonical Worker environment visibility. -/
+  workerSystemInfo : IO Std.Async.System.OSInfo :=
+    Std.Async.System.getSystemInfo
   /--
   Observation before a configured Workflow poller publishes its readiness.
   Production is inert; deterministic ownership tests may gate one indexed
@@ -5345,6 +5348,39 @@ private def pollerCount
       let snapshot ← controller.snapshot
       pure snapshot.desired
 
+private def workerArchitecture
+    (machine : String) :
+    _root_.temporal.api.worker.v1.EnvironmentInfo.Architecture :=
+  match machine.toLower with
+  | "x86_64" | "amd64" => .ARCHITECTURE_AMD64
+  | "aarch64" | "arm64" => .ARCHITECTURE_ARM64
+  | _ => .ARCHITECTURE_UNSPECIFIED
+
+private def workerPlatform?
+    (info : Std.Async.System.OSInfo) : Option
+      _root_.temporal.api.worker.v1.EnvironmentInfo.Platform :=
+  let architecture := workerArchitecture info.machine
+  match info.name.toLower with
+  | "linux" => some {
+      variant := some (.linux {
+        version := info.release
+        architecture
+      })
+    }
+  | "darwin" | "macos" => some {
+      variant := some (.macos {
+        version := info.release
+        architecture
+      })
+    }
+  | "windows_nt" | "windows" => some {
+      variant := some (.windows {
+        version := info.release
+        architecture
+      })
+    }
+  | _ => none
+
 private def workerHeartbeat
     (runtime : Runtime) (activities : ActivitySupervisor)
     (previousHeartbeatTime : Option _root_.google.protobuf.Timestamp := none)
@@ -5355,6 +5391,9 @@ private def workerHeartbeat
   let processId ← try
       toString <$> runtime.effects.workerProcessId
     catch _ => pure ""
+  let platform ← try
+      workerPlatform? <$> runtime.effects.workerSystemInfo
+    catch _ => pure none
   let activity ← activities.snapshot
   let localActivity := match runtime.localActivityAdmission with
     | none => pure none
@@ -5490,6 +5529,7 @@ private def workerHeartbeat
         type := .RUNTIME_TYPE_NATIVE
         version := Lean.versionString
       }]
+      platform
     }
   }
 
