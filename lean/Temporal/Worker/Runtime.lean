@@ -236,6 +236,28 @@ structure ActivityContext where
     Option Payloads →
       IO (Except Error Unit)
 
+namespace ActivityContext
+
+/-- Whether the server supplied heartbeat details from an earlier attempt. -/
+def hasHeartbeatDetails (context : ActivityContext) : Bool :=
+  context.task.heartbeat_details.isSome
+
+/-- Decode heartbeat details retained by the server for this Activity attempt. -/
+def getHeartbeatDetails
+    (context : ActivityContext) (codec : Temporal.Payloads.Codec α) :
+    Except Temporal.Payloads.Error (Option α) :=
+  match context.task.heartbeat_details with
+  | none => pure none
+  | some details => some <$> codec.decode details
+
+/-- Encode and record one typed heartbeat value through this Activity owner. -/
+def recordHeartbeat
+    (context : ActivityContext) (codec : Temporal.Payloads.Codec α) (value : α) :
+    IO (Except Error Unit) :=
+  context.heartbeat (some (codec.encode value))
+
+end ActivityContext
+
 /-- The poller capabilities enabled for one worker runtime. -/
 inductive PollerMode where
   | workflowAndActivity

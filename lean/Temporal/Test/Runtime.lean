@@ -6934,6 +6934,47 @@ private def registryContext
       pure (.ok ())
   }
 
+private def testActivityContextHeartbeatDetails : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let recorded ← IO.mkRef (none : Option (Option EnvelopePayloads))
+  let codec : Temporal.Payloads.Codec String := {
+    encode := echoInput
+    decode := echoDecode
+  }
+  let baseTask := registryTask "EchoActivity"
+  let context ← registryContext baseTask shutdown (← IO.mkRef 0)
+  expect (!context.hasHeartbeatDetails)
+    "an Activity without retry details reported heartbeat details"
+  match context.getHeartbeatDetails codec with
+  | .ok none => pure ()
+  | _ => fail "an Activity without retry details decoded a value"
+  let retryContext := { context with
+    task := { baseTask with heartbeat_details := some (echoInput "checkpoint") }
+    heartbeat := fun details => do
+      recorded.set (some details)
+      pure (.ok ())
+  }
+  expect retryContext.hasHeartbeatDetails
+    "retry heartbeat details were not detected"
+  match retryContext.getHeartbeatDetails codec with
+  | .ok (some "checkpoint") => pure ()
+  | _ => fail "retry heartbeat details did not use the supplied codec"
+  match ← retryContext.recordHeartbeat codec "next-checkpoint" with
+  | .error error => fail s!"typed Activity heartbeat failed: {repr error}"
+  | .ok () => pure ()
+  match ← recorded.get with
+  | some (some details) =>
+      match echoDecode details with
+      | .ok "next-checkpoint" => pure ()
+      | _ => fail "typed Activity heartbeat changed its encoded details"
+  | _ => fail "typed Activity heartbeat omitted its encoded details"
+  let malformed := { retryContext with
+    task := { baseTask with heartbeat_details := some {} }
+  }
+  match malformed.getHeartbeatDetails codec with
+  | .error _ => pure ()
+  | .ok _ => fail "malformed retry heartbeat details were accepted"
+
 private def replyDocument
     (reply : Temporal.Worker.Runtime.ActivityReply) : IO String := do
   match reply with
@@ -8404,6 +8445,7 @@ def main : IO Unit := do
   testCloseDuringReconnectDelayStopsRebuilding
   testStartupGenerationFailureFailsStartSynchronously
   testConnectionAuthorityRebindsQueueAndIdentity
+  testActivityContextHeartbeatDetails
   testRegistryRegistrationIsUnambiguous
   testRegistrySharedDefinitionUsesExactContract
   testRegistryAsyncDefinitionTransfersExactToken
