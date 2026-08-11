@@ -8135,6 +8135,77 @@ private def testActivityOnlyTopologyAndTaskLocalContinuation : IO Unit := do
   expect (completions[0]!.task_token == good.task_token)
     "the valid Activity successor changed its opaque task token"
 
+/-- Standalone Activities intentionally carry no Workflow execution or type. -/
+private def testStandaloneActivityTaskUsesOrdinaryWorker : IO Unit := do
+  let delivered ← IO.mkRef false
+  let handlerCalls ← IO.mkRef (0 : Nat)
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let completions ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
+  let standalone := {
+    activityTask with
+    task_token := ByteArray.mk #[0xb1, 0x00, 0xff, 0xb2]
+    workflow_namespace := "default"
+    workflow_execution := none
+    workflow_type := none
+    activity_type := some { name := "EchoActivity" }
+    activity_id := "standalone-activity"
+    activity_run_id := "standalone-run"
+    input := some (echoInput "standalone")
+  }
+  let base := baseService
+    (fun cancellation _ => do
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled))
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some standalone))
+      else
+        repolled.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+  let service : Service := {
+    base with
+    completeActivityTask := fun request => do
+      completions.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let registry := Temporal.Worker.Runtime.Registry.empty
+    (livenessEffects := fastLiveness)
+  let some registry := registry.register? "EchoActivity" echoDecode echoEncode
+      (fun value context _ => do
+        handlerCalls.modify (· + 1)
+        expect (context.task.workflow_execution.isNone &&
+            context.task.workflow_type.isNone &&
+            context.task.activity_run_id == "standalone-run")
+          "standalone Activity handler observed fabricated Workflow identity"
+        pure (.ok (value ++ "-done")))
+    | fail "standalone Activity registration was rejected"
+  let configured := Temporal.Worker.Runtime.Runtime.createForTest service
+    "default" "queue-1" "worker-1"
+    (Temporal.Worker.Runtime.Handlers.ofActivityRegistry registry)
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"standalone Activity worker failed: {repr error}"
+  awaitSignal settled
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"standalone Activity worker close failed: {repr error}"
+  expectEq (← handlerCalls.get) 1
+    "standalone Activity did not execute exactly once"
+  let requests ← completions.get
+  expectEq requests.size 1
+    "standalone Activity did not settle exactly once"
+  expect (requests[0]!.task_token == standalone.task_token &&
+      requests[0]!.resource_id == "standalone-activity" &&
+      requests[0]!.«namespace» == "default")
+    "standalone Activity settlement lost token or Activity resource routing"
+
 /-- A Workflow-only runtime owns no Activity poll task and advertises exactly
 the SDK metadata supported by its completion path. -/
 private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
@@ -8341,6 +8412,7 @@ def main : IO Unit := do
   testRegistryFailureRetainsLatestHeartbeatDetails
   testRegistryUnknownTypeSettlesExactTokenThroughRuntime
   testActivityOnlyTopologyAndTaskLocalContinuation
+  testStandaloneActivityTaskUsesOrdinaryWorker
   testWorkflowOnlyTopologyAndCompletionMetadata
   IO.println "Temporal worker supervisor tests passed"
 

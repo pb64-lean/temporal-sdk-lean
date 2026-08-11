@@ -2,6 +2,7 @@ import Temporal.Client.AsyncActivityHandle
 import Temporal.Client.ExactStart
 import Temporal.Client.Interceptor
 import Temporal.Client.WorkflowHandle
+import Temporal.Activity
 import Temporal.Workflow.Definition
 
 /-!
@@ -58,6 +59,20 @@ abbrev WorkflowIdReusePolicy :=
 abbrev WorkflowIdConflictPolicy :=
   _root_.temporal.api.enums.v1.WorkflowIdConflictPolicy
 abbrev OnConflictOptions := _root_.temporal.api.workflow.v1.OnConflictOptions
+abbrev ActivityOnConflictOptions :=
+  _root_.temporal.api.common.v1.OnConflictOptions
+abbrev ActivityIdReusePolicy :=
+  _root_.temporal.api.enums.v1.ActivityIdReusePolicy
+abbrev ActivityIdConflictPolicy :=
+  _root_.temporal.api.enums.v1.ActivityIdConflictPolicy
+abbrev ActivityExecutionInfo :=
+  _root_.temporal.api.activity.v1.ActivityExecutionInfo
+abbrev ActivityExecutionDescription :=
+  Temporal.WorkflowClient.DescribeActivityExecutionResponse
+abbrev ListActivityExecutionsResponse :=
+  Temporal.WorkflowClient.ListActivityExecutionsResponse
+abbrev CountActivityExecutionsResponse :=
+  Temporal.WorkflowClient.CountActivityExecutionsResponse
 
 inductive Field where
   | temporalNamespace
@@ -71,6 +86,8 @@ inductive Field where
   | scheduleId
   | workerDeploymentName
   | workerBuildId
+  | activityType
+  | activityId
 deriving BEq, DecidableEq, Repr
 
 /-- Duration-bearing fields whose wire values are validated before Start. -/
@@ -81,6 +98,11 @@ inductive DurationField where
   | workflowStartDelay
   | retryInitialInterval
   | retryMaximumInterval
+  | activityScheduleToCloseTimeout
+  | activityScheduleToStartTimeout
+  | activityStartToCloseTimeout
+  | activityHeartbeatTimeout
+  | activityStartDelay
 deriving BEq, DecidableEq, Repr
 
 /-- Invalid combinations or scalar values in a typed Workflow Start. -/
@@ -123,10 +145,17 @@ inductive Error where
   | invalidWorkerDeploymentPageSize (pageSize : Nat)
   | invalidWorkerDeploymentPageLimit (maximumPages : Nat)
   | workerDeploymentPageLimitExceeded (maximumPages : Nat)
+  | invalidActivityPageSize (pageSize : Nat)
+  | invalidActivityPageLimit (maximumPages : Nat)
+  | activityPageLimitExceeded (maximumPages : Nat)
+  | invalidActivityOptions (detail : String)
+  | invalidActivityOutcome
+  | activityFailureDecoding (error : Temporal.Failure.Error)
   | invalidScheduleWorkflowReusePolicy (value : Int32)
   | visibility (error : ClientError)
   | schedule (error : ClientError)
   | workerDeployment (error : ClientError)
+  | activity (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
@@ -206,6 +235,71 @@ structure WorkflowOptions where
   links : Array Link := #[]
   versioningOverride : Option VersioningOverride := none
   priority : Option Priority := none
+
+/-- Typed configuration for a namespace-scoped standalone Activity execution. -/
+structure StandaloneActivityOptions where
+  activityId : String
+  taskQueue : Option String := none
+  scheduleToCloseTimeout : Option Duration := none
+  scheduleToStartTimeout : Option Duration := none
+  startToCloseTimeout : Option Duration := none
+  heartbeatTimeout : Option Duration := none
+  retryPolicy : Option RetryPolicy := none
+  searchAttributes : Option SearchAttributes := none
+  header : Option Header := none
+  userMetadata : Option UserMetadata := none
+  priority : Option Priority := none
+  completionCallbacks : Array Callback := #[]
+  links : Array Link := #[]
+  idReusePolicy : ActivityIdReusePolicy :=
+    .ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE
+  idConflictPolicy : ActivityIdConflictPolicy :=
+    .ACTIVITY_ID_CONFLICT_POLICY_FAIL
+  onConflictOptions : Option ActivityOnConflictOptions := none
+  startDelay : Option Duration := none
+
+/-- Exact identity of one standalone Activity run. -/
+structure StandaloneActivityIdentity where
+  temporalNamespace : String
+  activityId : String
+  runId : String
+deriving BEq, Repr
+
+/-- Terminal outcome returned by `PollActivityExecution`. -/
+inductive StandaloneActivityOutcome (Output : Type) where
+  | completed (result : Output)
+  | failed (failure : Temporal.Failure.View) (retryState : Int32)
+
+/-- Exact-run standalone Activity capability returned by typed Start. -/
+structure StandaloneActivityHandle (Output : Type) where
+  private mk ::
+  identity : StandaloneActivityIdentity
+  private service : Service
+  private clientIdentity : String
+  private requestIds : RequestIdGenerator
+  private converter : Temporal.PayloadCodec.DataConverter Output
+
+/-- Validated response evidence from one standalone Activity Start. -/
+structure StandaloneActivityStart (Output : Type) where
+  handle : StandaloneActivityHandle Output
+  started : Bool
+  link : Option Link
+
+inductive StandaloneActivityStartResult (Output : Type) where
+  | confirmed (start : StandaloneActivityStart Output)
+  /-- The exact immutable request remains caller custody after ambiguity. -/
+  | uncertain (request : Temporal.WorkflowClient.StartActivityExecutionRequest)
+
+/-- Options for one standalone Activity visibility page. -/
+structure ActivityListPageOptions where
+  query : String := ""
+  pageSize : Nat := 0
+deriving BEq, Repr
+
+/-- Bounded standalone Activity visibility collection. -/
+structure ActivityListOptions extends ActivityListPageOptions where
+  maximumPages : Nat := 1024
+deriving BEq, Repr
 
 /--
 Typed options for an atomic Signal-With-Start. The canonical RPC supports the
@@ -451,6 +545,43 @@ def validate (options : WorkflowOptions) : Except Error Unit := do
     throw (.invalidWorkflowOptions .cronScheduleWithStartDelay)
 
 end WorkflowOptions
+
+namespace StandaloneActivityOptions
+
+def validate (options : StandaloneActivityOptions) : Except Error Unit := do
+  let durations := #[
+    (DurationField.activityScheduleToCloseTimeout,
+      options.scheduleToCloseTimeout),
+    (.activityScheduleToStartTimeout, options.scheduleToStartTimeout),
+    (.activityStartToCloseTimeout, options.startToCloseTimeout),
+    (.activityHeartbeatTimeout, options.heartbeatTimeout),
+    (.activityStartDelay, options.startDelay)
+  ]
+  for (field, duration) in durations do
+    WorkflowOptions.validateDuration field duration
+  if options.scheduleToCloseTimeout.isNone &&
+      options.startToCloseTimeout.isNone then
+    throw (.invalidActivityOptions
+      "schedule-to-close or start-to-close timeout is required")
+  WorkflowOptions.validateRetryPolicy options.retryPolicy
+  WorkflowOptions.validatePriority options.priority
+  WorkflowOptions.validateCallbacks options.completionCallbacks
+  WorkflowOptions.validateSearchAttributes options.searchAttributes
+  let reuse := options.idReusePolicy
+  unless reuse == .ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE ||
+      reuse == .ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY ||
+      reuse == .ACTIVITY_ID_REUSE_POLICY_REJECT_DUPLICATE do
+    throw (.invalidActivityOptions "unsupported Activity ID reuse policy")
+  let conflict := options.idConflictPolicy
+  unless conflict == .ACTIVITY_ID_CONFLICT_POLICY_FAIL ||
+      conflict == .ACTIVITY_ID_CONFLICT_POLICY_USE_EXISTING do
+    throw (.invalidActivityOptions "unsupported Activity ID conflict policy")
+  if options.onConflictOptions.isSome &&
+      conflict != .ACTIVITY_ID_CONFLICT_POLICY_USE_EXISTING then
+    throw (.invalidActivityOptions
+      "on-conflict options require USE_EXISTING")
+
+end StandaloneActivityOptions
 
 namespace UpdateWithStartOptions
 
@@ -1012,9 +1143,10 @@ private def validateUpdateWithStart
   validateUpdateText .requestId updateOptions.requestId
   pure taskQueue
 
-private def nextRequestId (client : Client) : IO (Except Error String) := do
+private def nextRequestIdFrom
+    (generator : RequestIdGenerator) : IO (Except Error String) := do
   let generated : Except Error String ← try
-    pure (.ok (← client.requestIds.next) : Except Error String)
+    pure (.ok (← generator.next) : Except Error String)
   catch _ =>
     pure (.error .requestIdGeneration : Except Error String)
   match generated with
@@ -1023,6 +1155,9 @@ private def nextRequestId (client : Client) : IO (Except Error String) := do
       match Config.validateField .requestId requestId with
       | .ok () => pure (.ok requestId)
       | .error error => pure (.error error)
+
+private def nextRequestId (client : Client) : IO (Except Error String) :=
+  nextRequestIdFrom client.requestIds
 
 private def zeroDuration : Duration := {}
 
@@ -1349,6 +1484,8 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .invalidCountRequest
   | .invalidScheduleRequest
   | .invalidWorkerDeploymentRequest
+  | .invalidActivityRequest
+  | .invalidActivityResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false
@@ -1372,6 +1509,246 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .transport .responseDecoding
   | .transport .callActionFailed
   | .transport .cleanupUncertain => true
+
+private def activityStartMayHaveCommitted : ClientError → Bool
+  | .invalidActivityResponse => true
+  | .transport (.rpc status _) =>
+      status.code == .cancelled || status.code == .unknown ||
+      status.code == .deadlineExceeded || status.code == .resourceExhausted ||
+      status.code == .aborted || status.code == .internal ||
+      status.code == .unavailable || status.code == .dataLoss
+  | .transport .actionFailed
+  | .transport .localDeadlineExceeded
+  | .transport .ownerCancelled
+  | .transport .supervisorInvariant
+  | .transport .responseDecoding
+  | .transport .callActionFailed
+  | .transport .cleanupUncertain => true
+  | _ => false
+
+private def standaloneActivityRequest
+    (client : Client)
+    (activity : Temporal.Activity.Definition Input Output)
+    (input : Input)
+    (options : StandaloneActivityOptions)
+    (taskQueue requestId : String) :
+    Except Error Temporal.WorkflowClient.StartActivityExecutionRequest := do
+  let encoded ← activity.inputConverter.encode input
+    |>.mapError Error.payloadCodec
+  pure {
+    «namespace» := client.config.temporalNamespace
+    identity := client.config.identity
+    request_id := requestId
+    activity_id := options.activityId
+    activity_type := some { name := activity.name }
+    task_queue := some {
+      name := taskQueue
+      kind := Temporal.Proto.taskQueueKindNormal
+    }
+    schedule_to_close_timeout := options.scheduleToCloseTimeout
+    schedule_to_start_timeout := options.scheduleToStartTimeout
+    start_to_close_timeout := options.startToCloseTimeout
+    heartbeat_timeout := options.heartbeatTimeout
+    retry_policy := options.retryPolicy
+    input := some encoded
+    id_reuse_policy := options.idReusePolicy
+    id_conflict_policy := options.idConflictPolicy
+    search_attributes := options.searchAttributes
+    header := options.header
+    user_metadata := options.userMetadata
+    priority := options.priority
+    completion_callbacks := options.completionCallbacks
+    links := options.links
+    on_conflict_options := options.onConflictOptions
+    start_delay := options.startDelay
+  }
+
+private def standaloneActivityHandle
+    (client : Client)
+    (activityId runId : String)
+    (converter : Temporal.PayloadCodec.DataConverter Output) :
+    StandaloneActivityHandle Output :=
+  .mk {
+    temporalNamespace := client.config.temporalNamespace
+    activityId
+    runId
+  } client.service client.config.identity client.requestIds converter
+
+/-- Start a typed namespace-scoped Activity and return an exact-run handle. -/
+def startStandaloneActivity
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (activity : Temporal.Activity.Definition Input Output)
+    (input : Input)
+    (options : StandaloneActivityOptions) :
+    IO (Except Error (StandaloneActivityStartResult Output)) := do
+  match Config.validateField .activityType activity.name with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match Config.validateField .activityId options.activityId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let taskQueue := options.taskQueue.getD client.config.defaultTaskQueue
+  match Config.validateField .taskQueue taskQueue with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match options.validate with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let requestId ← match ← client.nextRequestId with
+    | .ok requestId => pure requestId
+    | .error error => return .error error
+  let request ← match standaloneActivityRequest client activity input options
+      taskQueue requestId with
+    | .ok request => pure request
+    | .error error => return .error error
+  match ← client.service.startActivityExecution cancellation request with
+  | .ok response =>
+      let handle := standaloneActivityHandle client options.activityId
+        response.run_id activity.outputConverter
+      pure (.ok (.confirmed {
+        handle
+        started := response.started
+        link := response.link
+      }))
+  | .error error =>
+      if activityStartMayHaveCommitted error then
+        pure (.ok (.uncertain request))
+      else
+        pure (.error (.activity error))
+
+/-- Replay exactly the immutable request retained by an uncertain Activity Start. -/
+def replayStandaloneActivityStart
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (activity : Temporal.Activity.Definition Input Output)
+    (request : Temporal.WorkflowClient.StartActivityExecutionRequest) :
+    IO (Except Error (StandaloneActivityStartResult Output)) := do
+  unless request.«namespace» == client.config.temporalNamespace &&
+      request.identity == client.config.identity &&
+      request.activity_type.any (·.name == activity.name) do
+    return .error (.invalidActivityOptions "retained Start request mismatch")
+  match ← client.service.startActivityExecution cancellation request with
+  | .ok response =>
+      pure (.ok (.confirmed {
+        handle := standaloneActivityHandle client request.activity_id
+          response.run_id activity.outputConverter
+        started := response.started
+        link := response.link
+      }))
+  | .error error =>
+      if activityStartMayHaveCommitted error then pure (.ok (.uncertain request))
+      else pure (.error (.activity error))
+
+end Client
+
+namespace StandaloneActivityHandle
+
+def describe
+    (handle : StandaloneActivityHandle Output)
+    (cancellation : Temporal.Cancellation)
+    (includeInput := false) (includeOutcome := false)
+    (includeHeartbeatDetails := false) (includeLastFailure := false) :
+    IO (Except Error ActivityExecutionDescription) := do
+  match ← handle.service.describeActivityExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      activity_id := handle.identity.activityId
+      run_id := handle.identity.runId
+      include_input := includeInput
+      include_outcome := includeOutcome
+      include_heartbeat_details := includeHeartbeatDetails
+      include_last_failure := includeLastFailure
+    } with
+  | .error error => pure (.error (.activity error))
+  | .ok response =>
+      if response.run_id != handle.identity.runId ||
+          !response.info.any (fun info =>
+            info.activity_id == handle.identity.activityId &&
+              info.run_id == handle.identity.runId) then
+        pure (.error .invalidActivityOutcome)
+      else pure (.ok response)
+
+def result
+    (handle : StandaloneActivityHandle Output)
+    (cancellation : Temporal.Cancellation)
+    (failureLimits : Temporal.Failure.Limits := Temporal.Failure.defaultLimits) :
+    IO (Except Error (StandaloneActivityOutcome Output)) := do
+  match ← handle.service.pollActivityExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      activity_id := handle.identity.activityId
+      run_id := handle.identity.runId
+    } with
+  | .error error => pure (.error (.activity error))
+  | .ok response =>
+      if response.run_id != handle.identity.runId then
+        return .error .invalidActivityOutcome
+      let some outcome := response.outcome
+        | return .error .invalidActivityOutcome
+      match outcome.value with
+      | some (.result payloads) =>
+          match handle.converter.decode payloads with
+          | .ok output => pure (.ok (.completed output))
+          | .error error => pure (.error (.payloadCodec error))
+      | some (.failure wire) =>
+          match Temporal.Failure.fromWire wire failureLimits with
+          | .ok failure => pure (.ok (.failed failure outcome.retry_state.toInt32))
+          | .error error => pure (.error (.activityFailureDecoding error))
+      | none => pure (.error .invalidActivityOutcome)
+
+private def controlRequestId
+    (handle : StandaloneActivityHandle Output) : IO (Except Error String) :=
+  Client.nextRequestIdFrom handle.requestIds
+
+def requestCancel
+    (handle : StandaloneActivityHandle Output)
+    (cancellation : Temporal.Cancellation) (reason : String := "") :
+    IO (Except Error Unit) := do
+  let requestId ← match ← controlRequestId handle with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← handle.service.requestCancelActivityExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      activity_id := handle.identity.activityId
+      run_id := handle.identity.runId
+      identity := handle.clientIdentity
+      request_id := requestId
+      reason
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.activity error))
+
+def terminate
+    (handle : StandaloneActivityHandle Output)
+    (cancellation : Temporal.Cancellation) (reason : String := "") :
+    IO (Except Error Unit) := do
+  let requestId ← match ← controlRequestId handle with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← handle.service.terminateActivityExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      activity_id := handle.identity.activityId
+      run_id := handle.identity.runId
+      identity := handle.clientIdentity
+      request_id := requestId
+      reason
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.activity error))
+
+def delete
+    (handle : StandaloneActivityHandle Output)
+    (cancellation : Temporal.Cancellation) : IO (Except Error Unit) := do
+  match ← handle.service.deleteActivityExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      activity_id := handle.identity.activityId
+      run_id := handle.identity.runId
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.activity error))
+
+end StandaloneActivityHandle
+
+namespace Client
 
 /--
 Start one typed Workflow through the exact-start ownership proof.  An
@@ -1888,6 +2265,74 @@ def countWorkflowExecutions
     } with
   | .ok response => pure (.ok response)
   | .error error => pure (.error (.visibility error))
+
+private def activityPageSize (pageSize : Nat) : Except Error Int32 := do
+  if maximumWorkflowListPageSize < pageSize then
+    throw (.invalidActivityPageSize pageSize)
+  pure (Int32.ofInt (Int.ofNat pageSize))
+
+/-- Fetch one canonical standalone Activity visibility page. -/
+def listActivityExecutionsPage
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : ActivityListPageOptions := {})
+    (nextPageToken : ByteArray := ByteArray.empty) :
+    IO (Except Error ListActivityExecutionsResponse) := do
+  let pageSize ← match activityPageSize options.pageSize with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← client.service.listActivityExecutions cancellation {
+      «namespace» := client.config.temporalNamespace
+      page_size := pageSize
+      next_page_token := nextPageToken
+      query := options.query
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.activity error))
+
+private partial def collectActivityExecutionPages
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : ActivityListOptions) (nextPageToken : ByteArray)
+    (pagesFetched : Nat)
+    (accumulated : Array
+      _root_.temporal.api.activity.v1.ActivityExecutionListInfo) :
+    IO (Except Error (Array
+      _root_.temporal.api.activity.v1.ActivityExecutionListInfo)) := do
+  let response ← match ← client.listActivityExecutionsPage cancellation
+      { query := options.query, pageSize := options.pageSize } nextPageToken with
+    | .ok response => pure response
+    | .error error => return .error error
+  let accumulated := accumulated ++ response.executions
+  if response.next_page_token.isEmpty then pure (.ok accumulated)
+  else if options.maximumPages <= pagesFetched + 1 then
+    pure (.error (.activityPageLimitExceeded options.maximumPages))
+  else
+    collectActivityExecutionPages client cancellation options
+      response.next_page_token (pagesFetched + 1) accumulated
+
+/-- Collect a bounded standalone Activity visibility listing. -/
+def listActivityExecutions
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : ActivityListOptions := {}) :
+    IO (Except Error (Array
+      _root_.temporal.api.activity.v1.ActivityExecutionListInfo)) := do
+  if options.maximumPages == 0 then
+    return .error (.invalidActivityPageLimit options.maximumPages)
+  match activityPageSize options.pageSize with
+  | .error error => pure (.error error)
+  | .ok _ =>
+      collectActivityExecutionPages client cancellation options
+        ByteArray.empty 0 #[]
+
+/-- Count standalone Activities matching one visibility query. -/
+def countActivityExecutions
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (query : String := "") : IO (Except Error CountActivityExecutionsResponse) := do
+  match ← client.service.countActivityExecutions cancellation {
+      «namespace» := client.config.temporalNamespace
+      query
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.activity error))
 
 private def schedulePageSize (pageSize : Nat) : Except Error Int32 := do
   if maximumWorkflowListPageSize < pageSize then

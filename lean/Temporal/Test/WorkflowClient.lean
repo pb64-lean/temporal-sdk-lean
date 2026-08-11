@@ -2929,6 +2929,119 @@ private def testScheduleMethodsUseCanonicalTransport : IO Unit := do
     "count:ScheduleId = 'daily'"
   ] "Schedule methods did not use their canonical generated RPC bindings"
 
+private def testStandaloneActivityMethodsUseCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect cancellation.isSome
+        "standalone Activity RPC did not retain caller cancellation"
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes
+        | .error _ => return .error .requestEncoding
+      let response ←
+        if method == Temporal.Proto.startActivityExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.StartActivityExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"start:{request.activity_id}")
+              pure (_root_.temporal.api.workflowservice.v1.StartActivityExecutionResponse.encode {
+                run_id := "run-1", started := true })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.describeActivityExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.DescribeActivityExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"describe:{request.run_id}")
+              pure (_root_.temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode {
+                run_id := "run-1"
+                info := some { activity_id := "activity-1", run_id := "run-1" }
+              })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.pollActivityExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.PollActivityExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"poll:{request.run_id}")
+              pure (_root_.temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode {
+                run_id := "run-1"
+                outcome := some { value := some (.result {}) }
+              })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.listActivityExecutionsMethod then
+          match _root_.temporal.api.workflowservice.v1.ListActivityExecutionsRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"list:{request.page_size}")
+              pure (_root_.temporal.api.workflowservice.v1.ListActivityExecutionsResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.countActivityExecutionsMethod then
+          match _root_.temporal.api.workflowservice.v1.CountActivityExecutionsRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"count:{request.query}")
+              pure (_root_.temporal.api.workflowservice.v1.CountActivityExecutionsResponse.encode { count := 1 })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.requestCancelActivityExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"cancel:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.RequestCancelActivityExecutionResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.terminateActivityExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.TerminateActivityExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"terminate:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.TerminateActivityExecutionResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.deleteActivityExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.DeleteActivityExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"delete:{request.run_id}")
+              pure (_root_.temporal.api.workflowservice.v1.DeleteActivityExecutionResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else return .error .requestEncoding
+      match response with
+      | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+      | .error _ => pure (.error .responseDecoding)
+  }
+  let cancellation ← Temporal.Cancellation.create
+  expectClientOk "standalone Activity Start transport failed" <|
+    WorkflowClient.startActivityExecution client cancellation {
+      «namespace» := "default", identity := "client", request_id := "start-id"
+      activity_id := "activity-1", activity_type := some { name := "Echo" }
+      task_queue := some { name := "queue" }
+    }
+  expectClientOk "standalone Activity Describe transport failed" <|
+    WorkflowClient.describeActivityExecution client cancellation {
+      «namespace» := "default", activity_id := "activity-1", run_id := "run-1"
+    }
+  expectClientOk "standalone Activity Poll transport failed" <|
+    WorkflowClient.pollActivityExecution client cancellation {
+      «namespace» := "default", activity_id := "activity-1", run_id := "run-1"
+    }
+  expectClientOk "standalone Activity List transport failed" <|
+    WorkflowClient.listActivityExecutions client cancellation {
+      «namespace» := "default", page_size := 7
+    }
+  expectClientOk "standalone Activity Count transport failed" <|
+    WorkflowClient.countActivityExecutions client cancellation {
+      «namespace» := "default", query := "Running"
+    }
+  expectClientOk "standalone Activity Cancel transport failed" <|
+    WorkflowClient.requestCancelActivityExecution client cancellation {
+      «namespace» := "default", activity_id := "activity-1", run_id := "run-1"
+      identity := "client", request_id := "cancel-id"
+    }
+  expectClientOk "standalone Activity Terminate transport failed" <|
+    WorkflowClient.terminateActivityExecution client cancellation {
+      «namespace» := "default", activity_id := "activity-1", run_id := "run-1"
+      identity := "client", request_id := "terminate-id"
+    }
+  expectClientOk "standalone Activity Delete transport failed" <|
+    WorkflowClient.deleteActivityExecution client cancellation {
+      «namespace» := "default", activity_id := "activity-1", run_id := "run-1"
+    }
+  expectEq (← calls.get) #[
+    "start:activity-1", "describe:run-1", "poll:run-1", "list:7",
+    "count:Running", "cancel:cancel-id", "terminate:terminate-id",
+    "delete:run-1"
+  ] "standalone Activity methods did not use canonical RPC bindings"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -2954,6 +3067,7 @@ def run : IO Unit := do
   testCloseEnvelopeValidation
   testInvalidResponsesAndPeerStatus
   testScheduleMethodsUseCanonicalTransport
+  testStandaloneActivityMethodsUseCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

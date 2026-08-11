@@ -97,6 +97,10 @@ evidence.
 It also exposes exact-run and opaque-task-token asynchronous Activity handles
 for out-of-band typed heartbeats and terminal completion, failure, or
 cancellation reporting.
+Namespace-scoped standalone Activities use the same typed Activity definition,
+return exact-run lifecycle/result handles, preserve uncertain Start requests,
+and execute through the ordinary Activity Worker without fabricated Workflow
+identity.
 Registered Activity handlers can transfer their opaque task token to such a
 handle without automatic Worker settlement.
 The Client also manages modern Worker Deployments and versions with canonical

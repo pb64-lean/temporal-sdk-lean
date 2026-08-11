@@ -58,6 +58,7 @@ lean_library(
         ":interceptor",
         ":workflow_client",
         ":workflow_handle",
+        "//lean/Temporal:activity",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:payloads",
         "//lean/Temporal:payload_codec",

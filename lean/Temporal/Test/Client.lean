@@ -2280,6 +2280,167 @@ private def testEagerWorkflowStartHandoff : IO Unit := do
   expect ((← replayedTokens.get) == #["eager-workflow-token".toUTF8])
     "eager replay did not transfer the returned token exactly once"
 
+private def testStandaloneActivityLifecycle : IO Unit := do
+  let h ← harness [started "unused"]
+  let starts ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.StartActivityExecutionRequest)
+  let descriptions ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.DescribeActivityExecutionRequest)
+  let polls ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.PollActivityExecutionRequest)
+  let cancels ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.RequestCancelActivityExecutionRequest)
+  let terminations ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.TerminateActivityExecutionRequest)
+  let deletions ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.DeleteActivityExecutionRequest)
+  let listTokens ← IO.mkRef (#[] : Array ByteArray)
+  let listPage ← IO.mkRef 0
+  let service : Service := {
+    h.service with
+    startActivityExecution := fun _ request => do
+      starts.modify (·.push request)
+      pure (.ok {
+        run_id := "activity-run-1"
+        started := true
+        link := some configuredLink
+      })
+    describeActivityExecution := fun _ request => do
+      descriptions.modify (·.push request)
+      pure (.ok {
+        run_id := "activity-run-1"
+        info := some {
+          activity_id := "activity-1"
+          run_id := "activity-run-1"
+          activity_type := some { name := "ExampleActivity" }
+        }
+      })
+    pollActivityExecution := fun _ request => do
+      polls.modify (·.push request)
+      pure (.ok {
+        run_id := "activity-run-1"
+        outcome := some {
+          value := some (.result (resultCodec.encode { summary := "done" }))
+        }
+      })
+    requestCancelActivityExecution := fun _ request => do
+      cancels.modify (·.push request); pure (.ok ())
+    terminateActivityExecution := fun _ request => do
+      terminations.modify (·.push request); pure (.ok ())
+    deleteActivityExecution := fun _ request => do
+      deletions.modify (·.push request); pure (.ok ())
+    listActivityExecutions := fun _ request => do
+      listTokens.modify (·.push request.next_page_token)
+      let page ← listPage.get
+      listPage.set (page + 1)
+      if page == 0 then
+        pure (.ok {
+          executions := #[{ activity_id := "activity-1", run_id := "run-a" }]
+          next_page_token := "next-activity-page".toUTF8
+        })
+      else
+        pure (.ok {
+          executions := #[{ activity_id := "activity-2", run_id := "run-b" }]
+        })
+    countActivityExecutions := fun _ request => do
+      expect (request.«namespace» == "payments" && request.query == "Running")
+        "standalone Activity count changed its scope or query"
+      pure (.ok { count := 2 })
+  }
+  let ids ← generator ["activity-start", "activity-cancel", "activity-terminate"]
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error => fail s!"standalone Activity client failed: {repr error}"
+  let definition : Temporal.Activity.Definition LaunchInput RunResult := {
+    name := "ExampleActivity"
+    inputCodec
+    outputCodec := resultCodec
+  }
+  let cancellation ← Temporal.Cancellation.create
+  let handle ← match ← client.startStandaloneActivity cancellation definition
+      { name := "activity", count := 3 } {
+        activityId := "activity-1"
+        scheduleToCloseTimeout := some (duration 60)
+        heartbeatTimeout := some (duration 10)
+        header := some configuredHeader
+        searchAttributes := some configuredSearchAttributes
+        completionCallbacks := #[configuredCallback]
+        links := #[configuredLink]
+        priority := some configuredPriority
+      } with
+    | .ok (.confirmed confirmation) =>
+        expect (confirmation.started && confirmation.link.isSome)
+          "standalone Activity Start lost disposition or link"
+        pure confirmation.handle
+    | .ok (.uncertain _) => fail "successful standalone Activity Start was uncertain"
+    | .error error => fail s!"standalone Activity Start failed: {repr error}"
+  let startLog ← starts.get
+  expect (startLog.size == 1 && startLog[0]!.request_id == "activity-start" &&
+      startLog[0]!.activity_id == "activity-1" &&
+      startLog[0]!.task_queue.any (·.name == "payments-default") &&
+      startLog[0]!.input.isSome && startLog[0]!.header.isSome &&
+      startLog[0]!.completion_callbacks.size == 1)
+    "typed standalone Activity Start lost canonical configuration"
+  match ← handle.describe cancellation (includeInput := true)
+      (includeHeartbeatDetails := true) with
+  | .ok response =>
+      expect (response.info.any (·.activity_id == "activity-1"))
+        "standalone Activity Describe lost exact identity"
+  | .error error => fail s!"standalone Activity Describe failed: {repr error}"
+  match ← handle.result cancellation with
+  | .ok (.completed result) =>
+      expect (result == { summary := "done" })
+        "standalone Activity result did not use its typed converter"
+  | .ok (.failed _ _) => fail "successful standalone Activity result became failure"
+  | .error error => fail s!"standalone Activity result failed: {repr error}"
+  match ← handle.requestCancel cancellation "stop" with
+  | .ok () => pure () | .error error => fail s!"Activity cancel failed: {repr error}"
+  match ← handle.terminate cancellation "force" with
+  | .ok () => pure () | .error error => fail s!"Activity terminate failed: {repr error}"
+  match ← handle.delete cancellation with
+  | .ok () => pure () | .error error => fail s!"Activity delete failed: {repr error}"
+  expect ((← cancels.get)[0]?.any fun request =>
+      request.run_id == "activity-run-1" && request.request_id == "activity-cancel")
+    "standalone Activity cancellation was not exact-run/idempotent"
+  expect ((← terminations.get)[0]?.any fun request =>
+      request.run_id == "activity-run-1" && request.request_id == "activity-terminate")
+    "standalone Activity termination was not exact-run/idempotent"
+  expect ((← deletions.get)[0]?.any (·.run_id == "activity-run-1"))
+    "standalone Activity deletion was not exact-run"
+  match ← client.listActivityExecutions cancellation {
+      query := "ActivityType = 'ExampleActivity'", maximumPages := 2 } with
+  | .ok executions =>
+      expect (executions.size == 2)
+        "standalone Activity bounded listing lost a page"
+  | .error error => fail s!"standalone Activity listing failed: {repr error}"
+  expect ((← listTokens.get) == #[ByteArray.empty, "next-activity-page".toUTF8])
+    "standalone Activity listing changed its opaque cursor"
+  match ← client.countActivityExecutions cancellation "Running" with
+  | .ok response =>
+      expect (response.count == 2) "Activity count changed"
+  | .error error => fail s!"standalone Activity count failed: {repr error}"
+
+  let ambiguousService : Service := {
+    h.service with
+    startActivityExecution := fun _ _ =>
+      pure (.error (.transport .localDeadlineExceeded))
+  }
+  let ambiguousClient ← match Client.ofService ambiguousService config
+      (← generator ["activity-ambiguous"]).generator with
+    | .ok client => pure client
+    | .error error => fail s!"ambiguous Activity client failed: {repr error}"
+  match ← ambiguousClient.startStandaloneActivity cancellation definition
+      { name := "uncertain", count := 1 } {
+        activityId := "activity-uncertain"
+        startToCloseTimeout := some (duration 10)
+      } with
+  | .ok (.uncertain request) =>
+      expect (request.request_id == "activity-ambiguous" &&
+          request.activity_id == "activity-uncertain")
+        "ambiguous Activity Start did not retain its immutable request"
+  | .ok (.confirmed _) => fail "ambiguous Activity Start was falsely confirmed"
+  | .error error => fail s!"ambiguous Activity Start lost custody: {repr error}"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -2295,6 +2456,7 @@ def run : IO Unit := do
   testCurrentWorkflowHandle
   testWorkerDeploymentManagement
   testEagerWorkflowStartHandoff
+  testStandaloneActivityLifecycle
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

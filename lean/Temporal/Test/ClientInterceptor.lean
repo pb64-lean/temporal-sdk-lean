@@ -247,6 +247,50 @@ private def testAsyncActivityCoverage : IO Unit := do
       "trace:after:Temporal.ClientInterceptor.Operation.cancelActivity:Temporal.ClientInterceptor.Outcome.succeeded",
     ]) "asynchronous Activity calls did not traverse the Client interceptor chain"
 
+private def testStandaloneActivityCoverage : IO Unit := do
+  let starts ← IO.mkRef 0
+  let signals ← IO.mkRef 0
+  let events ← IO.mkRef #[]
+  let service := intercept {
+    baseService starts signals with
+    startActivityExecution := fun _ _ => pure (.ok {})
+    describeActivityExecution := fun _ _ => pure (.ok {})
+    pollActivityExecution := fun _ _ => pure (.ok {})
+    listActivityExecutions := fun _ _ => pure (.ok {})
+    countActivityExecutions := fun _ _ => pure (.ok {})
+    requestCancelActivityExecution := fun _ _ => pure (.ok ())
+    terminateActivityExecution := fun _ _ => pure (.ok ())
+    deleteActivityExecution := fun _ _ => pure (.ok ())
+  } #[recording "trace" events]
+  let cancellation ← Temporal.Cancellation.create
+  expect (← service.startActivityExecution cancellation {}).isOk
+    "intercepted standalone Activity Start lost success"
+  expect (← service.describeActivityExecution cancellation {}).isOk
+    "intercepted standalone Activity Describe lost success"
+  expect (← service.pollActivityExecution cancellation {}).isOk
+    "intercepted standalone Activity Poll lost success"
+  expect (← service.listActivityExecutions cancellation {}).isOk
+    "intercepted standalone Activity List lost success"
+  expect (← service.countActivityExecutions cancellation {}).isOk
+    "intercepted standalone Activity Count lost success"
+  expect (← service.requestCancelActivityExecution cancellation {}).isOk
+    "intercepted standalone Activity Cancel lost success"
+  expect (← service.terminateActivityExecution cancellation {}).isOk
+    "intercepted standalone Activity Terminate lost success"
+  expect (← service.deleteActivityExecution cancellation {}).isOk
+    "intercepted standalone Activity Delete lost success"
+  let observed ← events.get
+  expect (observed.size == 16)
+    "standalone Activity calls did not all traverse both interceptor phases"
+  for operation in #[
+      "startActivityExecution", "describeActivityExecution",
+      "pollActivityExecution", "listActivityExecutions",
+      "countActivityExecutions", "requestCancelActivityExecution",
+      "terminateActivityExecution", "deleteActivityExecution"] do
+    expect (observed.contains
+      s!"trace:before:Temporal.ClientInterceptor.Operation.{operation}")
+      s!"standalone Activity operation {operation} bypassed interception"
+
 def run : IO Unit := do
   testNestedOrdering
   testRejectionAndOuterUnwind
@@ -257,6 +301,7 @@ def run : IO Unit := do
   testDeleteCoverage
   testWorkflowPauseCoverage
   testAsyncActivityCoverage
+  testStandaloneActivityCoverage
   IO.println "Temporal client interceptor tests passed"
 
 end Temporal.Test.ClientInterceptor

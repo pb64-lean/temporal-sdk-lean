@@ -48,6 +48,14 @@ Describe resolves the current execution and first-run fence, result and History
 traversal stay anchored to that exact resolved run, and later lifecycle calls
 use the same current-chain routing as a Start-derived handle. No Start or
 request-ID generation occurs during acquisition.
+The Client can also start namespace-scoped standalone Activities from the
+same shared `Activity.Definition`. `StandaloneActivityOptions` carries the
+canonical timeout, Retry Policy, Header, Search Attribute, callback, Link,
+Priority, delay, and ID-policy fields; ambiguous starts retain their exact
+request for explicit idempotent replay. A successful response yields an
+exact-run typed handle for Describe, result polling, cancellation,
+termination, and deletion. Standalone Activity visibility supports direct
+pages, bounded collection, grouped counts, and opaque cursor preservation.
 Workflow handles pause and unpause exact or current-chain addressed runs with
 caller-owned idempotency request IDs. These canonical requests have no
 first-run fence, so chain-aware current-run routing retains the documented
@@ -197,6 +205,9 @@ chain so replay never performs an external telemetry side effect.
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,
 registration and dispatch, graceful shutdown, and reconnect supervision. The
+same worker accepts canonical standalone Activity tasks, which intentionally
+omit Workflow execution/type fields, and routes heartbeats and terminal
+settlement by Activity resource ID without fabricating Workflow identity. The
 public `Worker.Interceptor.intercept` decorator wraps Workflow Tasks, retained
 sticky-session starts and advancements, direct Queries, and Activities. Its
 before-hooks can reject before application code runs; after-hooks use nested

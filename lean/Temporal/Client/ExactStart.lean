@@ -117,6 +117,8 @@ private def ambiguousStart : ClientError → Bool
   | .invalidCountRequest
   | .invalidScheduleRequest
   | .invalidWorkerDeploymentRequest
+  | .invalidActivityRequest
+  | .invalidActivityResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false

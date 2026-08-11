@@ -3226,11 +3226,17 @@ private def settleActivityOrAbandon
   | .ok () => pure ()
   | .error error =>
       let report :=
-        s!"abandoning Temporal activity '{task.activity_id}' on workflow \
+        s!"abandoning Temporal activity '{task.activity_id}' on resource \
           '{resourceId}': the terminal settlement was rejected and the task \
           is left to fail through its server-side timeouts: {repr error}"
       try runtime.effects.reportAbandonedActivitySettlement report
       catch _ => pure ()
+
+private def activityResourceId? (task : ActivityTask) : Option String :=
+  if !task.activity_run_id.isEmpty then
+    if task.activity_id.isEmpty then none else some task.activity_id
+  else
+    workflowResourceId? task.workflow_execution
 
 private def handleActivityTask
     (runtime : Runtime)
@@ -3241,28 +3247,35 @@ private def handleActivityTask
   if task.task_token.isEmpty then
     return .error (.localFailure .activityPoll
       "Temporal returned an activity task without a task token")
-  let resourceId? := workflowResourceId? task.workflow_execution
+  let standalone := !task.activity_run_id.isEmpty
+  let resourceId? := activityResourceId? task
   if resourceId?.isNone then
     let primary := Error.localFailure .activityPoll
-      "Temporal returned an activity task without a workflow resource ID"
+      "Temporal returned an activity task without a resource ID"
     settleActivityOrAbandon runtime task ""
       (.failed { «message» := primary.detail })
     return .error primary
   let resourceId := resourceId?.getD ""
-  if task.workflow_type.isNone || task.activity_type.isNone then
+  let malformedScope := if standalone then
+    task.workflow_execution.isSome || task.workflow_type.isSome ||
+      task.activity_id.isEmpty
+  else
+    task.workflow_execution.isNone || task.workflow_type.isNone
+  if malformedScope || task.activity_type.isNone then
     let primary := Error.localFailure .activityPoll
       "Temporal returned a malformed activity task"
     settleActivityOrAbandon runtime task resourceId
       (.failed { «message» := primary.detail })
     return .error primary
-  let workflowType := task.workflow_type.map (·.name) |>.getD ""
-  if let some admitted := runtime.handlers.supportedWorkflowTypes then
-    if !admitted.contains workflowType then
-      let detail :=
-        "Temporal delivered an activity for an unsupported workflow type"
-      settleActivityOrAbandon runtime task resourceId
-        (.failed { «message» := detail })
-      return .error (.localFailure .activityHandler detail)
+  if !standalone then
+    let workflowType := task.workflow_type.map (·.name) |>.getD ""
+    if let some admitted := runtime.handlers.supportedWorkflowTypes then
+      if !admitted.contains workflowType then
+        let detail :=
+          "Temporal delivered an activity for an unsupported workflow type"
+        settleActivityOrAbandon runtime task resourceId
+          (.failed { «message» := detail })
+        return .error (.localFailure .activityHandler detail)
   let sendHeartbeat : HeartbeatSender := fun details => do
     match ← heartbeat runtime task resourceId details with
     | .ok response => pure (.ok response)
@@ -3291,9 +3304,9 @@ private def settleUnstartedActivity
     pure (.error (.localFailure .activityPoll
       "Temporal returned an activity task without a task token"))
   else
-    let resourceId? := workflowResourceId? task.workflow_execution
+    let resourceId? := activityResourceId? task
     let settlementDetail := if resourceId?.isSome then detail else
-      "Temporal returned an activity task without a workflow resource ID"
+      "Temporal returned an activity task without a resource ID"
     settleActivityOrAbandon runtime task (resourceId?.getD "")
       (.failed { «message» := settlementDetail })
     pure (.ok ())

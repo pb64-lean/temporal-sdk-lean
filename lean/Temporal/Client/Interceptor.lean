@@ -23,6 +23,14 @@ inductive Operation where
   | pauseWorkflow
   | unpauseWorkflow
   | updateWorkflowOptions
+  | startActivityExecution
+  | describeActivityExecution
+  | pollActivityExecution
+  | listActivityExecutions
+  | countActivityExecutions
+  | requestCancelActivityExecution
+  | terminateActivityExecution
+  | deleteActivityExecution
   | heartbeatActivity
   | completeActivity
   | failActivity
@@ -157,6 +165,30 @@ def intercept
   updateOptions := fun request =>
     invoke interceptors .updateWorkflowOptions clientReject
       (service.updateOptions request)
+  startActivityExecution := fun cancellation request =>
+    invoke interceptors .startActivityExecution clientReject
+      (service.startActivityExecution cancellation request)
+  describeActivityExecution := fun cancellation request =>
+    invoke interceptors .describeActivityExecution clientReject
+      (service.describeActivityExecution cancellation request)
+  pollActivityExecution := fun cancellation request =>
+    invoke interceptors .pollActivityExecution clientReject
+      (service.pollActivityExecution cancellation request)
+  listActivityExecutions := fun cancellation request =>
+    invoke interceptors .listActivityExecutions clientReject
+      (service.listActivityExecutions cancellation request)
+  countActivityExecutions := fun cancellation request =>
+    invoke interceptors .countActivityExecutions clientReject
+      (service.countActivityExecutions cancellation request)
+  requestCancelActivityExecution := fun cancellation request =>
+    invoke interceptors .requestCancelActivityExecution clientReject
+      (service.requestCancelActivityExecution cancellation request)
+  terminateActivityExecution := fun cancellation request =>
+    invoke interceptors .terminateActivityExecution clientReject
+      (service.terminateActivityExecution cancellation request)
+  deleteActivityExecution := fun cancellation request =>
+    invoke interceptors .deleteActivityExecution clientReject
+      (service.deleteActivityExecution cancellation request)
   heartbeatActivityById := fun cancellation request =>
     invoke interceptors .heartbeatActivity clientReject
       (service.heartbeatActivityById cancellation request)
