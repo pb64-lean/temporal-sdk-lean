@@ -687,6 +687,13 @@ lean_test(
 )
 
 lean_test(
+    name = "nexus_runtime_test",
+    srcs = ["NexusRuntime.lean"],
+    deps = ["//lean/Temporal/Worker:runtime"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "channel_test",
     srcs = ["Channel.lean"],
     deps = [

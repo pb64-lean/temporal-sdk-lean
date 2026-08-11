@@ -68,6 +68,9 @@ abbrev taskQueueTypeWorkflow :=
 abbrev taskQueueTypeActivity :=
   _root_.temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_ACTIVITY
 
+abbrev taskQueueTypeNexus :=
+  _root_.temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_NEXUS
+
 abbrev commandScheduleActivityTask :=
   _root_.temporal.api.enums.v1.CommandType.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK
 

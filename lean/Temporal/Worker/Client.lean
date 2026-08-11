@@ -471,6 +471,11 @@ structure Service where
     Temporal.Cancellation →
       PollActivityRequest →
       IO (Except Error (Option PollActivityResponse))
+  pollNexusTask :
+    Temporal.Cancellation →
+      PollNexusRequest →
+      IO (Except Error (Option PollNexusResponse)) :=
+        fun _ _ => pure (.error (.transport .channelClosed))
   completeWorkflowTask :
     CompleteWorkflowRequest → IO (Except Error CompleteWorkflowResponse)
   resetStickyTaskQueue :
@@ -488,6 +493,10 @@ structure Service where
   cancelActivityTask : CancelActivityRequest → IO (Except Error Unit)
   heartbeatActivityTask :
     HeartbeatRequest → IO (Except Error HeartbeatResponse)
+  completeNexusTask : CompleteNexusRequest → IO (Except Error Unit) :=
+    fun _ => pure (.error (.transport .channelClosed))
+  failNexusTask : FailNexusRequest → IO (Except Error Unit) :=
+    fun _ => pure (.error (.transport .channelClosed))
   getHistoryPage :
     Temporal.Cancellation →
       HistoryRequest → IO (Except Error HistoryResponse)
@@ -498,6 +507,7 @@ def Client.service (client : Client) : Service := {
   sdkMetadataSupported := WorkerClient.sdkMetadataSupported client
   pollWorkflowTask := WorkerClient.pollWorkflowTask client
   pollActivityTask := WorkerClient.pollActivityTask client
+  pollNexusTask := WorkerClient.pollNexusTask client
   completeWorkflowTask := WorkerClient.completeWorkflowTask client
   resetStickyTaskQueue := WorkerClient.resetStickyTaskQueue client
   shutdownWorker := WorkerClient.shutdownWorker client
@@ -507,6 +517,8 @@ def Client.service (client : Client) : Service := {
   failActivityTask := WorkerClient.failActivityTask client
   cancelActivityTask := WorkerClient.cancelActivityTask client
   heartbeatActivityTask := WorkerClient.heartbeatActivityTask client
+  completeNexusTask := WorkerClient.completeNexusTask client
+  failNexusTask := WorkerClient.failNexusTask client
   getHistoryPage := WorkerClient.getHistoryPage client
 }
 

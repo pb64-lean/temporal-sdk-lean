@@ -5,6 +5,7 @@ import Temporal.Worker.Capabilities
 import Temporal.Worker.Connection
 import Temporal.Worker.Liveness
 import Temporal.Worker.LocalActivityAdmission
+import Temporal.Worker.Nexus
 import Temporal.Worker.PollerGroups
 import Temporal.Worker.WorkflowCache
 import Temporal.Worker.WorkflowTaskCompletion
@@ -17,11 +18,12 @@ import Std.Sync.Mutex
 # Owned Temporal worker poll supervisor
 
 This runtime owns bounded sets of normal and sticky Workflow poll/execute
-loops, Activity poll loops, and every task token they receive.
+loops, Activity and Nexus poll loops, and every task token they receive.
 The workflow-task handler and activity implementations remain injected: a
-workflow task reaches one `WorkflowTaskHandler`, and activity tasks are routed
-by activity type through a caller-built `Registry`.  A body is executed once;
-only its immutable terminal response may be retried.
+workflow task reaches one `WorkflowTaskHandler`, Activity tasks are routed by
+activity type, and Nexus requests by service/operation through caller-built
+registries. A body is executed once; terminal settlement follows the owning
+task kind's retry and abandonment policy without re-running user code.
 
 Production runs the worker beneath a supervised connection generation: a
 transport-liveness failure (a dead or unprovable connection) retires the
@@ -38,6 +40,7 @@ abbrev Service := Temporal.WorkerClient.Service
 abbrev ClientError := Temporal.WorkerClient.Error
 abbrev WorkflowTask := Temporal.WorkerClient.PollWorkflowResponse
 abbrev ActivityTask := Temporal.WorkerClient.PollActivityResponse
+abbrev NexusTask := Temporal.WorkerClient.PollNexusResponse
 abbrev Command := _root_.temporal.api.command.v1.Command
 abbrev ProtocolMessage := _root_.temporal.api.protocol.v1.Message
 abbrev Payloads := _root_.temporal.api.common.v1.Payloads
@@ -64,6 +67,7 @@ inductive Phase where
   | activityPoll
   | activityHandler
   | activityResponse
+  | nexusPoll
   | supervisor
 deriving BEq, DecidableEq, Repr
 
@@ -234,17 +238,18 @@ inductive PollerMode where
   | workflowAndActivity
   | workflowOnly
   | activityOnly
+  | nexusOnly
 deriving BEq, DecidableEq, Repr
 
 namespace PollerMode
 
 def pollsWorkflow : PollerMode → Bool
   | .workflowAndActivity | .workflowOnly => true
-  | .activityOnly => false
+  | .activityOnly | .nexusOnly => false
 
 def pollsActivity : PollerMode → Bool
   | .workflowAndActivity | .activityOnly => true
-  | .workflowOnly => false
+  | .workflowOnly | .nexusOnly => false
 
 end PollerMode
 
@@ -274,6 +279,8 @@ structure Handlers where
     (WorkflowTask → IO (Except WorkflowHandlerError RetainedWorkflowStart)) :=
       none
   activity : ActivityContext → IO (Except String ActivityReply)
+  /-- Registered Nexus operations; `some` enables Nexus polling. -/
+  nexus : Option Temporal.Worker.Nexus.Registry := none
   /-- Clock/timer/reporting seams for runtime-owned Activity supervision. -/
   activityLivenessEffects : Temporal.Worker.Liveness.Effects := {}
   /-- Shutdown-aware Workflow Task callback, preferred when supplied. -/
@@ -775,6 +782,23 @@ def Handlers.ofWorkflowHandler
     "a Workflow-only worker cannot handle Activity Tasks")
 }
 
+/-- Add Nexus operation polling and dispatch to an existing Worker topology. -/
+def Handlers.withNexus
+    (handlers : Handlers)
+    (registry : Temporal.Worker.Nexus.Registry) : Handlers :=
+  { handlers with nexus := some registry }
+
+/-- Assemble a Nexus-only worker with no Workflow or Activity polling. -/
+def Handlers.ofNexusRegistry
+    (registry : Temporal.Worker.Nexus.Registry) : Handlers := {
+  pollerMode := .nexusOnly
+  workflow := fun _ => pure (.error (.message
+    "a Nexus-only worker cannot handle Workflow Tasks"))
+  activity := fun _ => pure (.error
+    "a Nexus-only worker cannot handle Activity Tasks")
+  nexus := some registry
+}
+
 /-!
 ## Activity ownership supervision
 -/
@@ -903,6 +927,13 @@ structure Effects where
       Nat → IO (Except Error Unit) →
         IO (Task (Except IO.Error (Except Error Unit))) :=
     fun _ action => IO.asTask action Task.Priority.dedicated
+  /-- Observation before one configured Nexus poller publishes readiness. -/
+  beforeNexusPollerStart : Nat → IO Unit := fun _ => pure ()
+  /-- Allocate one indexed Nexus poller behind the worker publication gate. -/
+  spawnNexusPoller :
+      Nat → IO (Except Error Unit) →
+        IO (Task (Except IO.Error (Except Error Unit))) :=
+    fun _ action => IO.asTask action Task.Priority.dedicated
   spawnActivity :
       IO (Except Error Unit) →
         IO (Task (Except IO.Error (Except Error Unit))) :=
@@ -932,6 +963,10 @@ structure Effects where
   unwired embedder can never drop the report silently.
   -/
   reportAbandonedActivitySettlement : String → IO Unit :=
+    fun detail => do
+      try IO.eprintln detail catch _ => pure ()
+  /-- Visible report for one rejected terminal Nexus settlement. -/
+  reportAbandonedNexusSettlement : String → IO Unit :=
     fun detail => do
       try IO.eprintln detail catch _ => pure ()
   /-- Visible report when server-side sticky routing could not be cleared. -/
@@ -1051,6 +1086,8 @@ structure Runtime where
   maxConcurrentLocalActivities : Nat := 100
   /-- Number of Activity long polls owned concurrently by this Worker. -/
   maxConcurrentActivityPollers : Nat := 1
+  /-- Number of Nexus long polls and maximum concurrent Nexus handlers. -/
+  maxConcurrentNexusPollers : Nat := 1
   /-- Maximum concurrently polled or executing Workflow Tasks. -/
   maxConcurrentWorkflowTasks : Nat := 1
   /-- Aggregation interval when an Activity task has no heartbeat timeout. -/
@@ -1085,6 +1122,9 @@ structure Runtime where
   /-- Process-lifetime routing state for normal Activity polls. -/
   private activityPollerGroups : Option
     Temporal.Worker.PollerGroups.Router := none
+  /-- Process-lifetime routing state for Nexus polls. -/
+  private nexusPollerGroups : Option
+    Temporal.Worker.PollerGroups.Router := none
 
 /--
 Build a production runtime over one connection owner.  The immutable server
@@ -1102,6 +1142,7 @@ def Runtime.ofConnection
     (maxConcurrentWorkflowTasks : Nat := 1)
     (sticky : Option StickyConfig := none)
     (maxConcurrentActivityPollers : Nat := 1)
+    (maxConcurrentNexusPollers : Nat := 1)
     (maxConcurrentLocalActivities : Nat := 100)
     (defaultActivityHeartbeatThrottleMilliseconds : Nat :=
       Temporal.Worker.Liveness.defaultHeartbeatThrottleMilliseconds)
@@ -1125,6 +1166,7 @@ def Runtime.ofConnection
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
+  maxConcurrentNexusPollers
   maxConcurrentWorkflowTasks
   defaultActivityHeartbeatThrottleMilliseconds
   maximumActivityHeartbeatThrottleMilliseconds
@@ -1144,6 +1186,7 @@ def Runtime.createForTest
     (maxConcurrentWorkflowTasks : Nat := 1)
     (sticky : Option StickyConfig := none)
     (maxConcurrentActivityPollers : Nat := 1)
+    (maxConcurrentNexusPollers : Nat := 1)
     (maxConcurrentLocalActivities : Nat := 100)
     (defaultActivityHeartbeatThrottleMilliseconds : Nat :=
       Temporal.Worker.Liveness.defaultHeartbeatThrottleMilliseconds)
@@ -1174,6 +1217,7 @@ def Runtime.createForTest
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
+  maxConcurrentNexusPollers
   maxConcurrentWorkflowTasks
   defaultActivityHeartbeatThrottleMilliseconds
   maximumActivityHeartbeatThrottleMilliseconds
@@ -1254,11 +1298,14 @@ private def Runtime.ensurePollerGroupRouters
       runtime.stickyWorkflowPollerGroups
     let activity ← ensureRouter runtime.handlers.pollerMode.pollsActivity
       runtime.maxConcurrentActivityPollers runtime.activityPollerGroups
+    let nexus ← ensureRouter runtime.handlers.nexus.isSome
+      runtime.maxConcurrentNexusPollers runtime.nexusPollerGroups
     pure (Except.ok {
       runtime with
       normalWorkflowPollerGroups := normal
       stickyWorkflowPollerGroups := sticky
       activityPollerGroups := activity
+      nexusPollerGroups := nexus
     })
   catch error => pure (Except.error error)
   match routed with
@@ -1292,7 +1339,8 @@ private def Runtime.seedPollerGroupRouters
   for router in #[
       runtime.normalWorkflowPollerGroups,
       runtime.stickyWorkflowPollerGroups,
-      runtime.activityPollerGroups] do
+      runtime.activityPollerGroups,
+      runtime.nexusPollerGroups] do
     match ← seedPollerGroupRouter runtime router with
     | .ok () => pure ()
     | .error error => return .error error
@@ -1321,11 +1369,13 @@ private structure StopSignals where
   shutdown : Temporal.Cancellation
   workflowPoll : Temporal.Cancellation
   activityPoll : Temporal.Cancellation
+  nexusPoll : Temporal.Cancellation
 
 private def StopSignals.stop (signals : StopSignals) : IO Unit := do
   Temporal.Cancellation.cancel signals.shutdown
   Temporal.Cancellation.cancel signals.workflowPoll
   Temporal.Cancellation.cancel signals.activityPoll
+  Temporal.Cancellation.cancel signals.nexusPoll
 
 private abbrev ActivityOwnedTask :=
   Task (Except IO.Error (Except Error Unit))
@@ -2091,6 +2141,16 @@ private def activityPollerGroupUpdate?
       else
         some { legacy := some response.poller_group_infos }
 
+private def nexusPollerGroupUpdate?
+    (response : NexusTask) : Option PollerGroupUpdate :=
+  match response.poller_groups_info with
+  | some versioned => some { versioned := some versioned }
+  | none =>
+      if response.poller_group_infos.isEmpty then
+        none
+      else
+        some { legacy := some response.poller_group_infos }
+
 private def workflowPollRequest
     (runtime : Runtime) (pollerGroupId : String) :
     _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest := {
@@ -2114,6 +2174,20 @@ private def workflowPollRequest
 private def activityPollRequest
     (runtime : Runtime) (pollerGroupId : String) :
     _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueRequest := {
+  «namespace» := runtime.temporalNamespace
+  task_queue := some {
+    name := runtime.taskQueue
+    kind := Temporal.Proto.taskQueueKindNormal
+  }
+  poller_group_id := pollerGroupId
+  identity := runtime.identity
+  worker_instance_key := runtime.identity
+  deployment_options := runtime.deployment.map (·.options)
+}
+
+private def nexusPollRequest
+    (runtime : Runtime) (pollerGroupId : String) :
+    _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueRequest := {
   «namespace» := runtime.temporalNamespace
   task_queue := some {
     name := runtime.taskQueue
@@ -2660,6 +2734,11 @@ private def notifyWorkerShutdown (runtime : Runtime) : IO Unit := do
       #[Temporal.Proto.taskQueueTypeActivity]
     else
       #[]
+  let nexusTypes :=
+    if runtime.handlers.nexus.isSome then
+      #[Temporal.Proto.taskQueueTypeNexus]
+    else
+      #[]
   let result ← try
     runtime.service.shutdownWorker {
       «namespace» := runtime.temporalNamespace
@@ -2668,7 +2747,7 @@ private def notifyWorkerShutdown (runtime : Runtime) : IO Unit := do
       worker_instance_key := runtime.identity
       reason := "worker shutdown"
       task_queue := runtime.taskQueue
-      task_queue_types := workflowTypes ++ activityTypes
+      task_queue_types := workflowTypes ++ activityTypes ++ nexusTypes
     }
   catch _ => pure (.error (.transport .actionFailed))
   match result with
@@ -4444,6 +4523,161 @@ private partial def activityLoop
           activityLoop runtime signals activities readiness .clear
       | .error error => pure (.error error)
 
+private def nexusHandlerFailure
+    (errorType detail : String)
+    (retryBehavior : _root_.temporal.api.enums.v1.NexusHandlerErrorRetryBehavior :=
+      .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE) : Failure := {
+  «message» := detail
+  source := "temporal-sdk-lean"
+  failure_info := some (.nexus_handler_failure_info {
+    type := errorType
+    retry_behavior := retryBehavior
+  })
+}
+
+private def normalizedNexusHandlerFailure (failure : Failure) : Failure :=
+  match failure.failure_info with
+  | some (.nexus_handler_failure_info _) => failure
+  | _ => {
+      «message» := if failure.«message».isEmpty then
+        "Nexus handler failed"
+      else failure.«message»
+      source := "temporal-sdk-lean"
+      cause := some failure
+      failure_info := some (.nexus_handler_failure_info {
+        type := "internal"
+        retry_behavior :=
+          .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE
+      })
+    }
+
+private def nexusDispatchFailure :
+    Temporal.Worker.Nexus.DispatchError → Failure
+  | .missingVariant => nexusHandlerFailure "bad_request"
+      "Temporal returned a Nexus task without a request variant"
+  | .unregistered service operation => nexusHandlerFailure "not_found"
+      s!"no Nexus handler is registered for '{service}/{operation}'"
+  | .cancellationUnsupported service operation =>
+      nexusHandlerFailure "bad_request"
+        s!"Nexus operation '{service}/{operation}' does not support cancellation"
+  | .handlerFailure failure => normalizedNexusHandlerFailure failure
+
+private def reportNexusSettlementFailure
+    (runtime : Runtime) (kind : String) (error : ClientError) : IO Unit :=
+  runtime.effects.reportAbandonedNexusSettlement
+    s!"Temporal Nexus {kind} settlement was rejected: {repr error}"
+
+private partial def nexusLoop
+    (runtime : Runtime) (signals : StopSignals)
+    (readiness : PollReadiness)
+    (localDeadlineStreak : LocalPollDeadlineStreak := .clear) :
+    IO (Except Error Unit) := do
+  if ← signals.shutdown.isCancelled then
+    readiness.resolve (.error (.localFailure .nexusPoll
+      "Temporal Nexus poller stopped before its first poll"))
+    return .ok ()
+  let reservation ← match ← reservePollerGroup
+      "Temporal Nexus poll" runtime.nexusPollerGroups with
+    | .ok reservation => pure reservation
+    | .error error =>
+        readiness.resolve (.error error)
+        return .error error
+  readiness.resolve (.ok ())
+  let polled ← try
+    runtime.service.pollNexusTask signals.nexusPoll
+      (nexusPollRequest runtime reservation.groupId)
+  catch _ =>
+    let _ ← releasePollerGroup "Temporal Nexus poll" reservation
+    return .error (.localFailure .nexusPoll
+      "Temporal Nexus polling threw unexpectedly")
+  match polled with
+  | .error error =>
+      let routing ← releasePollerGroup "Temporal Nexus poll" reservation
+      match routing with
+      | .error cleanup => return .error cleanup
+      | .ok () => pure ()
+      if ← signals.shutdown.isCancelled then
+        return .ok ()
+      match error with
+      | .transport .localDeadlineExceeded =>
+          match localDeadlineStreak with
+          | .once => return .error (.remote .nexusPoll
+              s!"Temporal Nexus polling reached {maximumConsecutiveLocalPollDeadlines} consecutive local deadlines" error)
+          | .clear =>
+              match ← sleepRetry runtime .nexusPoll with
+              | .error failure => return .error failure
+              | .ok () => return ← nexusLoop runtime signals readiness .once
+      | _ =>
+          if retryable runtime error then
+            match ← sleepRetry runtime .nexusPoll with
+            | .error failure => return .error failure
+            | .ok () =>
+                return ← nexusLoop runtime signals readiness localDeadlineStreak
+          else
+            return .error (.remote .nexusPoll
+              "Temporal Nexus polling failed" error)
+  | .ok none =>
+      match ← settlePollerGroup "Temporal Nexus poll" reservation none with
+      | .error error => return .error error
+      | .ok () => return ← nexusLoop runtime signals readiness .clear
+  | .ok (some task) =>
+      let update := nexusPollerGroupUpdate? task
+      match ← settlePollerGroup "Temporal Nexus poll" reservation update with
+      | .error error => return .error error
+      | .ok () => pure ()
+      if task.task_token.isEmpty then
+        if update.isSome then
+          return ← nexusLoop runtime signals readiness .clear
+        else
+          return .error (.localFailure .nexusPoll
+            "Temporal returned a Nexus task without a task token")
+      let settlement ← match task.request, runtime.handlers.nexus with
+        | some request, some registry =>
+            let dispatched ← try
+              Temporal.Worker.Nexus.dispatch registry request
+                (some signals.shutdown)
+            catch _ =>
+              pure (.error (.handlerFailure (nexusHandlerFailure "internal"
+                "Nexus handler threw unexpectedly"
+                .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE)))
+            match dispatched with
+            | .ok response =>
+                runtime.service.completeNexusTask {
+                  «namespace» := runtime.temporalNamespace
+                  identity := runtime.identity
+                  task_token := task.task_token
+                  response := some response
+                  poller_group_id := task.poller_group_id
+                }
+            | .error error =>
+                runtime.service.failNexusTask {
+                  «namespace» := runtime.temporalNamespace
+                  identity := runtime.identity
+                  task_token := task.task_token
+                  failure := some (nexusDispatchFailure error)
+                  poller_group_id := task.poller_group_id
+                }
+        | none, _ => runtime.service.failNexusTask {
+            «namespace» := runtime.temporalNamespace
+            identity := runtime.identity
+            task_token := task.task_token
+            failure := some (nexusHandlerFailure "bad_request"
+              "Temporal returned a Nexus task without a request")
+            poller_group_id := task.poller_group_id
+          }
+        | _, none => runtime.service.failNexusTask {
+            «namespace» := runtime.temporalNamespace
+            identity := runtime.identity
+            task_token := task.task_token
+            failure := some (nexusHandlerFailure "internal"
+              "Nexus polling has no handler registry")
+            poller_group_id := task.poller_group_id
+          }
+      match settlement with
+      | .ok () => pure ()
+      | .error error => reportNexusSettlementFailure runtime "terminal" error
+      nexusLoop runtime signals readiness .clear
+
 private def supervised
     (activities : ActivitySupervisor)
     (action : IO (Except Error Unit)) :
@@ -4580,16 +4814,61 @@ private def spawnActivityPollers
     | .error _ => return .failed pollers
   pure (.complete pollers)
 
+private inductive NexusPollerAllocation where
+  | complete (pollers : Array PollTask)
+  | failed (pollers : Array PollTask)
+
+private def spawnNexusPollers
+    (runtime : Runtime)
+    (signals : StopSignals)
+    (activities : ActivitySupervisor)
+    (startGate : PollerStartGate)
+    (readinesses : Array PollReadiness) :
+    IO NexusPollerAllocation := do
+  let mut pollers : Array PollTask := #[]
+  let mut pollerIndex := 0
+  for readiness in readinesses do
+    let index := pollerIndex
+    pollerIndex := pollerIndex + 1
+    let spawned : Except IO.Error PollTask ← try
+      pure (Except.ok (← runtime.effects.spawnNexusPoller index
+        (supervised activities
+          (do
+            match ← awaitPollerStart startGate readiness
+                s!"Temporal Nexus poller {index + 1}" with
+            | .error error => pure (.error error)
+            | .ok false => pure (.ok ())
+            | .ok true =>
+                let observed : Except Error Unit ← try
+                  runtime.effects.beforeNexusPollerStart index
+                  pure (Except.ok ())
+                catch _ =>
+                  pure (Except.error (.localFailure .supervisor
+                    s!"Temporal Nexus poller {index + 1} start observation failed"))
+                match observed with
+                | .ok () => nexusLoop runtime signals readiness
+                | .error error =>
+                    readiness.resolve (.error error)
+                    pure (.error error)))))
+    catch error =>
+      pure (Except.error error)
+    match spawned with
+    | .ok task => pollers := pollers.push task
+    | .error _ => return .failed pollers
+  pure (.complete pollers)
+
 private def cleanupBeforeWorkerPublication
     (activities : ActivitySupervisor)
     (startGate : PollerStartGate)
     (workflow : Array PollTask)
     (activity : Array PollTask)
+    (nexus : Array PollTask)
     (reaper : PollTask) : IO (Option Error) := do
   startGate.resolve (some false)
   activities.requestClose
   let workflowResult ← joinTasks workflow "Temporal workflow poller"
   let activityResult ← joinTasks activity "Temporal activity poller"
+  let nexusResult ← joinTasks nexus "Temporal Nexus poller"
   let reaperResult ← joinTask reaper "Temporal activity supervisor"
   match workflowResult with
   | .error error => pure (some error)
@@ -4597,14 +4876,18 @@ private def cleanupBeforeWorkerPublication
       match activityResult with
       | .error error => pure (some error)
       | .ok () =>
-          match reaperResult with
+          match nexusResult with
           | .error error => pure (some error)
-          | .ok () => pure none
+          | .ok () =>
+              match reaperResult with
+              | .error error => pure (some error)
+              | .ok () => pure none
 
 private def joinOwned
     (activities : ActivitySupervisor)
     (workflow : Array PollTask)
     (activity : Array PollTask)
+    (nexus : Array PollTask)
     (reaper : PollTask) : IO (Except Error Unit) := do
   let workflowResult ←
     joinTasks workflow "Temporal workflow poller"
@@ -4632,6 +4915,10 @@ private def joinOwned
   let activityResult ←
     joinTasks activity "Temporal activity poller"
   match activityResult with
+  | .ok () => pure ()
+  | .error error => activities.recordFailure error
+  let nexusResult ← joinTasks nexus "Temporal Nexus poller"
+  match nexusResult with
   | .ok () => pure ()
   | .error error => activities.recordFailure error
   activities.requestClose
@@ -4698,6 +4985,8 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       runtime.maxConcurrentActivities == 0 ||
       runtime.maxConcurrentActivityPollers == 0 ||
       runtime.maxConcurrentActivityPollers > runtime.maxConcurrentActivities ||
+      (runtime.handlers.nexus.isSome &&
+        runtime.maxConcurrentNexusPollers == 0) ||
       runtime.defaultActivityHeartbeatThrottleMilliseconds == 0 ||
       runtime.maximumActivityHeartbeatThrottleMilliseconds == 0 then
     return .error (.localFailure .configuration
@@ -4733,7 +5022,8 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     let shutdown ← Temporal.Cancellation.create
     let workflowPoll ← Temporal.Cancellation.create
     let activityPoll ← Temporal.Cancellation.create
-    pure (Except.ok { shutdown, workflowPoll, activityPoll })
+    let nexusPoll ← Temporal.Cancellation.create
+    pure (Except.ok { shutdown, workflowPoll, activityPoll, nexusPoll })
   catch error =>
     pure (Except.error error)
   let signals ← match signalsResult with
@@ -4754,7 +5044,8 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         "could not allocate the Temporal activity supervisor")
   let readinessResult :
       Except IO.Error
-        (PollerStartGate × Array PollReadiness × Array PollReadiness) ← try
+        (PollerStartGate × Array PollReadiness × Array PollReadiness ×
+          Array PollReadiness) ← try
     let startGate : PollerStartGate ← IO.Promise.new
     let mut workflowReadiness : Array PollReadiness := #[]
     if runtime.handlers.pollerMode.pollsWorkflow then
@@ -4766,10 +5057,16 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       for _ in [0:runtime.maxConcurrentActivityPollers] do
         let readiness : PollReadiness ← IO.Promise.new
         activityReadiness := activityReadiness.push readiness
-    pure (Except.ok (startGate, workflowReadiness, activityReadiness))
+    let mut nexusReadiness : Array PollReadiness := #[]
+    if runtime.handlers.nexus.isSome then
+      for _ in [0:runtime.maxConcurrentNexusPollers] do
+        let readiness : PollReadiness ← IO.Promise.new
+        nexusReadiness := nexusReadiness.push readiness
+    pure (Except.ok
+      (startGate, workflowReadiness, activityReadiness, nexusReadiness))
   catch error =>
     pure (Except.error error)
-  let (startGate, workflowReadiness, activityReadiness) ←
+  let (startGate, workflowReadiness, activityReadiness, nexusReadiness) ←
       match readinessResult with
     | Except.ok readiness => pure readiness
     | Except.error _ =>
@@ -4792,7 +5089,7 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     | .complete tasks => pure tasks
     | .failed tasks =>
         let cleanup ← cleanupBeforeWorkerPublication activities startGate
-          tasks #[] reaper
+          tasks #[] #[] reaper
         match cleanup with
         | some error => return .error error
         | none =>
@@ -4804,15 +5101,27 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     | .complete tasks => pure tasks
     | .failed tasks =>
         let cleanup ← cleanupBeforeWorkerPublication activities startGate
-          workflow tasks reaper
+          workflow tasks #[] reaper
         match cleanup with
         | some error => return .error error
         | none =>
             return .error (.localFailure .supervisor
               "could not allocate a Temporal activity poller")
+  let nexusResult ←
+    spawnNexusPollers runtime signals activities startGate nexusReadiness
+  let nexus ← match nexusResult with
+    | .complete tasks => pure tasks
+    | .failed tasks =>
+        let cleanup ← cleanupBeforeWorkerPublication activities startGate
+          workflow activity tasks reaper
+        match cleanup with
+        | some error => return .error error
+        | none =>
+            return .error (.localFailure .supervisor
+              "could not allocate a Temporal Nexus poller")
   let coordinatorResult : Except IO.Error PollTask ← try
     pure (Except.ok (← IO.asTask
-      (joinOwned activities workflow activity reaper)
+      (joinOwned activities workflow activity nexus reaper)
       Task.Priority.dedicated))
   catch error =>
     pure (Except.error error)
@@ -4820,7 +5129,7 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     | Except.ok task => pure task
     | Except.error _ =>
         let cleanup ← cleanupBeforeWorkerPublication activities startGate
-          workflow activity reaper
+          workflow activity nexus reaper
         match cleanup with
         | some error => return .error error
         | none =>
@@ -4833,8 +5142,12 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
           "Temporal workflow poller" with
       | .error error => pure (.error error)
       | .ok () =>
-          awaitPollReadinesses activityReadiness
-            "Temporal activity poller"
+          match ← awaitPollReadinesses activityReadiness
+              "Temporal activity poller" with
+          | .error error => pure (.error error)
+          | .ok () =>
+              pure (← awaitPollReadinesses nexusReadiness
+                "Temporal Nexus poller")
     requestClose := activities.requestClose
     close := do
       activities.requestClose

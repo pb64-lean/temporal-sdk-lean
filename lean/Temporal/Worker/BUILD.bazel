@@ -125,7 +125,10 @@ lean_library(
 lean_library(
     name = "nexus",
     srcs = ["Nexus.lean"],
-    deps = ["//lean/Temporal/Proto:worker_wire"],
+    deps = [
+        "//lean/Temporal:cancellation",
+        "//lean/Temporal/Proto:worker_wire",
+    ],
     strip_module_prefix = "lean",
 )
 
@@ -137,6 +140,7 @@ lean_library(
         ":connection",
         ":liveness",
         ":local_activity_admission",
+        ":nexus",
         ":poller_groups",
         ":workflow_task_completion",
         ":workflow_cache",

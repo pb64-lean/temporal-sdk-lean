@@ -1,4 +1,5 @@
 import Temporal.Proto.WorkerWire
+import Temporal.Cancellation
 
 /-!
 # Nexus Worker dispatch
@@ -21,10 +22,14 @@ abbrev Failure := _root_.temporal.api.failure.v1.Failure
 structure StartContext where
   envelope : Request
   request : StartRequest
+  /-- Worker shutdown signal when dispatched by the owned runtime. -/
+  shutdown : Option Temporal.Cancellation := none
 
 structure CancelContext where
   envelope : Request
   request : CancelRequest
+  /-- Worker shutdown signal when dispatched by the owned runtime. -/
+  shutdown : Option Temporal.Cancellation := none
 
 /-- One Nexus operation handler. Cancellation is optional but explicit. -/
 structure Handler where
@@ -75,14 +80,15 @@ inductive DispatchError where
 
 /-- Route one canonical request and construct its correlated response variant. -/
 def dispatch
-    (registry : Registry) (request : Request) :
+    (registry : Registry) (request : Request)
+    (shutdown : Option Temporal.Cancellation := none) :
     IO (Except DispatchError Response) := do
   match request.variant with
   | none => pure (.error .missingVariant)
   | some (.start_operation start) =>
       let some handler := registry.find? start.service start.operation
         | return .error (.unregistered start.service start.operation)
-      match ← handler.start { envelope := request, request := start } with
+      match ← handler.start { envelope := request, request := start, shutdown } with
       | .ok response => pure (.ok {
           variant := some (.start_operation response)
         })
@@ -92,7 +98,7 @@ def dispatch
         | return .error (.unregistered cancel.service cancel.operation)
       let some cancelHandler := handler.cancel?
         | return .error (.cancellationUnsupported cancel.service cancel.operation)
-      match ← cancelHandler { envelope := request, request := cancel } with
+      match ← cancelHandler { envelope := request, request := cancel, shutdown } with
       | .ok response => pure (.ok {
           variant := some (.cancel_operation response)
         })
