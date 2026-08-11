@@ -564,8 +564,11 @@ private def stageAcceptedUpdate
     Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
   let result : Activation.UpdateResult := { update, response := .accept }
   let store ← reserveUpdateResultCommand state.store result
+  let updateName := update.request.input.map
+    (fun input : _root_.temporal.api.update.v1.Input => input.name)
+    |>.getD ""
   let (scheduler, fiberId) := state.scheduler.enqueueRetained accepted.program
-    (some update.protocolInstanceId)
+    (some { id := update.protocolInstanceId, name := updateName })
   pure {
     state with
     scheduler

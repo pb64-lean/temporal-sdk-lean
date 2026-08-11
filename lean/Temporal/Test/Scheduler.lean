@@ -190,7 +190,7 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .waitPromise _ _
   | .waitFirstPromise _ _
   | .allocateCancellationScope _
-  | .currentUpdateId _
+  | .currentUpdateInfo _
   | .yieldNow _
   | .allocateMutex _
   | .lockMutex _ _

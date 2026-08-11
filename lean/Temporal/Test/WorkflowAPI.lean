@@ -1435,13 +1435,57 @@ private def updateInfoRegistration : Registered Unit Unit := {
         let child ← Fiber.spawn stringCodec do
           let some childInfo ← Workflow.currentUpdateInfo
             | Workflow.failMessage "Update child omitted inherited Update info"
-          pure childInfo.id
+          pure s!"{childInfo.id}/{childInfo.name}"
         let childId ← Fiber.joinOrFail child
-        pure s!"{factoryInfo.id}:{info.id}:{childId}")
+        pure s!"{factoryInfo.id}/{factoryInfo.name}:{info.id}/{info.name}:{childId}")
     (fun _ validationInfo _ =>
-      if validationInfo.id == "update-1" then pure .accept
-      else pure (.reject (Payloads.failureOf "Update validator ID changed")))
+      if validationInfo.id == "update-1" &&
+          validationInfo.name == updateInfoDefinition.name then pure .accept
+      else pure (.reject (Payloads.failureOf "Update validator identity changed")))
 }
+
+private def synchronousUpdateInfoRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => Workflow.quiesce
+  update := some <| UpdateHandler.typedWithInfo updateInfoDefinition
+    fun _ info _ => pure s!"{info.id}/{info.name}"
+}
+
+private def statefulSynchronousUpdateInfoRegistration :
+    StatefulRegistered Unit String Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => { state := "state", workflow := Workflow.quiesce }
+  update := some <| StatefulUpdateHandler.typedWithInfo updateInfoDefinition
+    fun _ state info _ => pure (state, s!"{state}:{info.id}/{info.name}")
+}
+
+private def statefulAsyncUpdateInfoRegistration :
+    StatefulRegistered Unit String Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => { state := "state", workflow := Workflow.quiesce }
+  asyncUpdate := some <| StatefulAsyncUpdateHandler.typedWithInfo
+    updateInfoDefinition
+    (fun _ state info _ =>
+      pure (pure s!"{state}:{info.id}/{info.name}"))
+    (fun _ state info _ =>
+      if state == "state" && info.id == "update-1" &&
+          info.name == updateInfoDefinition.name then pure .accept
+      else pure (.reject (Payloads.failureOf "stateful Update info changed")))
+}
+
+private def expectUpdateInfoCompletion
+    (label expected : String) (results : Array Activation.UpdateResult) : IO Unit := do
+  let some completion := results[1]?
+    | fail s!"{label} omitted completion"
+  match completion.response with
+  | .completeSuccess payloads =>
+      match stringCodec.decode payloads with
+      | .ok value => expect (value == expected) s!"{label} returned '{value}'"
+      | .error error => fail s!"{label} result failed: {repr error}"
+  | _ => fail s!"{label} did not complete successfully"
 
 private def testCurrentUpdateInfo : IO Unit := do
   let activation ← updateActivation "update-info"
@@ -1456,7 +1500,8 @@ private def testCurrentUpdateInfo : IO Unit := do
   | .completeSuccess payloads =>
       match stringCodec.decode payloads with
       | .ok value =>
-          expect (value == "update-1:update-1:update-1")
+          expect (value ==
+              "update-1/update-info:update-1/update-info:update-1/update-info")
             s!"current Update info returned {value}"
       | .error error => fail s!"current Update info result failed: {repr error}"
   | _ => fail "current Update info did not complete successfully"
@@ -1475,11 +1520,37 @@ private def testCurrentUpdateInfo : IO Unit := do
   | .completeSuccess payloads =>
       match stringCodec.decode payloads with
       | .ok value =>
-          expect (value == "update-1:update-1:update-1")
+          expect (value ==
+              "update-1/update-info:update-1/update-info:update-1/update-info")
             "replayed current Update info changed identity"
       | .error error =>
           fail s!"replayed current Update info result failed: {repr error}"
   | _ => fail "replayed current Update info did not complete successfully"
+
+  let synchronousFrontend := synchronousUpdateInfoRegistration.frontend
+  let synchronous ← match synchronousFrontend.activate
+      synchronousFrontend.initial Machine.Store.empty activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"synchronous Update info failed: {repr error}"
+  expectUpdateInfoCompletion "synchronous Update info"
+    "update-1/update-info" synchronous.updateResults
+
+  let statefulFrontend := statefulSynchronousUpdateInfoRegistration.frontend
+  let stateful ← match statefulFrontend.activate statefulFrontend.initial
+      Machine.Store.empty activation with
+    | .ok turn => pure turn
+    | .error error =>
+        fail s!"stateful synchronous Update info failed: {repr error}"
+  expectUpdateInfoCompletion "stateful synchronous Update info"
+    "state:update-1/update-info" stateful.updateResults
+
+  let statefulAsyncFrontend := statefulAsyncUpdateInfoRegistration.frontend
+  let statefulAsync ← match statefulAsyncFrontend.activate
+      statefulAsyncFrontend.initial Machine.Store.empty activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"stateful async Update info failed: {repr error}"
+  expectUpdateInfoCompletion "stateful async Update info"
+    "state:update-1/update-info" statefulAsync.updateResults
 
 private def testTypedAsyncUpdateReplayValidation : IO Unit := do
   let liveActivation ← updateActivation replayTypedAsyncUpdate.name

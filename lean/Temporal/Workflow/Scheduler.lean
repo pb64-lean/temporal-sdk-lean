@@ -78,6 +78,12 @@ inductive FiberExit (Result : Type) where
   | completed (result : Result)
   | failed (failure : Activation.Failure)
 
+/-- Canonical identity of a running Workflow Update handler. -/
+structure UpdateInfo where
+  id : String
+  name : String
+deriving BEq, Repr
+
 /-- One branch in an atomic mixed-resource Workflow selection. -/
 inductive SelectCase (Program Result : Type) where
   | receive (channelId : ChannelId)
@@ -317,7 +323,7 @@ inductive StatefulStep (Program Action Result Shared : Type) where
       (promiseIds : List PromiseId)
       (resume : PromiseId → FiberExit Result → Program)
   | allocateCancellationScope (resume : Nat → Program)
-  | currentUpdateId (resume : Option String → Program)
+  | currentUpdateInfo (resume : Option UpdateInfo → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -454,7 +460,7 @@ inductive Step (Program Action Result : Type) where
       (promiseIds : List PromiseId)
       (resume : PromiseId → FiberExit Result → Program)
   | allocateCancellationScope (resume : Nat → Program)
-  | currentUpdateId (resume : Option String → Program)
+  | currentUpdateInfo (resume : Option UpdateInfo → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -569,7 +575,7 @@ def toStateful
   | .waitPromise promiseId resume => .waitPromise promiseId resume
   | .waitFirstPromise promiseIds resume => .waitFirstPromise promiseIds resume
   | .allocateCancellationScope resume => .allocateCancellationScope resume
-  | .currentUpdateId resume => .currentUpdateId resume
+  | .currentUpdateInfo resume => .currentUpdateInfo resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -653,7 +659,7 @@ def toStateless :
   | .waitPromise promiseId resume => .waitPromise promiseId resume
   | .waitFirstPromise promiseIds resume => .waitFirstPromise promiseIds resume
   | .allocateCancellationScope resume => .allocateCancellationScope resume
-  | .currentUpdateId resume => .currentUpdateId resume
+  | .currentUpdateInfo resume => .currentUpdateInfo resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -1015,7 +1021,7 @@ structure Scheduler (Program Result : Type) where
   finishedFibers : List (FinishedFiber Result)
   joinedFibers : List FiberId
   retainedFibers : List RetainedFiber
-  updateContexts : List (FiberId × String)
+  updateContexts : List (FiberId × UpdateInfo)
   retainedRoots : List FiberId
   retainedRootExits : List (RetainedFiberExit Result)
   retainedExits : List (RetainedFiberExit Result)
@@ -1262,11 +1268,11 @@ private def removeRetainedFiber
 /--
 Enqueue a protocol-owned fiber whose completion is drained independently of
 ordinary child joins. Admission after root closure still allocates a stable ID,
-but the program is abandoned because no Update work may defer a root terminal.
+but the program is abandoned because no handler work may defer a root terminal.
 -/
 def enqueueRetained
     (scheduler : Scheduler Program Result) (program : Program)
-    (updateId? : Option String := none) :
+    (updateInfo? : Option UpdateInfo := none) :
     Scheduler Program Result × FiberId :=
   let fiberId : FiberId := { value := scheduler.nextFiberValue }
   if scheduler.rootExit.isSome then
@@ -1277,8 +1283,9 @@ def enqueueRetained
         ready := scheduler.ready ++ [{ id := fiberId, program }]
         retainedFibers :=
           scheduler.retainedFibers ++ [{ fiberId, rootId := fiberId }]
-        updateContexts := match updateId? with
-          | some updateId => scheduler.updateContexts ++ [(fiberId, updateId)]
+        updateContexts := match updateInfo? with
+          | some updateInfo =>
+              scheduler.updateContexts ++ [(fiberId, updateInfo)]
           | none => scheduler.updateContexts
         retainedRoots := scheduler.retainedRoots ++ [fiberId]
       }, fiberId)
@@ -2695,8 +2702,8 @@ private def applyStatefulStep
         retainedFibers
         updateContexts := match scheduler.updateContexts.find?
             (fun context => context.1 == fiber.id) with
-          | some (_, updateId) =>
-              scheduler.updateContexts ++ [(childId, updateId)]
+          | some (_, updateInfo) =>
+              scheduler.updateContexts ++ [(childId, updateInfo)]
           | none => scheduler.updateContexts
         ready := scheduler.ready ++ [
           { id := childId, program := child },
@@ -2721,8 +2728,8 @@ private def applyStatefulStep
         retainedFibers
         updateContexts := match scheduler.updateContexts.find?
             (fun context => context.1 == fiber.id) with
-          | some (_, updateId) =>
-              scheduler.updateContexts ++ [(childId, updateId)]
+          | some (_, updateInfo) =>
+              scheduler.updateContexts ++ [(childId, updateInfo)]
           | none => scheduler.updateContexts
         waitGroupMembers := scheduler.waitGroupMembers ++ [{
           fiberId := childId
@@ -2772,10 +2779,10 @@ private def applyStatefulStep
         scheduler with nextCancellationScopeValue := id + 1
       }
       pure (enqueue scheduler { fiber with program := resume id }, shared, actions)
-  | .currentUpdateId resume =>
-      let updateId? := (scheduler.updateContexts.find?
+  | .currentUpdateInfo resume =>
+      let updateInfo? := (scheduler.updateContexts.find?
         (fun context => context.1 == fiber.id)).map (·.2)
-      pure (enqueue scheduler { fiber with program := resume updateId? },
+      pure (enqueue scheduler { fiber with program := resume updateInfo? },
         shared, actions)
   | .allocateMutex resume =>
       let mutexId : MutexId := { value := scheduler.nextMutexValue }

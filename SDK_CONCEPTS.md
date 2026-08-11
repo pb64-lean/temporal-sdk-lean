@@ -384,10 +384,11 @@ owned children, participate in `waitAllHandlersFinished`, and apply the same
 unfinished policies. Typed Signal adapters preserve canonical delivery
 metadata and use the shared Data Converter; Workflows may still consume
 buffered Signals explicitly instead of registering a handler.
-Retained Update fibers carry their canonical Update ID as fiber-local context.
-The ID propagates to descendants, is reconstructed during accepted replay, and
-is unavailable outside the handler lineage. Typed adapter variants pass the
-same identity explicitly to synchronous handlers, factories, and validators.
+Retained Update fibers carry their canonical Update ID and name as fiber-local
+context. Both propagate to descendants, are reconstructed during accepted
+replay, and are unavailable outside the handler lineage. Typed adapter variants
+pass the same complete identity explicitly to synchronous handlers, factories,
+and validators.
 
 5. **Tier 4 — Production Workflow engine.** Add sticky queues/cache and incremental replay; Updates if not already included; markers/side effects and code-evolution APIs; Search Attributes/Memo; Local Activities; robust Worker shutdown; mature error classification; observability; interceptors; context propagation; stronger testing; resource limits; and backward-history compatibility guarantees. This SDK now includes ordered, failure-isolated client RPC interceptors across the complete high-level service capability; inbound Worker interceptors covering non-sticky and retained Workflow execution, direct Queries, server Activities, and registry-dispatched Local Activity attempts; and ordered pure deterministic Workflow interceptors for inbound starts, Signals, Queries, Update validation/handling, and outbound actions across live execution and replay. It also includes replay-safe typed context conversion over canonical Headers, persisted start Headers at registered Workflow entry points, and a deterministic interceptor that automatically injects typed context into every Workflow outbound operation carrying a canonical Header. Workflow context retains event-1 run-chain identities and the Workflow retry attempt across full replay, sticky continuation, direct Query snapshots, and Local Activity heartbeat tasks. A structured failure-isolated telemetry sink spans Client and Worker interceptor operations while deterministic instrumentation remains pure. Exporters for specific observability ecosystems remain future integration work.
 

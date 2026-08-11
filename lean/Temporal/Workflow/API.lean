@@ -140,7 +140,7 @@ inductive Program (Shared : Type := Unit) where
       (resume : Scheduler.PromiseId →
         Scheduler.FiberExit ResultEnvelope → Program Shared)
   | allocateCancellationScope (resume : Nat → Program Shared)
-  | currentUpdateId (resume : Option String → Program Shared)
+  | currentUpdateInfo (resume : Option Scheduler.UpdateInfo → Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -407,7 +407,7 @@ def statefulDriver
     | .waitFirstPromise promiseIds resume =>
         .waitFirstPromise promiseIds resume
     | .allocateCancellationScope resume => .allocateCancellationScope resume
-    | .currentUpdateId resume => .currentUpdateId resume
+    | .currentUpdateInfo resume => .currentUpdateInfo resume
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -551,17 +551,14 @@ def context : StatefulWorkflow Shared Temporal.Workflow.Context :=
   ⟨fun next => .context next⟩
 
 /-- Canonical identity of the Update handler currently running in this fiber. -/
-structure UpdateInfo where
-  id : String
-deriving BEq, Repr
+abbrev UpdateInfo := Scheduler.UpdateInfo
 
 /--
 Return the validated Update identity inside a retained asynchronous Update
 handler or any child fiber it spawns. Ordinary Workflow code returns `none`.
 -/
 def currentUpdateInfo : StatefulWorkflow Shared (Option UpdateInfo) :=
-  ⟨fun next => .currentUpdateId fun updateId? =>
-    next (updateId?.map fun id => { id })⟩
+  ⟨fun next => .currentUpdateInfo next⟩
 
 def yieldNow : StatefulWorkflow Shared Unit :=
   ⟨fun next => .yieldNow (next ())⟩
@@ -3183,6 +3180,14 @@ private def decodeTypedUpdateInput
     |>.mapError fun error =>
       s!"Workflow update '{definition.name}' input conversion failed: {repr error}"
 
+private def updateInfoOf
+    (update : Activation.WorkflowUpdate) : Workflow.UpdateInfo := {
+  id := update.protocolInstanceId
+  name := update.request.input.map
+    (fun input : _root_.temporal.api.update.v1.Input => input.name)
+    |>.getD ""
+}
+
 private def encodeTypedUpdateResult
     (definition : UpdateDefinition Input Output)
     (output : Output) : Except String Activation.Payloads :=
@@ -3199,7 +3204,7 @@ def typedWithInfo
       Workflow.UpdateInfo → Input → Except String Output) : UpdateHandler :=
   fun scheduler update => do
     let input ← decodeTypedUpdateInput definition update
-    let output ← handler scheduler { id := update.protocolInstanceId } input
+    let output ← handler scheduler (updateInfoOf update) input
     pure (.completeSuccess (← encodeTypedUpdateResult definition output))
 
 /-- Adapt a shared typed Update contract to an atomic stateless handler. -/
@@ -3224,7 +3229,7 @@ def typedWithInfo
   fun scheduler shared update => do
     let input ← decodeTypedUpdateInput definition update
     let (nextShared, output) ← handler scheduler shared
-      { id := update.protocolInstanceId } input
+      (updateInfoOf update) input
     pure (nextShared,
       .completeSuccess (← encodeTypedUpdateResult definition output))
 
@@ -3393,11 +3398,11 @@ def typedWithInfo
         fun _ _ _ => pure .accept) :
     AsyncUpdateHandler := {
   validate := fun scheduler update => do
-    validate scheduler { id := update.protocolInstanceId }
+    validate scheduler (updateInfoOf update)
       (← decodeTypedUpdateInput definition update)
   handle := fun scheduler update => do
     let input ← decodeTypedUpdateInput definition update
-    let workflow ← handler scheduler { id := update.protocolInstanceId } input
+    let workflow ← handler scheduler (updateInfoOf update) input
     pure (resultWithConverter definition.outputConverter workflow)
 }
 
@@ -3445,12 +3450,12 @@ def typedWithInfo
       Shared → Workflow.UpdateInfo → Input → Except String UpdateValidation :=
         fun _ _ _ _ => pure .accept) : StatefulAsyncUpdateHandler Shared := {
   validate := fun scheduler shared update => do
-    validate scheduler shared { id := update.protocolInstanceId }
+    validate scheduler shared (updateInfoOf update)
       (← decodeTypedUpdateInput definition update)
   handle := fun scheduler shared update => do
     let input ← decodeTypedUpdateInput definition update
     let workflow ← handler scheduler shared
-      { id := update.protocolInstanceId } input
+      (updateInfoOf update) input
     pure (resultWithConverter definition.outputConverter workflow)
 }
 

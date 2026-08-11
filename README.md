@@ -492,10 +492,11 @@ and external-execution metadata. Signal and Update handlers share delivery
 ordering, structured child ownership, handler draining, and unfinished-policy
 reporting; buffered `Workflow.waitSignalTyped` remains available independently.
 Retained asynchronous Update handlers can read their validated canonical ID
-through `Workflow.currentUpdateInfo`; this fiber-local context follows child
+and name through `Workflow.currentUpdateInfo`; this fiber-local context follows child
 fibers, remains stable on replay, and is absent from ordinary Workflow code.
 The synchronous, stateful, retained, and validator adapter families also offer
-`typedWithInfo` forms for phases that run outside a Workflow fiber.
+`typedWithInfo` forms carrying the same ID and name for phases that run outside
+a Workflow fiber.
 
 Persisted `WorkflowTaskCompleted` SDK metadata is preflighted before any
 Workflow frontend runs or opaque handler is dispatched. Full-history,
