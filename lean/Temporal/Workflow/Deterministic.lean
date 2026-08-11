@@ -38,6 +38,12 @@ structure AsyncUpdateProgram (Program Result : Type) where
   program : Program
   complete : Result → Except Activation.Failure Activation.Payloads
 
+/-- Behavior when a Workflow exits while an accepted handler is still running. -/
+inductive HandlerUnfinishedPolicy where
+  | warnAndAbandon
+  | abandon
+  deriving BEq, Repr
+
 /--
 Separate validator and handler construction for asynchronous Updates. Replay
 skips `validate` for requests whose acceptance is already in History, while
@@ -52,6 +58,7 @@ structure AsyncUpdateDefinition
   start :
     Scheduler.Scheduler Program Result → Activation.WorkflowUpdate →
       Except DefinitionError (AsyncUpdateProgram Program Result)
+  unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
 
 /--
 State-aware asynchronous Update admission. Validation and handler creation
@@ -67,12 +74,14 @@ structure StatefulAsyncUpdateDefinition
   start :
     Scheduler.Scheduler Program Result → Shared → Activation.WorkflowUpdate →
       Except DefinitionError (AsyncUpdateProgram Program Result)
+  unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
 
 /-- One accepted Update awaiting its retained scheduler fiber's completion. -/
 structure PendingUpdate (Result : Type) where
   fiberId : Scheduler.FiberId
   update : Activation.WorkflowUpdate
   complete : Result → Except Activation.Failure Activation.Payloads
+  unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
 
 abbrev Store := Machine.Store.Store
 
@@ -83,12 +92,16 @@ structure StatefulState (Program Result Shared : Type) where
   shared : Option Shared := none
   pendingUpdates : List (PendingUpdate Result) := []
   terminalSelected : Bool := false
+  /-- Non-durable warnings produced by the most recent frontend turn. -/
+  warnings : Array String := #[]
 
 /-- Persistent deterministic frontend state for stateless definitions. -/
 structure State (Program Result : Type) where
   scheduler : Option (Scheduler.Scheduler Program Result) := none
   pendingUpdates : List (PendingUpdate Result) := []
   terminalSelected : Bool := false
+  /-- Non-durable warnings produced by the most recent frontend turn. -/
+  warnings : Array String := #[]
 
 /-- Root program and initial typed application state created from Workflow input. -/
 structure StatefulStart (Program Shared : Type) where
@@ -479,7 +492,8 @@ private def settleProcessing
 private def stageAcceptedUpdate
     (state : ProcessingState Program Result Shared)
     (update : Activation.WorkflowUpdate)
-    (accepted : AsyncUpdateProgram Program Result) :
+    (accepted : AsyncUpdateProgram Program Result)
+    (unfinishedPolicy : HandlerUnfinishedPolicy) :
     Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
   let result : Activation.UpdateResult := { update, response := .accept }
   let store ← reserveUpdateResultCommand state.store result
@@ -493,6 +507,7 @@ private def stageAcceptedUpdate
       fiberId
       update
       complete := accepted.complete
+      unfinishedPolicy
     }]
     results := state.results.push result
   }
@@ -528,7 +543,7 @@ private def stageAsyncUpdate
               throw (.definition error)
             else
               return rejectUpdate state update (definition.updateFailure error)
-      stageAcceptedUpdate state update accepted
+      stageAcceptedUpdate state update accepted handler.unfinishedPolicy
 
 private def addSynchronousUpdate
     (definition : StatefulDefinition Program Result Shared DefinitionError)
@@ -620,6 +635,17 @@ private def selectTerminal
           | .ok store => pure store
           | .error error => throw (.action error)
         pure (store, true)
+
+private def unfinishedHandlerWarnings
+    (terminalWasSelected terminalSelected : Bool)
+    (pending : List (PendingUpdate Result)) : Array String :=
+  if terminalWasSelected || !terminalSelected then
+    #[]
+  else
+    (pending.filterMap fun unfinished =>
+      if unfinished.unfinishedPolicy == .warnAndAbandon then
+        some s!"Workflow exited while Update handler '{unfinished.update.protocolInstanceId}' was still running; the handler was abandoned"
+      else none).toArray
 
 private def validateSideEffectSequences :
     Nat → List Activation.SideEffectMarker →
@@ -713,6 +739,8 @@ private def activate
       shared := some settled.shared
       pendingUpdates := if terminalSelected then [] else settled.pending
       terminalSelected
+      warnings := unfinishedHandlerWarnings state.terminalSelected
+        terminalSelected settled.pending
     }
     store
     queryResults
@@ -763,6 +791,8 @@ private def resumeLocal
       shared := some settled.shared
       pendingUpdates := if terminalSelected then [] else settled.pending
       terminalSelected
+      warnings := unfinishedHandlerWarnings state.terminalSelected
+        terminalSelected settled.pending
     }
     store
     updateResults := settled.results
@@ -784,6 +814,7 @@ private def AsyncUpdateDefinition.toStateful
     StatefulAsyncUpdateDefinition Program Result Unit DefinitionError := {
   validate := fun scheduler _ update => definition.validate scheduler update
   start := fun scheduler _ update => definition.start scheduler update
+  unfinishedPolicy := definition.unfinishedPolicy
 }
 
 /-- Lift a legacy stateless definition into the typed-state execution core. -/
@@ -818,6 +849,7 @@ def Definition.frontend
       shared := state.scheduler.map fun _ => ()
       pendingUpdates := state.pendingUpdates
       terminalSelected := state.terminalSelected
+      warnings := state.warnings
     }
     let turn ← activate definition.toStateful stateful store activation
     pure {
@@ -825,6 +857,7 @@ def Definition.frontend
         scheduler := turn.state.scheduler
         pendingUpdates := turn.state.pendingUpdates
         terminalSelected := turn.state.terminalSelected
+        warnings := turn.state.warnings
       }
       store := turn.store
       queryResults := turn.queryResults
@@ -837,6 +870,7 @@ def Definition.frontend
       shared := state.scheduler.map fun _ => ()
       pendingUpdates := state.pendingUpdates
       terminalSelected := state.terminalSelected
+      warnings := state.warnings
     }
     let turn ← resumeLocal definition.toStateful stateful store activation jobs
     pure {
@@ -844,6 +878,7 @@ def Definition.frontend
         scheduler := turn.state.scheduler
         pendingUpdates := turn.state.pendingUpdates
         terminalSelected := turn.state.terminalSelected
+        warnings := turn.state.warnings
       }
       store := turn.store
       queryResults := turn.queryResults

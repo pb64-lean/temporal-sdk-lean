@@ -8217,6 +8217,7 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
   let completionRequests ← IO.mkRef
     (#[] : Array
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+  let workflowWarnings ← IO.mkRef (#[] : Array String)
   let base := baseService
     (fun cancellation _ => do
       workflowPolls.modify (· + 1)
@@ -8272,10 +8273,15 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
   ]
   let workflowHandler :=
     Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback fun _ =>
-      pure (.ok { commands := immediateCommands })
+      pure (.ok {
+        commands := immediateCommands
+        warnings := #["unfinished Update handler update-1"]
+      })
   let assembled := Temporal.Worker.Runtime.Handlers.ofWorkflowHandler
     workflowHandler (some #[exampleWorkflowType])
-  let owner ← match ← (runtime service assembled).start with
+  let owner ← match ← (runtime service assembled {
+      reportWorkflowWarning := fun detail => workflowWarnings.modify (·.push detail)
+    }).start with
     | .ok owner => pure owner
     | .error error =>
         fail s!"Workflow-only worker start failed: {repr error}"
@@ -8293,6 +8299,8 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
     "a Workflow-only worker invoked the Activity poll RPC"
   expectEq (← workflowPolls.get) 2
     "the Workflow-only worker did not continue to its successor poll"
+  expectEq (← workflowWarnings.get) #["unfinished Update handler update-1"]
+    "the live Worker did not report the exact Workflow warning"
   let requests ← completionRequests.get
   expectEq requests.size 1
     "the Workflow-only task was not completed exactly once"

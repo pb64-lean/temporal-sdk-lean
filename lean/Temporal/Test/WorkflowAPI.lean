@@ -1636,6 +1636,10 @@ private def expectRootTerminalAbandonsUpdate
       turn.state.pendingUpdates.isEmpty &&
       Machine.Store.commandPlanSize turn.store == 3)
     s!"{label} was deferred or lost Update acceptance"
+  expect (turn.state.warnings.size == 1 &&
+      turn.state.warnings[0]!.contains "update-1" &&
+      turn.state.warnings[0]!.contains "abandoned")
+    s!"{label} omitted the default unfinished-handler warning"
   let some acceptance := turn.updateResults[0]?
     | fail s!"{label} omitted Update acceptance"
   match acceptance.response with
@@ -1679,6 +1683,22 @@ private def testAsyncUpdateDoesNotDeferRootTerminal : IO Unit := do
   expectRootTerminalAbandonsUpdate .fail "root failure"
   expectRootTerminalAbandonsUpdate .cancel "root cancellation"
   expectRootTerminalAbandonsUpdate .continueAsNew "root continue-as-new"
+
+  let registration := rootTerminalUpdateRegistration .complete
+  let some handler := registration.asyncUpdate
+    | fail "root terminal registration omitted its asynchronous handler"
+  let registration := {
+    registration with
+    asyncUpdate := some { handler with unfinishedPolicy := .abandon }
+  }
+  let activation ← updateActivation "set-status"
+  let frontend := registration.frontend
+  let turn ← match frontend.activate frontend.initial Machine.Store.empty
+      activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"silent handler abandonment failed: {repr error}"
+  expect (turn.state.terminalSelected && turn.state.warnings.isEmpty)
+    "explicit abandon policy emitted an unfinished-handler warning"
 
 private def testAsynchronousWorkflowUpdate : IO Unit := do
   let admitted ← activateAsyncUpdate "set-status"
@@ -1845,7 +1865,8 @@ private def testWorkflowHandlerDrain : IO Unit := do
   let some scheduler := completed.state.scheduler
     | fail "handler-drain completion lost scheduler state"
   expect (completed.state.terminalSelected && scheduler.rootExit.isSome &&
-      scheduler.retainedRoots.isEmpty && scheduler.handlerWaiters.isEmpty)
+      scheduler.retainedRoots.isEmpty && scheduler.handlerWaiters.isEmpty &&
+      completed.state.warnings.isEmpty)
     "settled handler did not wake and complete the parked root"
 
 private def testUpdateAdmissionBeforeHandlerCompletions : IO Unit := do

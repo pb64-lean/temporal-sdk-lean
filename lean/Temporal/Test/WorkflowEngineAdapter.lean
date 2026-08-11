@@ -726,13 +726,15 @@ private def testSuccessfulAdaptation : IO Unit := do
   let installed := Temporal.Worker.WorkflowEngine.handler {
     temporalNamespace := "default"
     frontend
+    warnings := fun _ => #["deterministic warning"]
   }
   if installed.requiresRetainedWorkflowTasks then
     fail "Workflow handler without Local Activities required retained execution"
   match ← installed.handle currentTask with
   | .ok reply =>
       unless reply.commands.isEmpty && reply.messages.isEmpty &&
-          reply.queryResults.isEmpty do
+          reply.queryResults.isEmpty &&
+          reply.warnings == #["deterministic warning"] do
         fail "empty Engine completion changed at the Worker seam"
   | .error _ => fail "valid Engine task failed"
 

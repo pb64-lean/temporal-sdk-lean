@@ -373,6 +373,11 @@ root cancellation unless created as detached scopes.
 Workflow code can also inspect or await complete settlement of retained
 asynchronous handler lineages, allowing root completion to drain accepted
 Update work deliberately rather than abandoning it implicitly.
+If the root does exit with accepted Update work still running, handlers use a
+configurable unfinished policy. The default warns through the Worker's
+failure-isolated reporting boundary and abandons the work; explicit `abandon`
+suppresses that warning for intentionally interruptible handlers. These
+diagnostics are worker-local and never become replay-visible History state.
 Retained Update fibers carry their canonical Update ID as fiber-local context.
 The ID propagates to descendants, is reconstructed during accepted replay, and
 is unavailable outside the handler lineage. Typed adapter variants pass the

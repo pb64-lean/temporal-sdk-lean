@@ -3242,6 +3242,13 @@ end StatefulUpdateHandler
 abbrev UpdateValidation := Deterministic.AsyncUpdateValidation
 
 /--
+Behavior when the Workflow exits while an accepted asynchronous handler is
+still running. The default reports a worker warning before abandoning; use
+`abandon` only when interruption is an expected part of the handler contract.
+-/
+abbrev HandlerUnfinishedPolicy := Deterministic.HandlerUnfinishedPolicy
+
+/--
 Validator and handler for an asynchronous Workflow Update. Validation runs
 only for a live admission. The handler is reconstructed on both live execution
 and replay, then runs in the deterministic scheduler with ordinary Workflow
@@ -3256,6 +3263,7 @@ structure AsyncUpdateHandler where
     Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
       Activation.WorkflowUpdate →
         Except String (Workflow Activation.Payloads)
+  unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
 
 /-- Retained asynchronous Update handler for a stateful Workflow. -/
 structure StatefulAsyncUpdateHandler (Shared : Type) where
@@ -3269,6 +3277,7 @@ structure StatefulAsyncUpdateHandler (Shared : Type) where
         (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
       Shared → Activation.WorkflowUpdate →
         Except String (StatefulWorkflow Shared Activation.Payloads)
+  unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
 
 namespace AsyncUpdateHandler
 
@@ -3516,6 +3525,7 @@ def definition
     handler scheduler update
       |>.mapError RegistrationError.update
   asyncUpdate := registered.asyncUpdate.map fun handler => {
+    unfinishedPolicy := handler.unfinishedPolicy
     validate := fun scheduler update => do
       let update ← Interceptor.interceptUpdateValidation
         registered.interceptors update |>.mapError RegistrationError.interceptor
@@ -3707,6 +3717,7 @@ def definition
       registered.interceptors update |>.mapError RegistrationError.interceptor
     handler scheduler shared update |>.mapError RegistrationError.update
   asyncUpdate := registered.asyncUpdate.map fun handler => {
+    unfinishedPolicy := handler.unfinishedPolicy
     validate := fun scheduler shared update => do
       let update ← Interceptor.interceptUpdateValidation
         registered.interceptors update |>.mapError RegistrationError.interceptor

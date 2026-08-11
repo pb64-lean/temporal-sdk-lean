@@ -133,6 +133,8 @@ structure WorkflowReply where
   /-- Per-Workflow-type routing behavior for a versioned Worker Deployment. -/
   versioningBehavior : WorkflowVersioningBehavior :=
     .VERSIONING_BEHAVIOR_UNSPECIFIED
+  /-- Non-durable worker diagnostics produced by deterministic execution. -/
+  warnings : Array String := #[]
 
 /--
 The two failure forms accepted at the live workflow-handler seam. String
@@ -976,6 +978,10 @@ structure Effects where
       try IO.eprintln detail catch _ => pure ()
   /-- Visible report when the optional worker-shutdown notification is rejected. -/
   reportWorkerShutdownFailure : String → IO Unit :=
+    fun detail => do
+      try IO.eprintln detail catch _ => pure ()
+  /-- Visible report for a non-durable Workflow execution warning. -/
+  reportWorkflowWarning : String → IO Unit :=
     fun detail => do
       try IO.eprintln detail catch _ => pure ()
   /--
@@ -4270,6 +4276,8 @@ private partial def workflowLoop
           | .ok () =>
               return ← workflowLoop runtime signals activities readiness .clear
           | .error cleanup => return .error cleanup
+        for warning in reply.warnings do
+          try runtime.effects.reportWorkflowWarning warning catch _ => pure ()
         let terminal := terminalWorkflowReply reply
         let advertiseSticky := prepared.lease.isSome && !terminal
         let eagerCompletion ←

@@ -28,6 +28,8 @@ structure Config (State FrontendError : Type) where
   /-- Per-type Worker Deployment routing behavior. -/
   versioningBehavior : Temporal.Workflow.VersioningBehavior :=
     .VERSIONING_BEHAVIOR_UNSPECIFIED
+  /-- Extract non-durable warnings from the final deterministic state. -/
+  warnings : State → Array String := fun _ => #[]
 
 private def maximumWorkflowTaskTimeoutSeconds : Int64 :=
   315_576_000_000
@@ -81,6 +83,7 @@ private def workflowReply
   forceCreateNewWorkflowTask :=
     result.completion.forceCreateNewWorkflowTask
   versioningBehavior := config.versioningBehavior
+  warnings := config.warnings result.finalState
 }
 
 private def localActivityFailure
@@ -513,7 +516,8 @@ def registerFrontend? [Repr FrontendError]
     (workflowType : String)
     (frontend : Temporal.Workflow.Engine.Frontend State FrontendError)
     (versioningBehavior : Temporal.Workflow.VersioningBehavior :=
-      .VERSIONING_BEHAVIOR_UNSPECIFIED) :
+      .VERSIONING_BEHAVIOR_UNSPECIFIED)
+    (warnings : State → Array String := fun _ => #[]) :
     Option Registry :=
   if !versioningBehavior.isKnown then
     none
@@ -523,6 +527,7 @@ def registerFrontend? [Repr FrontendError]
       frontend
       localActivities := registry.localActivities
       versioningBehavior
+      warnings
     }
 
 /--
@@ -535,7 +540,7 @@ def register?
     (workflowType : String)
     (registered : Temporal.Workflow.Registered Input Result) : Option Registry :=
   registry.registerFrontend? workflowType registered.frontend
-    registered.versioningBehavior
+    registered.versioningBehavior (fun state => state.warnings)
 
 /--
 Register a Workflow implementation under its shared definition. The definition
@@ -553,7 +558,7 @@ def registerDefinition?
     payloadCodecs := definition.payloadCodecs
   }
   registry.registerFrontend? definition.name registered.frontend
-    registered.versioningBehavior
+    registered.versioningBehavior (fun state => state.warnings)
 
 /--
 Register one codec-backed Workflow with typed deterministic application state.
@@ -566,7 +571,7 @@ def registerStateful?
     (registered : Temporal.Workflow.StatefulRegistered Input Shared Result) :
     Option Registry :=
   registry.registerFrontend? workflowType registered.frontend
-    registered.versioningBehavior
+    registered.versioningBehavior (fun state => state.warnings)
 
 /--
 Register a typed-state Workflow implementation under its shared definition.
@@ -585,7 +590,7 @@ def registerStatefulDefinition?
     payloadCodecs := definition.payloadCodecs
   }
   registry.registerFrontend? definition.name registered.frontend
-    registered.versioningBehavior
+    registered.versioningBehavior (fun state => state.warnings)
 
 private def invalidWorkflowType :
     Temporal.Worker.Runtime.WorkflowHandlerError :=

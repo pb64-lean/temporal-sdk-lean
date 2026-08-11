@@ -481,6 +481,10 @@ deterministic instructions.
 asynchronous handlers, while `Workflow.waitAllHandlersFinished` parks the root
 until those accepted handler lineages finish across later Workflow Tasks. This
 lets a Workflow deliberately drain concurrent Update work before returning.
+Async Update handlers default to `HandlerUnfinishedPolicy.warnAndAbandon`: if
+the root exits first, the worker emits a non-durable warning naming the Update
+ID and abandons the handler. Set the handler's `unfinishedPolicy` to `.abandon`
+when that interruption is intentional and should be silent.
 Retained asynchronous Update handlers can read their validated canonical ID
 through `Workflow.currentUpdateInfo`; this fiber-local context follows child
 fibers, remains stable on replay, and is absent from ordinary Workflow code.
