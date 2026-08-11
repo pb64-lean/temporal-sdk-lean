@@ -229,6 +229,17 @@ and execution support a configurable bounded set of task owners.  With multiple
 slots, one slow Workflow Task does not monopolize the worker; all accepted tasks
 are still joined before shutdown completes.
 
+Nexus operations use `Temporal.Nexus.Definition` as the shared service,
+operation, input, output, and payload-codec contract. Register one with
+`Temporal.Worker.Nexus.Registry.registerDefinition?`; typed start handlers may
+return a synchronous value, a validated asynchronous operation token, or an
+application/cancellation Failure, and may install a typed cancellation
+handler. Nexus carries one Payload rather than the general Payloads envelope,
+so the adapter requires converters to produce exactly one result payload.
+Malformed input is a non-retryable `bad_request`; local conversion and invalid
+token failures are retryable handler errors. Raw canonical handlers remain
+available through `register?` when protocol-level control is required.
+
 Workflow Task completions are measured against the connection's exact outbound
 message ceiling. When the namespace advertises completion pagination, oversized
 replies are planned completely before transmission, sent as intermediate pages

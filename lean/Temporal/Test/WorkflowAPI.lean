@@ -3281,6 +3281,31 @@ private def nexusSynchronousRegistration : Registered Unit String := {
   workflow := nexusSynchronousWorkflow
 }
 
+private def typedNexusDefinition :
+    _root_.Temporal.Nexus.Definition String String := {
+  service := "payments"
+  operation := "charge"
+  inputCodec := stringCodec
+  outputCodec := stringCodec
+}
+
+private def typedNexusWorkflow (_ : Unit) : Workflow String := do
+  let handle ← Nexus.startTyped typedNexusDefinition "request" {
+    endpoint := "billing-endpoint"
+    scheduleToCloseTimeout := duration 30
+    cancellationScope := .detached
+  }
+  match ← Nexus.awaitTyped handle with
+  | .completed output => pure output
+  | .failed failure | .canceled failure | .timedOut failure =>
+      Workflow.fail failure
+
+private def typedNexusRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := typedNexusWorkflow
+}
+
 private def nexusInitialHistory : Array Event := #[
   workflowStarted,
   workflowTaskScheduled 2,
@@ -3358,6 +3383,31 @@ private def testRawNexusAPI : IO Unit := do
   expect ((← terminalString canceled.completion.intents
       "locally canceled Nexus result") == "nexus canceled")
     "Nexus.cancel did not resume its canonical failed-start waiter"
+
+private def testTypedNexusAPI : IO Unit := do
+  let started ← getOk "typed Nexus session start failed" <|
+    Registered.startSession typedNexusRegistration "payments" nexusInitialTask
+  expect (started.completion.intents.map commandKind == #[.nexus])
+    "typed Nexus start did not emit one schedule command"
+  match started.finalStore.nexusOperations[0]? with
+  | some entry =>
+      let attributes := entry.machine.scheduleAttributes
+      expect (attributes.endpoint == "billing-endpoint" &&
+          attributes.service == "payments" && attributes.operation == "charge" &&
+          attributes.schedule_to_close_timeout.map (·.seconds) == some 30 &&
+          entry.cancellationScope == .detached)
+        "typed Nexus start changed its identity, timeout, or scope"
+      let some input := attributes.input
+        | fail "typed Nexus start omitted converted input"
+      match Payloads.stringAt #[input] 0 "typed Nexus input" with
+      | .ok "request" => pure ()
+      | _ => fail "typed Nexus start changed converted input"
+  | none => fail "typed Nexus start did not retain its operation machine"
+  let replayed ← getOk "typed Nexus replay failed" <|
+    Engine.run "payments" typedNexusRegistration.frontend nexusResolutionFullTask
+  expect ((← terminalString replayed.completion.intents
+      "typed Nexus result") == "nexus-result")
+    "typed Nexus result did not decode through its shared definition"
 
 private def typedChildDefinition :
     _root_.Temporal.Workflow.Definition String String := {
@@ -5253,6 +5303,7 @@ def runTests : IO Unit := do
   testLocalActivityBackoffCancellationScope
   testTypedOperationWaits
   testRawNexusAPI
+  testTypedNexusAPI
   testTypedChildOptions
   testTypedChildResults
   testMalformedTypedChildResult

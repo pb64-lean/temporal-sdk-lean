@@ -127,6 +127,8 @@ lean_library(
     srcs = ["Nexus.lean"],
     deps = [
         "//lean/Temporal:cancellation",
+        "//lean/Temporal:identifiers",
+        "//lean/Temporal:nexus",
         "//lean/Temporal/Proto:worker_wire",
     ],
     strip_module_prefix = "lean",

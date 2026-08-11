@@ -81,3 +81,10 @@ lean_library(
     deps = [":payload_codec"],
     strip_module_prefix = "lean",
 )
+
+lean_library(
+    name = "nexus",
+    srcs = ["Nexus.lean"],
+    deps = [":payload_codec"],
+    strip_module_prefix = "lean",
+)

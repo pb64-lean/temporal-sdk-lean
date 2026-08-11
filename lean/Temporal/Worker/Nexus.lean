@@ -1,5 +1,7 @@
 import Temporal.Proto.WorkerWire
 import Temporal.Cancellation
+import Temporal.Identifiers
+import Temporal.Nexus
 
 /-!
 # Nexus Worker dispatch
@@ -18,6 +20,9 @@ abbrev StartResponse := _root_.temporal.api.nexus.v1.StartOperationResponse
 abbrev CancelRequest := _root_.temporal.api.nexus.v1.CancelOperationRequest
 abbrev CancelResponse := _root_.temporal.api.nexus.v1.CancelOperationResponse
 abbrev Failure := _root_.temporal.api.failure.v1.Failure
+abbrev Link := _root_.temporal.api.nexus.v1.Link
+abbrev Payload := _root_.temporal.api.common.v1.Payload
+abbrev Payloads := _root_.temporal.api.common.v1.Payloads
 
 structure StartContext where
   envelope : Request
@@ -36,6 +41,19 @@ structure Handler where
   start : StartContext → IO (Except Failure StartResponse)
   cancel? : Option (CancelContext → IO (Except Failure CancelResponse)) := none
 
+/-- Typed successful or operation-level unsuccessful start result. -/
+inductive StartResult (Output : Type) where
+  | synchronous (output : Output) (links : Array Link := #[])
+  | asynchronous (operationToken : String) (links : Array Link := #[])
+  /-- Application or cancellation failure returned as a successful handler response. -/
+  | unsuccessful (failure : Failure)
+
+abbrev StartHandler (Input Output : Type) :=
+  Input → StartContext → IO (Except Failure (StartResult Output))
+
+abbrev CancelHandler :=
+  CancelContext → IO (Except Failure Unit)
+
 private structure Entry where
   service : String
   operation : String
@@ -52,12 +70,90 @@ def empty : Registry := {}
 def register?
     (registry : Registry) (service operation : String)
     (handler : Handler) : Option Registry :=
-  if service.isEmpty || operation.isEmpty ||
+  if !Temporal.Identifiers.isSafeNonBlank service ||
+      !Temporal.Identifiers.isSafeNonBlank operation ||
       registry.entries.any (fun entry =>
         entry.service == service && entry.operation == operation) then
     none
   else
     some { entries := registry.entries.push { service, operation, handler } }
+
+private def nexusHandlerFailure
+    (errorType detail : String)
+    (retryBehavior : _root_.temporal.api.enums.v1.NexusHandlerErrorRetryBehavior) :
+    Failure := {
+  «message» := detail
+  source := "temporal-sdk-lean"
+  failure_info := some (.nexus_handler_failure_info {
+    type := errorType
+    retry_behavior := retryBehavior
+  })
+}
+
+private def onePayload
+    (context : String) (payloads : Payloads) : Except Failure Payload :=
+  if payloads.payloads.size == 1 then
+    pure payloads.payloads[0]!
+  else
+    throw (nexusHandlerFailure "internal"
+      s!"{context} encoded {payloads.payloads.size} payloads; Nexus requires exactly one"
+      .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE)
+
+/-- Register a shared typed Nexus definition with optional cancellation. -/
+def registerDefinition?
+    (registry : Registry)
+    (definition : Temporal.Nexus.Definition Input Output)
+    (start : StartHandler Input Output)
+    (cancel? : Option CancelHandler := none) : Option Registry :=
+  registry.register? definition.service definition.operation {
+    start := fun context => do
+      let inputPayloads : Payloads := {
+        payloads := match context.request.payload with
+          | some payload => #[payload]
+          | none => #[]
+      }
+      let input ← match definition.inputConverter.decode inputPayloads with
+        | .ok input => pure input
+        | .error error => return .error (nexusHandlerFailure "bad_request"
+            s!"{definition.service}/{definition.operation} payload was invalid: {repr error}"
+            .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE)
+      match ← start input context with
+      | .error failure => pure (.error failure)
+      | .ok (.asynchronous token links) =>
+          if !token.isEmpty && token.toUTF8.size <= 4096 then
+            pure (.ok { variant := some (.async_success {
+              operation_token := token
+              links
+            }) })
+          else
+            pure (.error (nexusHandlerFailure "internal"
+              "Nexus handler returned an invalid asynchronous operation token"
+              .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE))
+      | .ok (.unsuccessful failure) =>
+          match failure.failure_info with
+          | some (.application_failure_info _) | some (.canceled_failure_info _) =>
+              pure (.ok { variant := some (.failure failure) })
+          | _ => pure (.error (nexusHandlerFailure "internal"
+              "Nexus operation failure must contain ApplicationFailureInfo or CanceledFailureInfo"
+              .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE))
+      | .ok (.synchronous output links) =>
+          let encoded ← match definition.outputConverter.encode output with
+            | .ok payloads => pure payloads
+            | .error error => return .error (nexusHandlerFailure "internal"
+                s!"{definition.service}/{definition.operation} result encoding failed: {repr error}"
+                .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE)
+          match onePayload
+              s!"{definition.service}/{definition.operation} result" encoded with
+          | .ok payload => pure (.ok { variant := some (.sync_success {
+              payload := some payload
+              links
+            }) })
+          | .error failure => pure (.error failure)
+    cancel? := cancel?.map fun cancel context => do
+      match ← cancel context with
+      | .ok () => pure (.ok {})
+      | .error failure => pure (.error failure)
+  }
 
 def names (registry : Registry) : Array (String × String) :=
   registry.entries.map fun entry => (entry.service, entry.operation)

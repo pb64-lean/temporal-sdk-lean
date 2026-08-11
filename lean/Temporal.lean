@@ -1,4 +1,5 @@
 import Temporal.Json
+import Temporal.Nexus
 import Temporal.Activity
 import Temporal.Cancellation
 import Temporal.ContextPropagation

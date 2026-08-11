@@ -14,6 +14,7 @@ lean_library(
         "//lean/Temporal:failure",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:json",
+        "//lean/Temporal:nexus",
         "//lean/Temporal:payloads",
         "//lean/Temporal:payload_codec",
         "//lean/Temporal:telemetry",

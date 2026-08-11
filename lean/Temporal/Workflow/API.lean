@@ -1,5 +1,6 @@
 import Temporal.Activity
 import Temporal.Identifiers
+import Temporal.Nexus
 import Temporal.Payloads
 import Temporal.Workflow.CancellationScope
 import Temporal.Workflow.Deterministic
@@ -1802,6 +1803,32 @@ structure Started where
   handle : Handle
   resolution : StartResolution
 
+/-- Workflow-side scheduling policy for one typed Nexus operation. -/
+structure Options where
+  endpoint : String
+  /-- Required total operation timeout; must be a positive canonical duration. -/
+  scheduleToCloseTimeout : _root_.google.protobuf.Duration
+  scheduleToStartTimeout : Option _root_.google.protobuf.Duration := none
+  startToCloseTimeout : Option _root_.google.protobuf.Duration := none
+  header : Std.HashMap String String := {}
+  cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED
+  cancellationScope : CancellationScope := .inherit
+
+/-- Typed future retaining the operation's output converter. -/
+structure TypedHandle (Output : Type) where
+  private mk ::
+  raw : Handle
+  service : String
+  operation : String
+  outputConverter : _root_.Temporal.PayloadCodec.DataConverter Output
+
+/-- Every terminal typed Nexus result family. -/
+inductive Result (Output : Type) where
+  | completed (value : Output)
+  | failed (failure : Failure)
+  | canceled (failure : Failure)
+  | timedOut (failure : Failure)
+
 /--
 Schedule one Nexus operation. Cancellation waits for the operation to finish by
 default; callers may select any generated SDK Core policy and cancellation
@@ -1820,6 +1847,60 @@ def start
 /-- Request cancellation through the policy retained when the call was started. -/
 def cancel (handle : Handle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelNexus handle.seq) (next ())⟩
+
+private def positiveCanonicalDuration
+    (timeout : _root_.google.protobuf.Duration) : Bool :=
+  timeout.seconds >= 0 && timeout.seconds <= 315_576_000_000 &&
+    timeout.nanos >= 0 && timeout.nanos < 1_000_000_000 &&
+    (timeout.seconds > 0 || timeout.nanos > 0)
+
+private def validOptionalDuration :
+    Option _root_.google.protobuf.Duration → Bool
+  | none => true
+  | some timeout => positiveCanonicalDuration timeout
+
+/-- Schedule a typed Nexus operation in deterministic Workflow order. -/
+def startTyped
+    (definition : _root_.Temporal.Nexus.Definition Input Output)
+    (input : Input) (options : Options) :
+    StatefulWorkflow Shared (TypedHandle Output) :=
+  if !Temporal.Identifiers.isSafeNonBlank options.endpoint ||
+      !Temporal.Identifiers.isSafeNonBlank definition.service ||
+      !Temporal.Identifiers.isSafeNonBlank definition.operation ||
+      !positiveCanonicalDuration options.scheduleToCloseTimeout ||
+      !validOptionalDuration options.scheduleToStartTimeout ||
+      !validOptionalDuration options.startToCloseTimeout then
+    ⟨fun _ => .abort (.handlerFailure
+      "typed Nexus identity or timeout settings are invalid")⟩
+  else match definition.inputConverter.encode input with
+  | .error error =>
+      ⟨fun _ => .abort (.handlerFailure
+        s!"Nexus operation '{definition.service}/{definition.operation}' input encoding failed: {repr error}")⟩
+  | .ok payloads =>
+      if payloads.payloads.size != 1 then
+        ⟨fun _ => .abort (.handlerFailure
+          s!"Nexus operation '{definition.service}/{definition.operation}' input converter produced {payloads.payloads.size} payloads; exactly one is required")⟩
+      else
+        let attributes : ScheduleAttributes := {
+          endpoint := options.endpoint
+          service := definition.service
+          operation := definition.operation
+          input := some payloads.payloads[0]!
+          schedule_to_close_timeout := some options.scheduleToCloseTimeout
+          schedule_to_start_timeout := options.scheduleToStartTimeout
+          start_to_close_timeout := options.startToCloseTimeout
+          nexus_header := options.header
+        }
+        ⟨fun next =>
+          .allocateOperation .nexus fun seq =>
+            .emit (.createNexus seq attributes options.cancellationScope
+              options.cancellationType)
+              (next ⟨⟨seq⟩, definition.service, definition.operation,
+                definition.outputConverter⟩)⟩
+
+/-- Request cancellation through a typed Nexus handle's retained policy. -/
+def cancelTyped (handle : TypedHandle Output) : StatefulWorkflow Shared Unit :=
+  cancel handle.raw
 
 private def awaitStartResolution (handle : Handle) :
     StatefulWorkflow Shared StartResolution :=
@@ -1843,6 +1924,52 @@ def awaitStarted (handle : Handle) :
 /-- Await the generated terminal result after the operation has started. -/
 def awaitResult (started : Started) : StatefulWorkflow Shared Resolution :=
   ⟨fun next => .waitNexusResult started.handle.seq next⟩
+
+private def malformedTypedResult
+    (handle : TypedHandle Output) (detail : String) :
+    StatefulWorkflow Shared α :=
+  ⟨fun _ => .abort (.malformedData
+    s!"Nexus operation '{handle.service}/{handle.operation}' result is invalid: {detail}")⟩
+
+/-- Await a typed Nexus operation while preserving every terminal family. -/
+def awaitTyped (handle : TypedHandle Output) :
+    StatefulWorkflow Shared (Result Output) := do
+  match ← awaitStarted handle.raw with
+  | .error failure => pure (.failed failure)
+  | .ok started =>
+      let resolution ← awaitResult started
+      let some result := resolution.result
+        | malformedTypedResult handle "terminal resolution omitted its result"
+      match result.status with
+      | some (.completed payload) =>
+          match handle.outputConverter.decode { payloads := #[payload] } with
+          | .ok output => pure (.completed output)
+          | .error error => malformedTypedResult handle (toString (repr error))
+      | some (.failed failure) => pure (.failed failure)
+      | some (.cancelled failure) => pure (.canceled failure)
+      | some (.timed_out failure) => pure (.timedOut failure)
+      | none => malformedTypedResult handle "terminal status was absent"
+
+/-- Schedule and await one typed Nexus operation. -/
+def executeTyped
+    (definition : _root_.Temporal.Nexus.Definition Input Output)
+    (input : Input) (options : Options) :
+    StatefulWorkflow Shared (Result Output) := do
+  awaitTyped (← startTyped definition input options)
+
+/-- Await a typed Nexus operation and propagate every non-success result. -/
+def awaitTypedOrFail (handle : TypedHandle Output) :
+    StatefulWorkflow Shared Output := do
+  match ← awaitTyped handle with
+  | .completed output => pure output
+  | .failed failure | .canceled failure | .timedOut failure =>
+      Workflow.fail failure
+
+/-- Schedule and await a typed Nexus operation, propagating non-success. -/
+def executeTypedOrFail
+    (definition : _root_.Temporal.Nexus.Definition Input Output)
+    (input : Input) (options : Options) : StatefulWorkflow Shared Output := do
+  awaitTypedOrFail (← startTyped definition input options)
 
 end Nexus
 
