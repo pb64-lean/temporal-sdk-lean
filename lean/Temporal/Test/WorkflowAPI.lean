@@ -1365,6 +1365,12 @@ private def replayTypedAsyncRegistration : Registered Unit Unit := {
     (fun _ _ => pure (.reject (Payloads.failureOf "live validation ran")))
 }
 
+private def updateInfoDefinition : UpdateDefinition String String := {
+  name := "update-info"
+  inputCodec := stringCodec
+  outputCodec := stringCodec
+}
+
 private def updateInfoRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
@@ -1372,13 +1378,8 @@ private def updateInfoRegistration : Registered Unit Unit := {
     if (← Workflow.currentUpdateInfo).isSome then
       Workflow.failMessage "ordinary Workflow fiber inherited Update context"
     Workflow.quiesce
-  asyncUpdate := some {
-    handle := fun _ update => do
-      let some input := update.request.input
-        | throw "Workflow update input is missing"
-      unless input.name == "update-info" do
-        throw s!"unsupported Workflow update '{input.name}'"
-      pure <| AsyncUpdateHandler.resultWith stringCodec do
+  asyncUpdate := some <| AsyncUpdateHandler.typedWithInfo updateInfoDefinition
+    (fun _ factoryInfo _ => pure do
         let some info ← Workflow.currentUpdateInfo
           | Workflow.failMessage "Update handler omitted current Update info"
         let child ← Fiber.spawn stringCodec do
@@ -1386,8 +1387,10 @@ private def updateInfoRegistration : Registered Unit Unit := {
             | Workflow.failMessage "Update child omitted inherited Update info"
           pure childInfo.id
         let childId ← Fiber.joinOrFail child
-        pure s!"{info.id}:{childId}"
-  }
+        pure s!"{factoryInfo.id}:{info.id}:{childId}")
+    (fun _ validationInfo _ =>
+      if validationInfo.id == "update-1" then pure .accept
+      else pure (.reject (Payloads.failureOf "Update validator ID changed")))
 }
 
 private def testCurrentUpdateInfo : IO Unit := do
@@ -1403,7 +1406,7 @@ private def testCurrentUpdateInfo : IO Unit := do
   | .completeSuccess payloads =>
       match stringCodec.decode payloads with
       | .ok value =>
-          expect (value == "update-1:update-1")
+          expect (value == "update-1:update-1:update-1")
             s!"current Update info returned {value}"
       | .error error => fail s!"current Update info result failed: {repr error}"
   | _ => fail "current Update info did not complete successfully"
@@ -1422,7 +1425,7 @@ private def testCurrentUpdateInfo : IO Unit := do
   | .completeSuccess payloads =>
       match stringCodec.decode payloads with
       | .ok value =>
-          expect (value == "update-1:update-1")
+          expect (value == "update-1:update-1:update-1")
             "replayed current Update info changed identity"
       | .error error =>
           fail s!"replayed current Update info result failed: {repr error}"

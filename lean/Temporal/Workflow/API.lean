@@ -3191,19 +3191,41 @@ private def encodeTypedUpdateResult
 
 namespace UpdateHandler
 
+/-- Typed synchronous adapter which also exposes canonical Update identity. -/
+def typedWithInfo
+    (definition : UpdateDefinition Input Output)
+    (handler : Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      Workflow.UpdateInfo → Input → Except String Output) : UpdateHandler :=
+  fun scheduler update => do
+    let input ← decodeTypedUpdateInput definition update
+    let output ← handler scheduler { id := update.protocolInstanceId } input
+    pure (.completeSuccess (← encodeTypedUpdateResult definition output))
+
 /-- Adapt a shared typed Update contract to an atomic stateless handler. -/
 def typed
     (definition : UpdateDefinition Input Output)
     (handler : Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
       Input → Except String Output) : UpdateHandler :=
-  fun scheduler update => do
-    let input ← decodeTypedUpdateInput definition update
-    let output ← handler scheduler input
-    pure (.completeSuccess (← encodeTypedUpdateResult definition output))
+  typedWithInfo definition fun scheduler _ input => handler scheduler input
 
 end UpdateHandler
 
 namespace StatefulUpdateHandler
+
+/-- Stateful synchronous adapter which also exposes canonical Update identity. -/
+def typedWithInfo
+    (definition : UpdateDefinition Input Output)
+    (handler : Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → Workflow.UpdateInfo → Input →
+        Except String (Shared × Output)) :
+    StatefulUpdateHandler Shared :=
+  fun scheduler shared update => do
+    let input ← decodeTypedUpdateInput definition update
+    let (nextShared, output) ← handler scheduler shared
+      { id := update.protocolInstanceId } input
+    pure (nextShared,
+      .completeSuccess (← encodeTypedUpdateResult definition output))
 
 /-- Adapt a shared typed Update contract to an atomic state transition. -/
 def typed
@@ -3212,11 +3234,8 @@ def typed
         (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
       Shared → Input → Except String (Shared × Output)) :
     StatefulUpdateHandler Shared :=
-  fun scheduler shared update => do
-    let input ← decodeTypedUpdateInput definition update
-    let (nextShared, output) ← handler scheduler shared input
-    pure (nextShared,
-      .completeSuccess (← encodeTypedUpdateResult definition output))
+  typedWithInfo definition fun scheduler shared _ input =>
+    handler scheduler shared input
 
 end StatefulUpdateHandler
 
@@ -3275,6 +3294,24 @@ def resultWith
     StatefulWorkflow Shared Activation.Payloads :=
   resultWithConverter (.ofCodec codec) workflow
 
+/-- Typed retained adapter whose validator and factory receive Update identity. -/
+def typedWithInfo
+    (definition : UpdateDefinition Input Output)
+    (handler : Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      Workflow.UpdateInfo → Input → Except String (Workflow Output))
+    (validate : Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      Workflow.UpdateInfo → Input → Except String UpdateValidation :=
+        fun _ _ _ => pure .accept) :
+    AsyncUpdateHandler := {
+  validate := fun scheduler update => do
+    validate scheduler { id := update.protocolInstanceId }
+      (← decodeTypedUpdateInput definition update)
+  handle := fun scheduler update => do
+    let input ← decodeTypedUpdateInput definition update
+    let workflow ← handler scheduler { id := update.protocolInstanceId } input
+    pure (resultWithConverter definition.outputConverter workflow)
+}
+
 /--
 Build a retained stateless Update handler from one shared typed contract.
 Accepted replay reconstructs the same typed handler while the engine continues
@@ -3286,14 +3323,10 @@ def typed
       Input → Except String (Workflow Output))
     (validate : Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
       Input → Except String UpdateValidation := fun _ _ => pure .accept) :
-    AsyncUpdateHandler := {
-  validate := fun scheduler update => do
-    validate scheduler (← decodeTypedUpdateInput definition update)
-  handle := fun scheduler update => do
-    let input ← decodeTypedUpdateInput definition update
-    let workflow ← handler scheduler input
-    pure (resultWithConverter definition.outputConverter workflow)
-}
+    AsyncUpdateHandler :=
+  typedWithInfo definition
+    (fun scheduler _ input => handler scheduler input)
+    (fun scheduler _ input => validate scheduler input)
 
 end AsyncUpdateHandler
 
@@ -3311,6 +3344,27 @@ def resultWith
     StatefulWorkflow Shared Activation.Payloads :=
   AsyncUpdateHandler.resultWith codec workflow
 
+/-- Stateful retained adapter with Update identity in validation and handling. -/
+def typedWithInfo
+    (definition : UpdateDefinition Input Output)
+    (handler : Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → Workflow.UpdateInfo → Input →
+        Except String (StatefulWorkflow Shared Output))
+    (validate : Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → Workflow.UpdateInfo → Input → Except String UpdateValidation :=
+        fun _ _ _ _ => pure .accept) : StatefulAsyncUpdateHandler Shared := {
+  validate := fun scheduler shared update => do
+    validate scheduler shared { id := update.protocolInstanceId }
+      (← decodeTypedUpdateInput definition update)
+  handle := fun scheduler shared update => do
+    let input ← decodeTypedUpdateInput definition update
+    let workflow ← handler scheduler shared
+      { id := update.protocolInstanceId } input
+    pure (resultWithConverter definition.outputConverter workflow)
+}
+
 /-- Build a retained stateful Update handler from a shared typed contract. -/
 def typed
     (definition : UpdateDefinition Input Output)
@@ -3321,15 +3375,10 @@ def typed
     (validate : Scheduler.Scheduler
         (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
       Shared → Input → Except String UpdateValidation :=
-        fun _ _ _ => pure .accept) : StatefulAsyncUpdateHandler Shared := {
-  validate := fun scheduler shared update => do
-    validate scheduler shared
-      (← decodeTypedUpdateInput definition update)
-  handle := fun scheduler shared update => do
-    let input ← decodeTypedUpdateInput definition update
-    let workflow ← handler scheduler shared input
-    pure (resultWithConverter definition.outputConverter workflow)
-}
+        fun _ _ _ => pure .accept) : StatefulAsyncUpdateHandler Shared :=
+  typedWithInfo definition
+    (fun scheduler shared _ input => handler scheduler shared input)
+    (fun scheduler shared _ input => validate scheduler shared input)
 
 end StatefulAsyncUpdateHandler
 

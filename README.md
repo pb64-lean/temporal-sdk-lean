@@ -484,6 +484,8 @@ lets a Workflow deliberately drain concurrent Update work before returning.
 Retained asynchronous Update handlers can read their validated canonical ID
 through `Workflow.currentUpdateInfo`; this fiber-local context follows child
 fibers, remains stable on replay, and is absent from ordinary Workflow code.
+The synchronous, stateful, retained, and validator adapter families also offer
+`typedWithInfo` forms for phases that run outside a Workflow fiber.
 
 Persisted `WorkflowTaskCompleted` SDK metadata is preflighted before any
 Workflow frontend runs or opaque handler is dispatched. Full-history,
