@@ -1,7 +1,7 @@
 import Temporal.Identifiers
 import Temporal.Client.WorkflowClient
 import Temporal.Worker.Client
-import Temporal.Worker.WorkerCommands
+import Temporal.Worker.WorkerCommandPoller
 
 /-!
 # Worker connection owner
@@ -209,6 +209,8 @@ structure Owner where
   identity : String
   /-- Process-shared routing for server commands targeting active Activities. -/
   workerCommands : Temporal.Worker.WorkerCommands.Registry
+  /-- Shared system Nexus poller lifecycle for this connection and namespace. -/
+  workerCommandPoller : Temporal.Worker.WorkerCommandPoller.Manager
   /-- Actual outbound request-message ceiling applied to both owned channels. -/
   maxSendMessageBytes : Nat
   private workflowChannel :
@@ -357,11 +359,14 @@ def createWithHooks
     | .ok configuration => pure configuration
     | .error error => return .error error
   let workerCommandsResult : Except IO.Error
-      Temporal.Worker.WorkerCommands.Registry ← try
-    pure (Except.ok (← Temporal.Worker.WorkerCommands.Registry.create))
+      (Temporal.Worker.WorkerCommands.Registry ×
+        Temporal.Worker.WorkerCommandPoller.Seed) ← try
+    pure (Except.ok (
+      ← Temporal.Worker.WorkerCommands.Registry.create,
+      ← Temporal.Worker.WorkerCommandPoller.Seed.create))
   catch error =>
     pure (Except.error error)
-  let Except.ok workerCommands := workerCommandsResult
+  let Except.ok (workerCommands, workerCommandPollerSeed) := workerCommandsResult
     | return .error .initialization
   let workflowChannelResult : Except IO.Error
       (Temporal.Transport.SharedChannel Grpc.Client.Connection) ←
@@ -413,6 +418,9 @@ def createWithHooks
         Temporal.WorkflowClient.Client.ofSharedChannel workflowChannel
       let workerClient :=
         Temporal.WorkerClient.Client.ofSharedChannel workerChannel
+      let workerCommandPoller := workerCommandPollerSeed.bind
+        workerClient.service access.temporalNamespace
+        (identityPrefix ++ nonce) (identityPrefix ++ nonce) workerCommands
       pure (.ok {
         service := workflowClient.service
         workerService := workerClient.service
@@ -421,6 +429,7 @@ def createWithHooks
         taskQueue
         identity := identityPrefix ++ nonce
         workerCommands
+        workerCommandPoller
         maxSendMessageBytes := configuration.maxSendMessageBytes
         workflowChannel
         workerChannel

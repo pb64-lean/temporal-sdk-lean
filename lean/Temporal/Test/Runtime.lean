@@ -9067,6 +9067,71 @@ private def testAutoscalingCapabilityReclaimsEmptyPollers : IO Unit := do
   | .ok () => pure ()
   | .error error => fail s!"empty-poll autoscaling Worker close failed: {repr error}"
 
+private def runWorkerCommandCapabilityCase (supported : Bool) : IO Unit := do
+  let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityCalls ← IO.mkRef (0 : Nat)
+  let nexusEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let nexusExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let nexusCalls ← IO.mkRef (0 : Nat)
+  let nexusRequest ← IO.mkRef
+    (none : Option Temporal.WorkerClient.PollNexusRequest)
+  let base := baseService
+    (fun _ _ => fail "an Activity-only command capability test polled Workflows")
+    (blockingActivityPoll activityEntered activityExited activityCalls)
+  let service : Service := {
+    base with
+    pollNexusTask := fun cancellation request => do
+      nexusCalls.modify (· + 1)
+      nexusRequest.set (some request)
+      nexusEntered.resolve (some ())
+      cancellation.wait
+      nexusExited.resolve (some ())
+      pure (.error cancelled)
+  }
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .activityOnly
+  }
+  let configured := Temporal.Worker.Runtime.Runtime.createForTest service
+    "default" "queue-1" "worker-1" activityOnly
+    (workerCommandsSupported := supported)
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"Worker Command capability case failed to start: {repr error}"
+  match ← owner.awaitPollingStarted with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"Worker Command capability poller failed readiness: {repr error}"
+  awaitSignal activityEntered
+  if supported then
+    awaitSignal nexusEntered
+    let some request := ← nexusRequest.get
+      | fail "the Worker Command poll request was not captured"
+    let some queue := request.task_queue
+      | fail "the Worker Command poll omitted its task queue"
+    expectEq queue.name
+      (Temporal.Worker.WorkerCommandPoller.taskQueue "default" "worker-1")
+      "the runtime changed the Worker Command system queue"
+    expect (queue.kind == .TASK_QUEUE_KIND_WORKER_COMMANDS)
+      "the runtime changed the Worker Command task queue kind"
+  else
+    IO.sleep 10
+    expectEq (← nexusCalls.get) 0
+      "the runtime polled Worker Commands without namespace capability"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"Worker Command capability case failed to close: {repr error}"
+  awaitSignal activityExited
+  if supported then awaitSignal nexusExited
+  expectEq (← nexusCalls.get) (if supported then 1 else 0)
+    "the Worker Command capability changed poll ownership"
+
+private def testWorkerCommandCapabilityGatesSharedPoller : IO Unit := do
+  runWorkerCommandCapabilityCase false
+  runWorkerCommandCapabilityCase true
+
 def main : IO Unit := do
   testActivitySupervisorSnapshotRejectsInvalidOwnership
   testWorkflowContextCallbackPreferenceAndPropagation
@@ -9085,6 +9150,7 @@ def main : IO Unit := do
   testNamespaceAutoEnrollsActivityPollers
   testExplicitPollerScalingOverridesAutoEnrollment
   testAutoscalingCapabilityReclaimsEmptyPollers
+  testWorkerCommandCapabilityGatesSharedPoller
   testActivityTaskQueueRateReachesPollMetadata
   testInvalidActivityTaskQueueRatesFailBeforePolling
   testWorkerActivityRateSpacesHandlerStarts

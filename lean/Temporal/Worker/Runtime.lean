@@ -13,6 +13,7 @@ import Temporal.Worker.PollerScaling
 import Temporal.Worker.WorkflowCache
 import Temporal.Worker.WorkflowTaskCompletion
 import Temporal.Worker.WorkerCommands
+import Temporal.Worker.WorkerCommandPoller
 import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.SdkMetadata
 import Temporal.Workflow.TaskFailure
@@ -1118,6 +1119,8 @@ structure Runtime where
   workflowTaskCompletionSizeLimitError : Nat := 0
   /-- Generation-local namespace support for Worker heartbeat publication. -/
   workerHeartbeatsSupported : Bool := false
+  /-- Generation-local support for the system Worker Command queue. -/
+  workerCommandsSupported : Bool := false
   /-- Generation-local support for server-completed outstanding polls. -/
   workerPollCompleteOnShutdownSupported : Bool := false
   /-- Generation-local default enrollment into server-advised poller scaling. -/
@@ -1139,6 +1142,8 @@ structure Runtime where
   identity : String
   /-- Namespace/client-shared routing for commands targeting active Activities. -/
   workerCommands : Option Temporal.Worker.WorkerCommands.Registry := none
+  /-- Connection-shared owner for the namespace's system Nexus poller. -/
+  workerCommandPoller : Option Temporal.Worker.WorkerCommandPoller.Manager := none
   /-- Namespace-unique SDK-owned identity for this Worker instance. -/
   workerInstanceKey : String := ""
   /-- Period between Worker heartbeat snapshots when the namespace supports it. -/
@@ -1262,6 +1267,7 @@ def Runtime.ofConnection
   taskQueue := connection.taskQueue
   identity := connection.identity
   workerCommands := some connection.workerCommands
+  workerCommandPoller := some connection.workerCommandPoller
   workerHeartbeatIntervalMilliseconds
   deployment
   handlers
@@ -1317,6 +1323,7 @@ def Runtime.createForTest
     (nexusPollerScalingMinimum : Option Nat := none)
     (workerLocalActivitiesPerSecond : Option Float := none)
     (workerHeartbeatsSupported : Bool := false)
+    (workerCommandsSupported : Bool := false)
     (workerPollCompleteOnShutdownSupported : Bool := false)
     (pollerAutoscalingAutoEnrollSupported : Bool := false)
     (pollerAutoscalingSupported : Bool := false)
@@ -1328,6 +1335,7 @@ def Runtime.createForTest
   workflowTaskCompletionPaginationSupported
   workflowTaskCompletionSizeLimitError
   workerHeartbeatsSupported
+  workerCommandsSupported
   workerPollCompleteOnShutdownSupported
   pollerAutoscalingAutoEnrollSupported
   pollerAutoscalingSupported
@@ -5451,8 +5459,32 @@ private def Runtime.ensureWorkerCommands
   | Except.error _ => pure (Except.error (.localFailure .supervisor
       "could not allocate the Temporal Worker Command registry"))
 
+private def Runtime.ensureWorkerCommandPoller
+    (runtime : Runtime) : IO (Except Error Runtime) := do
+  if !runtime.workerCommandsSupported || runtime.workerCommandPoller.isSome then
+    return .ok runtime
+  let some registry := runtime.workerCommands
+    | return .error (.localFailure .supervisor
+        "Temporal Worker Command routing was not initialized")
+  let manager? : Except IO.Error
+      Temporal.Worker.WorkerCommandPoller.Manager ← try
+    pure (Except.ok (← Temporal.Worker.WorkerCommandPoller.Manager.create
+      runtime.service runtime.temporalNamespace runtime.identity runtime.identity
+      registry))
+  catch error =>
+    pure (Except.error error)
+  match manager? with
+  | .ok manager => pure (.ok {
+      runtime with workerCommandPoller := some manager
+    })
+  | .error _ => pure (.error (.localFailure .supervisor
+      "could not allocate the Temporal Worker Command poller"))
+
 private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
   let runtime ← match ← runtime.ensureWorkerCommands with
+    | .ok runtime => pure runtime
+    | .error error => return .error error
+  let runtime ← match ← runtime.ensureWorkerCommandPoller with
     | .ok runtime => pure runtime
     | .error error => return .error error
   let runtime ← match ← runtime.ensureAutoEnrolledPollerScaling with
@@ -5698,15 +5730,47 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         | none =>
             return .error (.localFailure .supervisor
               "could not allocate the Temporal worker coordinator")
+  let commandLease ← if runtime.workerCommandsSupported then
+      match runtime.workerCommandPoller with
+      | none =>
+          let cleanup ← cleanupBeforeWorkerPublication activities startGate
+            workflow activity nexus reaper
+          discard <| joinTask coordinator "Temporal worker coordinator"
+          match cleanup with
+          | some error => return .error error
+          | none => return .error (.localFailure .supervisor
+              "Temporal Worker Command polling was not initialized")
+      | some manager =>
+          let acquired : Except IO.Error
+              (Option Temporal.Worker.WorkerCommandPoller.Lease) ← try
+            pure (Except.ok (← manager.acquire))
+          catch error => pure (Except.error error)
+          match acquired with
+          | .ok (some lease) => pure (some lease)
+          | .ok none | .error _ =>
+              let cleanup ← cleanupBeforeWorkerPublication activities startGate
+                workflow activity nexus reaper
+              discard <| joinTask coordinator "Temporal worker coordinator"
+              match cleanup with
+              | some error => return .error error
+              | none => return .error (.localFailure .supervisor
+                  "could not start the Temporal Worker Command poller")
+    else
+      pure none
   let requestClose : IO Unit := do
     if runtime.workerPollCompleteOnShutdownSupported then
       signals.stopBodies
       if !(← shutdownNotifier.sendOnce) then
         signals.stopPolls
     activities.requestClose
+  let awaitAndRelease : IO (Except Error Unit) := do
+    let result ← joinTask coordinator "Temporal worker coordinator"
+    if let some lease := commandLease then lease.release
+    pure result
   let owner : Owner := {
-    await := joinTask coordinator "Temporal worker coordinator"
+    await := awaitAndRelease
     awaitPollingStarted := do
+      if let some lease := commandLease then lease.awaitPollingStarted
       match ← awaitPollReadinesses workflowReadiness
           "Temporal workflow poller" with
       | .error error => pure (.error error)
@@ -5720,7 +5784,7 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     requestClose
     close := do
       requestClose
-      joinTask coordinator "Temporal worker coordinator"
+      awaitAndRelease
     activitySupervisorSnapshot := activities.snapshot
   }
   startGate.resolve (some true)
@@ -6011,6 +6075,8 @@ private def Runtime.startOnGeneration
                     namespaceDescription.workflowTaskCompletionSizeLimitError
                   workerHeartbeatsSupported :=
                     namespaceDescription.workerHeartbeatsSupported
+                  workerCommandsSupported :=
+                    namespaceDescription.workerCommandsSupported
                   workerPollCompleteOnShutdownSupported :=
                     namespaceDescription.workerPollCompleteOnShutdownSupported
                   pollerAutoscalingAutoEnrollSupported :=

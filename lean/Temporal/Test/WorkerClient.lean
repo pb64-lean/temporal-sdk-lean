@@ -50,6 +50,7 @@ private def encodeResponse
           capabilities := pagination.map fun supported => {
             workflow_task_completion_pagination := supported
             worker_heartbeats := supported
+            worker_commands := supported
             worker_poll_complete_on_shutdown := supported
             poller_autoscaling_auto_enroll := supported
             poller_autoscaling := supported
@@ -254,6 +255,8 @@ private def testNamespaceDescriptionCarriesInitialRouting : IO Unit := do
         "namespace description lost Workflow Task completion pagination support"
       expect description.workerHeartbeatsSupported
         "namespace description lost Worker heartbeat support"
+      expect description.workerCommandsSupported
+        "namespace description lost Worker Commands support"
       expect description.workerPollCompleteOnShutdownSupported
         "namespace description lost server-assisted poll shutdown support"
       expect description.pollerAutoscalingAutoEnrollSupported
@@ -274,6 +277,8 @@ private def testNamespaceCompletionCapabilityNormalization : IO Unit := do
     "namespace description default fabricated completion pagination support"
   expect (!defaults.workerHeartbeatsSupported)
     "namespace description default fabricated Worker heartbeat support"
+  expect (!defaults.workerCommandsSupported)
+    "namespace description default fabricated Worker Commands support"
   expect (!defaults.workerPollCompleteOnShutdownSupported)
     "namespace description default fabricated poll shutdown support"
   expect (!defaults.pollerAutoscalingAutoEnrollSupported)

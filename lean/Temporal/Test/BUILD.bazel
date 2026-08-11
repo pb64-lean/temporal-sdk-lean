@@ -104,7 +104,10 @@ lean_test(
 lean_test(
     name = "worker_commands_test",
     srcs = ["WorkerCommands.lean"],
-    deps = ["//lean/Temporal/Worker:worker_commands"],
+    deps = [
+        "//lean/Temporal/Worker:worker_command_poller",
+        "//lean/Temporal/Worker:worker_commands",
+    ],
     strip_module_prefix = "lean",
 )
 

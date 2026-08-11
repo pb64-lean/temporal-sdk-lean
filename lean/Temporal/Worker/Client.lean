@@ -91,6 +91,8 @@ structure NamespaceDescription where
   workflowTaskCompletionPaginationSupported : Bool := false
   /-- Whether this namespace accepts Worker heartbeat snapshots. -/
   workerHeartbeatsSupported : Bool := false
+  /-- Whether this namespace delivers server-to-worker control commands. -/
+  workerCommandsSupported : Bool := false
   /-- Whether `ShutdownWorker` completes outstanding polls server-side. -/
   workerPollCompleteOnShutdownSupported : Bool := false
   /-- Whether unset poller behavior should default to server autoscaling. -/
@@ -257,6 +259,8 @@ def namespaceDescription
             capabilities.workflow_task_completion_pagination)
       workerHeartbeatsSupported := info.capabilities.any
         (fun capabilities => capabilities.worker_heartbeats)
+      workerCommandsSupported := info.capabilities.any
+        (fun capabilities => capabilities.worker_commands)
       workerPollCompleteOnShutdownSupported := info.capabilities.any
         (fun capabilities => capabilities.worker_poll_complete_on_shutdown)
       pollerAutoscalingAutoEnrollSupported := info.capabilities.any

@@ -40,6 +40,8 @@ import Temporal.Worker.Runtime
 import Temporal.Worker.WorkflowCache
 import Temporal.Worker.WorkflowEngine
 import Temporal.Worker.WorkflowTaskCompletion
+import Temporal.Worker.WorkerCommands
+import Temporal.Worker.WorkerCommandPoller
 import Temporal.Workflow.Activation
 import Temporal.Workflow.ActivationBuilder
 import Temporal.Workflow.API
