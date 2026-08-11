@@ -1809,20 +1809,26 @@ end Selector
 
 namespace WorkflowState
 
+/-- Options for a condition wait with one durable timeout Timer. -/
+structure AwaitOptions where
+  timeout : Timer.Duration
+  timerOptions : Timer.Options := {}
+
 /--
 Wait until `predicate` is satisfied or one durable timeout elapses. An already
 true predicate emits no Timer. When a later state transition wins, the SDK
 cancels and consumes the losing Timer before returning; when the Timer wins,
 the scheduler removes the parked predicate before resuming.
 -/
-def awaitFor
-    (duration : Timer.Duration) (predicate : Shared → Bool)
+def awaitForWithOptions
+    (options : AwaitOptions) (predicate : Shared → Bool)
     (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared ConditionWaitResult := do
   if predicate (← get) then
     pure .satisfied
   else
-    let timer ← Timer.startFor duration cancellationScope
+    let timer ← Timer.startForWithOptions options.timeout options.timerOptions
+      cancellationScope
     let outcome ← ⟨fun next =>
       .waitConditionOrTimer predicate timer.seq next⟩
     match outcome with
@@ -1835,6 +1841,13 @@ def awaitFor
               "condition won after its timeout Timer fired")⟩
     | .timedOut => pure .timedOut
     | .canceled => pure .canceled
+
+/-- Wait for a condition with an unannotated durable timeout Timer. -/
+def awaitFor
+    (duration : Timer.Duration) (predicate : Shared → Bool)
+    (cancellationScope : CancellationScope := .inherit) :
+    StatefulWorkflow Shared ConditionWaitResult :=
+  awaitForWithOptions { timeout := duration } predicate cancellationScope
 
 end WorkflowState
 

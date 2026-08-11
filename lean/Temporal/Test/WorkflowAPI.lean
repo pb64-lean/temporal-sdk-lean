@@ -2610,6 +2610,22 @@ private def conditionTimeoutRegistration
   workflow := fun _ => conditionTimeoutWorkflow mode
 }
 
+private def annotatedConditionTimeoutRegistration :
+    StatefulRegistered Unit CounterState Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => {
+    state := { value := 0 }
+    workflow := do
+      let result ← WorkflowState.awaitForWithOptions {
+          timeout := { seconds := 10 }
+          timerOptions := { summary := "wait for settlement" }
+        } (fun state => state.value > 0)
+      unless result == .timedOut do
+        Workflow.failMessage "annotated condition wait did not time out"
+  }
+}
+
 private def immediateConditionTimeoutRegistration :
     StatefulRegistered Unit CounterState Unit := {
   inputCodec := unitCodec
@@ -2687,6 +2703,17 @@ private def testWorkflowStateAwaitFor : IO Unit := do
       canceledScheduler.conditionWaitCount == 0 &&
       canceledScheduler.operationWaitCount == 0)
     "canceled WorkflowState.awaitFor leaked one side of its race"
+
+  let annotated ← getOk "annotated WorkflowState.awaitFor start failed" <|
+    Engine.run "payments" annotatedConditionTimeoutRegistration.frontend firstTask
+  match annotated.completion.intents[0]? with
+  | some (Command.Intent.withUserMetadata metadata
+      (.startTimer attributes)) =>
+      expect (attributes.timer_id == "temporal-lean-timer-1" &&
+          metadata.summary.map (fun payload => payload.data) ==
+            some "\"wait for settlement\"".toUTF8)
+        "WorkflowState.awaitForWithOptions changed its Timer metadata"
+  | _ => fail "WorkflowState.awaitForWithOptions omitted annotated Timer"
 
 private def counterWorkflow
     (input : String) : StatefulWorkflowStart CounterState Unit := {
