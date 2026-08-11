@@ -158,6 +158,8 @@ mutations, and re-arm across activation and replay boundaries. Bounded waits
 race one durable Timer and retire the losing waiter without double resumption.
 Typed Signal contracts span Client calls, inbound waits, external Workflow
 commands, and exact-run signaling of successfully started Child Workflows.
+Typed Child handles can await start and Signal in one operation without
+allocating external work after start failure or cancellation.
 They can long-poll configured time-skipping fast-forward outcomes against the
 exact result run with caller cancellation and strict response correlation.
 Exact-run History can be paged or boundedly collected in forward or

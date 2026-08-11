@@ -2246,6 +2246,24 @@ def signalTyped
   | _ => ⟨fun _ => .abort (.malformedData
       s!"Child Workflow '{started.handle.workflowName}' lost successful-start evidence")⟩
 
+/--
+Wait for a typed Child to start, then Signal its exact recorded Run. Start
+failure or cancellation remains a typed value and cannot allocate an external
+Signal operation.
+-/
+def signalHandleTyped
+    (handle : TypedHandle Output)
+    (definition : SignalDefinition Input) (input : Input)
+    (header : Option Activation.Header := none)
+    (cancellationScope : CancellationScope := .inherit) :
+    StatefulWorkflow Shared
+      (Except StartError External.SignalHandle) := do
+  match ← awaitStartedTyped handle with
+  | .error error => pure (.error error)
+  | .ok started =>
+      pure (.ok (← signalTyped started definition input header
+        cancellationScope))
+
 end Child
 
 inductive RegistrationError where

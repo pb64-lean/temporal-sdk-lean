@@ -240,7 +240,9 @@ ordinary Client operations and atomic Signal-With-Start or Update-With-Start
 paths apply it to request payloads and successful typed results. Typed outbound
 Signals use the same contract for external executions and successfully started
 Child Workflows; Child routing is pinned to its recorded Run ID and canonical
-child-only command flag. The contracts
+child-only command flag. A typed Child handle can wait for that start capability
+and Signal in one operation, returning start failure or cancellation without
+allocating external work. The contracts
 live in the transport-independent Workflow definition layer, so stateless and
 stateful Worker Query adapters use the identical name and converter; malformed
 arguments or answers become isolated Query failures with codec-stage provenance.

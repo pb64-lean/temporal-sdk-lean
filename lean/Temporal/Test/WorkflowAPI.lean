@@ -3793,11 +3793,10 @@ private def typedExternalSignalRegistration : Registered Unit Unit := {
 private def typedChildSignalWorkflow (_ : Unit) : Workflow Unit := do
   let handle ← Child.startTyped typedChildDefinition "request"
     defaultTypedChildOptions
-  let started ← match ← Child.awaitStartedTyped handle with
-    | .ok started => pure started
+  let _ ← match ← Child.signalHandleTyped handle typedOutboundSignal
+      "child-input" (some typedActivityHeader) .detached with
+    | .ok signal => pure signal
     | .error _ => Workflow.failMessage "typed Child did not start"
-  let _ ← Child.signalTyped started typedOutboundSignal "child-input"
-    (some typedActivityHeader) .detached
   Workflow.quiesce
 
 private def typedChildSignalRegistration : Registered Unit Unit := {
@@ -3870,6 +3869,26 @@ private def testTypedOutboundSignals : IO Unit := do
       expect (entry.cancellationScope == .detached)
         "typed Child Signal lost its cancellation scope"
   | none => fail "typed Child Signal omitted its operation machine"
+
+  let failedStartTask := {
+    task #[
+      workflowStarted,
+      workflowTaskScheduled 2,
+      workflowTaskStarted 3 2 1_700_000_000 7,
+      workflowTaskCompleted 4 2 3,
+      childInitiated 5 4 "temporal-lean-child-1",
+      childStartFailed 6 5 4 "temporal-lean-child-1",
+      workflowTaskScheduled 7,
+      workflowTaskStarted 8 7 1_700_000_100 8
+    ] 8 with previous_started_event_id := 3
+  }
+  let failedStart ← getOk "typed Child Signal start failure failed" <|
+    Engine.run "payments" typedChildSignalRegistration.frontend
+      failedStartTask
+  expect (failedStart.matchedCommands.map (·.eventId) == #[5] &&
+      failedStart.completion.intents.map commandKind == #[.terminal] &&
+      failedStart.finalStore.externalSignals.isEmpty)
+    "typed Child Signal allocated external work after start failure"
 
   let invalidRegistration : Registered Unit Unit := {
     inputCodec := unitCodec
