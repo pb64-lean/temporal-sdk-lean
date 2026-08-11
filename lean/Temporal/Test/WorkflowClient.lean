@@ -42,6 +42,7 @@ private structure Captured where
   cancellations : Array CancelRequest := #[]
   terminations : Array TerminateRequest := #[]
   resets : Array ResetRequest := #[]
+  deletes : Array DeleteRequest := #[]
   signals : Array SignalRequest := #[]
   signalWithStarts : Array SignalWithStartRequest := #[]
   lists : Array ListRequest := #[]
@@ -170,6 +171,18 @@ private def Harness.client (h : Harness) : Client :=
               pure <|
                 (_root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse.encode
                   (← h.resetResponse.get))
+                |>.mapError fun _ => .responseDecoding
+        else if method == Temporal.Proto.deleteWorkflowExecutionMethod then
+          match
+              _root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest.decode
+                encodedRequest with
+          | .error _ => pure (Except.error .requestEncoding)
+          | .ok decoded => do
+              h.captured.modify fun state =>
+                { state with deletes := state.deletes.push decoded }
+              pure <|
+                (_root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionResponse.encode
+                  {})
                 |>.mapError fun _ => .responseDecoding
         else if method ==
             Temporal.Proto.signalWorkflowExecutionMethod then
@@ -609,6 +622,14 @@ private def resetRequest : ResetRequest := {
   request_id := "reset-7"
   reset_reapply_exclude_types := #[.RESET_REAPPLY_EXCLUDE_TYPE_SIGNAL]
   identity := "client-instance"
+}
+
+private def deleteRequest : DeleteRequest := {
+  «namespace» := "default"
+  workflow_execution := some {
+    workflow_id := "workflow-7"
+    run_id := "run-7"
+  }
 }
 
 private def signalRequest : SignalRequest := {
@@ -1749,6 +1770,10 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     | .error error => fail s!"reset failed: {repr error}"
   expectEq resetRunId "run-reset" "reset lost the new run identity"
 
+  match ← WorkflowClient.delete client deleteRequest with
+  | .ok () => pure ()
+  | .error error => fail s!"delete failed: {repr error}"
+
   match ← WorkflowClient.signal client signalRequest with
   | .ok () => pure ()
   | .error error => fail s!"signal failed: {repr error}"
@@ -1838,6 +1863,12 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     },
     {
       path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkflowExecution"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
         "/temporal.api.workflowservice.v1.WorkflowService/SignalWorkflowExecution"
       deadlineSeconds := none
       cancellation := false
@@ -1865,6 +1896,7 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   expectEq captured.terminations.size 1
     "terminate request was not invoked exactly once"
   expectEq captured.resets.size 1 "reset request was not invoked exactly once"
+  expectEq captured.deletes.size 1 "delete request was not invoked exactly once"
   expectEq captured.signals.size 1
     "signal request was not invoked exactly once"
   expectEq captured.queries.size 1
@@ -1907,6 +1939,18 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     | .error error => fail s!"expected reset did not encode: {repr error}"
   expect (encodedReset == expectedReset)
     "reset request changed across the typed invoker"
+  let encodedDelete ← match
+      _root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest.encode
+        captured.deletes[0]! with
+    | .ok bytes => pure bytes
+    | .error error => fail s!"captured delete did not encode: {repr error}"
+  let expectedDelete ← match
+      _root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest.encode
+        deleteRequest with
+    | .ok bytes => pure bytes
+    | .error error => fail s!"expected delete did not encode: {repr error}"
+  expect (encodedDelete == expectedDelete)
+    "delete request changed across the typed invoker"
   expect ((← encodeSignal captured.signals[0]!) ==
     (← encodeSignal signalRequest))
     "signal request changed across the typed invoker"

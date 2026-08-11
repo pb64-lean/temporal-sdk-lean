@@ -19,6 +19,7 @@ inductive Operation where
   | getStartEvidence
   | terminateWorkflow
   | resetWorkflow
+  | deleteWorkflow
   | signalWorkflow
   | signalWithStartWorkflow
   | listWorkflowExecutions
@@ -129,6 +130,9 @@ def intercept
   reset := fun request =>
     invoke interceptors .resetWorkflow clientReject
       (service.reset request)
+  delete := fun request =>
+    invoke interceptors .deleteWorkflow clientReject
+      (service.delete request)
   signal := fun request =>
     invoke interceptors .signalWorkflow clientReject (service.signal request)
   signalWithStart := fun request =>

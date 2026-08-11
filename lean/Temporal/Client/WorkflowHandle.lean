@@ -736,6 +736,23 @@ def reset
           handle.service handle.converter handle.clientIdentity))
 
 /--
+Delete this handle's exact result run. Deletion never uses the mutable
+current-run selector because the canonical request has no first-run fence or
+idempotency key; acquire a current handle first when current-run deletion is
+intended.
+-/
+def delete (handle : Handle Result) : IO (Except Error Unit) := do
+  match ← handle.service.delete {
+      «namespace» := handle.identity.temporalNamespace
+      workflow_execution := some {
+        workflow_id := handle.identity.workflowId
+        run_id := handle.identity.runId
+      }
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.client error))
+
+/--
 Describe this handle's exact run or the Workflow ID's server-selected current
 run. Describe has no first-run fence, so a current selector can observe a later
 unrelated execution after Workflow-ID reuse.

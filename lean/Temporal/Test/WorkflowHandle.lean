@@ -77,6 +77,7 @@ private structure Captured where
   cancelRequests : Array Temporal.WorkflowClient.CancelRequest := #[]
   terminations : Array Temporal.WorkflowClient.TerminateRequest := #[]
   resets : Array Temporal.WorkflowClient.ResetRequest := #[]
+  deletes : Array Temporal.WorkflowClient.DeleteRequest := #[]
   descriptions : Array Temporal.WorkflowClient.DescribeRequest := #[]
   queries : Array Temporal.WorkflowClient.QueryRequest := #[]
   queryCancellations : Array Temporal.Cancellation := #[]
@@ -122,6 +123,10 @@ private def Harness.service (harness : Harness) :
     harness.captured.modify fun captured =>
       { captured with resets := captured.resets.push request }
     pure (.ok "run-reset")
+  delete := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with deletes := captured.deletes.push request }
+    pure (.ok ())
   query := fun cancellation request => do
     harness.captured.modify fun captured => {
       captured with
@@ -757,6 +762,9 @@ private def testLifecycleRequests : IO Unit := do
     } with
     | .ok handle => pure handle
     | .error error => fail s!"reset failed: {repr error}"
+  match ← handle.delete with
+  | .ok () => pure ()
+  | .error error => fail s!"deletion failed: {repr error}"
   let description ← match ← handle.describe with
     | .ok description => pure description
     | .error error => fail s!"exact Describe failed: {repr error}"
@@ -768,6 +776,7 @@ private def testLifecycleRequests : IO Unit := do
   let captured ← h.captured.get
   expect (captured.signals.size == 1 && captured.cancelRequests.size == 1 &&
       captured.terminations.size == 2 && captured.resets.size == 1 &&
+      captured.deletes.size == 1 &&
       captured.descriptions.size == 1)
     "lifecycle conveniences issued the wrong RPC counts"
   let signal := captured.signals[0]!
@@ -832,6 +841,10 @@ private def testLifecycleRequests : IO Unit := do
       execution.workflow_id == "workflow-1" &&
         execution.run_id == "run-reset")
     "Reset result handle did not pin lifecycle operations to the new run"
+  let deletion := captured.deletes[0]!
+  expect (deletion.«namespace» == "default" &&
+      exactExecution deletion.workflow_execution)
+    "Delete changed the handle's exact result-run identity"
 
 private def testCurrentChainLifecycleRequests : IO Unit := do
   let h ← harness [completedPage "chain-result"] [
@@ -858,6 +871,9 @@ private def testCurrentChainLifecycleRequests : IO Unit := do
   match ← handle.terminate "terminate current chain" with
   | .ok () => pure ()
   | .error error => fail s!"current-chain termination failed: {repr error}"
+  match ← handle.delete with
+  | .ok () => pure ()
+  | .error error => fail s!"current-chain exact deletion failed: {repr error}"
   match ← handle.describe with
   | .ok _ => pure ()
   | .error error => fail s!"current-chain Describe failed: {repr error}"
@@ -877,6 +893,10 @@ private def testCurrentChainLifecycleRequests : IO Unit := do
   expect (captured.cancelRequests[0]!.first_execution_run_id == "run-first" &&
       captured.terminations[0]!.first_execution_run_id == "run-first")
     "current-chain mutations lost the immutable first-run fence"
+  expect (captured.deletes[0]!.workflow_execution.any fun execution =>
+      execution.workflow_id == "workflow-1" &&
+        execution.run_id == "run-result")
+    "chain-aware Delete used a mutable current-run selector"
 
 private def expectInvalidLifecycle
     (actual : IO (Except Error Unit))
@@ -932,7 +952,8 @@ private def testLifecycleValidationAndErrors : IO Unit := do
   | .ok () => fail "unsafe client identity was accepted"
   let captured ← h.captured.get
   expect (captured.signals.isEmpty && captured.cancelRequests.isEmpty &&
-      captured.terminations.isEmpty && captured.resets.isEmpty)
+      captured.terminations.isEmpty && captured.resets.isEmpty &&
+      captured.deletes.isEmpty)
     "lifecycle validation issued an RPC"
 
   let rejectingService := {
@@ -946,6 +967,16 @@ private def testLifecycleValidationAndErrors : IO Unit := do
   | .error (.client .invalidHistoryResponse) => pure ()
   | .error error => fail s!"Signal client error changed: {repr error}"
   | .ok () => fail "Signal client error was accepted"
+
+  let rejectingDeleteHandle : Handle String :=
+    Handle.ofService {
+      h.service with
+      delete := fun _ => pure (.error .invalidHistoryResponse)
+    } (← identity) stringCodec
+  match ← rejectingDeleteHandle.delete with
+  | .error (.client .invalidHistoryResponse) => pure ()
+  | .error error => fail s!"Delete client error changed: {repr error}"
+  | .ok () => fail "Delete client error was accepted"
 
 def run : IO Unit := do
   testIdentityRefinement

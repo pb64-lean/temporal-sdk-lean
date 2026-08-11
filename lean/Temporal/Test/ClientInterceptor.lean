@@ -150,6 +150,21 @@ private def testHistoryPageCoverage : IO Unit := do
       "trace:after:Temporal.ClientInterceptor.Operation.getWorkflowHistoryPage:Temporal.ClientInterceptor.Outcome.succeeded",
     ]) "full History page did not traverse the Client interceptor chain"
 
+private def testDeleteCoverage : IO Unit := do
+  let starts ← IO.mkRef 0
+  let signals ← IO.mkRef 0
+  let events ← IO.mkRef #[]
+  let service := intercept {
+    baseService starts signals with
+    delete := fun _ => pure (.ok ())
+  } #[recording "trace" events]
+  expect (← service.delete {}).isOk
+    "intercepted Delete lost success"
+  expect ((← events.get) == #[
+      "trace:before:Temporal.ClientInterceptor.Operation.deleteWorkflow",
+      "trace:after:Temporal.ClientInterceptor.Operation.deleteWorkflow:Temporal.ClientInterceptor.Outcome.succeeded",
+    ]) "Delete did not traverse the Client interceptor chain"
+
 def run : IO Unit := do
   testNestedOrdering
   testRejectionAndOuterUnwind
@@ -157,6 +172,7 @@ def run : IO Unit := do
   testTypedUpdateRejections
   testResetCoverage
   testHistoryPageCoverage
+  testDeleteCoverage
   IO.println "Temporal client interceptor tests passed"
 
 end Temporal.Test.ClientInterceptor

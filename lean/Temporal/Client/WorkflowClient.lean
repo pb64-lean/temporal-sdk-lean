@@ -46,6 +46,10 @@ abbrev ResetRequest :=
   _root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest
 abbrev ResetResponse :=
   _root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse
+abbrev DeleteRequest :=
+  _root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest
+abbrev DeleteResponse :=
+  _root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionResponse
 abbrev QueryRequest :=
   _root_.temporal.api.workflowservice.v1.QueryWorkflowRequest
 abbrev QueryResponse :=
@@ -692,6 +696,18 @@ def reset
     pure (.error .invalidResetResponse)
   else
     pure (.ok response.run_id)
+
+/-- Delete one exact or server-selected Workflow execution. -/
+def delete
+    (client : Client) (request : DeleteRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client
+      Temporal.Proto.deleteWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
 
 def signal
     (client : Client) (request : SignalRequest) :
@@ -1517,6 +1533,8 @@ structure Service where
     fun _ => pure (.error (.transport .channelClosed))
   reset : ResetRequest → IO (Except Error String) :=
     fun _ => pure (.error (.transport .channelClosed))
+  delete : DeleteRequest → IO (Except Error Unit) :=
+    fun _ => pure (.error (.transport .channelClosed))
   signal : SignalRequest → IO (Except Error Unit) :=
     fun _ => pure (.error (.transport .channelClosed))
   signalWithStart :
@@ -1595,6 +1613,7 @@ def Client.service (client : Client) : Service := {
   getStartEvidence := WorkflowClient.getStartEvidence client
   terminate := WorkflowClient.terminate client
   reset := WorkflowClient.reset client
+  delete := WorkflowClient.delete client
   signal := WorkflowClient.signal client
   signalWithStart := WorkflowClient.signalWithStart client
   listWorkflowExecutions := WorkflowClient.listWorkflowExecutions client

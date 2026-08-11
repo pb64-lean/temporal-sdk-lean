@@ -33,7 +33,7 @@ recursive Failure conversion, and typed clients with exact-start ownership. The
 high-level Client and Workflow handles cover start, result polling across
 linked runs, atomic Signal-With-Start, Signals, Queries, Workflow Update
 start/poll/execute,
-cancellation, termination, describe, and cancellable Workflow visibility
+cancellation, termination, exact-run deletion, describe, and cancellable Workflow visibility
 listing/counting. Handles can reset an addressed execution at a positive
 Workflow Task boundary Event ID while preserving canonical event-reapply
 exclusions and post-reset operations; the result is a capability pinned to the
@@ -83,7 +83,12 @@ RPCs or replaying it across a possible Workflow lifecycle boundary.
 Visibility callers can fetch one canonical page directly or
 use the bounded collector; opaque continuation tokens are preserved exactly,
 and grouped Count responses retain their canonical Payload values.
-Workflow handles likewise expose one-page and bounded full-History retrieval
+Workflow deletion always sends the handle's exact result Run ID, including for
+chain-aware handles. The canonical Delete request has neither a first-run fence
+nor an idempotency key, so the SDK never substitutes a mutable current-run
+selector; callers can resolve a current handle immediately before deletion
+when that behavior is intended. Workflow handles likewise expose one-page and
+bounded full-History retrieval
 for their exact result run. The caller's cancellation capability owns every
 page RPC, canonical event order and opaque continuation tokens are preserved,
 and protobuf `raw_history` batches pass through the same strict normalizer used
