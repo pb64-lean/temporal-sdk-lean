@@ -1186,6 +1186,9 @@ structure Runtime where
   private nexusSlotsIssued : Option (IO.Ref Nat) := none
   /-- Maximum concurrently polled or executing Workflow Tasks. -/
   maxConcurrentWorkflowTasks : Nat := 1
+  /-- Workflow Task admission supplier; absent selects the fixed maximum. -/
+  workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none
+  private workflowSlotsIssued : Option (IO.Ref Nat) := none
   /-- Aggregation interval when an Activity task has no heartbeat timeout. -/
   defaultActivityHeartbeatThrottleMilliseconds : Nat :=
     Temporal.Worker.Liveness.defaultHeartbeatThrottleMilliseconds
@@ -1270,7 +1273,8 @@ def Runtime.ofConnection
     (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (localActivitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
-      none) :
+      none)
+    (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
     Runtime := {
   service := connection.workerService
   connection := some connection
@@ -1300,6 +1304,7 @@ def Runtime.ofConnection
   maxConcurrentNexusPollers
   nexusSlotSupplier
   maxConcurrentWorkflowTasks
+  workflowSlotSupplier
   defaultActivityHeartbeatThrottleMilliseconds
   maximumActivityHeartbeatThrottleMilliseconds
   localActivityTimeoutBufferMilliseconds
@@ -1348,7 +1353,8 @@ def Runtime.createForTest
     (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (localActivitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
-      none) :
+      none)
+    (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
     Runtime := {
   service
   namespaceIdentity
@@ -1385,6 +1391,7 @@ def Runtime.createForTest
   maxConcurrentNexusPollers
   nexusSlotSupplier
   maxConcurrentWorkflowTasks
+  workflowSlotSupplier
   defaultActivityHeartbeatThrottleMilliseconds
   maximumActivityHeartbeatThrottleMilliseconds
   localActivityTimeoutBufferMilliseconds
@@ -4358,22 +4365,14 @@ private def prepareLegacyQuery
             lease := some acquisition.lease
           }))
 
-private partial def workflowLoop
+private def workflowLoopAdmitted
     (runtime : Runtime) (signals : StopSignals)
     (activities : ActivitySupervisor)
     (readiness : PollReadiness)
+    (continuePoll : LocalPollDeadlineStreak → IO (Except Error Unit))
+    (slotLease : Temporal.Worker.SlotSupplier.Lease)
     (localDeadlineStreak : LocalPollDeadlineStreak := .clear) :
     IO (Except Error Unit) := do
-  if ← signals.shutdown.isCancelled then
-    readiness.resolve (.error (.localFailure .workflowPoll
-      "Temporal workflow poller stopped before its first poll"))
-    return .ok ()
-  if let some scaling := runtime.workflowPollerScaling then
-    if !(← scaling.active runtime.workflowPollerScalingIndex) then
-      readiness.resolve (.ok ())
-      IO.sleep 10
-      return ← workflowLoop runtime signals activities readiness
-        localDeadlineStreak
   let reservation ← match ← reservePollerGroup
       "Temporal workflow poll" (workflowPollerGroupRouter? runtime) with
     | .ok reservation => pure reservation
@@ -4414,7 +4413,7 @@ private partial def workflowLoop
                     if ← signals.shutdown.isCancelled then
                       pure (.ok ())
                     else
-                      workflowLoop runtime signals activities readiness .once
+                      continuePoll .once
         | _ =>
             if retryable runtime error then
               match ← sleepRetry runtime .workflowPoll with
@@ -4423,8 +4422,7 @@ private partial def workflowLoop
                   if ← signals.shutdown.isCancelled then
                     pure (.ok ())
                   else
-                    workflowLoop runtime signals activities readiness
-                      localDeadlineStreak
+                    continuePoll localDeadlineStreak
             else
               pure (.error (.remote .workflowPoll
                 "Temporal workflow polling failed" error))
@@ -4436,7 +4434,7 @@ private partial def workflowLoop
           if let some scaling := runtime.workflowPollerScaling then
             discard <| scaling.scaleDownAfterEmpty
               runtime.pollerAutoscalingSupported
-          workflowLoop runtime signals activities readiness .clear
+          continuePoll .clear
   | .ok (some task) =>
       if let some scaling := runtime.workflowPollerScaling then
         if let some decision := task.poller_scaling_decision then
@@ -4452,7 +4450,7 @@ private partial def workflowLoop
         | .error error => return .error error
         | .ok () =>
             if update.isSome || task.poller_scaling_decision.isSome then
-              return ← workflowLoop runtime signals activities readiness .clear
+              return ← continuePoll .clear
             else
               return .error (.localFailure .workflowPoll
                 "Temporal returned a workflow task without a task token")
@@ -4464,6 +4462,20 @@ private partial def workflowLoop
           match ← failTaskLease runtime task resourceId error.detail with
           | .ok () => return .error error
           | .error cleanup => return .error cleanup
+      let marked ← slotLease.markUsed {
+        typeName := task.workflow_type.map (·.name) |>.getD ""
+        taskQueue := runtime.taskQueue
+        workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
+        runId := task.workflow_execution.map (·.run_id) |>.getD ""
+      }
+      unless marked do
+        let error := Error.localFailure .supervisor
+          "Temporal Workflow slot was already used or released"
+        let resourceId :=
+          (workflowResourceId? task.workflow_execution).getD ""
+        match ← failTaskLease runtime task resourceId error.detail with
+        | .ok () => return .error error
+        | .error cleanup => return .error cleanup
       let legacyQuery := task.query.isSome
       let resourceId? := workflowResourceId? task.workflow_execution
       if !legacyQuery && (cacheExecution? task.workflow_execution).isNone then
@@ -4471,7 +4483,7 @@ private partial def workflowLoop
           "Temporal returned a workflow task without a complete workflow execution identity"
         match ← failTaskLease runtime task (resourceId?.getD "") detail with
         | .ok () =>
-            return ← workflowLoop runtime signals activities readiness .clear
+            return ← continuePoll .clear
         | .error cleanup => return .error cleanup
       let resourceId := resourceId?.getD ""
       let retainedHistoryFreeQuery :=
@@ -4482,7 +4494,7 @@ private partial def workflowLoop
           "Temporal returned a malformed workflow task"
         match ← failTaskLease runtime task resourceId primary.detail with
         | .ok () =>
-            return ← workflowLoop runtime signals activities readiness .clear
+            return ← continuePoll .clear
         | .error cleanup => return .error cleanup
       let initialEvents := task.history.map (·.events) |>.getD #[]
       let task ← match ← fetchHistoryPages runtime signals task initialEvents
@@ -4491,14 +4503,14 @@ private partial def workflowLoop
         | .error error =>
             match ← failTaskLease runtime task resourceId error.detail with
             | .ok () =>
-                return ← workflowLoop runtime signals activities readiness .clear
+                return ← continuePoll .clear
             | .error cleanup => return .error cleanup
       match validateWorkflowTaskSdkMetadata task with
       | .error failure =>
           match ← failWorkflowHandlerLease runtime task resourceId
               (.taskFailure failure) with
           | .ok () =>
-              return ← workflowLoop runtime signals activities readiness .clear
+              return ← continuePoll .clear
           | .error cleanup => return .error cleanup
       | .ok _ => pure ()
       let workflowType := task.workflow_type.map (·.name) |>.getD ""
@@ -4507,14 +4519,14 @@ private partial def workflowLoop
           let detail := "Temporal delivered an unsupported workflow type"
           match ← failTaskLease runtime task resourceId detail with
           | .ok () =>
-              return ← workflowLoop runtime signals activities readiness .clear
+              return ← continuePoll .clear
           | .error cleanup => return .error cleanup
       match Temporal.Workflow.QueryBoundary.extract task with
       | .error queryError =>
           let detail := s!"Temporal delivered invalid query work: {repr queryError}"
           match ← failTaskLease runtime task resourceId detail with
           | .ok () =>
-              return ← workflowLoop runtime signals activities readiness .clear
+              return ← continuePoll .clear
           | .error cleanup => return .error cleanup
       | .ok _ => pure ()
       let preparedResult ← if legacyQuery then
@@ -4527,14 +4539,14 @@ private partial def workflowLoop
             | .error cleanup => return .error cleanup
             | .ok () =>
                 if error.phase == .workflowHistory then
-                  return ← workflowLoop runtime signals activities readiness .clear
+                  return ← continuePoll .clear
                 else
                   return .error error
         | .ok (.prepared prepared) => pure prepared
         | .ok (.handlerFailure handlerError) =>
             match ← failWorkflowHandlerLease runtime task resourceId handlerError with
             | .ok () =>
-                return ← workflowLoop runtime signals activities readiness .clear
+                return ← continuePoll .clear
             | .error cleanup => return .error cleanup
         | .ok .shutdown =>
             match ← failTaskLease runtime task resourceId
@@ -4550,7 +4562,7 @@ private partial def workflowLoop
         | .ok () => pure ()
         match ← failTaskLease runtime task resourceId detail with
         | .ok () =>
-            return ← workflowLoop runtime signals activities readiness .clear
+            return ← continuePoll .clear
         | .error cleanup => return .error cleanup
       if !validCoreUsedFlags reply.coreUsedFlags then
         let detail := "workflow handler emitted invalid Core feature flags"
@@ -4559,7 +4571,7 @@ private partial def workflowLoop
         | .ok () => pure ()
         match ← failTaskLease runtime task resourceId detail with
         | .ok () =>
-            return ← workflowLoop runtime signals activities readiness .clear
+            return ← continuePoll .clear
         | .error cleanup => return .error cleanup
       if !validProtocolMessageCorrelation task reply then
         let detail :=
@@ -4569,7 +4581,7 @@ private partial def workflowLoop
         | .ok () => pure ()
         match ← failTaskLease runtime task resourceId detail with
         | .ok () =>
-            return ← workflowLoop runtime signals activities readiness .clear
+            return ← continuePoll .clear
         | .error cleanup => return .error cleanup
       if legacyQuery then
         if !validLegacyQueryReply reply then
@@ -4580,7 +4592,7 @@ private partial def workflowLoop
           | .ok () => pure ()
           match ← failTaskLease runtime task resourceId detail with
           | .ok () =>
-              return ← workflowLoop runtime signals activities readiness .clear
+              return ← continuePoll .clear
           | .error cleanup => return .error cleanup
         match reply.legacyQueryResult with
         | some result =>
@@ -4588,7 +4600,7 @@ private partial def workflowLoop
             | .ok () =>
                 match ← rollbackPrepared runtime prepared with
                 | .ok () =>
-                    workflowLoop runtime signals activities readiness .clear
+                    continuePoll .clear
                 | .error cleanup => pure (.error cleanup)
             | .error error =>
                 match ← rollbackPrepared runtime prepared with
@@ -4606,7 +4618,7 @@ private partial def workflowLoop
           | .ok () => pure ()
           match ← failTaskLease runtime task resourceId detail with
           | .ok () =>
-              return ← workflowLoop runtime signals activities readiness .clear
+              return ← continuePoll .clear
           | .error cleanup => return .error cleanup
         if !validQueryResults task reply then
           let detail :=
@@ -4616,7 +4628,7 @@ private partial def workflowLoop
           | .ok () => pure ()
           match ← failTaskLease runtime task resourceId detail with
           | .ok () =>
-              return ← workflowLoop runtime signals activities readiness .clear
+              return ← continuePoll .clear
           | .error cleanup => return .error cleanup
         for warning in reply.warnings do
           try runtime.effects.reportWorkflowWarning warning catch _ => pure ()
@@ -4671,7 +4683,7 @@ private partial def workflowLoop
                     match cacheSettlement with
                     | .error error => pure (.error error)
                     | .ok () =>
-                        workflowLoop runtime signals activities readiness .clear
+                        continuePoll .clear
         | .error (.planning planningError) =>
             let detail :=
               s!"Workflow Task completion could not be represented within the configured request limits: {repr planningError}"
@@ -4692,7 +4704,7 @@ private partial def workflowLoop
                     match preparedCleanup with
                     | .error cleanup => pure (.error cleanup)
                     | .ok () =>
-                        workflowLoop runtime signals activities readiness .clear
+                        continuePoll .clear
         | .error (.safeToSettle error) =>
             let reservationCleanup ← releaseEagerActivityReservations
               activities eagerCompletion.reservations
@@ -4763,6 +4775,66 @@ private partial def workflowLoop
                 match preparedCleanup with
                 | .error cleanup => pure (.error cleanup)
                 | .ok () => pure (.error error)
+
+private def releaseWorkflowSlot
+    (issued : IO.Ref Nat) (lease : Temporal.Worker.SlotSupplier.Lease) :
+    IO Unit := do
+  if ← lease.release then issued.modify (· - 1)
+
+private partial def workflowLoop
+    (runtime : Runtime) (signals : StopSignals)
+    (activities : ActivitySupervisor)
+    (readiness : PollReadiness)
+    (localDeadlineStreak : LocalPollDeadlineStreak := .clear) :
+    IO (Except Error Unit) := do
+  if ← signals.shutdown.isCancelled then
+    readiness.resolve (.error (.localFailure .workflowPoll
+      "Temporal workflow poller stopped before its first poll"))
+    return .ok ()
+  if let some scaling := runtime.workflowPollerScaling then
+    if !(← scaling.active runtime.workflowPollerScalingIndex) then
+      readiness.resolve (.ok ())
+      IO.sleep 10
+      return ← workflowLoop runtime signals activities readiness
+        localDeadlineStreak
+  let some supplier := runtime.workflowSlotSupplier
+    | return .error (.localFailure .supervisor
+        "Temporal Workflow slot supplier was not initialized")
+  let some issuedCounter := runtime.workflowSlotsIssued
+    | return .error (.localFailure .supervisor
+        "Temporal Workflow slot accounting was not initialized")
+  let issuedSlots ← issuedCounter.get
+  let lease? : Except IO.Error
+      (Option Temporal.Worker.SlotSupplier.Lease) ← try
+    pure (Except.ok (← supplier.reserve {
+      kind := .workflow
+      taskQueue := runtime.taskQueue
+      workerIdentity := runtime.identity
+      isSticky := match runtime.workflowPollKind with
+        | .normal => false
+        | .sticky _ => true
+      issuedSlots
+    } signals.shutdown))
+  catch error => pure (Except.error error)
+  let slotLease ← match lease? with
+    | .ok (some lease) =>
+        issuedCounter.modify (· + 1)
+        pure lease
+    | .ok none =>
+        if ← signals.shutdown.isCancelled then return .ok ()
+        return .error (.localFailure .supervisor
+          "Temporal Workflow slot reservation ended without shutdown")
+    | .error _ => return .error (.localFailure .supervisor
+        "Temporal Workflow slot reservation threw unexpectedly")
+  let continuePoll := fun streak => do
+    releaseWorkflowSlot issuedCounter slotLease
+    workflowLoop runtime signals activities readiness streak
+  let result ← try
+    workflowLoopAdmitted runtime signals activities readiness continuePoll
+      slotLease localDeadlineStreak
+  finally
+    releaseWorkflowSlot issuedCounter slotLease
+  pure result
 
 private def finishActivityPollReservation
     (activities : ActivitySupervisor) (slot : ActivitySlot)
@@ -5196,6 +5268,9 @@ private def workerHeartbeat
   let localActivity ← localActivity
   let workflowPollers ← pollerCount (normalWorkflowPollerCount runtime)
     runtime.workflowPollerScaling
+  let workflowUsed ← match runtime.workflowSlotsIssued with
+    | some issued => issued.get
+    | none => pure 0
   let activityPollers ← pollerCount runtime.maxConcurrentActivityPollers
     runtime.activityPollerScaling
   let nexusPollers ← pollerCount runtime.maxConcurrentNexusPollers
@@ -5210,6 +5285,12 @@ private def workerHeartbeat
           ((min maximum activity.configuredCapacity) - activity.owned)
       | none => Int32.ofInt (-1)
     | none => boundedInt32 (activity.configuredCapacity - activity.owned)
+  let workflowAvailable := match runtime.workflowSlotSupplier with
+    | some supplier => match supplier.maximumSlots with
+      | some maximum => boundedInt32
+          ((min maximum runtime.maxConcurrentWorkflowTasks) - workflowUsed)
+      | none => Int32.ofInt (-1)
+    | none => boundedInt32 (runtime.maxConcurrentWorkflowTasks - workflowUsed)
   let nexusAvailable := match runtime.nexusSlotSupplier with
     | some supplier => match supplier.maximumSlots with
       | some maximum => boundedInt32
@@ -5239,6 +5320,12 @@ private def workerHeartbeat
       current_available_slots := activityAvailable
       current_used_slots := boundedInt32 activity.owned
       slot_supplier_kind := runtime.activitySlotSupplier.map (·.kind) |>.getD
+        "Fixed"
+    }
+    workflow_task_slots_info := some {
+      current_available_slots := workflowAvailable
+      current_used_slots := boundedInt32 workflowUsed
+      slot_supplier_kind := runtime.workflowSlotSupplier.map (·.kind) |>.getD
         "Fixed"
     }
     local_activity_slots_info := localActivity.map fun snapshot => {
@@ -5718,6 +5805,29 @@ private def Runtime.ensureActivitySlotSupplier
   | .ok none | .error _ => pure (.error (.localFailure .supervisor
       "could not allocate the Temporal Activity slot supplier"))
 
+private def Runtime.ensureWorkflowSlotSupplier
+    (runtime : Runtime) : IO (Except Error Runtime) := do
+  if runtime.workflowSlotSupplier.isSome && runtime.workflowSlotsIssued.isSome then
+    return .ok runtime
+  let initialized? : Except IO.Error
+      (Option Temporal.Worker.SlotSupplier.Supplier × IO.Ref Nat) ← try
+    let supplier ← match runtime.workflowSlotSupplier with
+      | some supplier => pure (some supplier)
+      | none => Temporal.Worker.SlotSupplier.fixed runtime.maxConcurrentWorkflowTasks
+    let issued ← match runtime.workflowSlotsIssued with
+      | some issued => pure issued
+      | none => IO.mkRef 0
+    pure (Except.ok (supplier, issued))
+  catch error => pure (Except.error error)
+  match initialized? with
+  | .ok (some supplier, issued) => pure (.ok {
+      runtime with
+      workflowSlotSupplier := some supplier
+      workflowSlotsIssued := some issued
+    })
+  | .ok (none, _) | .error _ => pure (.error (.localFailure .configuration
+      "could not allocate the Temporal Workflow slot supplier"))
+
 private def Runtime.ensureNexusSlotSupplier
     (runtime : Runtime) : IO (Except Error Runtime) := do
   if runtime.nexusSlotSupplier.isSome && runtime.nexusSlotsIssued.isSome then
@@ -5764,6 +5874,9 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     | .ok runtime => pure runtime
     | .error error => return .error error
   let runtime ← match ← runtime.ensureActivitySlotSupplier with
+    | .ok runtime => pure runtime
+    | .error error => return .error error
+  let runtime ← match ← runtime.ensureWorkflowSlotSupplier with
     | .ok runtime => pure runtime
     | .error error => return .error error
   let runtime ← match ← runtime.ensureNexusSlotSupplier with

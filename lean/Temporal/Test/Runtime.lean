@@ -330,6 +330,8 @@ private def runtime
     (workflowTaskCompletionMaximumRequestBytes : Nat :=
       Temporal.Transport.defaultMaxMessageBytes)
     (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
+      none)
+    (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
       none) :
     WorkerRuntime :=
   Temporal.Worker.Runtime.Runtime.createForTest service
@@ -345,6 +347,7 @@ private def runtime
     (workflowTaskCompletionMaximumRequestBytes :=
       workflowTaskCompletionMaximumRequestBytes)
     (activitySlotSupplier := activitySlotSupplier)
+    (workflowSlotSupplier := workflowSlotSupplier)
 
 private partial def waitForActivityOwnership
     (owner : Temporal.Worker.Runtime.Owner)
@@ -8383,6 +8386,23 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
     (#[] : Array
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
   let workflowWarnings ← IO.mkRef (#[] : Array String)
+  let reservations ← IO.mkRef
+    (#[] : Array Temporal.Worker.SlotSupplier.ReservationContext)
+  let used ← IO.mkRef
+    (#[] : Array Temporal.Worker.SlotSupplier.SlotInfo)
+  let releases ← IO.mkRef
+    (#[] : Array (Option Temporal.Worker.SlotSupplier.SlotInfo))
+  let nextPermit ← IO.mkRef (0 : Nat)
+  let supplier := Temporal.Worker.SlotSupplier.Supplier.custom "WorkflowCustom" {
+    reserve := fun context _ => do
+      reservations.modify (·.push context)
+      let permit ← nextPermit.modifyGet fun value =>
+        ({ token := (toString value).toUTF8 }, value + 1)
+      pure (some permit)
+    tryReserve := fun _ => pure none
+    markUsed := fun _ info => used.modify (·.push info)
+    release := fun _ info => releases.modify (·.push info)
+  }
   let base := baseService
     (fun cancellation _ => do
       workflowPolls.modify (· + 1)
@@ -8446,7 +8466,7 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
     workflowHandler (some #[exampleWorkflowType])
   let owner ← match ← (runtime service assembled {
       reportWorkflowWarning := fun detail => workflowWarnings.modify (·.push detail)
-    }).start with
+    } (workflowSlotSupplier := some supplier)).start with
     | .ok owner => pure owner
     | .error error =>
         fail s!"Workflow-only worker start failed: {repr error}"
@@ -8481,6 +8501,20 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
     "Workflow completion advertised unsupported language flags"
   expectEq requests[0]!.commands.size 5
     "the live Worker rejected a supported immediate command family"
+  let reservationContexts ← reservations.get
+  expect (reservationContexts.size == 2 && reservationContexts.all fun context =>
+      context.kind == .workflow && !context.isSticky &&
+        context.taskQueue == "queue-1" && context.workerIdentity == "worker-1")
+    "custom Workflow supplier observed incorrect reservation ownership"
+  let usedSlots ← used.get
+  expect (usedSlots.map (·.typeName) == #[exampleWorkflowType] &&
+      usedSlots.map (·.workflowId) == #["workflow-1"] &&
+      usedSlots.map (·.runId) == #["run-1"])
+    "custom Workflow supplier observed incorrect task metadata"
+  let releasedSlots ← releases.get
+  expect (releasedSlots.size == 2 &&
+      (releasedSlots.filter Option.isSome).size == 1)
+    "custom Workflow supplier changed exact release provenance"
   let some scheduledCommand := requests[0]!.commands[3]?
     | fail "the live Worker omitted the Nexus schedule command"
   let some canceledCommand := requests[0]!.commands[4]?
