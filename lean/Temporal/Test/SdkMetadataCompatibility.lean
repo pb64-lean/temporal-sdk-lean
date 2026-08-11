@@ -379,6 +379,37 @@ private def testGoProtocolMessageFlagIsProducerScoped : IO Unit := do
     })
     "Go language flag number escaped its producer namespace"
 
+private def testGoMemoEncodingFlagIsProducerScoped : IO Unit := do
+  let completion := {
+    workflowTaskCompleted 4 2 3 with
+    attributes := some (.workflow_task_completed_event_attributes {
+      scheduled_event_id := 2
+      started_event_id := 3
+      sdk_metadata := some {
+        lang_used_flags := #[SdkMetadata.temporalGoMemoUserDataConverter]
+        sdk_name := SdkMetadata.temporalGoSdkName
+        sdk_version := "1.47.0"
+      }
+    })
+  }
+  let ledger ← getMetadataOk "Go Memo encoding metadata failed" <|
+    SdkMetadata.Ledger.empty.observeEvent completion
+  expect (ledger.hasLangFlag SdkMetadata.temporalGoMemoUserDataConverter)
+    "Go Memo encoding behavior was not retained"
+  expectMetadataLangError 4 SdkMetadata.temporalGoMemoUserDataConverter
+    (SdkMetadata.Ledger.empty.observeEvent {
+      completion with
+      attributes := some (.workflow_task_completed_event_attributes {
+        scheduled_event_id := 2
+        started_event_id := 3
+        sdk_metadata := some {
+          lang_used_flags := #[SdkMetadata.temporalGoMemoUserDataConverter]
+          sdk_name := "temporal-java"
+        }
+      })
+    })
+    "Go Memo encoding flag escaped its producer namespace"
+
 private def testSdkIdentityIsEmittedOnlyWhenChanged : IO Unit := do
   let initial := SdkMetadata.Ledger.empty.nextCompletionMetadata #[]
   expect (initial.sdk_name == SdkMetadata.sdkName &&
@@ -762,6 +793,7 @@ private def testRetainedSessionRejectsCompletionMetadata : IO Unit := do
 def runTests : IO Unit := do
   testLedgerKnownFlagsAreCumulative
   testGoProtocolMessageFlagIsProducerScoped
+  testGoMemoEncodingFlagIsProducerScoped
   testSdkIdentityIsEmittedOnlyWhenChanged
   testLedgerRejectsUnsupportedFlags
   testMatcherRejectsUnsupportedFlags

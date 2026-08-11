@@ -617,6 +617,9 @@ can arrive without a user-visible start resolution; only a successful start
 creates the capability required to wait for the later result. Child-owned
 external cancellation acknowledgments remain internal and never appear as a
 second user-visible external-cancellation operation.
+`Child.startPreservingControl` preserves the deprecated wire `control` value
+exactly, including the empty value recorded by current Go SDK histories, while
+ordinary Child starts retain Lean's generated identity for backward replay.
 The layer also provides generic marker/Search Attribute/Memo commands,
 replay-safe Side Effects, keyed Mutable Side Effects, and durable
 `patched`/`deprecatePatch` code-evolution decisions. Mutable Side Effects
@@ -628,13 +631,14 @@ Workflow Task handler adapter, production closed-history replay, and a
 lower-level scripted command-matching replayer are available. Offline replay
 accepts an explicitly bounded canonical protobuf encoding of
 `temporal.api.history.v1.History`; Temporal JSON exports are not decoded.
-The replay conformance test consumes four lossless hexadecimal representations
-of canonical persisted Timer and Activity History. They come from Temporal's
+The replay conformance test consumes five lossless hexadecimal representations
+of canonical persisted Timer, Activity, and Child Workflow History. They come
+from Temporal's
 official SDK Core repository at an exact upstream commit, a provenance-labelled
 same-build capture produced by this SDK at commit `df3508b`, and live Go SDK
-1.47.0 Timer and Activity captures produced at commit `a8750ab4`. All three
-live histories came from Temporal server 1.31.1 with PostgreSQL persistence and
-visibility. The test checks every SHA-256 digest, replays all four through the
+1.47.0 Timer, Activity, and Child captures produced at commit `a8750ab4`. All
+four live histories came from Temporal server 1.31.1 with PostgreSQL persistence
+and visibility. The test checks every SHA-256 digest, replays all five through the
 production engine, verifies that
 changed Workflow code reports nondeterminism, and confirms the SDK identity
 persisted by each live producer. This corpus does not yet establish backward

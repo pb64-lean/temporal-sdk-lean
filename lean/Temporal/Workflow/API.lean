@@ -324,6 +324,19 @@ private def inheritActivityTaskQueue
         } cancellationScope cancellationType
       else
         .createChild seq attributes cancellationScope cancellationType
+  | .createChildPreservingControl seq attributes cancellationScope
+      cancellationType =>
+      if attributes.task_queue.isNone && !workflowTaskQueue.isEmpty then
+        .createChildPreservingControl seq {
+          attributes with
+          task_queue := some {
+            name := workflowTaskQueue
+            kind := Temporal.Proto.taskQueueKindNormal
+          }
+        } cancellationScope cancellationType
+      else
+        .createChildPreservingControl seq attributes cancellationScope
+          cancellationType
   | action => action
 
 private def recordedMarker?
@@ -2702,6 +2715,21 @@ def start
     .allocateOperation .child fun seq =>
       .emit (.createChild seq attributes cancellationScope cancellationType)
         (next ⟨seq⟩)⟩
+
+/--
+Start a Child while preserving the deprecated wire `control` field exactly.
+Use this for replay interoperability with producers which recorded it empty;
+the ordinary `start` retains Lean's historical generated control identity.
+-/
+def startPreservingControl
+    (attributes : Command.StartChildWorkflowAttributes)
+    (cancellationScope : CancellationScope := .inherit)
+    (cancellationType : CancellationType := .WAIT_CANCELLATION_COMPLETED) :
+    StatefulWorkflow Shared Handle :=
+  ⟨fun next =>
+    .allocateOperation .child fun seq =>
+      .emit (.createChildPreservingControl seq attributes cancellationScope
+        cancellationType) (next ⟨seq⟩)⟩
 
 def cancel
     (handle : Handle)

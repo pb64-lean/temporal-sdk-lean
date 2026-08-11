@@ -100,6 +100,7 @@ private structure FixtureDigests where
   sameBuild : String
   goSdk : String
   goActivity : String
+  goChild : String
 
 private def fixtureById?
     (fixtures : Array Temporal.Json.Value) (id : String) :
@@ -112,8 +113,8 @@ private def testManifest : IO FixtureDigests := do
     "saved replay manifest format version changed"
   let some fixtures := arrayField? manifest "fixtures"
     | fail "saved replay manifest has no fixtures array"
-  expect (fixtures.size == 4)
-    "saved replay manifest must describe exactly four checked-in fixtures"
+  expect (fixtures.size == 5)
+    "saved replay manifest must describe exactly five checked-in fixtures"
   let some upstream := fixtureById? fixtures "sdk-core-e3f54276-timer"
     | fail "saved upstream replay fixture is missing"
   let some sameBuild :=
@@ -124,6 +125,8 @@ private def testManifest : IO FixtureDigests := do
   let some goActivity :=
       fixtureById? fixtures "temporal-sdk-go-a8750ab-activity"
     | fail "saved Go SDK Activity replay fixture is missing"
+  let some goChild := fixtureById? fixtures "temporal-sdk-go-a8750ab-child"
+    | fail "saved Go SDK Child replay fixture is missing"
   let some upstreamDigest := stringField? upstream "sourceBinarySha256"
     | fail "saved upstream replay fixture SHA-256 is missing"
   let some sameBuildDigest := stringField? sameBuild "sourceBinarySha256"
@@ -132,6 +135,8 @@ private def testManifest : IO FixtureDigests := do
     | fail "saved Go SDK replay fixture SHA-256 is missing"
   let some goActivityDigest := stringField? goActivity "sourceBinarySha256"
     | fail "saved Go SDK Activity replay fixture SHA-256 is missing"
+  let some goChildDigest := stringField? goChild "sourceBinarySha256"
+    | fail "saved Go SDK Child replay fixture SHA-256 is missing"
   expect (stringField? upstream "file" ==
         some "sdk-core-e3f54276-timer.history.pb.hex" &&
       stringField? upstream "wireType" ==
@@ -309,11 +314,54 @@ private def testManifest : IO FixtureDigests := do
       stringArrayField? goActivityExpected "matchedCommandKinds" ==
         some #["scheduleActivity", "completeWorkflow"])
     "saved Go SDK Activity replay expectations changed"
+  expect (stringField? goChild "file" ==
+        some "temporal-sdk-go-a8750ab-child.history.pb.hex" &&
+      stringField? goChild "wireType" ==
+        some "temporal.api.history.v1.History" &&
+      integerField? goChild "decodedBytes" == some 2014 &&
+      goChildDigest ==
+        "ae72fac37ac52164582becbc7a1ecee30fcd4081c1aff4bb7b72f971cac34023")
+    "saved Go SDK Child fixture identity or integrity metadata changed"
+  let some goChildSource := objectField? goChild "source"
+    | fail "saved Go SDK Child producer provenance is missing"
+  expect (stringField? goChildSource "project" == some "temporalio/sdk-go" &&
+      stringField? goChildSource "commit" ==
+        some "a8750ab4caa9470a1f74f05956deebc7eda5e916" &&
+      stringField? goChildSource "sdkVersionRecordedInHistory" == some "1.47.0")
+    "saved Go SDK Child producer provenance changed"
+  let some goChildCapture := objectField? goChild "capture"
+    | fail "saved Go SDK Child server provenance is missing"
+  expect (stringField? goChildCapture "kind" ==
+        some "live-cross-sdk-execute-save-replay" &&
+      stringField? goChildCapture "serverVersion" == some "1.31.1" &&
+      stringField? goChildCapture "clusterId" ==
+        some "e3e722b3-2b2a-4662-a4a8-df06008a178c" &&
+      stringField? goChildCapture "persistence" == some "PostgreSQL" &&
+      stringField? goChildCapture "visibility" == some "PostgreSQL" &&
+      integerField? goChildCapture "historyPageCount" == some 1)
+    "saved Go SDK Child server provenance changed"
+  let some goChildEnvelope := objectField? goChild "replayEnvelope"
+    | fail "saved Go SDK Child replay envelope is missing"
+  expect (stringField? goChildEnvelope "namespace" == some "default" &&
+      stringField? goChildEnvelope "workflowId" ==
+        some "temporal-sdk-lean-conformance-go-child-a8750ab-20260811" &&
+      stringField? goChildEnvelope "runId" ==
+        some "019ff0c4-1202-7195-8c1c-59e635173fa4")
+    "saved Go SDK Child replay envelope changed"
+  let some goChildExpected := objectField? goChild "expected"
+    | fail "saved Go SDK Child expectations are missing"
+  expect (integerField? goChildExpected "activationCount" == some 3 &&
+      integerField? goChildExpected "terminalEventId" == some 14 &&
+      integerArrayField? goChildExpected "matchedCommandEventIds" == some #[5, 14] &&
+      stringArrayField? goChildExpected "matchedCommandKinds" ==
+        some #["startChildWorkflow", "completeWorkflow"])
+    "saved Go SDK Child replay expectations changed"
   pure {
     upstream := upstreamDigest
     sameBuild := sameBuildDigest
     goSdk := goSdkDigest
     goActivity := goActivityDigest
+    goChild := goChildDigest
   }
 
 private def lowercaseHexNibble? (character : Char) : Option UInt8 :=
@@ -395,6 +443,25 @@ private def goActivityRegistration : Registered Unit Unit := {
     pure ()
 }
 
+private def goChildRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let handle ← Child.startPreservingControl {
+      «namespace» := "default"
+      workflow_id :=
+        "temporal-sdk-lean-conformance-go-child-run-a8750ab-20260811"
+      workflow_type := some { name := "LeanConformanceGoChildHandlerA8750ab" }
+      task_queue := some {
+        name := "temporal-sdk-lean-conformance"
+        kind := Temporal.Proto.taskQueueKindNormal
+      }
+    }
+    match ← Child.awaitOutcome handle with
+    | .ok _ => pure ()
+    | .error _ => Workflow.failMessage "Go Child failed to start"
+}
+
 private def upstreamExecution : Activation.WorkflowExecution := {
   workflow_id := "timer_workflow_NqA7v+rB"
   run_id := "8212ae33-7a76-4bb1-8496-5e0515d2ce1a"
@@ -432,6 +499,15 @@ private def goActivityExecution : Activation.WorkflowExecution := {
 
 private def goActivityWorkflowType : Engine.WireWorkflowType := {
   name := "LeanConformanceGoActivityA8750ab"
+}
+
+private def goChildExecution : Activation.WorkflowExecution := {
+  workflow_id := "temporal-sdk-lean-conformance-go-child-a8750ab-20260811"
+  run_id := "019ff0c4-1202-7195-8c1c-59e635173fa4"
+}
+
+private def goChildWorkflowType : Engine.WireWorkflowType := {
+  name := "LeanConformanceGoChildParentA8750ab"
 }
 
 private def loadHistoryBytes
@@ -577,6 +653,55 @@ private def testGoActivityHistoryProvenance (encoded : ByteArray) : IO Unit := d
       metadata.sdk_name == "temporal-go" && metadata.sdk_version == "1.47.0")
     "Go SDK Activity History omitted producer SDK metadata"
 
+private def testGoChildHistoryProvenance (encoded : ByteArray) : IO Unit := do
+  let history ← match _root_.temporal.api.history.v1.History.decode encoded with
+    | .ok history => pure history
+    | .error error => fail s!"Go SDK Child History did not decode: {repr error}"
+  expect (history.events.size == 14)
+    "Go SDK Child History event count changed"
+  let some first := history.events[0]?
+    | fail "Go SDK Child History omitted its start event"
+  let some (.workflow_execution_started_event_attributes started) :=
+      first.attributes
+    | fail "Go SDK Child History start attributes changed"
+  expect (started.workflow_id == goChildExecution.workflow_id &&
+      started.original_execution_run_id == goChildExecution.run_id &&
+      started.first_execution_run_id == goChildExecution.run_id &&
+      started.workflow_type.map (·.name) == some goChildWorkflowType.name)
+    "Go SDK Child parent execution identity changed"
+  let some initiated := history.events[4]?
+    | fail "Go SDK Child History omitted Child initiation"
+  let some (.start_child_workflow_execution_initiated_event_attributes child) :=
+      initiated.attributes
+    | fail "Go SDK Child initiation attributes changed"
+  expect (child.workflow_id ==
+        "temporal-sdk-lean-conformance-go-child-run-a8750ab-20260811" &&
+      child.workflow_type.map (·.name) ==
+        some "LeanConformanceGoChildHandlerA8750ab" &&
+      child.task_queue.map (·.name) == some "temporal-sdk-lean-conformance")
+    "Go SDK Child identity or routing changed"
+  let some childStarted := history.events[5]?
+    | fail "Go SDK Child History omitted Child start"
+  let some (.child_workflow_execution_started_event_attributes childStart) :=
+      childStarted.attributes
+    | fail "Go SDK Child start attributes changed"
+  expect (childStart.workflow_execution.any fun execution =>
+      execution.workflow_id == child.workflow_id &&
+      execution.run_id == "019ff0c4-1215-7e5d-9e77-2bdbbc1b3012")
+    "Go SDK Child exact run identity changed"
+  let some completion := history.events[3]?
+    | fail "Go SDK Child History omitted Workflow Task completion"
+  let some (.workflow_task_completed_event_attributes completed) :=
+      completion.attributes
+    | fail "Go SDK Child Workflow Task completion attributes changed"
+  expect (completed.sdk_metadata.any fun metadata =>
+      metadata.sdk_name == "temporal-go" && metadata.sdk_version == "1.47.0" &&
+      metadata.lang_used_flags.contains
+        SdkMetadata.temporalGoProtocolMessageCommand &&
+      metadata.lang_used_flags.contains
+        SdkMetadata.temporalGoMemoUserDataConverter)
+    "Go SDK Child History omitted producer SDK metadata"
+
 private def testPersistedTimerReplay
     (label temporalNamespace timerId : String)
     (execution : Activation.WorkflowExecution)
@@ -648,6 +773,44 @@ private def testChangedActivityWorkflowNondeterminism
       fail s!"changed Go SDK Activity nondeterminism error changed: {repr error}"
   | .ok _ => fail "a changed Timer Workflow replayed against Go SDK Activity History"
 
+private def testPersistedGoChildReplay (encoded : ByteArray) : IO Unit := do
+  let result ← match goChildRegistration.replayClosedProto "default"
+      goChildExecution goChildWorkflowType encoded {
+        maxMessageBytes := 4096
+        maxRecursionDepth := 64
+      } with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"persisted Go SDK Child History failed replay: {repr error}"
+  expect (result.activationCount == 3 && result.terminalEventId == 14 &&
+      result.finalState.terminalSelected &&
+      result.finalStore.children.size == 1 &&
+      result.finalStore.pendingJobs.isEmpty &&
+      Machine.Store.commandPlanSize result.finalStore == 0)
+    "persisted Go SDK Child History did not settle the engine"
+  match result.finalStore.terminal with
+  | .closed close =>
+      expect (close.family == .completed && close.eventId == 14)
+        "persisted Go SDK Child terminal machine result changed"
+  | _ => fail "persisted Go SDK Child did not close the terminal machine"
+  expect (result.matchedCommands.map (·.eventId) == #[5, 14] &&
+      result.matchedCommands.map (·.kind) ==
+        #[.startChildWorkflow, .completeWorkflow])
+    "persisted Go SDK Child command matches changed"
+
+private def testChangedChildWorkflowNondeterminism
+    (encoded : ByteArray) : IO Unit := do
+  match (timerRegistration "changed-timer").replayClosedProto "default"
+      goChildExecution goChildWorkflowType encoded {
+        maxMessageBytes := 4096
+        maxRecursionDepth := 64
+      } with
+  | .error (.replay (.commandReplay (.commandKindMismatch
+      5 0 .startTimer .startChildWorkflow))) => pure ()
+  | .error error =>
+      fail s!"changed Go SDK Child nondeterminism error changed: {repr error}"
+  | .ok _ => fail "a changed Timer Workflow replayed against Go SDK Child History"
+
 private def testChangedWorkflowNondeterminism
     (label temporalNamespace : String)
     (execution : Activation.WorkflowExecution)
@@ -693,6 +856,11 @@ def runTests : IO Unit := do
   testGoActivityHistoryProvenance goActivity
   testPersistedGoActivityReplay goActivity
   testChangedActivityWorkflowNondeterminism goActivity
+  let goChild ← loadHistoryBytes
+    "temporal-sdk-go-a8750ab-child.history.pb.hex" 2014 digests.goChild
+  testGoChildHistoryProvenance goChild
+  testPersistedGoChildReplay goChild
+  testChangedChildWorkflowNondeterminism goChild
   IO.println "Temporal persisted History replay conformance tests passed"
 
 end Temporal.Test.SavedHistoryReplay

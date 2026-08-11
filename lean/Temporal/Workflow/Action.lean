@@ -66,6 +66,12 @@ inductive Action where
       (cancellationScope : CancellationScope := .inherit)
       (cancellationType : Machine.Child.CancellationType :=
         .WAIT_CANCELLATION_COMPLETED)
+  | createChildPreservingControl
+      (seq : OperationSeq)
+      (attributes : Command.StartChildWorkflowAttributes)
+      (cancellationScope : CancellationScope := .inherit)
+      (cancellationType : Machine.Child.CancellationType :=
+        .WAIT_CANCELLATION_COMPLETED)
   | cancelChild
       (seq : OperationSeq) (reason : String := "")
   | createNexus
@@ -152,6 +158,11 @@ def apply (store : Store) : Action → Except Error Store
       acceptAllocation .child seq
         (Machine.Store.createChild store attributes cancellationScope
           cancellationType (some metadata))
+  | .createChildPreservingControl seq attributes cancellationScope
+      cancellationType =>
+      acceptAllocation .child seq
+        (Machine.Store.createChildPreservingControl store attributes
+          cancellationScope cancellationType)
   | .cancelChild seq reason =>
       fromStore (Machine.Store.cancelChild store seq reason)
   | .createNexus seq attributes cancellationScope cancellationType =>

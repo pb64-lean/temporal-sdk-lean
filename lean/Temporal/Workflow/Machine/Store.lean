@@ -700,13 +700,15 @@ private def createChildUnbound
     (cancellationScope : CancellationScope := .inherit)
     (cancellationType : Child.CancellationType :=
       .WAIT_CANCELLATION_COMPLETED)
-    (userMetadata : Option Command.UserMetadata := none) :
+    (userMetadata : Option Command.UserMetadata := none)
+    (preserveControl : Bool := false) :
     Except Error Allocation := do
   if store.children.any (fun entry =>
       entry.workflowId == attributes.workflow_id) then
     throw (.duplicateStableId .child attributes.workflow_id)
   let (store, seq) := allocate store
-  let attributes := normalizeChildAttributes seq attributes
+  let attributes :=
+    if preserveControl then attributes else normalizeChildAttributes seq attributes
   let machine ← match Child.create seq attributes cancellationType with
     | .ok machine => pure machine
     | .error error => throw (.child error)
@@ -1126,6 +1128,21 @@ def createChild
   bindCancellation cancellationScope <|
     createChildUnbound store attributes cancellationScope cancellationType
       userMetadata
+
+/--
+Allocate a Child while preserving the deprecated `control` field exactly,
+including an empty value used by current cross-SDK histories.
+-/
+def createChildPreservingControl
+    (store : Store) (attributes : Command.StartChildWorkflowAttributes)
+    (cancellationScope : CancellationScope := .inherit)
+    (cancellationType : Child.CancellationType :=
+      .WAIT_CANCELLATION_COMPLETED)
+    (userMetadata : Option Command.UserMetadata := none) :
+    Except Error Allocation :=
+  bindCancellation cancellationScope <|
+    createChildUnbound store attributes cancellationScope cancellationType
+      userMetadata true
 
 /-- Allocate a Nexus operation and bind it to the selected cancellation scope. -/
 def createNexus

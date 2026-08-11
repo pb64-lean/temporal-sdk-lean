@@ -39,6 +39,9 @@ def temporalGoSdkName : String := "temporal-go"
 /-- Go's command-ordered protocol-message behavior. -/
 def temporalGoProtocolMessageCommand : UInt32 := 3
 
+/-- Go's user-data-converter-first Memo encoding behavior. -/
+def temporalGoMemoUserDataConverter : UInt32 := 7
+
 /-- A recorded replay feature which this SDK cannot implement safely. -/
 inductive Error where
   | unsupportedCoreFlag
@@ -74,10 +77,14 @@ def isSupportedCoreFlag (flag : UInt32) : Bool :=
 /--
 Language flag numbers have meaning only within the SDK named by the same
 metadata stream. Lean implements Go's command-ordered protocol messages at its
-Update boundary and may therefore replay that exact behavior.
+Update boundary. Its Workflow API also consumes already-canonical Memo
+payloads, preserving the result of Go's user-converter-first encoding without
+rerunning either converter during replay.
 -/
 def isSupportedLangFlag (producer : Option String) (flag : UInt32) : Bool :=
-  producer == some temporalGoSdkName && flag == temporalGoProtocolMessageCommand
+  producer == some temporalGoSdkName &&
+    (flag == temporalGoProtocolMessageCommand ||
+      flag == temporalGoMemoUserDataConverter)
 
 private def insertFlag (flags : Array UInt32) (flag : UInt32) : Array UInt32 :=
   if flags.contains flag then flags else flags.push flag

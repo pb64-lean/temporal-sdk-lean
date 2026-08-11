@@ -246,6 +246,69 @@
         "compatibility with other Temporal server versions",
         "a broad replay corpus or cross-version release matrix"
       ]
+    },
+    {
+      "id": "temporal-sdk-go-a8750ab-child",
+      "file": "temporal-sdk-go-a8750ab-child.history.pb.hex",
+      "wireType": "temporal.api.history.v1.History",
+      "encoding": "lowercase-hex-of-protobuf-binary",
+      "decodedBytes": 2014,
+      "sourceBinarySha256": "ae72fac37ac52164582becbc7a1ecee30fcd4081c1aff4bb7b72f971cac34023",
+      "transformation": "Lossless lowercase hexadecimal of deterministic canonical protobuf binary; decoding removes ASCII whitespace only.",
+      "source": {
+        "project": "temporalio/sdk-go",
+        "repositoryUrl": "https://github.com/temporalio/sdk-go",
+        "commit": "a8750ab4caa9470a1f74f05956deebc7eda5e916",
+        "sdkName": "temporal-go",
+        "sdkVersionRecordedInHistory": "1.47.0",
+        "apiDependency": "go.temporal.io/api v1.63.4",
+        "goVersion": "1.26.5"
+      },
+      "capture": {
+        "kind": "live-cross-sdk-execute-save-replay",
+        "capturedAt": "2026-08-11T08:20:09-04:00",
+        "producerSdk": "temporal-go 1.47.0 at a8750ab4caa9470a1f74f05956deebc7eda5e916",
+        "serverVersion": "1.31.1",
+        "clusterId": "e3e722b3-2b2a-4662-a4a8-df06008a178c",
+        "persistence": "PostgreSQL",
+        "visibility": "PostgreSQL",
+        "historyPageCount": 1,
+        "cleanup": "The exact completed parent and Child executions were deleted after successful parent History encoding and hashing.",
+        "method": "A disposable Go SDK Worker executed a parent Workflow that awaited one Child Workflow on the local default namespace, fetched every parent event through GetWorkflowHistory, deterministically encoded temporal.api.history.v1.History, printed its SHA-256 and hex, and deleted both exact runs."
+      },
+      "workflow": {
+        "type": "LeanConformanceGoChildParentA8750ab",
+        "taskQueue": "temporal-sdk-lean-conformance",
+        "workerIdentity": "2793565@bill-nixos-beta@",
+        "childWorkflowId": "temporal-sdk-lean-conformance-go-child-run-a8750ab-20260811",
+        "childRunId": "019ff0c4-1215-7e5d-9e77-2bdbbc1b3012",
+        "childWorkflowType": "LeanConformanceGoChildHandlerA8750ab",
+        "semantics": "start one Child Workflow, await its successful start and completion, then complete the parent"
+      },
+      "replayEnvelope": {
+        "namespace": "default",
+        "workflowId": "temporal-sdk-lean-conformance-go-child-a8750ab-20260811",
+        "runId": "019ff0c4-1202-7195-8c1c-59e635173fa4",
+        "identitySource": "The exact parent execution came from the Go SDK ExecuteWorkflow result; the Child start event independently supplies its exact execution identity."
+      },
+      "expected": {
+        "activationCount": 3,
+        "terminalEventId": 14,
+        "matchedCommandEventIds": [5, 14],
+        "matchedCommandKinds": ["startChildWorkflow", "completeWorkflow"]
+      },
+      "evidence": [
+        "full deterministic Engine replay of a live Child Workflow history produced by the Go SDK",
+        "Child initiation, start, completion, empty intervening Workflow Task, and parent completion interoperability with temporal-go 1.47.0",
+        "compatibility with Temporal server 1.31.1 using PostgreSQL persistence and visibility",
+        "changed Lean Workflow code is rejected as nondeterministic against the Go-produced Child history"
+      ],
+      "notEvidence": [
+        "backward compatibility with a released temporal-sdk-lean version",
+        "interoperability for command families other than Timer, Activity, Child Workflow, and Workflow completion",
+        "compatibility with other Temporal server versions",
+        "a broad replay corpus or cross-version release matrix"
+      ]
     }
   ]
 }

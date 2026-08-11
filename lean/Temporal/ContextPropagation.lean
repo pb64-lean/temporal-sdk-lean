@@ -106,6 +106,12 @@ def Propagator.workflowInterceptor
           |>.mapError fun error => s!"{repr error}"
         pure (.createChild seq { attributes with header := some header }
           scope cancellationType)
+    | .createChildPreservingControl seq attributes scope cancellationType => do
+        let header ← propagator.inject context attributes.header collisionPolicy
+          |>.mapError fun error => s!"{repr error}"
+        pure (.createChildPreservingControl seq {
+          attributes with header := some header
+        } scope cancellationType)
     | .createExternalSignal seq attributes scope => do
         let header ← propagator.inject context attributes.header collisionPolicy
           |>.mapError fun error => s!"{repr error}"

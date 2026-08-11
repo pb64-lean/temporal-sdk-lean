@@ -5286,6 +5286,23 @@ private def testTypedChildOptions : IO Unit := do
         some Temporal.Proto.taskQueueKindNormal &&
       configured.control == "temporal-lean-child-1")
     "typed Child changed its canonical identities or routing"
+
+  let preservingRegistration : Registered Unit Unit := {
+    inputCodec := unitCodec
+    resultCodec := unitCodec
+    workflow := fun _ => do
+      let _ ← Child.startPreservingControl {
+        workflow_id := "cross-sdk-child"
+        workflow_type := some { name := "CrossSdkChild" }
+      }
+      Workflow.quiesce
+  }
+  let preserving ← getOk "control-preserving Child start failed" <|
+    Engine.run "payments" preservingRegistration.frontend firstTask
+  let exact ← startedChildAt preserving.completion.intents 0
+    "control-preserving Child"
+  expect (exact.workflow_id == "cross-sdk-child" && exact.control.isEmpty)
+    "control-preserving Child synthesized a deprecated command identity"
   expect ((← decodedChildInput configured "configured typed Child") ==
       "configured-input")
     "typed Child input codec changed its command payload"
