@@ -415,6 +415,9 @@ Signals, Queries, synchronous and
 asynchronous Updates, and typed application state whose atomic transitions are
 scheduled and replayed with Workflow fibers. Workflow reset histories replace
 the random stream from the canonical new-run seed before later jobs resume.
+Typed-state condition waits park without spinning or forcing a Workflow Task,
+recheck after same-turn atomic mutations, and re-arm across activation and
+replay boundaries.
 Queries and Update validators receive read-only snapshots; accepted Update
 handlers and ordinary Workflow code can change the live state through
 deterministic instructions.

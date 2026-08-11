@@ -1926,6 +1926,102 @@ private def incrementCounter
     trace := state.trace ++ [label]
   }
 
+private def sameTurnConditionWorkflow
+    (_ : Unit) : StatefulWorkflowStart CounterState Unit := {
+  state := { value := 0 }
+  workflow := do
+    let waiter ← Fiber.spawn unitCodec do
+      WorkflowState.await fun state => state.value >= 2
+      incrementCounter "condition-ready"
+    let first ← Fiber.spawn unitCodec (incrementCounter "first")
+    let second ← Fiber.spawn unitCodec (incrementCounter "second")
+    let _ ← Fiber.joinOrFail first
+    let _ ← Fiber.joinOrFail second
+    Fiber.joinOrFail waiter
+}
+
+private def sameTurnConditionRegistration :
+    StatefulRegistered Unit CounterState Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := sameTurnConditionWorkflow
+}
+
+private def laterActivationConditionWorkflow
+    (_ : Unit) : StatefulWorkflowStart CounterState Unit := {
+  state := { value := 0 }
+  workflow := do
+    let waiter ← Fiber.spawn unitCodec do
+      WorkflowState.await fun state => state.value == 1
+      incrementCounter "condition-ready" 10
+    let _ ← Workflow.waitSignal "condition"
+    incrementCounter "signal"
+    Fiber.joinOrFail waiter
+}
+
+private def laterActivationConditionRegistration :
+    StatefulRegistered Unit CounterState Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := laterActivationConditionWorkflow
+}
+
+private def conditionSignalEvent (eventId : Int64) : Event := {
+  event eventId Temporal.Proto.eventWorkflowExecutionSignaled with
+  attributes := some (.workflow_execution_signaled_event_attributes {
+    signal_name := "condition"
+    identity := "condition-test"
+  })
+}
+
+private def testWorkflowStateAwait : IO Unit := do
+  let statelessRegistration : Registered Unit Unit := {
+    inputCodec := unitCodec
+    resultCodec := unitCodec
+    workflow := fun _ => do
+      WorkflowState.await fun _ => false
+      Workflow.quiesce
+  }
+  let stateless ← getOk "stateless WorkflowState.await failed" <|
+    Engine.run "payments" statelessRegistration.frontend firstTask
+  let some statelessScheduler := stateless.finalState.scheduler
+    | fail "stateless WorkflowState.await lost its scheduler"
+  expect (statelessScheduler.conditionWaitCount == 1 &&
+      stateless.completion.intents.isEmpty &&
+      !stateless.completion.forceCreateNewWorkflowTask)
+    "stateless WorkflowState.await became a spin or explicit quiescence"
+
+  let sameTurn ← getOk "same-turn WorkflowState.await failed" <|
+    Engine.run "payments" sameTurnConditionRegistration.frontend firstTask
+  let some sameTurnState := sameTurn.finalState.shared
+    | fail "same-turn WorkflowState.await lost typed state"
+  expect (sameTurnState.value == 3 &&
+      sameTurnState.trace == ["first", "second", "condition-ready"] &&
+      sameTurn.finalState.scheduler.all
+        (fun scheduler => scheduler.conditionWaitCount == 0))
+    "WorkflowState.await did not recheck after same-turn atomic mutations"
+
+  let laterTask := {
+    task #[
+      workflowStarted,
+      workflowTaskScheduled 2,
+      workflowTaskStarted 3 2 1_700_000_000 7,
+      workflowTaskCompleted 4 2 3,
+      conditionSignalEvent 5,
+      workflowTaskScheduled 6,
+      workflowTaskStarted 7 6 1_700_000_100 8
+    ] 7 with previous_started_event_id := 3
+  }
+  let later ← getOk "later-activation WorkflowState.await failed" <|
+    Engine.run "payments" laterActivationConditionRegistration.frontend
+      laterTask
+  let some laterState := later.finalState.shared
+    | fail "later-activation WorkflowState.await lost typed state"
+  expect (later.activationCount == 2 && laterState.value == 11 &&
+      laterState.trace == ["signal", "condition-ready"] &&
+      later.completion.intents.map commandKind == #[.terminal])
+    "WorkflowState.await did not re-arm across a replay activation boundary"
+
 private def counterWorkflow
     (input : String) : StatefulWorkflowStart CounterState Unit := {
   state := { value := input.length, trace := [s!"initial:{input}"] }
@@ -5697,6 +5793,7 @@ def runTests : IO Unit := do
   testAsyncUpdateDoesNotDeferRootTerminal
   testAsynchronousUpdateEngineReplay
   testUpdateSignalEventOrdering
+  testWorkflowStateAwait
   testStatefulSignalUpdateAndQuery
   testStatefulNonStickyReplay
   testStatefulAsyncUpdateAcrossSuspension

@@ -102,6 +102,8 @@ inductive Program (Shared : Type := Unit) where
   | quiesce (next : Program Shared)
   | modifyState
       (transition : Shared → Shared × Program Shared)
+  | waitCondition
+      (predicate : Shared → Bool) (next : Program Shared)
   | allocateOperation
       (family : Scheduler.OperationFamily)
       (resume : Activation.OperationSeq → Program Shared)
@@ -289,6 +291,8 @@ def statefulDriver
     | .yieldNow next => .yieldNow next
     | .quiesce next => .quiesce next
     | .modifyState transition => .modifyState transition
+    | current@(.waitCondition predicate next) =>
+        .waitCondition predicate current next
     | .allocateOperation family resume => .allocateOperation family resume
     | .emit action next =>
         match Interceptor.interceptOutbound context.interceptors
@@ -712,6 +716,14 @@ def modifyGet
   ⟨fun next => .modifyState fun shared =>
     let (replacement, value) := transition shared
     (replacement, next value)⟩
+
+/--
+Suspend until typed Workflow state satisfies `predicate`. The scheduler
+rechecks parked predicates after every atomic state transition and at later
+activation boundaries without emitting a command or forcing a Workflow Task.
+-/
+def await (predicate : Shared → Bool) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .waitCondition predicate (next ())⟩
 
 end WorkflowState
 

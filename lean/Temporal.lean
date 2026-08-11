@@ -153,6 +153,8 @@ Mutable Side Effects retain keyed dynamic values, record only changes, and
 replay skipped calls without invoking live capture or equality code.
 Duration-based Workflow Timers use SDK-owned replay-stable identities and
 validate positive canonical timeouts before allocating durable operations.
+Typed-state condition waits park without spinning, wake after same-turn atomic
+mutations, and re-arm across activation and replay boundaries.
 Typed Signal contracts span Client calls, inbound waits, external Workflow
 commands, and exact-run signaling of successfully started Child Workflows.
 They can long-poll configured time-skipping fast-forward outcomes against the

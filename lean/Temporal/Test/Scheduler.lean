@@ -183,6 +183,7 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .trackOperation _ _ _
   | .spawn _ _
   | .yieldNow _
+  | .waitCondition _ _ _
   | .join _ _
   | .waitSignal _ _
   | .waitCancellation _

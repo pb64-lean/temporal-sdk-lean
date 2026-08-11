@@ -223,6 +223,12 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | yieldNow (next : Program)
   /-- Atomically transform typed Workflow state and resume with its result. -/
   | modifyState (transition : Shared → Shared × Program)
+  /-- Park until typed Workflow state satisfies a deterministic predicate. -/
+  | waitCondition
+      (predicate : Shared → Bool) (retry next : Program)
+  /-- Stateless adapter form of a parked deterministic predicate. -/
+  | waitStaticCondition
+      (predicate : Unit → Bool) (retry next : Program)
   | join (fiberId : FiberId) (resume : FiberExit Result → Program)
   | waitSignal
       (name : String) (resume : Activation.WorkflowSignal → Program)
@@ -287,6 +293,8 @@ inductive Step (Program Action Result : Type) where
       (kind : OperationKind) (seq : OperationSeq) (next : Program)
   | spawn (child : Program) (resume : FiberId → Program)
   | yieldNow (next : Program)
+  | waitCondition
+      (predicate : Unit → Bool) (retry next : Program)
   | join (fiberId : FiberId) (resume : FiberExit Result → Program)
   | waitSignal
       (name : String) (resume : Activation.WorkflowSignal → Program)
@@ -344,6 +352,8 @@ def toStateful
   | .trackOperation kind seq next => .trackOperation kind seq next
   | .spawn child resume => .spawn child resume
   | .yieldNow next => .yieldNow next
+  | .waitCondition predicate retry next =>
+      .waitStaticCondition predicate retry next
   | .join fiberId resume => .join fiberId resume
   | .waitSignal name resume => .waitSignal name resume
   | .waitCancellation resume => .waitCancellation resume
@@ -383,6 +393,10 @@ def toStateless :
   | .modifyState transition =>
       let (_, next) := transition ()
       .yieldNow next
+  | .waitCondition predicate retry next =>
+      .waitCondition predicate retry next
+  | .waitStaticCondition predicate retry next =>
+      .waitCondition predicate retry next
   | .join fiberId resume => .join fiberId resume
   | .waitSignal name resume => .waitSignal name resume
   | .waitCancellation resume => .waitCancellation resume
@@ -597,6 +611,7 @@ structure Scheduler (Program Result : Type) where
   private mk ::
   ready : List (Fiber Program)
   quiescent : List (Fiber Program)
+  conditionWaiters : List (Fiber Program)
   nextFiberValue : Nat
   nextOperationValue : Nat
   nextSideEffectValue : Nat
@@ -650,6 +665,7 @@ def create
   {
     ready := [{ id := FiberId.root, program := root }]
     quiescent := []
+    conditionWaiters := []
     nextFiberValue := 1
     nextOperationValue := 1
     nextSideEffectValue := 1
@@ -694,6 +710,10 @@ def signalBufferCount (scheduler : Scheduler Program Result) : Nat :=
 
 def operationWaitCount (scheduler : Scheduler Program Result) : Nat :=
   scheduler.operationWaiters.length
+
+/-- Number of fibers parked on deterministic typed-state predicates. -/
+def conditionWaitCount (scheduler : Scheduler Program Result) : Nat :=
+  scheduler.conditionWaiters.length
 
 /-- The root cancellation request, retained for every present and future waiter. -/
 def workflowCancellation?
@@ -1317,6 +1337,7 @@ private def finishFiber
     { scheduler with
       ready := []
       quiescent := []
+      conditionWaiters := []
       signalWaiters := []
       signalBuffer := []
       cancellationWaiters := []
@@ -1486,7 +1507,29 @@ private def applyStatefulStep
         { fiber with program := next }, shared, actions)
   | .modifyState transition =>
       let (shared, next) := transition shared
-      pure (enqueue scheduler { fiber with program := next }, shared, actions)
+      let scheduler := {
+        scheduler with
+        ready := scheduler.conditionWaiters ++ scheduler.ready ++
+          [{ fiber with program := next }]
+        conditionWaiters := []
+      }
+      pure (scheduler, shared, actions)
+  | .waitCondition predicate retry next =>
+      if predicate shared then
+        pure (enqueue scheduler { fiber with program := next }, shared, actions)
+      else
+        pure ({ scheduler with
+          conditionWaiters := scheduler.conditionWaiters ++
+            [{ fiber with program := retry }]
+        }, shared, actions)
+  | .waitStaticCondition predicate retry next =>
+      if predicate () then
+        pure (enqueue scheduler { fiber with program := next }, shared, actions)
+      else
+        pure ({ scheduler with
+          conditionWaiters := scheduler.conditionWaiters ++
+            [{ fiber with program := retry }]
+        }, shared, actions)
   | .join target resume => do
       let scheduler ← registerJoin scheduler fiber.id target resume
       pure (scheduler, shared, actions)
@@ -1853,6 +1896,7 @@ structure ActivationBoundary (Program Result : Type) where
   scheduler : Scheduler Program Result
   priorReady : List (Fiber Program)
   priorQuiescent : List (Fiber Program)
+  priorConditionWaiters : List (Fiber Program)
 
 /--
 Close an activation-ingestion boundary. Fibers woken by activation jobs stay
@@ -1868,7 +1912,7 @@ def ActivationBoundary.resume
   else
     { scheduler with
       ready := scheduler.ready ++ boundary.priorReady ++
-        boundary.priorQuiescent
+        boundary.priorConditionWaiters ++ boundary.priorQuiescent
     }
 
 /--
@@ -1892,12 +1936,14 @@ def beginActivationAt
       workflowTime := some timestamp
       ready := []
       quiescent := []
+      conditionWaiters := []
       prioritizedRetainedRoots := []
       yieldedFibers := []
       nextMutableSideEffectMarkerSequence := 1
     }
     priorReady := scheduler.ready
     priorQuiescent := scheduler.quiescent
+    priorConditionWaiters := scheduler.conditionWaiters
   }
 
 /-- Ingest an ordered subset of jobs within an already-open activation. -/

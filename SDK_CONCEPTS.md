@@ -153,7 +153,7 @@ The language runtime must provide deterministic equivalents or constraints for:
 
 **Workflow time.** Calls such as `now()` must derive from Workflow time rather than the host wall clock.
 
-**Waiting and timers.** A Workflow sleep needs to suspend Workflow execution, emit or match a Timer Command, and resume when the Timer event occurs.
+**Waiting and timers.** A Workflow sleep needs to suspend Workflow execution, emit or match a Timer Command, and resume when the Timer event occurs. Typed-state condition waits park as scheduler waiters rather than polling: state transitions recheck them in the same deterministic turn, while activation boundaries re-arm unresolved predicates without emitting commands or forcing Workflow Tasks.
 
 **Futures/promises/tasks.** Activity and Child Workflow calls need language-native awaitable values whose completion is driven by history.
 
