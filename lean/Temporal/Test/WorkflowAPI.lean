@@ -6141,6 +6141,50 @@ private def testDeterministicChannels : IO Unit := do
   expectCompletedString "buffered channel" "false:first:second:third:true"
     bufferedChannelRegistration
 
+private def selectedRendezvousChannelWorkflow (_ : Unit) : Workflow String := do
+  let left ← Channel.create stringCodec
+  let right ← Channel.create stringCodec
+  let rightSender ← Fiber.spawn unitCodec do
+    Workflow.yieldNow
+    Channel.send right "right"
+  let winner ← Channel.receiveFirst left right
+  let _ ← Fiber.joinOrFail rightSender
+  let leftSender ← Fiber.spawn unitCodec (Channel.send left "left")
+  let loser ← Channel.receive left
+  let _ ← Fiber.joinOrFail leftSender
+  match winner with
+  | .right value => pure s!"{value}:{loser}"
+  | .left _ => Workflow.failMessage "left channel won before it was readable"
+
+private def selectedBufferedChannelWorkflow (_ : Unit) : Workflow String := do
+  let left ← Channel.create stringCodec 1
+  let right ← Channel.create stringCodec 1
+  Channel.send right "right"
+  Channel.send left "left"
+  let winner ← Channel.receiveFirst left right
+  let loser ← Channel.receive right
+  match winner with
+  | .left value => pure s!"{value}:{loser}"
+  | .right _ => Workflow.failMessage "channel tie ignored left argument order"
+
+private def selectedRendezvousChannelRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := selectedRendezvousChannelWorkflow
+}
+
+private def selectedBufferedChannelRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := selectedBufferedChannelWorkflow
+}
+
+private def testChannelReceiveFirst : IO Unit := do
+  expectCompletedString "parked channel selection" "right:left"
+    selectedRendezvousChannelRegistration
+  expectCompletedString "ready channel selection tie" "left:right"
+    selectedBufferedChannelRegistration
+
 private def testTypedFibers : IO Unit := do
   let result ← getOk "typed deterministic fibers failed" <|
     Engine.run "payments" fiberRegistration.frontend firstTask
@@ -6328,6 +6372,16 @@ private def invalidSemaphoreWeightRegistration : Registered Unit Unit := {
   workflow := invalidSemaphoreWeightWorkflow
 }
 
+private def duplicateChannelSelectWorkflow (_ : Unit) : Workflow Unit := do
+  let channel ← Channel.create unitCodec
+  let _ ← Channel.receiveFirst channel channel
+
+private def duplicateChannelSelectRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := duplicateChannelSelectWorkflow
+}
+
 private def testFiberTaskProcessingErrors : IO Unit := do
   match Engine.run "payments" malformedFiberRegistration.frontend firstTask with
   | .error (.frontendFailure 3
@@ -6371,6 +6425,12 @@ private def testFiberTaskProcessingErrors : IO Unit := do
         expect (detail.contains "Semaphore") s!"{label} diagnostic changed"
     | .error error => fail s!"{label} error changed: {repr error}"
     | .ok _ => fail s!"{label} did not fail task processing"
+  match Engine.run "payments" duplicateChannelSelectRegistration.frontend
+      firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.duplicateChannelSelectTarget _))) => pure ()
+  | .error error => fail s!"duplicate channel selector error changed: {repr error}"
+  | .ok _ => fail "duplicate channel selector did not fail task processing"
 
 def runTests : IO Unit := do
   testOperationOrdering
@@ -6436,6 +6496,7 @@ def runTests : IO Unit := do
   testDeterministicMutex
   testDeterministicSemaphore
   testDeterministicChannels
+  testChannelReceiveFirst
   testFiberFailureValues
   testFiberTaskProcessingErrors
   IO.println "Temporal public deterministic Workflow API tests passed"

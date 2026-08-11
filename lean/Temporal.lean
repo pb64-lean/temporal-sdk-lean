@@ -106,6 +106,8 @@ Weighted Workflow semaphores provide FIFO non-barging admission, nonblocking
 probes, owner-checked release, and failure-safe permit reclamation.
 Typed Workflow channels provide FIFO rendezvous or bounded buffering with
 deterministic backpressure and nonblocking send/receive probes.
+Pairwise typed channel selection provides stable ready-order ties and removes
+the losing receive registration without consuming its channel.
 Workflow roots can inspect and await settlement of retained asynchronous
 handler lineages before selecting a terminal result.
 It also exposes exact-run and opaque-task-token asynchronous Activity handles

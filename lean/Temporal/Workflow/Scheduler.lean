@@ -201,6 +201,9 @@ inductive Error where
   | semaphoreReleaseByNonOwner
       (semaphoreId : SemaphoreId) (fiberId : FiberId) (weight held : Nat)
   | unknownChannel (channelId : ChannelId)
+  | emptyChannelSelect
+  | duplicateChannelSelectTarget (channelId : ChannelId)
+  | channelSelectionInvariant (channelId : ChannelId)
   | stepLimitExceeded (limit : Nat)
   | driverAbort (abort : DriverAbort)
 deriving BEq, DecidableEq, Repr
@@ -269,6 +272,9 @@ inductive StatefulStep (Program Action Result Shared : Type) where
       (channelId : ChannelId) (resume : Result → Program)
   | tryReceiveChannel
       (channelId : ChannelId) (resume : Option Result → Program)
+  | receiveFirstChannel
+      (channelIds : List ChannelId)
+      (resume : ChannelId → Result → Program)
   | yieldNow (next : Program)
   /-- Atomically transform typed Workflow state and resume with its result. -/
   | modifyState (transition : Shared → Shared × Program)
@@ -371,6 +377,9 @@ inductive Step (Program Action Result : Type) where
       (channelId : ChannelId) (resume : Result → Program)
   | tryReceiveChannel
       (channelId : ChannelId) (resume : Option Result → Program)
+  | receiveFirstChannel
+      (channelIds : List ChannelId)
+      (resume : ChannelId → Result → Program)
   | yieldNow (next : Program)
   | waitCondition
       (predicate : Unit → Bool) (retry next : Program)
@@ -452,6 +461,8 @@ def toStateful
       .trySendChannel channelId value resume
   | .receiveChannel channelId resume => .receiveChannel channelId resume
   | .tryReceiveChannel channelId resume => .tryReceiveChannel channelId resume
+  | .receiveFirstChannel channelIds resume =>
+      .receiveFirstChannel channelIds resume
   | .yieldNow next => .yieldNow next
   | .waitCondition predicate retry next =>
       .waitStaticCondition predicate retry next
@@ -510,6 +521,8 @@ def toStateless :
       .trySendChannel channelId value resume
   | .receiveChannel channelId resume => .receiveChannel channelId resume
   | .tryReceiveChannel channelId resume => .tryReceiveChannel channelId resume
+  | .receiveFirstChannel channelIds resume =>
+      .receiveFirstChannel channelIds resume
   | .yieldNow next => .yieldNow next
   | .modifyState transition =>
       let (_, next) := transition ()
@@ -1744,6 +1757,16 @@ private def replaceChannel
     if channel.id == replacement.id then replacement else channel
 }
 
+private def removeChannelReceivers
+    (scheduler : Scheduler Program Result) (fiberId : FiberId) :
+    Scheduler Program Result := {
+  scheduler with
+  channels := scheduler.channels.map fun channel => { channel with
+    receivers := channel.receivers.filter fun receiver =>
+      receiver.fiberId != fiberId
+  }
+}
+
 private def sendChannel
     (scheduler : Scheduler Program Result) (fiber : Fiber Program)
     (channelId : ChannelId) (value : Result) (next : Program) :
@@ -1752,9 +1775,9 @@ private def sendChannel
     | throw (.unknownChannel channelId)
   match channel.receivers with
   | receiver :: remaining =>
-      let scheduler := replaceChannel scheduler {
+      let scheduler := removeChannelReceivers (replaceChannel scheduler {
         channel with receivers := remaining
-      }
+      }) receiver.fiberId
       pure <| enqueue (enqueue scheduler {
         id := receiver.fiberId
         program := receiver.resume value
@@ -1781,9 +1804,9 @@ private def trySendChannel
     | throw (.unknownChannel channelId)
   match channel.receivers with
   | receiver :: remaining =>
-      let scheduler := replaceChannel scheduler {
+      let scheduler := removeChannelReceivers (replaceChannel scheduler {
         channel with receivers := remaining
-      }
+      }) receiver.fiberId
       pure <| enqueue (enqueue scheduler {
         id := receiver.fiberId
         program := receiver.resume value
@@ -1870,6 +1893,65 @@ private def tryReceiveChannel
           }) { fiber with program := resume (some sender.value) }
       | [] =>
           pure <| enqueue scheduler { fiber with program := resume none }
+
+private def channelReady (channel : ChannelState Program Result) : Bool :=
+  !channel.values.isEmpty || !channel.senders.isEmpty
+
+private def takeReadyChannel
+    (scheduler : Scheduler Program Result)
+    (channel : ChannelState Program Result) :
+    Except Error (Scheduler Program Result × Result) :=
+  match channel.values with
+  | value :: remainingValues =>
+      match channel.senders with
+      | sender :: remainingSenders =>
+          let scheduler := replaceChannel scheduler { channel with
+            values := remainingValues ++ [sender.value]
+            senders := remainingSenders
+          }
+          pure (enqueue scheduler {
+            id := sender.fiberId
+            program := sender.resume
+          }, value)
+      | [] =>
+          pure (replaceChannel scheduler {
+            channel with values := remainingValues
+          }, value)
+  | [] =>
+      match channel.senders with
+      | sender :: remaining =>
+          pure (enqueue (replaceChannel scheduler {
+            channel with senders := remaining
+          }) { id := sender.fiberId, program := sender.resume }, sender.value)
+      | [] => throw (.channelSelectionInvariant channel.id)
+
+private def receiveFirstChannel
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (channelIds : List ChannelId)
+    (resume : ChannelId → Result → Program) :
+    Except Error (Scheduler Program Result) := do
+  if channelIds.isEmpty then throw .emptyChannelSelect
+  let mut channels : List (ChannelState Program Result) := []
+  for channelId in channelIds do
+    if (channelIds.filter (· == channelId)).length > 1 then
+      throw (.duplicateChannelSelectTarget channelId)
+    let some channel := channelState? scheduler channelId
+      | throw (.unknownChannel channelId)
+    channels := channels ++ [channel]
+  match channels.find? channelReady with
+  | some selected =>
+      let (scheduler, value) ← takeReadyChannel scheduler selected
+      pure <| enqueue scheduler {
+        fiber with program := resume selected.id value
+      }
+  | none =>
+      pure <| channels.foldl (fun scheduler channel =>
+        replaceChannel scheduler { channel with
+          receivers := channel.receivers ++ [{
+            fiberId := fiber.id
+            resume := resume channel.id
+          }]
+        }) scheduler
 
 /--
 Publish a retained root only after every descendant it spawned has exited.
@@ -2163,6 +2245,9 @@ private def applyStatefulStep
       pure (scheduler, shared, actions)
   | .tryReceiveChannel channelId resume => do
       let scheduler ← tryReceiveChannel scheduler fiber channelId resume
+      pure (scheduler, shared, actions)
+  | .receiveFirstChannel channelIds resume => do
+      let scheduler ← receiveFirstChannel scheduler fiber channelIds resume
       pure (scheduler, shared, actions)
   | .yieldNow next =>
       let yieldedFibers := match retainedOwner? scheduler fiber.id with

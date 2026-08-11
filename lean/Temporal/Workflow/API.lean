@@ -153,6 +153,9 @@ inductive Program (Shared : Type := Unit) where
   | tryReceiveChannel
       (channelId : Scheduler.ChannelId)
       (resume : Option ResultEnvelope → Program Shared)
+  | receiveFirstChannel
+      (channelIds : List Scheduler.ChannelId)
+      (resume : Scheduler.ChannelId → ResultEnvelope → Program Shared)
   | join
       (fiberId : Scheduler.FiberId)
       (resume : Scheduler.FiberExit ResultEnvelope → Program Shared)
@@ -372,6 +375,8 @@ def statefulDriver
     | .receiveChannel channelId resume => .receiveChannel channelId resume
     | .tryReceiveChannel channelId resume =>
         .tryReceiveChannel channelId resume
+    | .receiveFirstChannel channelIds resume =>
+        .receiveFirstChannel channelIds resume
     | .join fiberId resume => .join fiberId resume
     | .joinFirst fiberIds resume => .joinFirst fiberIds resume
     | .waitSignal name resume => .waitSignal name fun signal =>
@@ -989,6 +994,11 @@ structure Handle (α : Type) where
   codec : Payloads.Codec α
   capacity : Nat
 
+/-- The typed result of selecting the first readable channel. -/
+inductive First (left right : Type) where
+  | left (value : left)
+  | right (value : right)
+
 /-- Allocate a channel; capacity zero selects rendezvous semantics. -/
 def create
     (codec : Payloads.Codec α) (capacity : Nat := 0) :
@@ -1030,6 +1040,19 @@ def tryReceive (handle : Handle α) : StatefulWorkflow Shared (Option α) :=
     match result with
     | none => next none
     | some result => decode handle result fun value => next (some value)⟩
+
+/--
+Receive from the first of two readable channels. If both are already readable,
+the left channel wins deterministically; the other channel remains untouched.
+-/
+def receiveFirst
+    (left : Handle α) (right : Handle β) :
+    StatefulWorkflow Shared (First α β) :=
+  ⟨fun next => .receiveFirstChannel [left.id, right.id] fun selected result =>
+    if selected == left.id then
+      decode left result fun value => next (.left value)
+    else
+      decode right result fun value => next (.right value)⟩
 
 end Channel
 

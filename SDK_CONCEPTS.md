@@ -337,6 +337,8 @@ permit reclamation when an owning fiber terminates.
 Typed Workflow channels use scheduler-owned FIFO queues and payload codecs,
 with zero-capacity rendezvous, bounded buffering, backpressure, and nonblocking
 send/receive probes. No host queue or thread synchronization participates.
+Pairwise typed receive selection parks one fiber on two channels, retires the
+losing registration, and resolves already-readable ties by argument order.
 Workflow code can also inspect or await complete settlement of retained
 asynchronous handler lineages, allowing root completion to drain accepted
 Update work deliberately rather than abandoning it implicitly.
