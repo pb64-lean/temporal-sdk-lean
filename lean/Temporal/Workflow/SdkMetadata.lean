@@ -9,8 +9,9 @@ order: a flag becomes available at its recorded completion and remains
 available for the rest of the run.
 
 This SDK implements Core's ID/type determinism checks and patch visibility
-upserts. It deliberately accepts no language flags. A History which requires
-any wider behavior fails closed before Workflow code handles the next
+upserts. Language flags are producer-specific: only an identified SDK behavior
+whose semantics this engine also implements is accepted. A History which
+requires any wider behavior fails closed before Workflow code handles the next
 activation.
 -/
 
@@ -31,6 +32,12 @@ def coreIdAndTypeChecks : UInt32 := 1
 
 /-- Core compatibility flag for patch Search Attribute upserts. -/
 def corePatchUpsert : UInt32 := 2
+
+/-- Go SDK producer identity recorded in Workflow Task metadata. -/
+def temporalGoSdkName : String := "temporal-go"
+
+/-- Go's command-ordered protocol-message behavior. -/
+def temporalGoProtocolMessageCommand : UInt32 := 3
 
 /-- A recorded replay feature which this SDK cannot implement safely. -/
 inductive Error where
@@ -56,9 +63,21 @@ def Ledger.empty : Ledger := {}
 def Ledger.hasCoreFlag (ledger : Ledger) (flag : UInt32) : Bool :=
   ledger.coreUsedFlags.contains flag
 
+/-- Whether a producer-specific language behavior is active. -/
+def Ledger.hasLangFlag (ledger : Ledger) (flag : UInt32) : Bool :=
+  ledger.langUsedFlags.contains flag
+
 /-- Whether this engine implements the Core behavior identified by `flag`. -/
 def isSupportedCoreFlag (flag : UInt32) : Bool :=
   flag == coreIdAndTypeChecks || flag == corePatchUpsert
+
+/--
+Language flag numbers have meaning only within the SDK named by the same
+metadata stream. Lean implements Go's command-ordered protocol messages at its
+Update boundary and may therefore replay that exact behavior.
+-/
+def isSupportedLangFlag (producer : Option String) (flag : UInt32) : Bool :=
+  producer == some temporalGoSdkName && flag == temporalGoProtocolMessageCommand
 
 private def insertFlag (flags : Array UInt32) (flag : UInt32) : Array UInt32 :=
   if flags.contains flag then flags else flags.push flag
@@ -67,19 +86,21 @@ private def Ledger.observeMetadata
     (ledger : Ledger)
     (workflowTaskCompletedEventId : Int64)
     (metadata : CompletionMetadata) : Except Error Ledger := do
-  let coreUsedFlags ← metadata.core_used_flags.foldlM (fun flags flag => do
-    unless isSupportedCoreFlag flag do
-      throw (.unsupportedCoreFlag workflowTaskCompletedEventId flag)
-    pure (insertFlag flags flag)) ledger.coreUsedFlags
-  let langUsedFlags ← metadata.lang_used_flags.foldlM (fun _ flag =>
-    throw (.unsupportedLangFlag workflowTaskCompletedEventId flag))
-      ledger.langUsedFlags
   let recordedSdkName :=
     if metadata.sdk_name.isEmpty then ledger.recordedSdkName
     else some metadata.sdk_name
   let recordedSdkVersion :=
     if metadata.sdk_version.isEmpty then ledger.recordedSdkVersion
     else some metadata.sdk_version
+  let coreUsedFlags ← metadata.core_used_flags.foldlM (fun flags flag => do
+    unless isSupportedCoreFlag flag do
+      throw (.unsupportedCoreFlag workflowTaskCompletedEventId flag)
+    pure (insertFlag flags flag)) ledger.coreUsedFlags
+  let langUsedFlags ← metadata.lang_used_flags.foldlM (fun flags flag => do
+    unless isSupportedLangFlag recordedSdkName flag do
+      throw (.unsupportedLangFlag workflowTaskCompletedEventId flag)
+    pure (insertFlag flags flag))
+      ledger.langUsedFlags
   pure { coreUsedFlags, langUsedFlags, recordedSdkName, recordedSdkVersion }
 
 /-- Metadata for the next successful completion, omitting unchanged identity. -/

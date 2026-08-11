@@ -98,6 +98,7 @@ private def parseManifest (document : String) : IO Temporal.Json.Value :=
 private structure FixtureDigests where
   upstream : String
   sameBuild : String
+  goSdk : String
 
 private def fixtureById?
     (fixtures : Array Temporal.Json.Value) (id : String) :
@@ -110,17 +111,21 @@ private def testManifest : IO FixtureDigests := do
     "saved replay manifest format version changed"
   let some fixtures := arrayField? manifest "fixtures"
     | fail "saved replay manifest has no fixtures array"
-  expect (fixtures.size == 2)
-    "saved replay manifest must describe exactly two checked-in fixtures"
+  expect (fixtures.size == 3)
+    "saved replay manifest must describe exactly three checked-in fixtures"
   let some upstream := fixtureById? fixtures "sdk-core-e3f54276-timer"
     | fail "saved upstream replay fixture is missing"
   let some sameBuild :=
       fixtureById? fixtures "temporal-sdk-lean-df3508b-timer"
     | fail "saved same-build replay fixture is missing"
+  let some goSdk := fixtureById? fixtures "temporal-sdk-go-a8750ab-timer"
+    | fail "saved Go SDK replay fixture is missing"
   let some upstreamDigest := stringField? upstream "sourceBinarySha256"
     | fail "saved upstream replay fixture SHA-256 is missing"
   let some sameBuildDigest := stringField? sameBuild "sourceBinarySha256"
     | fail "saved same-build replay fixture SHA-256 is missing"
+  let some goSdkDigest := stringField? goSdk "sourceBinarySha256"
+    | fail "saved Go SDK replay fixture SHA-256 is missing"
   expect (stringField? upstream "file" ==
         some "sdk-core-e3f54276-timer.history.pb.hex" &&
       stringField? upstream "wireType" ==
@@ -214,7 +219,53 @@ private def testManifest : IO FixtureDigests := do
       stringArrayField? sameBuildExpected "matchedCommandKinds" ==
         some #["startTimer", "completeWorkflow"])
     "saved same-build replay fixture expectations changed"
-  pure { upstream := upstreamDigest, sameBuild := sameBuildDigest }
+  expect (stringField? goSdk "file" ==
+        some "temporal-sdk-go-a8750ab-timer.history.pb.hex" &&
+      stringField? goSdk "wireType" ==
+        some "temporal.api.history.v1.History" &&
+      integerField? goSdk "decodedBytes" == some 1080 &&
+      goSdkDigest ==
+        "e6941163a0a0e1dac232d3f0645c537a2b979cd2acaf11bfa1d6535ff5bf6e61")
+    "saved Go SDK replay fixture identity or integrity metadata changed"
+  let some goSource := objectField? goSdk "source"
+    | fail "saved Go SDK replay fixture source metadata is missing"
+  expect (stringField? goSource "project" == some "temporalio/sdk-go" &&
+      stringField? goSource "commit" ==
+        some "a8750ab4caa9470a1f74f05956deebc7eda5e916" &&
+      stringField? goSource "sdkVersionRecordedInHistory" == some "1.47.0")
+    "saved Go SDK replay fixture producer provenance changed"
+  let some goCapture := objectField? goSdk "capture"
+    | fail "saved Go SDK replay fixture capture metadata is missing"
+  expect (stringField? goCapture "kind" ==
+        some "live-cross-sdk-execute-save-replay" &&
+      stringField? goCapture "serverVersion" == some "1.31.1" &&
+      stringField? goCapture "clusterId" ==
+        some "e3e722b3-2b2a-4662-a4a8-df06008a178c" &&
+      stringField? goCapture "persistence" == some "PostgreSQL" &&
+      stringField? goCapture "visibility" == some "PostgreSQL" &&
+      integerField? goCapture "historyPageCount" == some 1)
+    "saved Go SDK replay fixture server provenance changed"
+  let some goEnvelope := objectField? goSdk "replayEnvelope"
+    | fail "saved Go SDK replay fixture replay envelope is missing"
+  expect (stringField? goEnvelope "namespace" == some "default" &&
+      stringField? goEnvelope "workflowId" ==
+        some "temporal-sdk-lean-conformance-go-a8750ab-20260811" &&
+      stringField? goEnvelope "runId" ==
+        some "019ff0b3-7f9e-73f1-9b38-76c6ceeda6dc")
+    "saved Go SDK replay fixture replay envelope changed"
+  let some goExpected := objectField? goSdk "expected"
+    | fail "saved Go SDK replay fixture expectations are missing"
+  expect (integerField? goExpected "activationCount" == some 2 &&
+      integerField? goExpected "terminalEventId" == some 10 &&
+      integerArrayField? goExpected "matchedCommandEventIds" == some #[5, 10] &&
+      stringArrayField? goExpected "matchedCommandKinds" ==
+        some #["startTimer", "completeWorkflow"])
+    "saved Go SDK replay fixture expectations changed"
+  pure {
+    upstream := upstreamDigest
+    sameBuild := sameBuildDigest
+    goSdk := goSdkDigest
+  }
 
 private def lowercaseHexNibble? (character : Char) : Option UInt8 :=
   if '0' ≤ character && character ≤ '9' then
@@ -254,14 +305,15 @@ private def unitCodec : Payloads.Codec Unit := {
       throw (.payloadCount "workflow value" 0 payloads.payloads.size)
 }
 
-private def timerRegistration (timerId : String) : Registered Unit Unit := {
+private def timerRegistration
+    (timerId : String) (summary : String := "") : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
   workflow := fun _ => do
-    let _ ← Timer.sleep {
+    let _ ← Timer.sleepWithOptions {
       timer_id := timerId
       start_to_fire_timeout := some { seconds := 1 }
-    }
+    } { summary }
     pure ()
 }
 
@@ -296,6 +348,15 @@ private def sameBuildWorkflowType : Engine.WireWorkflowType := {
 
 private def sameBuildWorkerIdentity : String :=
   "temporal-lean-worker-1d50f5f0-df34-44dd-9165-8e4131d00c57"
+
+private def goSdkExecution : Activation.WorkflowExecution := {
+  workflow_id := "temporal-sdk-lean-conformance-go-a8750ab-20260811"
+  run_id := "019ff0b3-7f9e-73f1-9b38-76c6ceeda6dc"
+}
+
+private def goSdkWorkflowType : Engine.WireWorkflowType := {
+  name := "LeanConformanceGoTimerA8750ab"
+}
 
 private def loadHistoryBytes
     (file : String) (decodedBytes : Nat) (expectedDigest : String) :
@@ -368,12 +429,47 @@ private def testSameBuildHistoryProvenance (encoded : ByteArray) : IO Unit := do
         metadata.sdk_version == "0.1.0")
     "same-build provenance History did not record the producing Lean SDK"
 
+private def testGoSdkHistoryProvenance (encoded : ByteArray) : IO Unit := do
+  let history ← match
+      _root_.temporal.api.history.v1.History.decode encoded with
+    | .ok history => pure history
+    | .error error =>
+        fail s!"Go SDK provenance History did not decode: {repr error}"
+  expect (history.events.size == 10)
+    "Go SDK provenance History event count changed"
+  let some first := history.events[0]?
+    | fail "Go SDK provenance History omitted its start event"
+  let some (.workflow_execution_started_event_attributes started) :=
+      first.attributes
+    | fail "Go SDK provenance History start attributes changed"
+  expect (started.workflow_id == goSdkExecution.workflow_id &&
+      started.original_execution_run_id == goSdkExecution.run_id &&
+      started.first_execution_run_id == goSdkExecution.run_id &&
+      started.workflow_type.map (·.name) == some goSdkWorkflowType.name &&
+      started.task_queue.map (·.name) == some "temporal-sdk-lean-conformance")
+    "Go SDK provenance History start identity changed"
+  let some timer := history.events[4]?
+    | fail "Go SDK provenance History omitted its Timer start"
+  let some (.timer_started_event_attributes timerStarted) := timer.attributes
+    | fail "Go SDK provenance History Timer attributes changed"
+  expect (timerStarted.timer_id == "5" &&
+      timerStarted.start_to_fire_timeout.map (·.seconds) == some 1)
+    "Go SDK provenance History Timer identity or duration changed"
+  let some firstCompletion := history.events[3]?
+    | fail "Go SDK provenance History omitted its first Workflow Task completion"
+  let some (.workflow_task_completed_event_attributes attributes) :=
+      firstCompletion.attributes
+    | fail "Go SDK provenance Workflow Task completion attributes changed"
+  expect (attributes.sdk_metadata.any fun metadata =>
+      metadata.sdk_name == "temporal-go" && metadata.sdk_version == "1.47.0")
+    "Go SDK provenance History did not record its producing SDK"
+
 private def testPersistedTimerReplay
     (label temporalNamespace timerId : String)
     (execution : Activation.WorkflowExecution)
     (workflowType : Engine.WireWorkflowType)
-    (encoded : ByteArray) : IO Unit := do
-  let result ← match (timerRegistration timerId).replayClosedProto
+    (encoded : ByteArray) (summary : String := "") : IO Unit := do
+  let result ← match (timerRegistration timerId summary).replayClosedProto
       temporalNamespace execution workflowType encoded {
         maxMessageBytes := 4096
         maxRecursionDepth := 64
@@ -434,6 +530,13 @@ def runTests : IO Unit := do
     sameBuildExecution sameBuildWorkflowType sameBuild
   testChangedWorkflowNondeterminism "same-build Lean" "default"
     sameBuildExecution sameBuildWorkflowType sameBuild
+  let goSdk ← loadHistoryBytes
+    "temporal-sdk-go-a8750ab-timer.history.pb.hex" 1080 digests.goSdk
+  testGoSdkHistoryProvenance goSdk
+  testPersistedTimerReplay "Go SDK" "default" "5"
+    goSdkExecution goSdkWorkflowType goSdk "Sleep"
+  testChangedWorkflowNondeterminism "Go SDK" "default"
+    goSdkExecution goSdkWorkflowType goSdk
   IO.println "Temporal persisted History replay conformance tests passed"
 
 end Temporal.Test.SavedHistoryReplay

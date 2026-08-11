@@ -684,6 +684,13 @@ private def metadataTimerWorkflow (_ : Unit) : Workflow Unit := do
     { summary := "wait for settlement" } .detached
   Workflow.quiesce
 
+private def explicitMetadataTimerWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Timer.startWithOptions {
+    timer_id := "external-timer"
+    start_to_fire_timeout := some { seconds := 4 }
+  } { summary := "external sleep" } .detached
+  Workflow.quiesce
+
 private def metadataTimerRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
@@ -701,6 +708,22 @@ private def testTimerMetadataOptions : IO Unit := do
             some (Payloads.stringPayload "wait for settlement").data)
         "Timer metadata option changed its command or summary"
   | _ => fail "Timer metadata option omitted its annotated start command"
+
+  let explicitRegistration : Registered Unit Unit := {
+    inputCodec := unitCodec
+    resultCodec := unitCodec
+    workflow := explicitMetadataTimerWorkflow
+  }
+  let explicit ← getOk "explicit Timer metadata option failed" <|
+    Engine.run "payments" explicitRegistration.frontend firstTask
+  match explicit.completion.intents[0]? with
+  | some (Command.Intent.withUserMetadata metadata
+      (.startTimer attributes)) =>
+      expect (attributes.timer_id == "external-timer" &&
+          metadata.summary.map (fun payload => payload.data) ==
+            some (Payloads.stringPayload "external sleep").data)
+        "explicit Timer metadata changed its identity or summary"
+  | _ => fail "explicit Timer metadata omitted its annotated start command"
 
 private def localCancellationScopeWorkflow (_ : Unit) : Workflow Unit := do
   let scope ← CancellationScope.create

@@ -333,6 +333,52 @@ private def testLedgerKnownFlagsAreCumulative : IO Unit := do
     ]
   expect exact "exact completion lookup lost known Core flag 2"
 
+private def testGoProtocolMessageFlagIsProducerScoped : IO Unit := do
+  let goCompletion := {
+    workflowTaskCompleted 4 2 3 with
+    attributes := some (.workflow_task_completed_event_attributes {
+      scheduled_event_id := 2
+      started_event_id := 3
+      sdk_metadata := some {
+        lang_used_flags := #[SdkMetadata.temporalGoProtocolMessageCommand]
+        sdk_name := SdkMetadata.temporalGoSdkName
+        sdk_version := "1.47.0"
+      }
+    })
+  }
+  let ledger ← getMetadataOk "Go protocol-message metadata failed" <|
+    SdkMetadata.Ledger.empty.observeEvent goCompletion
+  expect (ledger.recordedSdkName == some SdkMetadata.temporalGoSdkName &&
+      ledger.hasLangFlag SdkMetadata.temporalGoProtocolMessageCommand)
+    "Go protocol-message behavior was not retained"
+  let cumulative ← getMetadataOk "Go language flag was not cumulative" <|
+    ledger.observeEvent {
+      workflowTaskCompleted 7 5 6 with
+      attributes := some (.workflow_task_completed_event_attributes {
+        scheduled_event_id := 5
+        started_event_id := 6
+        sdk_metadata := some {
+          lang_used_flags := #[SdkMetadata.temporalGoProtocolMessageCommand]
+        }
+      })
+    }
+  expect (cumulative.langUsedFlags ==
+      #[SdkMetadata.temporalGoProtocolMessageCommand])
+    "Go language flag did not use cumulative ordered-set semantics"
+  expectMetadataLangError 4 SdkMetadata.temporalGoProtocolMessageCommand
+    (SdkMetadata.Ledger.empty.observeEvent {
+      workflowTaskCompleted 4 2 3 with
+      attributes := some (.workflow_task_completed_event_attributes {
+        scheduled_event_id := 2
+        started_event_id := 3
+        sdk_metadata := some {
+          lang_used_flags := #[SdkMetadata.temporalGoProtocolMessageCommand]
+          sdk_name := "temporal-java"
+        }
+      })
+    })
+    "Go language flag number escaped its producer namespace"
+
 private def testSdkIdentityIsEmittedOnlyWhenChanged : IO Unit := do
   let initial := SdkMetadata.Ledger.empty.nextCompletionMetadata #[]
   expect (initial.sdk_name == SdkMetadata.sdkName &&
@@ -715,6 +761,7 @@ private def testRetainedSessionRejectsCompletionMetadata : IO Unit := do
 
 def runTests : IO Unit := do
   testLedgerKnownFlagsAreCumulative
+  testGoProtocolMessageFlagIsProducerScoped
   testSdkIdentityIsEmittedOnlyWhenChanged
   testLedgerRejectsUnsupportedFlags
   testMatcherRejectsUnsupportedFlags

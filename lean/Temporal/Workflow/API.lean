@@ -1743,6 +1743,23 @@ def start
         .allocateOperation .timer fun seq =>
           .emit (.createTimer seq attributes cancellationScope) (next ⟨seq⟩)⟩
 
+/-- Start a durable Timer with an explicit protocol identity and replay-stable UI metadata. -/
+def startWithOptions
+    (attributes : Command.StartTimerAttributes) (options : Options)
+    (cancellationScope : CancellationScope := .inherit) :
+    StatefulWorkflow Shared Handle :=
+  match Command.validate (.startTimer attributes) with
+  | .error error => invalidOptions s!"Timer options are invalid: {repr error}"
+  | .ok () =>
+      ⟨fun next =>
+        .allocateOperation .timer fun seq =>
+          match operationUserMetadata options.summary with
+          | none => .emit (.createTimer seq attributes cancellationScope)
+              (next ⟨seq⟩)
+          | some metadata =>
+              .emit (.createTimerWithMetadata seq attributes metadata
+                cancellationScope) (next ⟨seq⟩)⟩
+
 /--
 Start a durable Timer for one positive duration. The protocol Timer ID is
 derived from the deterministic operation sequence and is therefore stable
@@ -1798,6 +1815,14 @@ def sleep
     (cancellationScope : CancellationScope := .inherit) :
     StatefulWorkflow Shared Activation.TimerResolution := do
   let handle ← start attributes cancellationScope
+  await handle
+
+/-- Sleep on an explicitly identified durable Timer with replay-stable UI metadata. -/
+def sleepWithOptions
+    (attributes : Command.StartTimerAttributes) (options : Options)
+    (cancellationScope : CancellationScope := .inherit) :
+    StatefulWorkflow Shared Activation.TimerResolution := do
+  let handle ← startWithOptions attributes options cancellationScope
   await handle
 
 /-- Sleep for one validated durable duration using an SDK-owned Timer ID. -/

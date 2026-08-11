@@ -458,6 +458,7 @@ lean_test(
         "replay_corpus/LICENSE.txt",
         "replay_corpus/manifest.json",
         "replay_corpus/sdk-core-e3f54276-timer.history.pb.hex",
+        "replay_corpus/temporal-sdk-go-a8750ab-timer.history.pb.hex",
         "replay_corpus/temporal-sdk-lean-df3508b-timer.history.pb.hex",
     ],
     deps = [
