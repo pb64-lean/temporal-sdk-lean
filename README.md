@@ -50,8 +50,8 @@ immutable exact-start request. Exact ownership deliberately pins Workflow-ID
 reuse to `REJECT_DUPLICATE`, conflicts to `FAIL`, and eager Start off.
 Supplied Retry Policies require a positive maximum-attempt count so event-1
 reconciliation cannot depend on a cluster-level default.
-Typed Signal-With-Start uses the canonical single RPC with independently coded
-Workflow and Signal inputs. It fixes running-ID conflicts to `USE_EXISTING`,
+Typed Signal-With-Start uses the canonical single RPC with independently
+converted Workflow and Signal inputs. It fixes running-ID conflicts to `USE_EXISTING`,
 closed-ID reuse to `ALLOW_DUPLICATE`, and returns an exact-run handle; ambiguous
 transport outcomes retain the complete canonical request as reconciliation
 evidence instead of splitting the operation into separate Start and Signal
@@ -108,6 +108,9 @@ Activity selection is honored by server and Local Activity scheduling, Worker
 registration/execution, and deterministic result decoding. Conversion failures
 remain typed at Client boundaries, become bounded Activity failures in Workers,
 or fail the deterministic Workflow Task before emitting an invalid command.
+Typed Signal, Query, and Update definitions can select the same chain. Their
+ordinary Client operations and atomic Signal-With-Start or Update-With-Start
+paths apply it to request payloads and successful typed results.
 
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,

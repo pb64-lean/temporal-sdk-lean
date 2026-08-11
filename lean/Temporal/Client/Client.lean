@@ -1152,12 +1152,14 @@ private def signalWithStartRequest
     (client : Client)
     (workflow : WorkflowDefinition Input Result)
     (options : SignalWithStartOptions)
-    (taskQueue requestId signalName : String)
+    (taskQueue requestId : String)
     (workflowInput : Input)
     (signalInput : SignalInput)
-    (signalCodec : Temporal.Payloads.Codec SignalInput) :
+    (signal : Temporal.WorkflowHandle.SignalDefinition SignalInput) :
     Except Error SignalWithStartRequest := do
   let encodedWorkflowInput ← workflow.inputConverter.encode workflowInput
+    |>.mapError Error.payloadCodec
+  let encodedSignalInput ← signal.inputConverter.encode signalInput
     |>.mapError Error.payloadCodec
   let workflowOptions := options.workflowOptions
   pure {
@@ -1178,8 +1180,8 @@ private def signalWithStartRequest
     request_id := requestId
     workflow_id_reuse_policy := Temporal.Proto.workflowIdReuseAllowDuplicate
     workflow_id_conflict_policy := Temporal.Proto.workflowIdConflictUseExisting
-    signal_name := signalName
-    signal_input := some (signalCodec.encode signalInput)
+    signal_name := signal.name
+    signal_input := some encodedSignalInput
     retry_policy := requestRetryPolicy options.retryPolicy
     cron_schedule := options.cronSchedule
     memo := requestMemo options.memo
@@ -1216,6 +1218,8 @@ private def updateWithStartRequest
     workflow_start_delay := none
     on_conflict_options := options.onConflictOptions
   }
+  let encodedUpdateInput ← update.inputConverter.encode updateInput
+    |>.mapError Error.payloadCodec
   let updateRequest : Temporal.WorkflowClient.UpdateRequest := {
     «namespace» := client.config.temporalNamespace
     workflow_execution := some {
@@ -1232,7 +1236,7 @@ private def updateWithStartRequest
       input := some {
         header := updateOptions.header
         name := update.name
-        args := some (update.inputCodec.encode updateInput)
+        args := some encodedUpdateInput
       }
       request_id := updateOptions.requestId
       completion_callbacks := updateOptions.completionCallbacks
@@ -1328,24 +1332,23 @@ separate Start or Signal fallback is attempted. Signal-With-Start request-ID
 de-duplication is scoped to the current execution, so callers must not treat a
 delayed replay after closure or Workflow-ID reuse as exactly-once.
 -/
-def signalWithStartWorkflow
+def signalWithStartWorkflowTyped
     (client : Client)
     (workflow : WorkflowDefinition Input Result)
     (workflowInput : Input)
-    (signalName : String)
+    (signal : Temporal.WorkflowHandle.SignalDefinition SignalInput)
     (signalInput : SignalInput)
-    (signalCodec : Temporal.Payloads.Codec SignalInput)
     (options : SignalWithStartOptions) :
     IO (Except Error (SignalWithStartResult Result)) := do
   let taskQueue ← match client.validateSignalWithStart
-      workflow signalName options with
+      workflow signal.name options with
     | .ok value => pure value
     | .error error => return .error error
   let requestId ← match ← client.nextRequestId with
     | .ok value => pure value
     | .error error => return .error error
   let request ← match client.signalWithStartRequest workflow options taskQueue
-      requestId signalName workflowInput signalInput signalCodec with
+      requestId workflowInput signalInput signal with
     | .ok request => pure request
     | .error error => return .error error
   let attempted : Except ClientError Temporal.WorkflowClient.SignalWithStartOutcome ←
@@ -1377,6 +1380,18 @@ def signalWithStartWorkflow
         firstExecutionRunId := outcome.firstExecutionRunId
         signalLink := outcome.signalLink
       }))
+
+def signalWithStartWorkflow
+    (client : Client)
+    (workflow : WorkflowDefinition Input Result)
+    (workflowInput : Input)
+    (signalName : String)
+    (signalInput : SignalInput)
+    (signalCodec : Temporal.Payloads.Codec SignalInput)
+    (options : SignalWithStartOptions) :
+    IO (Except Error (SignalWithStartResult Result)) :=
+  client.signalWithStartWorkflowTyped workflow workflowInput
+    { name := signalName, inputCodec := signalCodec } signalInput options
 
 /--
 Atomically start a Workflow (or apply the selected running-ID policy) and

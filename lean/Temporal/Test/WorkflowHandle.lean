@@ -45,6 +45,21 @@ private def unitCodec : Temporal.Payloads.Codec Unit := {
       .error (.invalidResult "Workflow Unit result")
 }
 
+private def envelopeStage : Temporal.PayloadCodec.Stage := {
+  name := "handle-envelope"
+  encode := fun payloads => pure <| payloads.map fun payload =>
+    { payload with data := "H".toUTF8 ++ payload.data }
+  decode := fun payloads => payloads.mapM fun payload => do
+    unless payload.data.extract 0 1 == "H".toUTF8 do
+      throw "handle envelope is absent"
+    pure { payload with data := payload.data.extract 1 payload.data.size }
+}
+
+private def envelopeChain : Temporal.PayloadCodec.Chain :=
+  match Temporal.PayloadCodec.Chain.create #[envelopeStage] with
+  | .ok chain => chain
+  | .error _ => .empty
+
 private def completedPage (value : String) :
     Temporal.WorkflowClient.ClosePage := {
   event := some (.completed {
@@ -567,6 +582,50 @@ private def testTypedQuery : IO Unit := do
   | .error error => fail s!"Query decoding returned {repr error}"
   | .ok _ => fail "undecodable Query answer bypassed its result codec"
 
+private def testPayloadCodecContracts : IO Unit := do
+  let encodedAnswer ← match
+      ({ payloadConverter := stringCodec, payloadCodecs := envelopeChain } :
+        Temporal.PayloadCodec.DataConverter String).encode "available" with
+    | .ok payloads => pure payloads
+    | .error error => fail s!"could not prepare encoded Query answer: {repr error}"
+  let h ← harness [] [.ok (.answered encodedAnswer)]
+  let handle : Handle String :=
+    Handle.ofService h.service (← identity) stringCodec
+  let signal : SignalDefinition String := {
+    name := "ready"
+    inputCodec := stringCodec
+    payloadCodecs := envelopeChain
+  }
+  match ← handle.signalTyped signal "signal-request" "signal-input" with
+  | .ok () => pure ()
+  | .error error => fail s!"codec-aware Signal failed: {repr error}"
+  let query : QueryDefinition String String := {
+    name := "state"
+    inputCodec := stringCodec
+    outputCodec := stringCodec
+    payloadCodecs := envelopeChain
+  }
+  match ← handle.queryTyped (← Temporal.Cancellation.create)
+      query "query-input" with
+  | .ok "available" => pure ()
+  | .ok value => fail s!"codec-aware Query returned {value}"
+  | .error error => fail s!"codec-aware Query failed: {repr error}"
+  let captured ← h.captured.get
+  let some signalPayloads := captured.signals[0]!.input
+    | fail "codec-aware Signal omitted input"
+  let some signalPayload := signalPayloads.payloads[0]?
+    | fail "codec-aware Signal omitted its payload"
+  expect (signalPayload.data.extract 0 1 == "H".toUTF8)
+    "codec-aware Signal did not apply its codec chain"
+  let some wireQuery := captured.queries[0]!.query
+    | fail "codec-aware Query omitted its request"
+  let some queryPayloads := wireQuery.query_args
+    | fail "codec-aware Query omitted input"
+  let some queryPayload := queryPayloads.payloads[0]?
+    | fail "codec-aware Query omitted its payload"
+  expect (queryPayload.data.extract 0 1 == "H".toUTF8)
+    "codec-aware Query did not apply its codec chain"
+
 private def testQueryValidationAndClientError : IO Unit := do
   let invalid ← harness []
   let invalidHandle : Handle String :=
@@ -768,6 +827,7 @@ def run : IO Unit := do
   testStructuredFailure
   testTypedErrors
   testTypedQuery
+  testPayloadCodecContracts
   testQueryValidationAndClientError
   testLifecycleRequests
   testCurrentChainLifecycleRequests

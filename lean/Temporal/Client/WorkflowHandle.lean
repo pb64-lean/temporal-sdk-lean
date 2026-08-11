@@ -67,8 +67,11 @@ inductive Error where
   | updateClient (error : Temporal.WorkflowClient.UpdateError)
   | resultDecoding (error : Temporal.Payloads.Error)
   | resultPayloadCodec (error : Temporal.PayloadCodec.Error)
+  | signalPayloadCodec (error : Temporal.PayloadCodec.Error)
   | queryDecoding (error : Temporal.Payloads.Error)
+  | queryPayloadCodec (error : Temporal.PayloadCodec.Error)
   | updateDecoding (error : Temporal.Payloads.Error)
+  | updatePayloadCodec (error : Temporal.PayloadCodec.Error)
   | queryRejected (status : Int32)
   | failureDecoding (error : Temporal.Failure.Error)
   | paginationLimitExceeded (maximumEmptyPages : Nat)
@@ -120,11 +123,45 @@ def toWire : UpdateWaitStage →
 
 end UpdateWaitStage
 
+/-- Typed name and payload conversion contract for one Workflow Signal. -/
+structure SignalDefinition (Input : Type) where
+  name : String
+  inputCodec : Temporal.Payloads.Codec Input
+  payloadCodecs : Temporal.PayloadCodec.Chain := .empty
+
+def SignalDefinition.inputConverter (definition : SignalDefinition Input) :
+    Temporal.PayloadCodec.DataConverter Input :=
+  .withPayloadCodecs definition.inputCodec definition.payloadCodecs
+
+/-- Typed name and payload conversion contract for one Workflow Query. -/
+structure QueryDefinition (Input Output : Type) where
+  name : String
+  inputCodec : Temporal.Payloads.Codec Input
+  outputCodec : Temporal.Payloads.Codec Output
+  payloadCodecs : Temporal.PayloadCodec.Chain := .empty
+
+def QueryDefinition.inputConverter (definition : QueryDefinition Input Output) :
+    Temporal.PayloadCodec.DataConverter Input :=
+  .withPayloadCodecs definition.inputCodec definition.payloadCodecs
+
+def QueryDefinition.outputConverter (definition : QueryDefinition Input Output) :
+    Temporal.PayloadCodec.DataConverter Output :=
+  .withPayloadCodecs definition.outputCodec definition.payloadCodecs
+
 /-- Typed name and payload conversion contract for one Workflow Update. -/
 structure UpdateDefinition (Input Output : Type) where
   name : String
   inputCodec : Temporal.Payloads.Codec Input
   outputCodec : Temporal.Payloads.Codec Output
+  payloadCodecs : Temporal.PayloadCodec.Chain := .empty
+
+def UpdateDefinition.inputConverter (definition : UpdateDefinition Input Output) :
+    Temporal.PayloadCodec.DataConverter Input :=
+  .withPayloadCodecs definition.inputCodec definition.payloadCodecs
+
+def UpdateDefinition.outputConverter (definition : UpdateDefinition Input Output) :
+    Temporal.PayloadCodec.DataConverter Output :=
+  .withPayloadCodecs definition.outputCodec definition.payloadCodecs
 
 /-- Stable identifiers, canonical metadata, and failure bounds for one Update. -/
 structure UpdateOptions where
@@ -202,7 +239,7 @@ structure Handle (Result : Type) where
 
 /--
 A typed capability for one Workflow Update on one exact Workflow run.  The
-exact run, Update ID, output codec, and failure bounds are retained across
+exact run, Update ID, output converter, and failure bounds are retained across
 every Poll RPC.
 -/
 structure UpdateHandle (Output : Type) where
@@ -210,7 +247,7 @@ structure UpdateHandle (Output : Type) where
   identity : Identity
   updateId : String
   private service : Service
-  private outputCodec : Temporal.Payloads.Codec Output
+  private outputConverter : Temporal.PayloadCodec.DataConverter Output
   private failureLimits : Temporal.Failure.Limits
   private clientIdentity : String
 
@@ -220,26 +257,27 @@ structure StartedUpdate (Output : Type) where
   observation : UpdateObservation Output
 
 private def typedUpdateOutcome
-    (codec : Temporal.Payloads.Codec Output)
+    (converter : Temporal.PayloadCodec.DataConverter Output)
     (limits : Temporal.Failure.Limits) :
     Temporal.WorkflowClient.UpdateOutcome → Except Error (UpdateOutcome Output)
   | .succeeded payloads =>
-      match codec.decode payloads with
+      match converter.decode payloads with
       | .ok result => .ok (.succeeded result)
-      | .error error => .error (.updateDecoding error)
+      | .error (.payloadConversion error) => .error (.updateDecoding error)
+      | .error error => .error (.updatePayloadCodec error)
   | .failed failure =>
       match Temporal.Failure.fromWire failure limits with
       | .ok failure => .ok (.failed failure)
       | .error error => .error (.failureDecoding error)
 
 private def typedUpdateObservation
-    (codec : Temporal.Payloads.Codec Output)
+    (converter : Temporal.PayloadCodec.DataConverter Output)
     (limits : Temporal.Failure.Limits)
     (observation : Temporal.WorkflowClient.UpdateObservation) :
     Except Error (UpdateObservation Output) := do
   pure {
     stage := observation.stage
-    outcome := ← observation.outcome.mapM (typedUpdateOutcome codec limits)
+    outcome := ← observation.outcome.mapM (typedUpdateOutcome converter limits)
   }
 
 namespace Handle
@@ -376,10 +414,10 @@ way because the lost response is the only evidence of which exact run accepted
 the Update; use an explicitly exact Workflow handle or `pinToResultRun` before
 initiating the Update when this recovery capability is required.
 -/
-def updateHandle
+def updateHandleWithConverter
     (handle : Handle Result)
     (updateId : String)
-    (outputCodec : Temporal.Payloads.Codec Output)
+    (outputConverter : Temporal.PayloadCodec.DataConverter Output)
     (failureLimits : Temporal.Failure.Limits :=
       Temporal.Failure.defaultLimits) :
     Except Error (UpdateHandle Output) := do
@@ -393,10 +431,20 @@ def updateHandle
     identity
     updateId
     service := handle.service
-    outputCodec
+    outputConverter
     failureLimits
     clientIdentity := handle.clientIdentity
   }
+
+def updateHandle
+    (handle : Handle Result)
+    (updateId : String)
+    (outputCodec : Temporal.Payloads.Codec Output)
+    (failureLimits : Temporal.Failure.Limits :=
+      Temporal.Failure.defaultLimits) :
+    Except Error (UpdateHandle Output) := do
+  handle.updateHandleWithConverter updateId
+    (.ofCodec outputCodec) failureLimits
 
 /--
 Refine the durable reference in an already-correlated wire observation into an
@@ -410,7 +458,8 @@ def updateHandleFromObservation
     (options : UpdateOptions)
     (observation : Temporal.WorkflowClient.UpdateObservation) :
     Except Error (UpdateHandle Output) := do
-  let updateHandle ← handle.updateHandle options.updateId update.outputCodec
+  let updateHandle ← handle.updateHandleWithConverter options.updateId
+    update.outputConverter
     options.failureLimits
   if observation.reference.execution.workflowId !=
         handle.identity.workflowId ||
@@ -434,7 +483,7 @@ def startedUpdateFromObservation
     Except Error (StartedUpdate Output) := do
   let updateHandle ← handle.updateHandleFromObservation update options
     observation
-  let typed ← typedUpdateObservation update.outputCodec options.failureLimits
+  let typed ← typedUpdateObservation update.outputConverter options.failureLimits
     observation
   pure { handle := updateHandle, observation := typed }
 
@@ -465,6 +514,9 @@ def startUpdate
   match validateRequestText .requestId options.requestId with
   | .error error => return .error error
   | .ok () => pure ()
+  let encodedInput ← match update.inputConverter.encode input with
+    | .ok payloads => pure payloads
+    | .error error => return .error (.updatePayloadCodec error)
   match ← handle.service.updateWorkflowExecution cancellation {
       «namespace» := handle.identity.temporalNamespace
       workflow_execution := some handle.operationExecution
@@ -478,7 +530,7 @@ def startUpdate
         input := some {
           header := options.header
           name := update.name
-          args := some (update.inputCodec.encode input)
+          args := some encodedInput
         }
         request_id := options.requestId
         completion_callbacks := options.completionCallbacks
@@ -495,11 +547,11 @@ def startUpdate
         identity
         updateId := observation.reference.updateId
         service := handle.service
-        outputCodec := update.outputCodec
+        outputConverter := update.outputConverter
         failureLimits := options.failureLimits
         clientIdentity := handle.clientIdentity
       }
-      match typedUpdateObservation update.outputCodec options.failureLimits
+      match typedUpdateObservation update.outputConverter options.failureLimits
           observation with
       | .ok observation => pure (.ok { handle := updateHandle, observation })
       | .error error => pure (.error error)
@@ -509,31 +561,42 @@ Signal this handle's exact run or the Workflow ID's server-selected current
 run. The Signal RPC has no first-run fence, so a current selector can target a
 later unrelated execution after Workflow-ID reuse.
 -/
-def signal
+def signalTyped
     (handle : Handle Result)
-    (name requestId : String)
-    (input : SignalInput)
-    (codec : Temporal.Payloads.Codec SignalInput) :
+    (signal : SignalDefinition SignalInput)
+    (requestId : String)
+    (input : SignalInput) :
     IO (Except Error Unit) := do
   match handle.validateClientIdentity with
   | .error error => return .error error
   | .ok () => pure ()
-  match validateRequestText .signalName name with
+  match validateRequestText .signalName signal.name with
   | .error error => return .error error
   | .ok () => pure ()
   match validateRequestText .requestId requestId with
   | .error error => return .error error
   | .ok () => pure ()
+  let encodedInput ← match signal.inputConverter.encode input with
+    | .ok payloads => pure payloads
+    | .error error => return .error (.signalPayloadCodec error)
   match ← handle.service.signal {
       «namespace» := handle.identity.temporalNamespace
       workflow_execution := some handle.operationExecution
-      signal_name := name
-      input := some (codec.encode input)
+      signal_name := signal.name
+      input := some encodedInput
       identity := handle.clientIdentity
       request_id := requestId
     } with
   | .ok () => pure (.ok ())
   | .error error => pure (.error (.client error))
+
+def signal
+    (handle : Handle Result)
+    (name requestId : String)
+    (input : SignalInput)
+    (codec : Temporal.Payloads.Codec SignalInput) :
+    IO (Except Error Unit) :=
+  handle.signalTyped { name, inputCodec := codec } requestId input
 
 /--
 Execute a typed Query against this handle's exact run or the Workflow ID's
@@ -542,6 +605,37 @@ boundary through caller-selected codecs, while server rejection retains the
 exact Workflow execution status. Query has no first-run fence, so a current
 selector can observe a later unrelated execution after Workflow-ID reuse.
 -/
+def queryTyped
+    (handle : Handle Result)
+    (cancellation : Temporal.Cancellation)
+    (query : QueryDefinition QueryInput QueryResult)
+    (input : QueryInput)
+    (options : QueryOptions := {}) :
+    IO (Except Error QueryResult) := do
+  match validateRequestText .queryName query.name with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let encodedInput ← match query.inputConverter.encode input with
+    | .ok payloads => pure payloads
+    | .error error => return .error (.queryPayloadCodec error)
+  match ← handle.service.query cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      execution := some handle.operationExecution
+      query := some {
+        query_type := query.name
+        query_args := some encodedInput
+      }
+      query_reject_condition := options.rejectCondition.toWire
+  } with
+  | .ok (.answered payloads) =>
+      match query.outputConverter.decode payloads with
+      | .ok result => pure (.ok result)
+      | .error (.payloadConversion error) =>
+          pure (.error (.queryDecoding error))
+      | .error error => pure (.error (.queryPayloadCodec error))
+  | .ok (.rejected status) => pure (.error (.queryRejected status))
+  | .error error => pure (.error (.client error))
+
 def query
     (handle : Handle Result)
     (cancellation : Temporal.Cancellation)
@@ -550,25 +644,8 @@ def query
     (inputCodec : Temporal.Payloads.Codec QueryInput)
     (outputCodec : Temporal.Payloads.Codec QueryResult)
     (options : QueryOptions := {}) :
-    IO (Except Error QueryResult) := do
-  match validateRequestText .queryName name with
-  | .error error => return .error error
-  | .ok () => pure ()
-  match ← handle.service.query cancellation {
-      «namespace» := handle.identity.temporalNamespace
-      execution := some handle.operationExecution
-      query := some {
-        query_type := name
-        query_args := some (inputCodec.encode input)
-      }
-      query_reject_condition := options.rejectCondition.toWire
-    } with
-  | .ok (.answered payloads) =>
-      match outputCodec.decode payloads with
-      | .ok result => pure (.ok result)
-      | .error error => pure (.error (.queryDecoding error))
-  | .ok (.rejected status) => pure (.error (.queryRejected status))
-  | .error error => pure (.error (.client error))
+    IO (Except Error QueryResult) :=
+  handle.queryTyped cancellation { name, inputCodec, outputCodec } input options
 
 /-- Request cancellation with caller-owned idempotency and any retained chain fence. -/
 def requestCancel
@@ -682,7 +759,7 @@ def poll
     } with
   | .error error => pure (.error (.updateClient error))
   | .ok observation =>
-      pure (typedUpdateObservation handle.outputCodec handle.failureLimits
+      pure (typedUpdateObservation handle.outputConverter handle.failureLimits
         observation)
 
 /-- Await and decode this Update's terminal outcome across bounded Poll RPCs. -/
