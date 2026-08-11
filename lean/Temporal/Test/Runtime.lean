@@ -8837,6 +8837,8 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       heartbeat.status == .WORKER_STATUS_RUNNING &&
       heartbeat.start_time.isSome && heartbeat.heartbeat_time.isSome &&
       heartbeat.elapsed_since_last_heartbeat.isNone &&
+      heartbeat.total_sticky_cache_hit == 0 &&
+      heartbeat.total_sticky_cache_miss == 0 &&
       heartbeat.current_sticky_cache_size == 0 &&
       heartbeat.plugins.size == 1 &&
       heartbeat.plugins[0]!.name == "heartbeat-plugin" &&

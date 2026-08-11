@@ -1115,6 +1115,10 @@ private inductive WorkflowPollKind where
   | normal
   | sticky (config : StickyConfig)
 
+private structure WorkflowCacheMetrics where
+  hits : IO.Ref Nat
+  misses : IO.Ref Nat
+
 structure Runtime where
   service : Service
   /-- Production owner whose exact connection generation encloses the worker. -/
@@ -1233,6 +1237,8 @@ structure Runtime where
   private workflowPollKind : WorkflowPollKind := .normal
   private workflowCache : Option
     (Temporal.Worker.WorkflowCache.Cache RetainedWorkflow) := none
+  /-- Process-lifetime cache accounting shared across connection generations. -/
+  private workflowCacheMetrics : Option WorkflowCacheMetrics := none
   /-- One admission owner shared by every Workflow poller in this generation. -/
   private localActivityAdmission : Option
     Temporal.Worker.LocalActivityAdmission.Admission := none
@@ -4095,6 +4101,12 @@ private def cacheFailure (context : String)
     (error : Temporal.Worker.WorkflowCache.Error) : Error :=
   .localFailure .supervisor s!"{context}: {repr error}"
 
+private def recordWorkflowCacheAcquisition
+    (runtime : Runtime) (hit : Bool) : IO Unit := do
+  if let some metrics := runtime.workflowCacheMetrics then
+    if hit then metrics.hits.modify (· + 1)
+    else metrics.misses.modify (· + 1)
+
 private def rollbackWorkflowCacheLease
     (runtime : Runtime) (lease : WorkflowCacheLease) :
     IO (Except Error Unit) := do
@@ -4266,8 +4278,12 @@ private def prepareWorkflow
       let acquisition ← match begun with
         | .error error => return .error (cacheFailure
             "could not acquire a Workflow cache lease" error)
-        | .ok (.acquired acquisition) => pure (some acquisition)
-        | .ok .saturated => pure none
+        | .ok (.acquired acquisition) =>
+            recordWorkflowCacheAcquisition runtime acquisition.session.isSome
+            pure (some acquisition)
+        | .ok .saturated =>
+            recordWorkflowCacheAcquisition runtime false
+            pure none
         | .ok .closed => return .ok .shutdown
       let some acquisition := acquisition
         | do
@@ -5323,6 +5339,10 @@ private def workerHeartbeat
     | some cache => do
         let snapshot ← cache.snapshot
         pure (snapshot.available.size + snapshot.busy.size)
+  let (workflowCacheHits, workflowCacheMisses) ←
+    match runtime.workflowCacheMetrics with
+    | none => pure (0, 0)
+    | some metrics => pure (← metrics.hits.get, ← metrics.misses.get)
   let workflowPollers ← pollerCount (normalWorkflowPollerCount runtime)
     runtime.workflowPollerScaling
   let workflowUsed ← match runtime.workflowSlotsIssued with
@@ -5422,6 +5442,8 @@ private def workerHeartbeat
       current_pollers := boundedInt32 nexusPollers
       is_autoscaling := runtime.nexusPollerScaling.isSome
     } else none
+    total_sticky_cache_hit := boundedInt32 workflowCacheHits
+    total_sticky_cache_miss := boundedInt32 workflowCacheMisses
     current_sticky_cache_size := boundedInt32 workflowCacheSize
     plugins := runtime.plugins.map fun plugin => {
       name := plugin.name
@@ -6814,6 +6836,17 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
           "could not allocate the Temporal Worker instance key")
     else
       pure runtime
+  let runtime ← match runtime.sticky, runtime.workflowCacheMetrics with
+    | some _, none =>
+        try
+          pure { runtime with workflowCacheMetrics := some {
+            hits := ← IO.mkRef 0
+            misses := ← IO.mkRef 0
+          } }
+        catch _ =>
+          return .error (.localFailure .supervisor
+            "could not allocate Temporal Workflow cache metrics")
+    | _, _ => pure runtime
   let owner ← match ← runtime.startBase with
     | .ok owner => pure owner
     | .error error => return .error error

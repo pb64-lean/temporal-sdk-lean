@@ -1058,27 +1058,33 @@ private def testNonStickyShutdownNotification : IO Unit := do
     "non-sticky shutdown notification changed its worker type"
 
 private def testWorkerHeartbeatPublishesCacheOccupancy : IO Unit := do
-  let task := workflowTask #[0xf1, 0x00, 0x01] #[1] 0 1
+  let initial := workflowTask #[0xf1, 0x00, 0x01] #[1] 0 1
+  let incremental := workflowTask #[0xf2, 0x00, 0x02] #[2] 1 2
   let polls ← IO.mkRef (0 : Nat)
   let occupied : IO.Promise (Option Unit) ← IO.Promise.new
-  let observed ← IO.mkRef (#[] : Array Int32)
+  let observed ← IO.mkRef (#[] : Array (Int32 × Int32 × Int32))
   let workerService := service
     (fun cancellation _ => do
       let poll ← polls.modifyGet fun count => (count, count + 1)
       if poll == 0 then
-        pure (.ok (some task))
+        pure (.ok (some initial))
+      else if poll == 1 then
+        pure (.ok (some incremental))
       else
         Temporal.Cancellation.wait cancellation
         pure (.error cancelled))
     (fun _ => pure (.ok {}))
     (recordWorkerHeartbeat := fun _ request => do
       for heartbeat in request.worker_heartbeat do
-        observed.modify (·.push heartbeat.current_sticky_cache_size)
-        if heartbeat.current_sticky_cache_size == 1 then
+        observed.modify (·.push (heartbeat.current_sticky_cache_size,
+          heartbeat.total_sticky_cache_hit, heartbeat.total_sticky_cache_miss))
+        if heartbeat.current_sticky_cache_size == 1 &&
+            heartbeat.total_sticky_cache_hit == 1 &&
+            heartbeat.total_sticky_cache_miss == 1 then
           occupied.resolve (some ())
       pure (.ok ()))
   let retained : Temporal.Worker.Runtime.RetainedWorkflow := {
-    advance := fun _ => pure (.error "cache heartbeat fixture advanced")
+    advance := fun _ => pure (.ok { reply := { commands := #[] } })
     query := fun _ => pure (.error "cache heartbeat fixture queried")
     dispose := pure ()
   }
@@ -1098,8 +1104,8 @@ private def testWorkerHeartbeatPublishesCacheOccupancy : IO Unit := do
   match ← owner.close with
   | .ok () => pure ()
   | .error error => fail s!"cache heartbeat worker failed to close: {repr error}"
-  expect ((← observed.get).contains 1)
-    "Worker heartbeat omitted its retained Workflow cache occupancy"
+  expect ((← observed.get).contains (1, 1, 1))
+    "Worker heartbeat omitted its retained Workflow cache accounting"
 
 def run : IO Unit := do
   testRetainedWaiterShutdownSettlesBlockedTasks
