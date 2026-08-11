@@ -37,6 +37,9 @@ abbrev SchedulePatch := _root_.temporal.api.schedule.v1.SchedulePatch
 abbrev ScheduleDescription := Temporal.WorkflowClient.DescribeScheduleResponse
 abbrev ScheduleListEntry := _root_.temporal.api.schedule.v1.ScheduleListEntry
 abbrev ListSchedulesResponse := Temporal.WorkflowClient.ListSchedulesResponse
+abbrev CountSchedulesResponse := Temporal.WorkflowClient.CountSchedulesResponse
+abbrev Timestamp := _root_.google.protobuf.Timestamp
+abbrev ScheduleAction := _root_.temporal.api.schedule.v1.ScheduleAction
 abbrev Duration := _root_.google.protobuf.Duration
 abbrev RetryPolicy := _root_.temporal.api.common.v1.RetryPolicy
 abbrev Header := _root_.temporal.api.common.v1.Header
@@ -113,6 +116,7 @@ inductive Error where
   | invalidSchedulePageSize (pageSize : Nat)
   | invalidSchedulePageLimit (maximumPages : Nat)
   | schedulePageLimitExceeded (maximumPages : Nat)
+  | invalidScheduleWorkflowReusePolicy (value : Int32)
   | visibility (error : ClientError)
   | schedule (error : ClientError)
   | exactStart (error : ClientError)
@@ -594,6 +598,23 @@ structure ScheduleCreateOptions where
   memo : Option Memo := none
   searchAttributes : Option SearchAttributes := none
 
+/-- Typed Workflow start values accepted by a Temporal Schedule action. -/
+structure ScheduleWorkflowOptions where
+  workflowId : String
+  taskQueue : Option String := none
+  workflowExecutionTimeout : Option Duration := none
+  workflowRunTimeout : Option Duration := none
+  workflowTaskTimeout : Option Duration := none
+  workflowIdReusePolicy : WorkflowIdReusePolicy :=
+    Temporal.Proto.workflowIdReuseAllowDuplicate
+  retryPolicy : Option RetryPolicy := none
+  memo : Option Memo := none
+  searchAttributes : Option SearchAttributes := none
+  header : Option Header := none
+  userMetadata : Option UserMetadata := none
+  versioningOverride : Option VersioningOverride := none
+  priority : Option Priority := none
+
 /-- Values replaced atomically by one conflict-token-fenced Schedule update. -/
 structure ScheduleUpdateOptions where
   schedule : Schedule
@@ -639,6 +660,19 @@ def describe
       schedule_id := handle.scheduleId
     } with
   | .ok response => pure (.ok response)
+  | .error error => pure (.error (.schedule error))
+
+/-- Ask Temporal to calculate matching action times in `[startTime, endTime)`. -/
+def matchingTimes
+    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (startTime endTime : Timestamp) : IO (Except Error (Array Timestamp)) := do
+  match ← handle.service.listScheduleMatchingTimes cancellation {
+      «namespace» := handle.temporalNamespace
+      schedule_id := handle.scheduleId
+      start_time := some startTime
+      end_time := some endTime
+    } with
+  | .ok response => pure (.ok response.start_time)
   | .error error => pure (.error (.schedule error))
 
 def update
@@ -1039,6 +1073,68 @@ private def startRequest
   versioning_override := options.versioningOverride
   priority := options.priority
 }
+
+/--
+Build the canonical Schedule action for one typed Workflow definition. The
+same timeout, Retry Policy, payload, Search Attribute, versioning, and Priority
+validation/defaulting used by ordinary typed Starts is applied before an action
+can enter a Schedule.
+-/
+def scheduleWorkflowAction
+    (client : Client)
+    (workflow : WorkflowDefinition Input Result)
+    (input : Input) (options : ScheduleWorkflowOptions) :
+    Except Error ScheduleAction := do
+  Config.validateField .workflowType workflow.name
+  Config.validateField .workflowId options.workflowId
+  let taskQueue := options.taskQueue.getD client.config.defaultTaskQueue
+  Config.validateField .taskQueue taskQueue
+  let workflowOptions : WorkflowOptions := {
+    workflowId := options.workflowId
+    taskQueue := some taskQueue
+    workflowExecutionTimeout := options.workflowExecutionTimeout
+    workflowRunTimeout := options.workflowRunTimeout
+    workflowTaskTimeout := options.workflowTaskTimeout
+    retryPolicy := options.retryPolicy
+    memo := options.memo
+    searchAttributes := options.searchAttributes
+    header := options.header
+    userMetadata := options.userMetadata
+    versioningOverride := options.versioningOverride
+    priority := options.priority
+  }
+  workflowOptions.validate
+  unless options.workflowIdReusePolicy ==
+        Temporal.Proto.workflowIdReuseAllowDuplicate ||
+      options.workflowIdReusePolicy ==
+        Temporal.Proto.workflowIdReuseAllowDuplicateFailedOnly ||
+      options.workflowIdReusePolicy ==
+        Temporal.Proto.workflowIdReuseRejectDuplicate do
+    throw (.invalidScheduleWorkflowReusePolicy
+      options.workflowIdReusePolicy.toInt32)
+  pure {
+    action := some (.start_workflow {
+      workflow_id := options.workflowId
+      workflow_type := some { name := workflow.name }
+      task_queue := some {
+        name := taskQueue
+        kind := Temporal.Proto.taskQueueKindNormal
+      }
+      input := some (workflow.inputCodec.encode input)
+      workflow_execution_timeout := some
+        (requestExecutionTimeout workflowOptions)
+      workflow_run_timeout := some (requestRunTimeout workflowOptions)
+      workflow_task_timeout := some (requestTaskTimeout workflowOptions)
+      workflow_id_reuse_policy := options.workflowIdReusePolicy
+      retry_policy := requestRetryPolicy options.retryPolicy
+      memo := requestMemo options.memo
+      search_attributes := requestSearchAttributes options.searchAttributes
+      header := some (options.header.getD {})
+      user_metadata := options.userMetadata
+      versioning_override := options.versioningOverride
+      priority := options.priority
+    })
+  }
 
 private def signalWithStartRequest
     (client : Client)
@@ -1521,6 +1617,17 @@ def listSchedules
   match schedulePageSize options.pageSize with
   | .error error => pure (.error error)
   | .ok _ => collectSchedulePages client cancellation options ByteArray.empty 0 #[]
+
+/-- Count Schedules matching one Temporal Visibility Query Language expression. -/
+def countSchedules
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (query : String := "") : IO (Except Error CountSchedulesResponse) := do
+  match ← client.service.countSchedules cancellation {
+      «namespace» := client.config.temporalNamespace
+      query
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.schedule error))
 
 /-- Exact Start followed by cancellable, codec-based close-result retrieval. -/
 def executeWorkflow

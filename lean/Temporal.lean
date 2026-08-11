@@ -84,7 +84,8 @@ compound updates return same-run Workflow and Update capabilities, while
 ambiguous outcomes retain the exact canonical request as reconciliation
 evidence.
 It also provides durable Schedule handles with optimistic conflict-token
-updates, control patches, deletion, and bounded canonical visibility listing.
+updates, typed Workflow actions, control patches, matching-time calculation,
+deletion, counting, and bounded canonical visibility listing.
 Modern Worker Deployment options propagate across polls and task settlements,
 with worker defaults and per-Workflow pinned or auto-upgrade behavior.
 Server Activities share one typed name/input/output contract between Workflow

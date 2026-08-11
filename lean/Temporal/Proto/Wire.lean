@@ -77,6 +77,12 @@ abbrev deleteScheduleMethod : Grpc.MethodName :=
 abbrev listSchedulesMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.ListSchedulesMethod
 
+abbrev listScheduleMatchingTimesMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ListScheduleMatchingTimesMethod
+
+abbrev countSchedulesMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.CountSchedulesMethod
+
 abbrev taskQueueKindNormal :=
   _root_.temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_NORMAL
 

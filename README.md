@@ -81,6 +81,10 @@ the configured namespace and client identity, every mutation receives one
 stable generated request ID, canonical Schedule/Memo/Search Attribute values
 cross without SDK-owned schema copies, and bounded listing preserves opaque
 continuation tokens across one caller-owned cancellation capability.
+Typed Schedule actions reuse `Workflow.Definition` input codecs and the same
+timeout, Retry Policy, Memo, Search Attribute, versioning, and Priority
+validation/defaulting as ordinary typed Starts. Matching-time calculation and
+canonical visibility counts round out the Schedule read surface.
 
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,

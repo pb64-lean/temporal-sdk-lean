@@ -17,6 +17,19 @@ private structure Captured where
   patches : Array Temporal.WorkflowClient.PatchScheduleRequest := #[]
   deletes : Array Temporal.WorkflowClient.DeleteScheduleRequest := #[]
   lists : Array Temporal.WorkflowClient.ListSchedulesRequest := #[]
+  matching : Array Temporal.WorkflowClient.ListScheduleMatchingTimesRequest := #[]
+  counts : Array Temporal.WorkflowClient.CountSchedulesRequest := #[]
+
+private def stringCodec : Temporal.Payloads.Codec String := {
+  encode := fun value => { payloads := #[Temporal.Payloads.stringPayload value] }
+  decode := fun payloads => Temporal.Payloads.stringAt payloads.payloads 0 "value"
+}
+
+private def workflow : Temporal.Workflow.Definition String String := {
+  name := "ScheduledWorkflow"
+  inputCodec := stringCodec
+  resultCodec := stringCodec
+}
 
 private def unavailable : IO (Except Temporal.WorkflowClient.Error α) :=
   pure (.error (.transport .channelClosed))
@@ -53,6 +66,14 @@ private def service
     | page :: rest =>
         listPages.set rest
         pure (.ok page)
+  listScheduleMatchingTimes := fun _ request => do
+    captured.modify fun state => {
+      state with matching := state.matching.push request
+    }
+    pure (.ok { start_time := #[{ seconds := 15 }, { seconds := 30 }] })
+  countSchedules := fun _ request => do
+    captured.modify fun state => { state with counts := state.counts.push request }
+    pure (.ok { count := 2 })
 }
 
 private def client
@@ -86,9 +107,37 @@ private def testLifecycleAndPagination : IO Unit := do
     "backfill-id"]
   let client ← client captured pages ids
   let cancellation ← Temporal.Cancellation.create
+  let action ← match client.scheduleWorkflowAction workflow "invoice-42" {
+      workflowId := "scheduled-workflow-id"
+      taskQueue := some "scheduled-queue"
+      workflowExecutionTimeout := some { seconds := 60 }
+      workflowRunTimeout := some { seconds := 45 }
+      workflowTaskTimeout := some { seconds := 5 }
+      retryPolicy := some {
+        initial_interval := some { seconds := 2 }
+        maximum_attempts := 3
+      }
+      memo := some {}
+      searchAttributes := some {}
+      header := some {}
+    } with
+    | .ok action => pure action
+    | .error error => fail s!"typed Schedule action failed: {repr error}"
+  match action.action with
+  | some (.start_workflow start) =>
+      expect (start.workflow_id == "scheduled-workflow-id" &&
+          start.workflow_type.map (·.name) == some "ScheduledWorkflow" &&
+          start.task_queue.map (·.name) == some "scheduled-queue" &&
+          start.workflow_execution_timeout.map (·.seconds) == some 60 &&
+          start.workflow_run_timeout.map (·.seconds) == some 45 &&
+          start.workflow_task_timeout.map (·.seconds) == some 5 &&
+          start.input.any (·.payloads.size == 1) &&
+          start.retry_policy.any (·.maximum_attempts == 3))
+        "typed Schedule action changed Workflow defaults or codecs"
+  | _ => fail "typed Schedule action did not select StartWorkflow"
   let created ← match ← client.createSchedule cancellation {
       scheduleId := "billing-daily"
-      schedule := {}
+      schedule := { action := some action }
       initialPatch := some { pause := "created paused" }
       memo := some {}
       searchAttributes := some {}
@@ -126,6 +175,17 @@ private def testLifecycleAndPagination : IO Unit := do
   match ← created.handle.delete cancellation with
   | .ok () => pure ()
   | .error error => fail s!"Schedule delete failed: {repr error}"
+  let matching ← match ← created.handle.matchingTimes cancellation
+      { seconds := 10 } { seconds := 40 } with
+    | .ok times => pure times
+    | .error error => fail s!"Schedule matching-times failed: {repr error}"
+  expect (matching.map (·.seconds) == #[15, 30])
+    "Schedule matching-times changed the canonical timestamps"
+  let counted ← match ← client.countSchedules cancellation
+      "ScheduleId STARTS_WITH 'schedule-'" with
+    | .ok response => pure response
+    | .error error => fail s!"Schedule count failed: {repr error}"
+  expect (counted.count == 2) "Schedule count changed the canonical response"
   let listed ← match ← client.listSchedules cancellation {
       query := "ScheduleId STARTS_WITH 'schedule-'"
       pageSize := 7
@@ -138,7 +198,8 @@ private def testLifecycleAndPagination : IO Unit := do
   let state ← captured.get
   expect (state.creates.size == 1 && state.describes.size == 1 &&
       state.updates.size == 1 && state.patches.size == 3 &&
-      state.deletes.size == 1 && state.lists.size == 2)
+      state.deletes.size == 1 && state.lists.size == 2 &&
+      state.matching.size == 1 && state.counts.size == 1)
     "Schedule lifecycle issued the wrong RPC count"
   expect (state.creates[0]!.«namespace» == "payments" &&
       state.creates[0]!.identity == "lean-schedule@test" &&
@@ -154,6 +215,10 @@ private def testLifecycleAndPagination : IO Unit := do
       state.lists[0]!.next_page_token.isEmpty &&
       state.lists[1]!.next_page_token == "next".toUTF8)
     "Schedule listing did not preserve its opaque continuation token"
+  expect (state.matching[0]!.start_time.map (·.seconds) == some 10 &&
+      state.matching[0]!.end_time.map (·.seconds) == some 40 &&
+      state.counts[0]!.query == "ScheduleId STARTS_WITH 'schedule-'")
+    "Schedule matching/count changed their canonical request fields"
   expect ((← ids.get).isEmpty) "Schedule mutations regenerated or skipped request IDs"
 
 private def testValidationAndPageBound : IO Unit := do

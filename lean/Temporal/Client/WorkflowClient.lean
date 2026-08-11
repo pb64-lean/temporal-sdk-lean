@@ -98,6 +98,14 @@ abbrev ListSchedulesRequest :=
   _root_.temporal.api.workflowservice.v1.ListSchedulesRequest
 abbrev ListSchedulesResponse :=
   _root_.temporal.api.workflowservice.v1.ListSchedulesResponse
+abbrev ListScheduleMatchingTimesRequest :=
+  _root_.temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest
+abbrev ListScheduleMatchingTimesResponse :=
+  _root_.temporal.api.workflowservice.v1.ListScheduleMatchingTimesResponse
+abbrev CountSchedulesRequest :=
+  _root_.temporal.api.workflowservice.v1.CountSchedulesRequest
+abbrev CountSchedulesResponse :=
+  _root_.temporal.api.workflowservice.v1.CountSchedulesResponse
 abbrev WorkflowExecutionInfo :=
   _root_.temporal.api.workflow.v1.WorkflowExecutionInfo
 abbrev HistoryEvent := _root_.temporal.api.history.v1.HistoryEvent
@@ -824,6 +832,27 @@ def listSchedules
     _root_.temporal.api.workflowservice.v1.ListSchedulesResponse.decode
     none (some cancellation) request
 
+def listScheduleMatchingTimes
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ListScheduleMatchingTimesRequest) :
+    IO (Except Error ListScheduleMatchingTimesResponse) := do
+  unless validScheduleIdentity request.«namespace» request.schedule_id &&
+      request.start_time.isSome && request.end_time.isSome do
+    return .error .invalidScheduleRequest
+  invoke client Temporal.Proto.listScheduleMatchingTimesMethod
+    _root_.temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest.encode
+    _root_.temporal.api.workflowservice.v1.ListScheduleMatchingTimesResponse.decode
+    none (some cancellation) request
+
+def countSchedules
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : CountSchedulesRequest) : IO (Except Error CountSchedulesResponse) := do
+  if request.«namespace».isEmpty then return .error .invalidScheduleRequest
+  invoke client Temporal.Proto.countSchedulesMethod
+    _root_.temporal.api.workflowservice.v1.CountSchedulesRequest.encode
+    _root_.temporal.api.workflowservice.v1.CountSchedulesResponse.decode
+    none (some cancellation) request
+
 /--
 Query one exact Workflow run, or the current run when the canonical execution
 contains an empty run ID. The caller's cancellation capability owns the unary
@@ -1471,6 +1500,14 @@ structure Service where
     Temporal.Cancellation → ListSchedulesRequest →
       IO (Except Error ListSchedulesResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  listScheduleMatchingTimes :
+    Temporal.Cancellation → ListScheduleMatchingTimesRequest →
+      IO (Except Error ListScheduleMatchingTimesResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  countSchedules :
+    Temporal.Cancellation → CountSchedulesRequest →
+      IO (Except Error CountSchedulesResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   query :
     Temporal.Cancellation →
       QueryRequest → IO (Except Error QueryOutcome) :=
@@ -1512,6 +1549,8 @@ def Client.service (client : Client) : Service := {
   patchSchedule := WorkflowClient.patchSchedule client
   deleteSchedule := WorkflowClient.deleteSchedule client
   listSchedules := WorkflowClient.listSchedules client
+  listScheduleMatchingTimes := WorkflowClient.listScheduleMatchingTimes client
+  countSchedules := WorkflowClient.countSchedules client
   query := WorkflowClient.query client
   updateWorkflowExecution := WorkflowClient.updateWorkflowExecution client
   executeUpdateWithStart := WorkflowClient.executeUpdateWithStart client

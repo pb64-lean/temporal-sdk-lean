@@ -2497,6 +2497,18 @@ private def testScheduleMethodsUseCanonicalTransport : IO Unit := do
               calls.modify (·.push s!"list:{request.maximum_page_size}")
               pure (_root_.temporal.api.workflowservice.v1.ListSchedulesResponse.encode {})
           | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.listScheduleMatchingTimesMethod then
+          match _root_.temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"matching:{request.schedule_id}")
+              pure (_root_.temporal.api.workflowservice.v1.ListScheduleMatchingTimesResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.countSchedulesMethod then
+          match _root_.temporal.api.workflowservice.v1.CountSchedulesRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"count:{request.query}")
+              pure (_root_.temporal.api.workflowservice.v1.CountSchedulesResponse.encode {})
+          | .error _ => return .error .requestEncoding
         else
           return .error .requestEncoding
       match response with
@@ -2525,6 +2537,14 @@ private def testScheduleMethodsUseCanonicalTransport : IO Unit := do
   let list : ListSchedulesRequest := {
     «namespace» := "default", maximum_page_size := 17
   }
+  let matching : ListScheduleMatchingTimesRequest := {
+    «namespace» := "default", schedule_id := "daily"
+    start_time := some { seconds := 10 }
+    end_time := some { seconds := 20 }
+  }
+  let count : CountSchedulesRequest := {
+    «namespace» := "default", query := "ScheduleId = 'daily'"
+  }
   expectClientOk "CreateSchedule transport failed" <|
     WorkflowClient.createSchedule client cancellation create
   expectClientOk "DescribeSchedule transport failed" <|
@@ -2537,9 +2557,14 @@ private def testScheduleMethodsUseCanonicalTransport : IO Unit := do
     WorkflowClient.deleteSchedule client cancellation delete
   expectClientOk "ListSchedules transport failed" <|
     WorkflowClient.listSchedules client cancellation list
+  expectClientOk "ListScheduleMatchingTimes transport failed" <|
+    WorkflowClient.listScheduleMatchingTimes client cancellation matching
+  expectClientOk "CountSchedules transport failed" <|
+    WorkflowClient.countSchedules client cancellation count
   expectEq (← calls.get) #[
     "create:daily:create-id", "describe:daily", "update:daily:update-id",
-    "patch:daily:patch-id", "delete:daily", "list:17"
+    "patch:daily:patch-id", "delete:daily", "list:17", "matching:daily",
+    "count:ScheduleId = 'daily'"
   ] "Schedule methods did not use their canonical generated RPC bindings"
 
 def run : IO Unit := do
