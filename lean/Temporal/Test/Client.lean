@@ -2523,6 +2523,48 @@ private def testStandaloneActivityLifecycle : IO Unit := do
   | .ok (.confirmed _) => fail "ambiguous Activity Start was falsely confirmed"
   | .error error => fail s!"ambiguous Activity Start lost custody: {repr error}"
 
+private def testStandaloneActivitySearchAttributeValidation : IO Unit := do
+  let h ← harness [started "unused"]
+  let starts ← IO.mkRef 0
+  let service : Service := {
+    h.service with
+    startActivityExecution := fun _ _ => do
+      starts.modify (· + 1)
+      pure (.ok { run_id := "must-not-start", started := true })
+  }
+  let ids ← generator ["must-not-consume"]
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error =>
+        fail s!"standalone Activity validation client failed: {repr error}"
+  let definition : Temporal.Activity.Definition LaunchInput RunResult := {
+    name := "ExampleActivity"
+    inputCodec
+    outputCodec := resultCodec
+  }
+  let invalidPayload := {
+    configuredSearchAttributePayload with
+    metadata := configuredSearchAttributePayload.metadata.erase "type"
+  }
+  let invalidSearchAttributes : SearchAttributes := {
+    indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
+      "Tenant" invalidPayload
+  }
+  let cancellation ← Temporal.Cancellation.create
+  match ← client.startStandaloneActivity cancellation definition
+      { name := "invalid", count := 1 } {
+        activityId := "invalid-search-attributes"
+        scheduleToCloseTimeout := some (duration 10)
+        searchAttributes := some invalidSearchAttributes
+      } with
+  | .error (.invalidActivityOptions "invalid Activity search attributes") =>
+      pure ()
+  | .error error =>
+      fail s!"invalid Activity Search Attributes changed error family: {repr error}"
+  | .ok _ => fail "invalid Activity Search Attributes were accepted"
+  expect ((← starts.get) == 0 && (← ids.calls.get) == 0)
+    "invalid Activity Search Attributes reached transport or consumed an ID"
+
 private def testStandaloneNexusOperationLifecycle : IO Unit := do
   let h ← harness [started "unused"]
   let starts ← IO.mkRef (#[] : Array
@@ -2687,6 +2729,53 @@ private def testStandaloneNexusOperationLifecycle : IO Unit := do
         "ambiguous Nexus Start did not retain its exact request"
   | .ok (.confirmed _) => fail "ambiguous Nexus Start was falsely confirmed"
   | .error error => fail s!"ambiguous Nexus Start lost custody: {repr error}"
+
+private def testStandaloneNexusSearchAttributeValidation : IO Unit := do
+  let h ← harness [started "unused"]
+  let starts ← IO.mkRef 0
+  let service : Service := {
+    h.service with
+    startNexusOperationExecution := fun _ _ => do
+      starts.modify (· + 1)
+      pure (.ok { run_id := "must-not-start", started := true })
+  }
+  let ids ← generator ["must-not-consume"]
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error =>
+        fail s!"Nexus validation client failed: {repr error}"
+  let inputCodec : Temporal.Payloads.Codec String := {
+    encode := fun value => { payloads := #[Temporal.Payloads.stringPayload value] }
+    decode := fun payloads => Temporal.Payloads.stringAt payloads.payloads 0 "input"
+  }
+  let definition : Temporal.Nexus.Definition String RunResult := {
+    service := "Payments"
+    operation := "Charge"
+    inputCodec
+    outputCodec := resultCodec
+  }
+  let invalidPayload := {
+    configuredSearchAttributePayload with
+    metadata := configuredSearchAttributePayload.metadata.erase "type"
+  }
+  let invalidSearchAttributes : SearchAttributes := {
+    indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
+      "Tenant" invalidPayload
+  }
+  let cancellation ← Temporal.Cancellation.create
+  match ← client.startStandaloneNexusOperation cancellation definition "charge" {
+      operationId := "invalid-search-attributes"
+      endpoint := "payments-endpoint"
+      scheduleToCloseTimeout := duration 10
+      searchAttributes := some invalidSearchAttributes
+    } with
+  | .error (.invalidNexusOperationOptions "invalid Nexus search attributes") =>
+      pure ()
+  | .error error =>
+      fail s!"invalid Nexus Search Attributes changed error family: {repr error}"
+  | .ok _ => fail "invalid Nexus Search Attributes were accepted"
+  expect ((← starts.get) == 0 && (← ids.calls.get) == 0)
+    "invalid Nexus Search Attributes reached transport or consumed an ID"
 
 private def testBatchOperationLifecycle : IO Unit := do
   let h ← harness [started "unused"]
@@ -3319,7 +3408,9 @@ def run : IO Unit := do
   testWorkerDeploymentManagement
   testEagerWorkflowStartHandoff
   testStandaloneActivityLifecycle
+  testStandaloneActivitySearchAttributeValidation
   testStandaloneNexusOperationLifecycle
+  testStandaloneNexusSearchAttributeValidation
   testBatchOperationLifecycle
   testWorkflowRuleLifecycle
   testWorkerVisibilityLifecycle

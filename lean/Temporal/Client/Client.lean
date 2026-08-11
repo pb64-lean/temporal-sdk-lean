@@ -852,7 +852,7 @@ def validate (options : StandaloneActivityOptions) : Except Error Unit := do
   match WorkflowOptions.validateSearchAttributes options.searchAttributes with
   | .ok () => pure ()
   | .error _ =>
-      throw (.invalidNexusOperationOptions "invalid Nexus search attributes")
+      throw (.invalidActivityOptions "invalid Activity search attributes")
   let reuse := options.idReusePolicy
   unless reuse == .ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE ||
       reuse == .ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY ||
@@ -1967,7 +1967,10 @@ private def validateStandaloneNexusOperationOptions
     | .ok () => pure ()
     | .error _ =>
         throw (.invalidNexusOperationOptions s!"invalid duration: {repr field}")
-  WorkflowOptions.validateSearchAttributes options.searchAttributes
+  match WorkflowOptions.validateSearchAttributes options.searchAttributes with
+  | .ok () => pure ()
+  | .error _ =>
+      throw (.invalidNexusOperationOptions "invalid Nexus search attributes")
   unless options.idReusePolicy.toInt32 >= 1 && options.idReusePolicy.toInt32 <= 3 do
     throw (.invalidNexusOperationOptions "unsupported Nexus operation ID reuse policy")
   unless options.idConflictPolicy.toInt32 == 1 ||
