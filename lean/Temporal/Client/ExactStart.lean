@@ -218,7 +218,15 @@ private def evidenceStableVersioningOverride
         | .ok versioning, .ok currentOnly => versioning == currentOnly
         | _, _ => false
       currentFieldsOnly && match versioning.override with
-        | some (.pinned _) | some (.auto_upgrade _) => true
+        | some (.pinned pinned) =>
+            pinned.behavior.isKnown && pinned.version.any (fun version =>
+              validIdentifier version.deployment_name &&
+                validIdentifier version.build_id)
+        | some (.auto_upgrade enabled) => enabled
+        | some (.one_time oneTime) =>
+            oneTime.target_deployment_version.any fun version =>
+              validIdentifier version.deployment_name &&
+                validIdentifier version.build_id
         | _ => false
 
 /--

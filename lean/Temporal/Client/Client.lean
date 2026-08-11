@@ -791,7 +791,19 @@ private def validateVersioningOverride
   unless usesOnlyCurrentFields do
     throw (.invalidWorkflowOptions .unsupportedVersioningOverride)
   match versioning.override with
-  | some (.pinned _) | some (.auto_upgrade _) => pure ()
+  | some (.pinned pinned) =>
+      unless pinned.behavior.isKnown && pinned.version.any (fun version =>
+          Temporal.Identifiers.isSafeNonBlank version.deployment_name &&
+          Temporal.Identifiers.isSafeNonBlank version.build_id) do
+        throw (.invalidWorkflowOptions .unsupportedVersioningOverride)
+  | some (.auto_upgrade enabled) =>
+      unless enabled do
+        throw (.invalidWorkflowOptions .unsupportedVersioningOverride)
+  | some (.one_time oneTime) =>
+      unless oneTime.target_deployment_version.any (fun version =>
+          Temporal.Identifiers.isSafeNonBlank version.deployment_name &&
+          Temporal.Identifiers.isSafeNonBlank version.build_id) do
+        throw (.invalidWorkflowOptions .unsupportedVersioningOverride)
   | _ => throw (.invalidWorkflowOptions .unsupportedVersioningOverride)
 
 def validate (options : WorkflowOptions) : Except Error Unit := do

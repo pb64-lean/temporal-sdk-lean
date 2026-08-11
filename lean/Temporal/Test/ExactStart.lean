@@ -220,7 +220,12 @@ private def richRequest : StartRequest := {
       reason := "proof"
     })
   }]
-  versioning_override := some { override := some (.auto_upgrade true) }
+  versioning_override := some { override := some (.one_time {
+    target_deployment_version := some {
+      deployment_name := "payments"
+      build_id := "2026-08-11"
+    }
+  }) }
   priority := some {
     priority_key := 2
     fairness_key := "tenant"

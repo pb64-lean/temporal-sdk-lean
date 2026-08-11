@@ -1299,6 +1299,14 @@ private def testValidationBeforeEffects : IO Unit := do
     { workflowId := "workflow-1"
       versioningOverride := some {
         override := some (.one_time {})
+      } },
+    { workflowId := "workflow-1"
+      versioningOverride := some {
+        override := some (.pinned {})
+      } },
+    { workflowId := "workflow-1"
+      versioningOverride := some {
+        override := some (.auto_upgrade false)
       } }
   ]
   for options in invalidOptions do
@@ -1319,6 +1327,15 @@ private def testValidationBeforeEffects : IO Unit := do
         maximum_attempts := 1
         non_retryable_error_types :=
           #["TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE"]
+      } },
+    { workflowId := "workflow-1"
+      versioningOverride := some {
+        override := some (.one_time {
+          target_deployment_version := some {
+            deployment_name := "payments"
+            build_id := "2026-08-11"
+          }
+        })
       } }
   ]
   for options in acceptedOptions do

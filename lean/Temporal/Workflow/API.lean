@@ -1066,6 +1066,22 @@ private def validRetryPolicyOrder : Option RetryPolicy → Bool
           !durationLessThan maximum
             (policy.initial_interval.getD { seconds := 1 })
 
+private def validTimeoutFailureType (value : String) : Bool :=
+  value == "TemporalTimeout:StartToClose" ||
+    value == "TemporalTimeout:ScheduleToStart" ||
+    value == "TemporalTimeout:ScheduleToClose" ||
+    value == "TemporalTimeout:Heartbeat" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_SCHEDULE_TO_START" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_SCHEDULE_TO_CLOSE" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_HEARTBEAT"
+
+private def validRetryPolicyFailureTypes : Option RetryPolicy → Bool
+  | none => true
+  | some policy => policy.non_retryable_error_types.all fun failureType =>
+      !failureType.startsWith "TemporalTimeout:" ||
+        validTimeoutFailureType failureType
+
 /-- Build the canonical Core request whose omitted fields still mean inherit. -/
 def Options.toRequest
     (options : Options)
@@ -1116,6 +1132,8 @@ def Options.validate
     throw "Continue-As-New RetryPolicy requires a finite backoff coefficient of zero or at least one and nonnegative maximum attempts"
   unless validRetryPolicyOrder options.retryPolicy do
     throw "Continue-As-New RetryPolicy maximum interval precedes its initial interval"
+  unless validRetryPolicyFailureTypes options.retryPolicy do
+    throw "Continue-As-New RetryPolicy contains an unknown Temporal timeout failure type"
   unless options.versioningIntent.isKnown do
     throw "Continue-As-New versioning intent is unknown"
   unless options.initialVersioningBehavior.isKnown do
@@ -2141,6 +2159,16 @@ private def durationLessThan (left right : Duration) : Bool :=
   left.seconds < right.seconds ||
     (left.seconds == right.seconds && left.nanos < right.nanos)
 
+private def validTimeoutFailureType (value : String) : Bool :=
+  value == "TemporalTimeout:StartToClose" ||
+    value == "TemporalTimeout:ScheduleToStart" ||
+    value == "TemporalTimeout:ScheduleToClose" ||
+    value == "TemporalTimeout:Heartbeat" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_SCHEDULE_TO_START" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_SCHEDULE_TO_CLOSE" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_HEARTBEAT"
+
 private def validateTypedOptions
     (definition : _root_.Temporal.Activity.Definition Input Output)
     (options : Options) : Except String Unit := do
@@ -2172,6 +2200,10 @@ private def validateTypedOptions
       let initial := retryPolicy.initial_interval.getD { seconds := 1 }
       if durationLessThan maximum initial then
         throw s!"Activity '{definition.name}' RetryPolicy maximum interval precedes its initial interval"
+    for failureType in retryPolicy.non_retryable_error_types do
+      if failureType.startsWith "TemporalTimeout:" &&
+          !validTimeoutFailureType failureType then
+        throw s!"Activity '{definition.name}' RetryPolicy contains unknown timeout failure type '{failureType}'"
   if let some priority := options.priority then
     unless priority.priority_key >= 0 do
       throw s!"Activity '{definition.name}' Priority key must be nonnegative"
@@ -2988,6 +3020,22 @@ private def validRetryPolicyOrder : Option RetryPolicy → Bool
           !durationLessThan maximum
             (policy.initial_interval.getD { seconds := 1 })
 
+private def validTimeoutFailureType (value : String) : Bool :=
+  value == "TemporalTimeout:StartToClose" ||
+    value == "TemporalTimeout:ScheduleToStart" ||
+    value == "TemporalTimeout:ScheduleToClose" ||
+    value == "TemporalTimeout:Heartbeat" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_SCHEDULE_TO_START" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_SCHEDULE_TO_CLOSE" ||
+    value == "TemporalTimeout:TIMEOUT_TYPE_HEARTBEAT"
+
+private def validRetryPolicyFailureTypes : Option RetryPolicy → Bool
+  | none => true
+  | some policy => policy.non_retryable_error_types.all fun failureType =>
+      !failureType.startsWith "TemporalTimeout:" ||
+        validTimeoutFailureType failureType
+
 private def validatePriority
     (workflowName : String) (priority : Option Priority) :
     Except String Unit := do
@@ -2999,6 +3047,39 @@ private def validatePriority
   unless priority.fairness_weight.isFinite &&
       priority.fairness_weight >= 0.0 do
     throw s!"Child Workflow '{workflowName}' Priority fairness weight must be finite and nonnegative"
+
+private def validateVersioningOverride
+    (workflowName : String) (versioning : Option VersioningOverride) :
+    Except String Unit := do
+  let some versioning := versioning | return
+  let currentOnly : VersioningOverride := { override := versioning.override }
+  let usesOnlyCurrentFields := match
+      _root_.temporal.api.workflow.v1.VersioningOverride.encodeWithOptions
+        Protobuf.Encoding.EncodeOptions.withDeterministic versioning,
+      _root_.temporal.api.workflow.v1.VersioningOverride.encodeWithOptions
+        Protobuf.Encoding.EncodeOptions.withDeterministic currentOnly with
+    | .ok versioning, .ok currentOnly => versioning == currentOnly
+    | _, _ => false
+  unless usesOnlyCurrentFields do
+    throw s!"Child Workflow '{workflowName}' VersioningOverride uses deprecated fields"
+  match versioning.override with
+  | some (.pinned pinned) =>
+      unless pinned.behavior.isKnown && pinned.version.any (fun version =>
+          _root_.Temporal.Identifiers.isSafeNonBlank
+            version.deployment_name &&
+          _root_.Temporal.Identifiers.isSafeNonBlank version.build_id) do
+        throw s!"Child Workflow '{workflowName}' pinned VersioningOverride requires safe deployment and build identities"
+  | some (.auto_upgrade enabled) =>
+      unless enabled do
+        throw s!"Child Workflow '{workflowName}' auto-upgrade VersioningOverride must be enabled"
+  | some (.one_time oneTime) =>
+      unless oneTime.target_deployment_version.any (fun version =>
+          _root_.Temporal.Identifiers.isSafeNonBlank
+            version.deployment_name &&
+          _root_.Temporal.Identifiers.isSafeNonBlank version.build_id) do
+        throw s!"Child Workflow '{workflowName}' one-time VersioningOverride requires safe deployment and build identities"
+  | none =>
+      throw s!"Child Workflow '{workflowName}' VersioningOverride omitted its current override"
 
 private def safeIdentity (value : String) : Bool :=
   _root_.Temporal.Identifiers.isSafeNonBlank value
@@ -3067,7 +3148,10 @@ private def validateTypedStart
     throw s!"Child Workflow '{definition.name}' RetryPolicy requires a finite backoff coefficient of zero or at least one and nonnegative maximum attempts"
   unless validRetryPolicyOrder options.retryPolicy do
     throw s!"Child Workflow '{definition.name}' RetryPolicy maximum interval precedes its initial interval"
+  unless validRetryPolicyFailureTypes options.retryPolicy do
+    throw s!"Child Workflow '{definition.name}' RetryPolicy contains an unknown Temporal timeout failure type"
   validatePriority definition.name options.priority
+  validateVersioningOverride definition.name options.versioningOverride
   unless options.parentClosePolicy.isKnown do
     throw s!"Child Workflow '{definition.name}' has an unknown parent-close policy"
   unless options.workflowIdReusePolicy.isKnown do

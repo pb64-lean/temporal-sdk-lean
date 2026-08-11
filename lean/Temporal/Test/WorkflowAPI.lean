@@ -4506,6 +4506,9 @@ private def testInvalidTypedActivityOptions : IO Unit := do
       initial_interval := some (duration 2)
       maximum_interval := some (duration 1)
     } }),
+    ("unknown timeout failure type", { base with retryPolicy := some {
+      non_retryable_error_types := #["TemporalTimeout:bogus"]
+    } }),
     ("Priority key", { base with priority := some {
       priority_key := -1
     } }),
@@ -5836,6 +5839,13 @@ private def testInvalidTypedChildOptions : IO Unit := do
         maximum_interval := some (duration 1)
       }
     }
+  expectInvalidTypedChild "unknown RetryPolicy timeout failure type"
+    "unknown Temporal timeout" typedChildDefinition {
+      workflowId := "child-1"
+      retryPolicy := some {
+        non_retryable_error_types := #["TemporalTimeout:bogus"]
+      }
+    }
   expectInvalidTypedChild "negative Child Priority key"
     "Priority key" typedChildDefinition {
       workflowId := "child-1"
@@ -5853,6 +5863,30 @@ private def testInvalidTypedChildOptions : IO Unit := do
       workflowId := "child-1"
       priority := some { fairness_weight := -1.0 }
     }
+  expectInvalidTypedChild "deprecated Child VersioningOverride"
+    "deprecated fields" typedChildDefinition {
+      workflowId := "child-1"
+      versioningOverride := some {
+        behavior := .VERSIONING_BEHAVIOR_PINNED
+      }
+    }
+  expectInvalidTypedChild "empty pinned Child VersioningOverride"
+    "requires safe deployment" typedChildDefinition {
+      workflowId := "child-1"
+      versioningOverride := some { override := some (.pinned {}) }
+    }
+  expectInvalidTypedChild "disabled auto-upgrade Child VersioningOverride"
+    "must be enabled" typedChildDefinition {
+      workflowId := "child-1"
+      versioningOverride := some {
+        override := some (.auto_upgrade false)
+      }
+    }
+  expectInvalidTypedChild "empty one-time Child VersioningOverride"
+    "requires safe deployment" typedChildDefinition {
+      workflowId := "child-1"
+      versioningOverride := some { override := some (.one_time {}) }
+    }
   expectInvalidTypedChild "unknown parent-close policy"
     "unknown parent-close policy" typedChildDefinition {
       workflowId := "child-1"
@@ -5868,6 +5902,32 @@ private def testInvalidTypedChildOptions : IO Unit := do
       workflowId := "child-1"
       cancellationType := .«Unknown.Value» 99
     }
+
+  let oneTimeOptions : Child.Options := {
+    workflowId := "child-one-time"
+    versioningOverride := some {
+      override := some (.one_time {
+        target_deployment_version := some {
+          deployment_name := "payments"
+          build_id := "2026-08-11"
+        }
+      })
+    }
+  }
+  let oneTime ← getOk "one-time Child VersioningOverride failed" <|
+    Engine.run "payments"
+      (invalidTypedChildRegistration typedChildDefinition oneTimeOptions).frontend
+      firstTask
+  let started ← startedChildAt oneTime.completion.intents 0
+    "one-time Child VersioningOverride"
+  match started.versioning_override.bind (·.override) with
+  | some (.one_time override) =>
+      let some target := override.target_deployment_version
+        | fail "one-time Child VersioningOverride omitted its target"
+      expect (target.deployment_name == "payments" &&
+        target.build_id == "2026-08-11")
+        "one-time Child VersioningOverride changed its target"
+  | _ => fail "one-time Child VersioningOverride changed its family"
 
 private def executeTypedChildOrFailWorkflow (_ : Unit) : Workflow String :=
   Child.executeTypedOrFail typedChildDefinition "request"
@@ -6848,6 +6908,12 @@ private def testInvalidTypedContinueAsNewOptions : IO Unit := do
     (options := { retryPolicy := some {
       initial_interval := some (duration 2)
       maximum_interval := some (duration 1)
+    } })
+  expectInvalidTypedContinue
+    "Continue-As-New unknown Retry Policy timeout failure type"
+    "unknown Temporal timeout"
+    (options := { retryPolicy := some {
+      non_retryable_error_types := #["TemporalTimeout:bogus"]
     } })
   expectInvalidTypedContinue "unknown Continue-As-New versioning behavior"
     "initial versioning behavior is unknown"
