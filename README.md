@@ -265,6 +265,10 @@ so the adapter requires converters to produce exactly one result payload.
 Malformed input is a non-retryable `bad_request`; local conversion and invalid
 token failures are retryable handler errors. Raw canonical handlers remain
 available through `register?` when protocol-level control is required.
+The Client service surface uses the generated Temporal API messages for
+namespace-scoped Nexus operation Start, Describe, Poll, List, Count, Cancel,
+Terminate, and Delete, preserves caller cancellation on every RPC, and routes
+all eight operations through the client interceptor chain.
 
 Workflow Task completions are measured against the connection's exact outbound
 message ceiling. When the namespace advertises completion pagination, oversized

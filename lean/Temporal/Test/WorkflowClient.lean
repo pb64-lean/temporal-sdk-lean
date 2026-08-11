@@ -3091,6 +3091,114 @@ private def testStandaloneActivityMethodsUseCanonicalTransport : IO Unit := do
     "reset:reset-id", "update:update-id"
   ] "standalone Activity methods did not use canonical RPC bindings"
 
+private def testNexusOperationExecutionMethodsUseCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect cancellation.isSome "Nexus operation RPC lost caller cancellation"
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes
+        | .error _ => return .error .requestEncoding
+      let response ←
+        if method == Temporal.Proto.startNexusOperationExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"start:{request.operation_id}")
+              pure (_root_.temporal.api.workflowservice.v1.StartNexusOperationExecutionResponse.encode {
+                run_id := "nexus-run-1", started := true })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.describeNexusOperationExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.DescribeNexusOperationExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"describe:{request.run_id}")
+              pure (_root_.temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse.encode {
+                run_id := "nexus-run-1", info := some {} })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.pollNexusOperationExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.PollNexusOperationExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"poll:{request.run_id}")
+              pure (_root_.temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse.encode {
+                run_id := "nexus-run-1" })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.listNexusOperationExecutionsMethod then
+          match _root_.temporal.api.workflowservice.v1.ListNexusOperationExecutionsRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"list:{request.page_size}")
+              pure (_root_.temporal.api.workflowservice.v1.ListNexusOperationExecutionsResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.countNexusOperationExecutionsMethod then
+          match _root_.temporal.api.workflowservice.v1.CountNexusOperationExecutionsRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"count:{request.query}")
+              pure (_root_.temporal.api.workflowservice.v1.CountNexusOperationExecutionsResponse.encode { count := 1 })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.requestCancelNexusOperationExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"cancel:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.terminateNexusOperationExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.TerminateNexusOperationExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"terminate:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.TerminateNexusOperationExecutionResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.deleteNexusOperationExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.DeleteNexusOperationExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"delete:{request.run_id}")
+              pure (_root_.temporal.api.workflowservice.v1.DeleteNexusOperationExecutionResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else return .error .requestEncoding
+      match response with
+      | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+      | .error _ => pure (.error .responseDecoding)
+  }
+  let cancellation ← Temporal.Cancellation.create
+  expectClientOk "Nexus operation Start transport failed" <|
+    WorkflowClient.startNexusOperationExecution client cancellation {
+      «namespace» := "default", identity := "client", request_id := "start-id"
+      operation_id := "operation-1", endpoint := "endpoint", service := "Service"
+      operation := "Operation", input := some {}
+    }
+  expectClientOk "Nexus operation Describe transport failed" <|
+    WorkflowClient.describeNexusOperationExecution client cancellation {
+      «namespace» := "default", operation_id := "operation-1", run_id := "nexus-run-1"
+    }
+  expectClientOk "Nexus operation Poll transport failed" <|
+    WorkflowClient.pollNexusOperationExecution client cancellation {
+      «namespace» := "default", operation_id := "operation-1", run_id := "nexus-run-1"
+    }
+  expectClientOk "Nexus operation List transport failed" <|
+    WorkflowClient.listNexusOperationExecutions client cancellation {
+      «namespace» := "default", page_size := 9
+    }
+  expectClientOk "Nexus operation Count transport failed" <|
+    WorkflowClient.countNexusOperationExecutions client cancellation {
+      «namespace» := "default", query := "Running"
+    }
+  expectClientOk "Nexus operation Cancel transport failed" <|
+    WorkflowClient.requestCancelNexusOperationExecution client cancellation {
+      «namespace» := "default", operation_id := "operation-1", run_id := "nexus-run-1"
+      identity := "client", request_id := "cancel-id"
+    }
+  expectClientOk "Nexus operation Terminate transport failed" <|
+    WorkflowClient.terminateNexusOperationExecution client cancellation {
+      «namespace» := "default", operation_id := "operation-1", run_id := "nexus-run-1"
+      identity := "client", request_id := "terminate-id"
+    }
+  expectClientOk "Nexus operation Delete transport failed" <|
+    WorkflowClient.deleteNexusOperationExecution client cancellation {
+      «namespace» := "default", operation_id := "operation-1", run_id := "nexus-run-1"
+    }
+  expectEq (← calls.get) #[
+    "start:operation-1", "describe:nexus-run-1", "poll:nexus-run-1",
+    "list:9", "count:Running", "cancel:cancel-id",
+    "terminate:terminate-id", "delete:nexus-run-1"
+  ] "Nexus operation execution methods did not use canonical RPC bindings"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3117,6 +3225,7 @@ def run : IO Unit := do
   testInvalidResponsesAndPeerStatus
   testScheduleMethodsUseCanonicalTransport
   testStandaloneActivityMethodsUseCanonicalTransport
+  testNexusOperationExecutionMethodsUseCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

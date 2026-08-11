@@ -35,6 +35,14 @@ inductive Operation where
   | unpauseActivityExecution
   | resetActivityExecution
   | updateActivityExecutionOptions
+  | startNexusOperationExecution
+  | describeNexusOperationExecution
+  | pollNexusOperationExecution
+  | listNexusOperationExecutions
+  | countNexusOperationExecutions
+  | requestCancelNexusOperationExecution
+  | terminateNexusOperationExecution
+  | deleteNexusOperationExecution
   | heartbeatActivity
   | completeActivity
   | failActivity
@@ -205,6 +213,30 @@ def intercept
   updateActivityExecutionOptions := fun cancellation request =>
     invoke interceptors .updateActivityExecutionOptions clientReject
       (service.updateActivityExecutionOptions cancellation request)
+  startNexusOperationExecution := fun cancellation request =>
+    invoke interceptors .startNexusOperationExecution clientReject
+      (service.startNexusOperationExecution cancellation request)
+  describeNexusOperationExecution := fun cancellation request =>
+    invoke interceptors .describeNexusOperationExecution clientReject
+      (service.describeNexusOperationExecution cancellation request)
+  pollNexusOperationExecution := fun cancellation request =>
+    invoke interceptors .pollNexusOperationExecution clientReject
+      (service.pollNexusOperationExecution cancellation request)
+  listNexusOperationExecutions := fun cancellation request =>
+    invoke interceptors .listNexusOperationExecutions clientReject
+      (service.listNexusOperationExecutions cancellation request)
+  countNexusOperationExecutions := fun cancellation request =>
+    invoke interceptors .countNexusOperationExecutions clientReject
+      (service.countNexusOperationExecutions cancellation request)
+  requestCancelNexusOperationExecution := fun cancellation request =>
+    invoke interceptors .requestCancelNexusOperationExecution clientReject
+      (service.requestCancelNexusOperationExecution cancellation request)
+  terminateNexusOperationExecution := fun cancellation request =>
+    invoke interceptors .terminateNexusOperationExecution clientReject
+      (service.terminateNexusOperationExecution cancellation request)
+  deleteNexusOperationExecution := fun cancellation request =>
+    invoke interceptors .deleteNexusOperationExecution clientReject
+      (service.deleteNexusOperationExecution cancellation request)
   heartbeatActivityById := fun cancellation request =>
     invoke interceptors .heartbeatActivity clientReject
       (service.heartbeatActivityById cancellation request)

@@ -99,6 +99,32 @@ abbrev UpdateActivityExecutionOptionsRequest :=
   _root_.temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsRequest
 abbrev UpdateActivityExecutionOptionsResponse :=
   _root_.temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponse
+abbrev StartNexusOperationExecutionRequest :=
+  _root_.temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest
+abbrev StartNexusOperationExecutionResponse :=
+  _root_.temporal.api.workflowservice.v1.StartNexusOperationExecutionResponse
+abbrev DescribeNexusOperationExecutionRequest :=
+  _root_.temporal.api.workflowservice.v1.DescribeNexusOperationExecutionRequest
+abbrev DescribeNexusOperationExecutionResponse :=
+  _root_.temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse
+abbrev PollNexusOperationExecutionRequest :=
+  _root_.temporal.api.workflowservice.v1.PollNexusOperationExecutionRequest
+abbrev PollNexusOperationExecutionResponse :=
+  _root_.temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse
+abbrev ListNexusOperationExecutionsRequest :=
+  _root_.temporal.api.workflowservice.v1.ListNexusOperationExecutionsRequest
+abbrev ListNexusOperationExecutionsResponse :=
+  _root_.temporal.api.workflowservice.v1.ListNexusOperationExecutionsResponse
+abbrev CountNexusOperationExecutionsRequest :=
+  _root_.temporal.api.workflowservice.v1.CountNexusOperationExecutionsRequest
+abbrev CountNexusOperationExecutionsResponse :=
+  _root_.temporal.api.workflowservice.v1.CountNexusOperationExecutionsResponse
+abbrev RequestCancelNexusOperationExecutionRequest :=
+  _root_.temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionRequest
+abbrev TerminateNexusOperationExecutionRequest :=
+  _root_.temporal.api.workflowservice.v1.TerminateNexusOperationExecutionRequest
+abbrev DeleteNexusOperationExecutionRequest :=
+  _root_.temporal.api.workflowservice.v1.DeleteNexusOperationExecutionRequest
 abbrev HeartbeatActivityByIdRequest :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest
 abbrev HeartbeatActivityByIdResponse :=
@@ -257,6 +283,8 @@ inductive Error where
   | invalidWorkerDeploymentRequest
   | invalidActivityRequest
   | invalidActivityResponse
+  | invalidNexusOperationRequest
+  | invalidNexusOperationResponse
   | invalidHistoryResponse
   | invalidRawHistory
   | unsupportedHistoryEncoding (encoding : Int32)
@@ -1079,6 +1107,120 @@ def updateActivityExecutionOptions
     pure (.error .invalidActivityResponse)
   else
     pure (.ok response)
+
+def startNexusOperationExecution
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : StartNexusOperationExecutionRequest) :
+    IO (Except Error StartNexusOperationExecutionResponse) := do
+  if request.«namespace».isEmpty || request.identity.isEmpty ||
+      request.request_id.isEmpty || request.operation_id.isEmpty ||
+      request.endpoint.isEmpty || request.service.isEmpty || request.operation.isEmpty ||
+      request.input.isNone then
+    return .error .invalidNexusOperationRequest
+  let response ← match ← invoke client Temporal.Proto.startNexusOperationExecutionMethod
+      _root_.temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.StartNexusOperationExecutionResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.run_id.isEmpty then pure (.error .invalidNexusOperationResponse)
+  else pure (.ok response)
+
+def describeNexusOperationExecution
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DescribeNexusOperationExecutionRequest) :
+    IO (Except Error DescribeNexusOperationExecutionResponse) := do
+  if request.«namespace».isEmpty || request.operation_id.isEmpty ||
+      (!request.long_poll_token.isEmpty && request.run_id.isEmpty) then
+    return .error .invalidNexusOperationRequest
+  let response ← match ← invoke client Temporal.Proto.describeNexusOperationExecutionMethod
+      _root_.temporal.api.workflowservice.v1.DescribeNexusOperationExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.run_id.isEmpty || response.info.isNone then
+    pure (.error .invalidNexusOperationResponse)
+  else pure (.ok response)
+
+def pollNexusOperationExecution
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : PollNexusOperationExecutionRequest) :
+    IO (Except Error PollNexusOperationExecutionResponse) := do
+  if request.«namespace».isEmpty || request.operation_id.isEmpty then
+    return .error .invalidNexusOperationRequest
+  let response ← match ← invoke client Temporal.Proto.pollNexusOperationExecutionMethod
+      _root_.temporal.api.workflowservice.v1.PollNexusOperationExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.run_id.isEmpty then pure (.error .invalidNexusOperationResponse)
+  else pure (.ok response)
+
+def listNexusOperationExecutions
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ListNexusOperationExecutionsRequest) :
+    IO (Except Error ListNexusOperationExecutionsResponse) := do
+  if request.«namespace».isEmpty || request.page_size < 0 then
+    return .error .invalidNexusOperationRequest
+  invoke client Temporal.Proto.listNexusOperationExecutionsMethod
+    _root_.temporal.api.workflowservice.v1.ListNexusOperationExecutionsRequest.encode
+    _root_.temporal.api.workflowservice.v1.ListNexusOperationExecutionsResponse.decode
+    none (some cancellation) request
+
+def countNexusOperationExecutions
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : CountNexusOperationExecutionsRequest) :
+    IO (Except Error CountNexusOperationExecutionsResponse) := do
+  if request.«namespace».isEmpty then return .error .invalidNexusOperationRequest
+  invoke client Temporal.Proto.countNexusOperationExecutionsMethod
+    _root_.temporal.api.workflowservice.v1.CountNexusOperationExecutionsRequest.encode
+    _root_.temporal.api.workflowservice.v1.CountNexusOperationExecutionsResponse.decode
+    none (some cancellation) request
+
+private def validNexusOperationMutation
+    (temporalNamespace operationId identity requestId : String) : Bool :=
+  !temporalNamespace.isEmpty && !operationId.isEmpty &&
+    !identity.isEmpty && !requestId.isEmpty
+
+def requestCancelNexusOperationExecution
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : RequestCancelNexusOperationExecutionRequest) : IO (Except Error Unit) := do
+  unless validNexusOperationMutation request.«namespace» request.operation_id
+      request.identity request.request_id do
+    return .error .invalidNexusOperationRequest
+  match ← invoke client Temporal.Proto.requestCancelNexusOperationExecutionMethod
+      _root_.temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def terminateNexusOperationExecution
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : TerminateNexusOperationExecutionRequest) : IO (Except Error Unit) := do
+  unless validNexusOperationMutation request.«namespace» request.operation_id
+      request.identity request.request_id do
+    return .error .invalidNexusOperationRequest
+  match ← invoke client Temporal.Proto.terminateNexusOperationExecutionMethod
+      _root_.temporal.api.workflowservice.v1.TerminateNexusOperationExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.TerminateNexusOperationExecutionResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def deleteNexusOperationExecution
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DeleteNexusOperationExecutionRequest) : IO (Except Error Unit) := do
+  if request.«namespace».isEmpty || request.operation_id.isEmpty then
+    return .error .invalidNexusOperationRequest
+  match ← invoke client Temporal.Proto.deleteNexusOperationExecutionMethod
+      _root_.temporal.api.workflowservice.v1.DeleteNexusOperationExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.DeleteNexusOperationExecutionResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
 
 def heartbeatActivityById
     (client : Client) (cancellation : Temporal.Cancellation)
@@ -2184,6 +2326,38 @@ structure Service where
     Temporal.Cancellation → UpdateActivityExecutionOptionsRequest →
       IO (Except Error UpdateActivityExecutionOptionsResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  startNexusOperationExecution :
+    Temporal.Cancellation → StartNexusOperationExecutionRequest →
+      IO (Except Error StartNexusOperationExecutionResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  describeNexusOperationExecution :
+    Temporal.Cancellation → DescribeNexusOperationExecutionRequest →
+      IO (Except Error DescribeNexusOperationExecutionResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  pollNexusOperationExecution :
+    Temporal.Cancellation → PollNexusOperationExecutionRequest →
+      IO (Except Error PollNexusOperationExecutionResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  listNexusOperationExecutions :
+    Temporal.Cancellation → ListNexusOperationExecutionsRequest →
+      IO (Except Error ListNexusOperationExecutionsResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  countNexusOperationExecutions :
+    Temporal.Cancellation → CountNexusOperationExecutionsRequest →
+      IO (Except Error CountNexusOperationExecutionsResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  requestCancelNexusOperationExecution :
+    Temporal.Cancellation → RequestCancelNexusOperationExecutionRequest →
+      IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  terminateNexusOperationExecution :
+    Temporal.Cancellation → TerminateNexusOperationExecutionRequest →
+      IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  deleteNexusOperationExecution :
+    Temporal.Cancellation → DeleteNexusOperationExecutionRequest →
+      IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   heartbeatActivityById :
     Temporal.Cancellation → HeartbeatActivityByIdRequest →
       IO (Except Error HeartbeatActivityByIdResponse) :=
@@ -2348,6 +2522,17 @@ def Client.service (client : Client) : Service := {
   resetActivityExecution := WorkflowClient.resetActivityExecution client
   updateActivityExecutionOptions :=
     WorkflowClient.updateActivityExecutionOptions client
+  startNexusOperationExecution := WorkflowClient.startNexusOperationExecution client
+  describeNexusOperationExecution :=
+    WorkflowClient.describeNexusOperationExecution client
+  pollNexusOperationExecution := WorkflowClient.pollNexusOperationExecution client
+  listNexusOperationExecutions := WorkflowClient.listNexusOperationExecutions client
+  countNexusOperationExecutions := WorkflowClient.countNexusOperationExecutions client
+  requestCancelNexusOperationExecution :=
+    WorkflowClient.requestCancelNexusOperationExecution client
+  terminateNexusOperationExecution :=
+    WorkflowClient.terminateNexusOperationExecution client
+  deleteNexusOperationExecution := WorkflowClient.deleteNexusOperationExecution client
   heartbeatActivityById := WorkflowClient.heartbeatActivityById client
   completeActivityById := WorkflowClient.completeActivityById client
   failActivityById := WorkflowClient.failActivityById client

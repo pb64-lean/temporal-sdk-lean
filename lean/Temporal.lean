@@ -105,6 +105,8 @@ Their exact-run handles also expose pause, unpause, reset, and typed mutable
 execution-option updates with original-option restoration.
 Registered Activity handlers can transfer their opaque task token to such a
 handle without automatic Worker settlement.
+The generated Client transport exposes the complete namespace-scoped Nexus
+operation execution lifecycle through the interceptor-capable service surface.
 The Client also manages modern Worker Deployments and versions with canonical
 conflict-token routing and bounded opaque-token pagination.
 Workflow handles additionally provide idempotent pause and unpause control with

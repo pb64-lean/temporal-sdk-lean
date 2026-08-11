@@ -265,6 +265,14 @@ private def testStandaloneActivityCoverage : IO Unit := do
     unpauseActivityExecution := fun _ _ => pure (.ok ())
     resetActivityExecution := fun _ _ => pure (.ok ())
     updateActivityExecutionOptions := fun _ _ => pure (.ok {})
+    startNexusOperationExecution := fun _ _ => pure (.ok {})
+    describeNexusOperationExecution := fun _ _ => pure (.ok {})
+    pollNexusOperationExecution := fun _ _ => pure (.ok {})
+    listNexusOperationExecutions := fun _ _ => pure (.ok {})
+    countNexusOperationExecutions := fun _ _ => pure (.ok {})
+    requestCancelNexusOperationExecution := fun _ _ => pure (.ok ())
+    terminateNexusOperationExecution := fun _ _ => pure (.ok ())
+    deleteNexusOperationExecution := fun _ _ => pure (.ok ())
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.startActivityExecution cancellation {}).isOk
@@ -291,16 +299,36 @@ private def testStandaloneActivityCoverage : IO Unit := do
     "intercepted standalone Activity Reset lost success"
   expect (← service.updateActivityExecutionOptions cancellation {}).isOk
     "intercepted standalone Activity options update lost success"
+  expect (← service.startNexusOperationExecution cancellation {}).isOk
+    "intercepted Nexus operation Start lost success"
+  expect (← service.describeNexusOperationExecution cancellation {}).isOk
+    "intercepted Nexus operation Describe lost success"
+  expect (← service.pollNexusOperationExecution cancellation {}).isOk
+    "intercepted Nexus operation Poll lost success"
+  expect (← service.listNexusOperationExecutions cancellation {}).isOk
+    "intercepted Nexus operation List lost success"
+  expect (← service.countNexusOperationExecutions cancellation {}).isOk
+    "intercepted Nexus operation Count lost success"
+  expect (← service.requestCancelNexusOperationExecution cancellation {}).isOk
+    "intercepted Nexus operation Cancel lost success"
+  expect (← service.terminateNexusOperationExecution cancellation {}).isOk
+    "intercepted Nexus operation Terminate lost success"
+  expect (← service.deleteNexusOperationExecution cancellation {}).isOk
+    "intercepted Nexus operation Delete lost success"
   let observed ← events.get
-  expect (observed.size == 24)
-    "standalone Activity calls did not all traverse both interceptor phases"
+  expect (observed.size == 40)
+    "standalone execution calls did not all traverse both interceptor phases"
   for operation in #[
       "startActivityExecution", "describeActivityExecution",
       "pollActivityExecution", "listActivityExecutions",
       "countActivityExecutions", "requestCancelActivityExecution",
       "terminateActivityExecution", "deleteActivityExecution",
       "pauseActivityExecution", "unpauseActivityExecution",
-      "resetActivityExecution", "updateActivityExecutionOptions"] do
+      "resetActivityExecution", "updateActivityExecutionOptions",
+      "startNexusOperationExecution", "describeNexusOperationExecution",
+      "pollNexusOperationExecution", "listNexusOperationExecutions",
+      "countNexusOperationExecutions", "requestCancelNexusOperationExecution",
+      "terminateNexusOperationExecution", "deleteNexusOperationExecution"] do
     expect (observed.contains
       s!"trace:before:Temporal.ClientInterceptor.Operation.{operation}")
       s!"standalone Activity operation {operation} bypassed interception"

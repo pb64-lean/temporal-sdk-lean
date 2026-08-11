@@ -89,6 +89,30 @@ abbrev resetActivityExecutionMethod : Grpc.MethodName :=
 abbrev updateActivityExecutionOptionsMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.UpdateActivityExecutionOptionsMethod
 
+abbrev startNexusOperationExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.StartNexusOperationExecutionMethod
+
+abbrev describeNexusOperationExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.DescribeNexusOperationExecutionMethod
+
+abbrev pollNexusOperationExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.PollNexusOperationExecutionMethod
+
+abbrev listNexusOperationExecutionsMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ListNexusOperationExecutionsMethod
+
+abbrev countNexusOperationExecutionsMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.CountNexusOperationExecutionsMethod
+
+abbrev requestCancelNexusOperationExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.RequestCancelNexusOperationExecutionMethod
+
+abbrev terminateNexusOperationExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.TerminateNexusOperationExecutionMethod
+
+abbrev deleteNexusOperationExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.DeleteNexusOperationExecutionMethod
+
 abbrev recordActivityTaskHeartbeatByIdMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.RecordActivityTaskHeartbeatByIdMethod
 

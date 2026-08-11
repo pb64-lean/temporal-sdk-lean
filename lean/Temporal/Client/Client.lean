@@ -1531,6 +1531,8 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .invalidWorkerDeploymentRequest
   | .invalidActivityRequest
   | .invalidActivityResponse
+  | .invalidNexusOperationRequest
+  | .invalidNexusOperationResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false
