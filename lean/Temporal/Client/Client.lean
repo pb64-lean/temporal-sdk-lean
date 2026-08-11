@@ -1,3 +1,4 @@
+import Temporal.Client.AsyncActivityHandle
 import Temporal.Client.ExactStart
 import Temporal.Client.Interceptor
 import Temporal.Client.WorkflowHandle
@@ -785,6 +786,19 @@ private def productionScope
 }
 
 namespace Client
+
+/--
+Create a Client-side handle for out-of-band settlement of one exact
+Workflow-scheduled Activity.
+-/
+def asyncActivityHandle
+    (client : Client) (workflowId runId activityId : String) :
+    Except Temporal.AsyncActivityHandle.Error
+      Temporal.AsyncActivityHandle.Handle := do
+  let identity ← Temporal.AsyncActivityHandle.Identity.create
+    client.config.temporalNamespace workflowId runId activityId
+  Temporal.AsyncActivityHandle.Handle.ofService
+    client.service identity client.config.identity
 
 private def validateScheduleId (scheduleId : String) : Except Error Unit :=
   Config.validateField .scheduleId scheduleId

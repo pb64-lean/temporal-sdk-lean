@@ -165,6 +165,37 @@ private def testDeleteCoverage : IO Unit := do
       "trace:after:Temporal.ClientInterceptor.Operation.deleteWorkflow:Temporal.ClientInterceptor.Outcome.succeeded",
     ]) "Delete did not traverse the Client interceptor chain"
 
+private def testAsyncActivityCoverage : IO Unit := do
+  let starts ← IO.mkRef 0
+  let signals ← IO.mkRef 0
+  let events ← IO.mkRef #[]
+  let service := intercept {
+    baseService starts signals with
+    heartbeatActivityById := fun _ _ => pure (.ok {})
+    completeActivityById := fun _ _ => pure (.ok ())
+    failActivityById := fun _ _ => pure (.ok {})
+    cancelActivityById := fun _ _ => pure (.ok ())
+  } #[recording "trace" events]
+  let cancellation ← Temporal.Cancellation.create
+  expect (← service.heartbeatActivityById cancellation {}).isOk
+    "intercepted Activity heartbeat lost success"
+  expect (← service.completeActivityById cancellation {}).isOk
+    "intercepted Activity completion lost success"
+  expect (← service.failActivityById cancellation {}).isOk
+    "intercepted Activity failure lost success"
+  expect (← service.cancelActivityById cancellation {}).isOk
+    "intercepted Activity cancellation lost success"
+  expect ((← events.get) == #[
+      "trace:before:Temporal.ClientInterceptor.Operation.heartbeatActivity",
+      "trace:after:Temporal.ClientInterceptor.Operation.heartbeatActivity:Temporal.ClientInterceptor.Outcome.succeeded",
+      "trace:before:Temporal.ClientInterceptor.Operation.completeActivity",
+      "trace:after:Temporal.ClientInterceptor.Operation.completeActivity:Temporal.ClientInterceptor.Outcome.succeeded",
+      "trace:before:Temporal.ClientInterceptor.Operation.failActivity",
+      "trace:after:Temporal.ClientInterceptor.Operation.failActivity:Temporal.ClientInterceptor.Outcome.succeeded",
+      "trace:before:Temporal.ClientInterceptor.Operation.cancelActivity",
+      "trace:after:Temporal.ClientInterceptor.Operation.cancelActivity:Temporal.ClientInterceptor.Outcome.succeeded",
+    ]) "asynchronous Activity calls did not traverse the Client interceptor chain"
+
 def run : IO Unit := do
   testNestedOrdering
   testRejectionAndOuterUnwind
@@ -173,6 +204,7 @@ def run : IO Unit := do
   testResetCoverage
   testHistoryPageCoverage
   testDeleteCoverage
+  testAsyncActivityCoverage
   IO.println "Temporal client interceptor tests passed"
 
 end Temporal.Test.ClientInterceptor

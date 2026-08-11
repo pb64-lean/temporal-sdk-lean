@@ -32,8 +32,8 @@ unary calls), generated canonical WorkflowService bindings, payload and
 recursive Failure conversion, and typed clients with exact-start ownership. The
 high-level Client and Workflow handles cover start, result polling across
 linked runs, atomic Signal-With-Start, Signals, Queries, Workflow Update
-start/poll/execute,
-cancellation, termination, exact-run deletion, describe, and cancellable Workflow visibility
+start/poll/execute, cancellation, termination, exact-run deletion, describe,
+and cancellable Workflow visibility
 listing/counting. Handles can reset an addressed execution at a positive
 Workflow Task boundary Event ID while preserving canonical event-reapply
 exclusions and post-reset operations; the result is a capability pinned to the
@@ -48,6 +48,11 @@ Describe resolves the current execution and first-run fence, result and History
 traversal stay anchored to that exact resolved run, and later lifecycle calls
 use the same current-chain routing as a Start-derived handle. No Start or
 request-ID generation occurs during acquisition.
+Client-side asynchronous Activity handles target one exact Workflow Run ID and
+Activity ID for out-of-band heartbeat, completion, failure, and cancellation
+reporting. Typed details/results use the shared payload-converter pipeline;
+heartbeat cancel/pause/reset flags and canonical server validation failures are
+preserved instead of collapsed into success.
 `Temporal.Client.Connection` acquires and exactly owns the
 single reconnecting transport beneath an ordinary high-level Client, including
 the initial namespace-identity probe and compensating cleanup if that probe
