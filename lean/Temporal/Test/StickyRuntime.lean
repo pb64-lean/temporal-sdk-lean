@@ -83,7 +83,11 @@ private def service
     (failWorkflow : FailureRequest →
       IO (Except Temporal.WorkerClient.Error Unit) := fun _ => pure (.ok ()))
     (shutdown : Temporal.WorkerClient.ShutdownWorkerRequest →
-      IO (Except Temporal.WorkerClient.Error Unit) := fun _ => pure (.ok ())) :
+      IO (Except Temporal.WorkerClient.Error Unit) := fun _ => pure (.ok ()))
+    (recordWorkerHeartbeat : Temporal.Cancellation →
+      Temporal.WorkerClient.RecordWorkerHeartbeatRequest →
+      IO (Except Temporal.WorkerClient.Error Unit) :=
+        fun _ _ => pure (.ok ())) :
     Service := {
   pollWorkflowTask := pollWorkflow
   pollActivityTask := blockingActivityPoll
@@ -91,6 +95,7 @@ private def service
   resetStickyTaskQueue := reset
   respondQueryTaskCompleted := respondQuery
   shutdownWorker := shutdown
+  recordWorkerHeartbeat
   failWorkflowTask := failWorkflow
   completeActivityTask := fun _ => pure (.ok ())
   failActivityTask := fun _ => pure (.ok ())
@@ -101,12 +106,17 @@ private def service
 
 private def runtime
     (service : Service)
-    (handler : Temporal.Worker.Runtime.WorkflowTaskHandler) :=
+    (handler : Temporal.Worker.Runtime.WorkflowTaskHandler)
+    (workerHeartbeatsSupported : Bool := false)
+    (workerHeartbeatIntervalMilliseconds : Nat := 30000) :=
   Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "normal-queue" "worker-1"
     (Temporal.Worker.Runtime.Handlers.ofWorkflowHandler handler
       (some #["StickyWorkflow"]))
     (maxConcurrentWorkflowTasks := 2)
+    (workerHeartbeatsSupported := workerHeartbeatsSupported)
+    (workerHeartbeatIntervalMilliseconds :=
+      workerHeartbeatIntervalMilliseconds)
     (sticky := some {
       taskQueue := "sticky-worker-1"
       maxCachedWorkflows := 2
@@ -1047,6 +1057,50 @@ private def testNonStickyShutdownNotification : IO Unit := do
     #[Temporal.Proto.taskQueueTypeWorkflow.toInt32]
     "non-sticky shutdown notification changed its worker type"
 
+private def testWorkerHeartbeatPublishesCacheOccupancy : IO Unit := do
+  let task := workflowTask #[0xf1, 0x00, 0x01] #[1] 0 1
+  let polls ← IO.mkRef (0 : Nat)
+  let occupied : IO.Promise (Option Unit) ← IO.Promise.new
+  let observed ← IO.mkRef (#[] : Array Int32)
+  let workerService := service
+    (fun cancellation _ => do
+      let poll ← polls.modifyGet fun count => (count, count + 1)
+      if poll == 0 then
+        pure (.ok (some task))
+      else
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+    (fun _ => pure (.ok {}))
+    (recordWorkerHeartbeat := fun _ request => do
+      for heartbeat in request.worker_heartbeat do
+        observed.modify (·.push heartbeat.current_sticky_cache_size)
+        if heartbeat.current_sticky_cache_size == 1 then
+          occupied.resolve (some ())
+      pure (.ok ()))
+  let retained : Temporal.Worker.Runtime.RetainedWorkflow := {
+    advance := fun _ => pure (.error "cache heartbeat fixture advanced")
+    query := fun _ => pure (.error "cache heartbeat fixture queried")
+    dispose := pure ()
+  }
+  let handler : Temporal.Worker.Runtime.WorkflowTaskHandler := {
+    handle := fun _ => pure (.error "cache heartbeat fixture used raw replay")
+    startRetainedWithContext? := some fun _ => pure (.ok {
+      reply := { commands := #[] }
+      publish := pure ()
+      retained
+    })
+  }
+  let owner ← match ← (runtime workerService handler true 1).start with
+    | .ok owner => pure owner
+    | .error error =>
+        fail s!"cache heartbeat worker failed to start: {repr error}"
+  awaitSignal occupied
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"cache heartbeat worker failed to close: {repr error}"
+  expect ((← observed.get).contains 1)
+    "Worker heartbeat omitted its retained Workflow cache occupancy"
+
 def run : IO Unit := do
   testRetainedWaiterShutdownSettlesBlockedTasks
   testTransactionalStickyAdvance
@@ -1056,6 +1110,7 @@ def run : IO Unit := do
   testInvalidIncrementalReplyDropsRetainedOwner
   testCacheMissFetchesFullHistoryAndHonorsServerReset
   testNonStickyShutdownNotification
+  testWorkerHeartbeatPublishesCacheOccupancy
   IO.println "Temporal sticky Workflow runtime tests passed"
 
 end Temporal.Test.StickyRuntime

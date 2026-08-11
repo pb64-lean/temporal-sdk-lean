@@ -5318,6 +5318,11 @@ private def workerHeartbeat
     | none => pure none
     | some admission => some <$> admission.snapshot
   let localActivity ← localActivity
+  let workflowCacheSize ← match runtime.workflowCache with
+    | none => pure 0
+    | some cache => do
+        let snapshot ← cache.snapshot
+        pure (snapshot.available.size + snapshot.busy.size)
   let workflowPollers ← pollerCount (normalWorkflowPollerCount runtime)
     runtime.workflowPollerScaling
   let workflowUsed ← match runtime.workflowSlotsIssued with
@@ -5417,6 +5422,7 @@ private def workerHeartbeat
       current_pollers := boundedInt32 nexusPollers
       is_autoscaling := runtime.nexusPollerScaling.isSome
     } else none
+    current_sticky_cache_size := boundedInt32 workflowCacheSize
     plugins := runtime.plugins.map fun plugin => {
       name := plugin.name
       version := plugin.version
