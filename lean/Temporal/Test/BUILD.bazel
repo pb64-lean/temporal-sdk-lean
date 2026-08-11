@@ -166,6 +166,13 @@ lean_test(
 )
 
 lean_test(
+    name = "poller_scaling_test",
+    srcs = ["PollerScaling.lean"],
+    deps = ["//lean/Temporal/Worker:poller_scaling"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "poller_group_runtime_test",
     srcs = ["PollerGroupRuntime.lean"],
     deps = ["//lean/Temporal/Worker:runtime"],
