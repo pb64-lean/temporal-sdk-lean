@@ -31,4 +31,44 @@ def resultConverter (definition : Definition Input Result) :
 
 end Definition
 
+/-- Shared typed contract for one Workflow Signal. -/
+structure SignalDefinition (Input : Type) where
+  name : String
+  inputCodec : Temporal.Payloads.Codec Input
+  payloadCodecs : Temporal.PayloadCodec.Chain := .empty
+
+def SignalDefinition.inputConverter (definition : SignalDefinition Input) :
+    Temporal.PayloadCodec.DataConverter Input :=
+  .withPayloadCodecs definition.inputCodec definition.payloadCodecs
+
+/-- Shared typed contract for one Workflow Query. -/
+structure QueryDefinition (Input Output : Type) where
+  name : String
+  inputCodec : Temporal.Payloads.Codec Input
+  outputCodec : Temporal.Payloads.Codec Output
+  payloadCodecs : Temporal.PayloadCodec.Chain := .empty
+
+def QueryDefinition.inputConverter (definition : QueryDefinition Input Output) :
+    Temporal.PayloadCodec.DataConverter Input :=
+  .withPayloadCodecs definition.inputCodec definition.payloadCodecs
+
+def QueryDefinition.outputConverter (definition : QueryDefinition Input Output) :
+    Temporal.PayloadCodec.DataConverter Output :=
+  .withPayloadCodecs definition.outputCodec definition.payloadCodecs
+
+/-- Shared typed contract for one Workflow Update. -/
+structure UpdateDefinition (Input Output : Type) where
+  name : String
+  inputCodec : Temporal.Payloads.Codec Input
+  outputCodec : Temporal.Payloads.Codec Output
+  payloadCodecs : Temporal.PayloadCodec.Chain := .empty
+
+def UpdateDefinition.inputConverter (definition : UpdateDefinition Input Output) :
+    Temporal.PayloadCodec.DataConverter Input :=
+  .withPayloadCodecs definition.inputCodec definition.payloadCodecs
+
+def UpdateDefinition.outputConverter (definition : UpdateDefinition Input Output) :
+    Temporal.PayloadCodec.DataConverter Output :=
+  .withPayloadCodecs definition.outputCodec definition.payloadCodecs
+
 end Temporal.Workflow

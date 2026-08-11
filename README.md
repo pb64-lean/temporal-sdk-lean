@@ -110,7 +110,11 @@ remain typed at Client boundaries, become bounded Activity failures in Workers,
 or fail the deterministic Workflow Task before emitting an invalid command.
 Typed Signal, Query, and Update definitions can select the same chain. Their
 ordinary Client operations and atomic Signal-With-Start or Update-With-Start
-paths apply it to request payloads and successful typed results. Deterministic
+paths apply it to request payloads and successful typed results. The contracts
+live in the transport-independent Workflow definition layer, so stateless and
+stateful Worker Query adapters use the identical name and converter; malformed
+arguments or answers become isolated Query failures with codec-stage provenance.
+Deterministic
 asynchronous Update handlers can encode retained completions through a full
 `DataConverter`; a stage failure fails the Workflow Task with stage provenance
 before any invalid protocol completion is emitted.

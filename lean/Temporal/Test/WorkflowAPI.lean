@@ -652,15 +652,77 @@ private def timeWorkflow (inputValue : String) : Workflow String := do
   let cancellation ← Workflow.waitCancellation
   pure s!"{inputValue}:{timestamp.seconds}:{timestamp.nanos}:{signal.identity}:{cancellation.reason}"
 
+private def queryEnvelopeStage : _root_.Temporal.PayloadCodec.Stage := {
+  name := "query-envelope"
+  encode := fun payloads => pure <| payloads.map fun payload =>
+    { payload with data := "Q".toUTF8 ++ payload.data }
+  decode := fun payloads => payloads.mapM fun payload => do
+    unless payload.data.extract 0 1 == "Q".toUTF8 do
+      throw "Query envelope is absent"
+    pure { payload with data := payload.data.extract 1 payload.data.size }
+}
+
+private def queryEnvelopeChain : _root_.Temporal.PayloadCodec.Chain :=
+  match _root_.Temporal.PayloadCodec.Chain.create #[queryEnvelopeStage] with
+  | .ok chain => chain
+  | .error _ => .empty
+
+private def timeQueryDefinition : QueryDefinition Unit String := {
+  name := "logical-time"
+  inputCodec := unitCodec
+  outputCodec := stringCodec
+  payloadCodecs := queryEnvelopeChain
+}
+
 private def timeRegistration : Registered String String := {
   inputCodec := stringCodec
   resultCodec := stringCodec
   workflow := timeWorkflow
-  query := some fun scheduler query =>
-    if query.name == "logical-time" && scheduler.workflowTime.isSome then
-      pure (.answered (stringCodec.encode "available"))
-    else
-      throw "unsupported query"
+  query := some <| QueryHandler.typed timeQueryDefinition fun scheduler _ =>
+    if scheduler.workflowTime.isSome then pure "available"
+    else throw "logical time is unavailable"
+}
+
+private def failingQueryEncodeStage : _root_.Temporal.PayloadCodec.Stage := {
+  name := "failing-query-result"
+  encode := fun _ => throw "intentional Query result failure"
+  decode := pure
+}
+
+private def failingQueryEncodeChain : _root_.Temporal.PayloadCodec.Chain :=
+  match _root_.Temporal.PayloadCodec.Chain.create
+      #[failingQueryEncodeStage] with
+  | .ok chain => chain
+  | .error _ => .empty
+
+private def malformedInputQuery : QueryDefinition String String := {
+  name := "malformed-input"
+  inputCodec := stringCodec
+  outputCodec := stringCodec
+  payloadCodecs := queryEnvelopeChain
+}
+
+private def failingOutputQuery : QueryDefinition Unit String := {
+  name := "failing-output"
+  inputCodec := unitCodec
+  outputCodec := stringCodec
+  payloadCodecs := failingQueryEncodeChain
+}
+
+private def malformedInputQueryRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => Workflow.quiesce
+  query := some <| QueryHandler.typed malformedInputQuery fun _ input =>
+    pure input
+}
+
+private def failingOutputQueryRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => Workflow.quiesce
+  query := some <| QueryHandler.typed failingOutputQuery fun _ _ =>
+    pure "unencodable"
 }
 
 private def updateWorkflow (_ : Unit) : Workflow Unit :=
@@ -1479,15 +1541,15 @@ private def counterWorkflow
     Workflow.quiesce
 }
 
-private def counterQuery
-    (_ : Scheduler.Scheduler
-      (Internal.StatefulProgram CounterState) Internal.ResultEnvelope)
-    (state : CounterState) (query : Activation.WorkflowQuery) :
-    Except String Activation.QueryOutcome :=
-  if query.name == "counter" then
-    pure (.answered (stringCodec.encode s!"{state.value}"))
-  else
-    throw s!"unsupported stateful query '{query.name}'"
+private def counterQueryDefinition : QueryDefinition Unit String := {
+  name := "counter"
+  inputCodec := unitCodec
+  outputCodec := stringCodec
+}
+
+private def counterQuery : StatefulQueryHandler CounterState :=
+  StatefulQueryHandler.typed counterQueryDefinition fun _ state _ =>
+    pure s!"{state.value}"
 
 private def counterRegistration :
     StatefulRegistered String CounterState Unit := {
@@ -1852,7 +1914,7 @@ private def testCodecsTimeAndEventWaits : IO Unit := do
     | fail "registered read-only query did not produce a result"
   let some answer := queryResult.answer
     | fail "registered read-only query omitted its payload"
-  let queryValue ← match stringCodec.decode answer with
+  let queryValue ← match timeQueryDefinition.outputConverter.decode answer with
     | .ok value => pure value
     | .error error => fail s!"query payload was invalid: {repr error}"
   expect (queryValue == "available")
@@ -1864,10 +1926,50 @@ private def testCodecsTimeAndEventWaits : IO Unit := do
     "query Except.error did not become a per-query failure"
   let some queryFailure := failedQuery.failure
     | fail "failed registered query omitted its Failure"
-  expect (queryFailure.«message» == "unsupported query")
+  expect (queryFailure.«message» == "unsupported Workflow query 'unknown'")
     "registered query failure lost its handler detail"
   expect (result.completion.queryResults.size == 2)
     "one failed keyed query prevented a sibling answer"
+
+private def testTypedQueryConversionFailures : IO Unit := do
+  let malformedQueries := (Std.HashMap.emptyWithCapacity 1).insert
+    "malformed" {
+      query_type := malformedInputQuery.name
+      query_args := some (stringCodec.encode "missing envelope")
+    }
+  let malformedTask := task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 7
+  ] 3 malformedQueries
+  let malformed ← getOk "malformed typed Query task failed" <|
+    Engine.run "payments" malformedInputQueryRegistration.frontend malformedTask
+  let some malformedResult :=
+      malformed.completion.queryResults.get? "malformed"
+    | fail "malformed typed Query omitted its result"
+  let some malformedFailure := malformedResult.failure
+    | fail "malformed typed Query omitted its failure"
+  expect (malformedFailure.«message».contains "query-envelope" &&
+      malformedFailure.«message».contains "Query envelope is absent")
+    "typed Query input failure lost codec-stage provenance"
+
+  let outputQueries := (Std.HashMap.emptyWithCapacity 1).insert
+    "failing-output" { query_type := failingOutputQuery.name }
+  let outputTask := task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 7
+  ] 3 outputQueries
+  let output ← getOk "failing typed Query output task failed" <|
+    Engine.run "payments" failingOutputQueryRegistration.frontend outputTask
+  let some outputResult :=
+      output.completion.queryResults.get? "failing-output"
+    | fail "failing typed Query output omitted its result"
+  let some outputFailure := outputResult.failure
+    | fail "failing typed Query output omitted its failure"
+  expect (outputFailure.«message».contains "failing-query-result" &&
+      outputFailure.«message».contains "intentional Query result failure")
+    "typed Query output failure lost codec-stage provenance"
 
 private def typedOptionsWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← Activity.startTyped typedActivityDefinition "configured-input" {
@@ -4816,6 +4918,7 @@ def runTests : IO Unit := do
   testStatefulNonStickyReplay
   testStatefulAsyncUpdateAcrossSuspension
   testCodecsTimeAndEventWaits
+  testTypedQueryConversionFailures
   testWorkflowContextProjectionAndRefresh
   testWorkflowContextReplayDiagnostic
   testWorkflowContextDoesNotAllocate

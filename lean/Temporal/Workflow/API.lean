@@ -1850,6 +1850,56 @@ abbrev StatefulQueryHandler (Shared : Type) :=
     Shared → Activation.WorkflowQuery →
     Except String Activation.QueryOutcome
 
+namespace QueryHandler
+
+/--
+Adapt a shared typed Query contract to the deterministic raw activation
+boundary. Name routing, argument decoding, and answer encoding are performed
+before the result returns to the frontend.
+-/
+def typed
+    (definition : QueryDefinition Input Output)
+    (handler : Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      Input → Except String Output) : QueryHandler :=
+  fun scheduler query => do
+    unless query.name == definition.name do
+      throw s!"unsupported Workflow query '{query.name}'"
+    let arguments := query.arguments.getD { payloads := #[] }
+    let input ← definition.inputConverter.decode arguments
+      |>.mapError fun error =>
+        s!"Workflow query '{definition.name}' input conversion failed: {repr error}"
+    let output ← handler scheduler input
+    let result ← definition.outputConverter.encode output
+      |>.mapError fun error =>
+        s!"Workflow query '{definition.name}' result conversion failed: {repr error}"
+    pure (.answered result)
+
+end QueryHandler
+
+namespace StatefulQueryHandler
+
+/-- Stateful counterpart of `QueryHandler.typed`. -/
+def typed
+    (definition : QueryDefinition Input Output)
+    (handler : Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → Input → Except String Output) :
+    StatefulQueryHandler Shared :=
+  fun scheduler shared query => do
+    unless query.name == definition.name do
+      throw s!"unsupported Workflow query '{query.name}'"
+    let arguments := query.arguments.getD { payloads := #[] }
+    let input ← definition.inputConverter.decode arguments
+      |>.mapError fun error =>
+        s!"Workflow query '{definition.name}' input conversion failed: {repr error}"
+    let output ← handler scheduler shared input
+    let result ← definition.outputConverter.encode output
+      |>.mapError fun error =>
+        s!"Workflow query '{definition.name}' result conversion failed: {repr error}"
+    pure (.answered result)
+
+end StatefulQueryHandler
+
 abbrev UpdateHandlerResult := Deterministic.UpdateHandlerResult
 
 /--
