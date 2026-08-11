@@ -122,6 +122,77 @@ def run : IO Unit := do
       name := "acme:memory-2" }] with
   | .error .selectorRequired => pure ()
   | _ => fail "multiple storage drivers were accepted without a selector"
+  let storeConcurrency ← Std.Mutex.new ((0, 0) : Nat × Nat)
+  let retrieveConcurrency ← Std.Mutex.new ((0, 0) : Nat × Nat)
+  let concurrentDriver (name : String) : Temporal.ExternalStorage.Driver := {
+    name
+    type := "ConcurrentMemoryDriver"
+    store := fun _ payloads => do
+      storeConcurrency.atomically do
+        let (active, maximum) ← get
+        let active := active + 1
+        set (active, max maximum active)
+      IO.sleep 50
+      storeConcurrency.atomically do modify fun (active, maximum) =>
+        (active - 1, maximum)
+      pure (.ok <| payloads.map fun payload =>
+        ({} : Std.HashMap String String).insert "data"
+          ((String.fromUTF8? payload.data).getD ""))
+    retrieve := fun claims => do
+      retrieveConcurrency.atomically do
+        let (active, maximum) ← get
+        let active := active + 1
+        set (active, max maximum active)
+      IO.sleep 50
+      retrieveConcurrency.atomically do modify fun (active, maximum) =>
+        (active - 1, maximum)
+      pure (.ok <| claims.map fun claim => {
+        data := (claim.get? "data").getD "" |>.toUTF8
+      })
+  }
+  let firstConcurrent := concurrentDriver "acme:concurrent-1"
+  let secondConcurrent := concurrentDriver "acme:concurrent-2"
+  let concurrentConfig ← match Temporal.ExternalStorage.Config.create
+      #[firstConcurrent, secondConcurrent]
+      (some fun _ payload => pure <| some <|
+        if payload.data == originals.payloads[0]!.data then
+          firstConcurrent.name
+        else secondConcurrent.name)
+      (payloadSizeThreshold := 1) with
+    | .ok config => pure config
+    | .error error => fail s!"concurrent driver fixture was rejected: {repr error}"
+  let concurrentReferences ← match ← Temporal.ExternalStorage.store
+      concurrentConfig {} originals with
+    | .ok references => pure references
+    | .error error => fail s!"concurrent driver storage failed: {repr error}"
+  let (_, storeMaximum) ← storeConcurrency.atomically do pure (← get)
+  expect (storeMaximum == 2)
+    s!"external storage serialized independent driver batches (maximum {storeMaximum})"
+  let concurrentRestored ← match ← Temporal.ExternalStorage.retrieve
+      concurrentConfig concurrentReferences with
+    | .ok restored => pure restored
+    | .error error => fail s!"concurrent driver retrieval failed: {repr error}"
+  let (_, retrieveMaximum) ← retrieveConcurrency.atomically do pure (← get)
+  expect (retrieveMaximum == 2)
+    "external retrieval serialized independent driver batches"
+  expect (samePayloads concurrentRestored.payloads originals.payloads)
+    "concurrent driver traversal changed stable payload order"
+  let emptyConfig ← match Temporal.ExternalStorage.Config.create #[]
+      (payloadSizeThreshold := 1) with
+    | .ok config => pure config
+    | .error error => fail s!"empty external storage registry was rejected: {repr error}"
+  match ← Temporal.ExternalStorage.store emptyConfig {} originals with
+  | .ok unchanged =>
+    expect (samePayloads unchanged.payloads originals.payloads)
+      "empty external storage registry changed inline payloads"
+  | .error error => fail s!"empty external storage registry failed: {repr error}"
+  let defaultThreshold ← match Temporal.ExternalStorage.Config.create #[driver]
+      (payloadSizeThreshold := 0) with
+    | .ok config => pure config
+    | .error error => fail s!"zero threshold default was rejected: {repr error}"
+  expect (defaultThreshold.payloadSizeThreshold ==
+      Temporal.ExternalStorage.defaultPayloadSizeThreshold)
+    "zero threshold did not select the canonical default"
   match Temporal.ExternalStorage.Config.create #[{ driver with type := "\n" }] with
   | .error (.unsafeDriverType "acme:memory" "\n") => pure ()
   | _ => fail "unsafe storage driver type was accepted"

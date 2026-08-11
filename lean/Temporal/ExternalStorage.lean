@@ -65,6 +65,8 @@ structure Config where
   private selector : Selector
   payloadSizeThreshold : Nat := 256 * 1024
 
+def defaultPayloadSizeThreshold : Nat := 256 * 1024
+
 private def Config.driverIdentities (config : Config) : Array (String × String) :=
   config.drivers.map fun driver => (driver.name, driver.type)
 
@@ -83,7 +85,8 @@ private def singleSelector (name : String) : Selector := fun _ _ => pure (some n
 
 def create
     (drivers : Array Driver) (selector : Option Selector := none)
-    (payloadSizeThreshold : Nat := 256 * 1024) : Except Error Config := do
+    (payloadSizeThreshold : Nat := defaultPayloadSizeThreshold) :
+    Except Error Config := do
   let mut names : Std.HashSet String := {}
   for driver in drivers do
     unless Temporal.Identifiers.isSafeNonBlank driver.name do
@@ -97,6 +100,9 @@ def create
     | none, #[driver] => pure (singleSelector driver.name)
     | none, #[] => pure (fun _ _ => pure none)
     | none, _ => throw .selectorRequired
+  let payloadSizeThreshold := if payloadSizeThreshold == 0 then
+      defaultPayloadSizeThreshold
+    else payloadSizeThreshold
   pure { drivers, selector, payloadSizeThreshold }
 
 def driverTypes (config : Config) : Array String :=
@@ -222,30 +228,43 @@ def store
             return .error (.unregisteredDriver name)
           selections := selections.push (some name)
   let mut result := payloads.payloads
+  let mut pending : Array (Driver × Array Nat × Array Payload ×
+      Task (Except IO.Error (Except Error (Array Claim)))) := #[]
   for driver in config.drivers do
     let indices := (List.range selections.size).filter fun index =>
       selections[index]? == some (some driver.name)
     if !indices.isEmpty then
       let batch := indices.toArray.map fun index => payloads.payloads[index]!
-      let claims ← match ← callStore driver context batch with
-        | .ok claims => pure claims
+      let task ← IO.asTask (callStore driver context batch) Task.Priority.dedicated
+      pending := pending.push (driver, indices.toArray, batch, task)
+  let mut completed : Array (Driver × Array Nat × Array Payload ×
+      Except Error (Array Claim)) := #[]
+  for (driver, indices, batch, task) in pending do
+    let outcome := match ← IO.wait task with
+      | .ok outcome => outcome
+      | .error error => .error (.driverFailure driver.name "store"
+          (toString error))
+    completed := completed.push (driver, indices, batch, outcome)
+  for (driver, indices, batch, outcome) in completed do
+    let claims ← match outcome with
+      | .ok claims => pure claims
+      | .error error => return .error error
+    if claims.size != batch.size then
+      return .error (.driverCardinality driver.name "store"
+        batch.size claims.size)
+    for offset in List.range indices.size do
+      let index := indices[offset]!
+      let storedSize ← match payloadSize index batch[offset]! with
+        | .ok size => pure size
         | .error error => return .error error
-      if claims.size != batch.size then
-        return .error (.driverCardinality driver.name "store"
-          batch.size claims.size)
-      for offset in List.range indices.length do
-        let index := indices[offset]!
-        let storedSize ← match payloadSize index batch[offset]! with
-          | .ok size => pure size
-          | .error error => return .error error
-        let reference : Reference := {
-          driver_name := driver.name
-          claim_data := claims[offset]!
-        }
-        let encoded ← match encodeReference reference storedSize with
-          | .ok payload => pure payload
-          | .error error => return .error error
-        result := result.set! index encoded
+      let reference : Reference := {
+        driver_name := driver.name
+        claim_data := claims[offset]!
+      }
+      let encoded ← match encodeReference reference storedSize with
+        | .ok payload => pure payload
+        | .error error => return .error error
+      result := result.set! index encoded
   pure (.ok { payloads := result })
 
 /-- Resolve every canonical or legacy claim reference in stable input order. -/
@@ -265,6 +284,8 @@ def retrieve
       if (driver? config reference.driver_name).isNone then
         return .error (.unregisteredDriver reference.driver_name)
   let mut result := payloads.payloads
+  let mut pending : Array (Driver × Array Nat × Array Claim ×
+      Task (Except IO.Error (Except Error (Array Payload)))) := #[]
   for driver in config.drivers do
     let indices := (List.range references.size).filter fun index =>
       match references[index]? with
@@ -273,14 +294,25 @@ def retrieve
     if !indices.isEmpty then
       let claims := indices.toArray.map fun index =>
         (references[index]!.getD {}).claim_data
-      let restored ← match ← callRetrieve driver claims with
-        | .ok restored => pure restored
-        | .error error => return .error error
-      if restored.size != claims.size then
-        return .error (.driverCardinality driver.name "retrieve"
-          claims.size restored.size)
-      for offset in List.range indices.length do
-        result := result.set! indices[offset]! restored[offset]!
+      let task ← IO.asTask (callRetrieve driver claims) Task.Priority.dedicated
+      pending := pending.push (driver, indices.toArray, claims, task)
+  let mut completed : Array (Driver × Array Nat × Array Claim ×
+      Except Error (Array Payload)) := #[]
+  for (driver, indices, claims, task) in pending do
+    let outcome := match ← IO.wait task with
+      | .ok outcome => outcome
+      | .error error => .error (.driverFailure driver.name "retrieve"
+          (toString error))
+    completed := completed.push (driver, indices, claims, outcome)
+  for (driver, indices, claims, outcome) in completed do
+    let restored ← match outcome with
+      | .ok restored => pure restored
+      | .error error => return .error error
+    if restored.size != claims.size then
+      return .error (.driverCardinality driver.name "retrieve"
+        claims.size restored.size)
+    for offset in List.range indices.size do
+      result := result.set! indices[offset]! restored[offset]!
   pure (.ok { payloads := result })
 
 end Temporal.ExternalStorage
