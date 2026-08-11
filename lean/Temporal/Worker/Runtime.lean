@@ -1117,6 +1117,8 @@ structure Runtime where
   workerHeartbeatsSupported : Bool := false
   /-- Generation-local support for server-completed outstanding polls. -/
   workerPollCompleteOnShutdownSupported : Bool := false
+  /-- Generation-local default enrollment into server-advised poller scaling. -/
+  pollerAutoscalingAutoEnrollSupported : Bool := false
   /--
   Local transport ceiling for one encoded Workflow Task completion request.
   This stays stable across connection generations.
@@ -1308,6 +1310,7 @@ def Runtime.createForTest
     (workerLocalActivitiesPerSecond : Option Float := none)
     (workerHeartbeatsSupported : Bool := false)
     (workerPollCompleteOnShutdownSupported : Bool := false)
+    (pollerAutoscalingAutoEnrollSupported : Bool := false)
     (workerHeartbeatIntervalMilliseconds : Nat := 30000)
     (workerInstanceKey : String := identity) : Runtime := {
   service
@@ -1317,6 +1320,7 @@ def Runtime.createForTest
   workflowTaskCompletionSizeLimitError
   workerHeartbeatsSupported
   workerPollCompleteOnShutdownSupported
+  pollerAutoscalingAutoEnrollSupported
   workflowTaskCompletionMaximumRequestBytes
   runWorkerGenerationForTest
   temporalNamespace
@@ -1412,6 +1416,45 @@ private def Runtime.ensurePollerScalingControllers
     runtime.maxConcurrentActivityPollers
   let nexus ← createScalingController runtime.nexusPollerScalingMinimum
     runtime.maxConcurrentNexusPollers
+  match workflow, activity, nexus with
+  | .ok workflow, .ok activity, .ok nexus => pure (.ok {
+      runtime with
+      workflowPollerScaling := workflow
+      activityPollerScaling := activity
+      nexusPollerScaling := nexus
+    })
+  | .error error, _, _ | _, .error error, _ | _, _, .error error =>
+      pure (.error error)
+
+private def autoEnrolledScalingController
+    (enabled explicitlyConfigured : Bool)
+    (maximum : Nat)
+    (existing : Option Temporal.Worker.PollerScaling.Controller) :
+    IO (Except Error (Option Temporal.Worker.PollerScaling.Controller)) := do
+  if !enabled || explicitlyConfigured || existing.isSome then
+    return .ok existing
+  match ← Temporal.Worker.PollerScaling.Controller.createWithInitial
+      1 maximum (min 5 maximum) with
+  | .ok controller => pure (.ok (some controller))
+  | .error _ => pure (.error (.localFailure .configuration
+      "Temporal auto-enrolled poller scaling bounds are invalid"))
+
+private def Runtime.ensureAutoEnrolledPollerScaling
+    (runtime : Runtime) : IO (Except Error Runtime) := do
+  if !runtime.pollerAutoscalingAutoEnrollSupported then
+    return .ok runtime
+  let workflow ← autoEnrolledScalingController
+    runtime.handlers.pollerMode.pollsWorkflow
+    runtime.workflowPollerScalingMinimum.isSome
+    (normalWorkflowPollerCount runtime) runtime.workflowPollerScaling
+  let activity ← autoEnrolledScalingController
+    runtime.handlers.pollerMode.pollsActivity
+    runtime.activityPollerScalingMinimum.isSome
+    runtime.maxConcurrentActivityPollers runtime.activityPollerScaling
+  let nexus ← autoEnrolledScalingController
+    runtime.handlers.nexus.isSome
+    runtime.nexusPollerScalingMinimum.isSome
+    runtime.maxConcurrentNexusPollers runtime.nexusPollerScaling
   match workflow, activity, nexus with
   | .ok workflow, .ok activity, .ok nexus => pure (.ok {
       runtime with
@@ -5355,6 +5398,9 @@ private def joinOwnedWithHeartbeat
   pure result
 
 private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
+  let runtime ← match ← runtime.ensureAutoEnrolledPollerScaling with
+    | .ok runtime => pure runtime
+    | .error error => return .error error
   let invalidAdmission :=
     match runtime.handlers.supportedWorkflowTypes with
     | none => false
@@ -5910,6 +5956,8 @@ private def Runtime.startOnGeneration
                     namespaceDescription.workerHeartbeatsSupported
                   workerPollCompleteOnShutdownSupported :=
                     namespaceDescription.workerPollCompleteOnShutdownSupported
+                  pollerAutoscalingAutoEnrollSupported :=
+                    namespaceDescription.pollerAutoscalingAutoEnrollSupported
                   initialPollerGroupsInfo :=
                     namespaceDescription.pollerGroupsInfo
                   initialLegacyPollerGroups :=

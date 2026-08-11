@@ -8877,6 +8877,80 @@ private def testServerAdvisedActivityPollerScaling : IO Unit := do
   expectEq (← blockedPolls.get) 0
     "scaled Activity pollers were not joined on shutdown"
 
+private def testNamespaceAutoEnrollsActivityPollers : IO Unit := do
+  let pollCalls ← IO.mkRef (0 : Nat)
+  let blockedPolls ← IO.mkRef (0 : Nat)
+  let scaled : IO.Promise (Option Unit) ← IO.Promise.new
+  let first : Temporal.WorkerClient.PollActivityResponse := {
+    poller_scaling_decision := some { poll_request_delta_suggestion := 3 }
+  }
+  let pollActivity := fun cancellation _ => do
+    let call ← pollCalls.modifyGet fun current => (current, current + 1)
+    if call == 0 then
+      pure (.ok (some first))
+    else
+      let active ← blockedPolls.modifyGet fun current =>
+        let next := current + 1
+        (next, next)
+      if active == 8 then scaled.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      blockedPolls.modify (· - 1)
+      pure (.error cancelled)
+  let service := baseService
+    (fun _ _ => fail "auto-enrolled Activity Worker polled Workflows")
+    pollActivity
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .activityOnly
+  }
+  let configured := Temporal.Worker.Runtime.Runtime.createForTest service
+    "default" "queue-1" "worker-1" activityOnly
+    (maxConcurrentActivityPollers := 8)
+    (pollerAutoscalingAutoEnrollSupported := true)
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"auto-enrolled Activity Worker failed: {repr error}"
+  awaitSignal scaled
+  expectEq (← blockedPolls.get) 8
+    "namespace auto-enrollment did not start at five and apply server advice"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"auto-enrolled Activity Worker close failed: {repr error}"
+  expectEq (← blockedPolls.get) 0
+    "auto-enrolled Activity pollers were not joined"
+
+private def testExplicitPollerScalingOverridesAutoEnrollment : IO Unit := do
+  let blockedPolls ← IO.mkRef (0 : Nat)
+  let ready : IO.Promise (Option Unit) ← IO.Promise.new
+  let pollActivity := fun cancellation _ => do
+    let active ← blockedPolls.modifyGet fun current =>
+      let next := current + 1
+      (next, next)
+    if active == 2 then ready.resolve (some ())
+    Temporal.Cancellation.wait cancellation
+    blockedPolls.modify (· - 1)
+    pure (.error cancelled)
+  let service := baseService
+    (fun _ _ => fail "explicit-scaling Activity Worker polled Workflows")
+    pollActivity
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .activityOnly
+  }
+  let configured := Temporal.Worker.Runtime.Runtime.createForTest service
+    "default" "queue-1" "worker-1" activityOnly
+    (maxConcurrentActivityPollers := 8)
+    (activityPollerScalingMinimum := some 2)
+    (pollerAutoscalingAutoEnrollSupported := true)
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"explicit-scaling Activity Worker failed: {repr error}"
+  awaitSignal ready
+  IO.sleep 10
+  expectEq (← blockedPolls.get) 2
+    "namespace auto-enrollment replaced explicit poller scaling"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"explicit-scaling Activity Worker close failed: {repr error}"
+
 def main : IO Unit := do
   testActivitySupervisorSnapshotRejectsInvalidOwnership
   testWorkflowContextCallbackPreferenceAndPropagation
@@ -8892,6 +8966,8 @@ def main : IO Unit := do
   testRejectedGracefulPollShutdownCancelsLocally
   testWorkerInstanceKeyIsSdkOwnedAndStable
   testServerAdvisedActivityPollerScaling
+  testNamespaceAutoEnrollsActivityPollers
+  testExplicitPollerScalingOverridesAutoEnrollment
   testActivityTaskQueueRateReachesPollMetadata
   testInvalidActivityTaskQueueRatesFailBeforePolling
   testWorkerActivityRateSpacesHandlerStarts

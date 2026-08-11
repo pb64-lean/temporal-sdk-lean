@@ -30,6 +30,16 @@ private def testBoundsAndSignedSuggestions : IO Unit := do
   match ← Controller.create 3 2 with
   | .error (.invalidBounds 3 2) => pure ()
   | _ => fail "inverted poller scaling bounds were accepted"
+  match ← Controller.createWithInitial 1 4 5 with
+  | .error (.invalidBounds 1 4) => pure ()
+  | _ => fail "out-of-range initial poller count was accepted"
+
+  let enrolled ← match ← Controller.createWithInitial 1 8 5 with
+    | .ok controller => pure controller
+    | .error error => fail s!"auto-enrolled controller failed: {repr error}"
+  expect ((← enrolled.snapshot) == {
+      minimum := 1, maximum := 8, desired := 5 })
+    "auto-enrolled controller lost its initial poller count"
 
   let scaling ← controller 2 6
   let initial ← scaling.snapshot

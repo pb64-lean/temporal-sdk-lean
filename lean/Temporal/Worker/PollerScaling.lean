@@ -56,11 +56,15 @@ structure Controller where
 
 namespace Controller
 
-def create (minimum maximum : Nat) : IO (Except Error Controller) := do
-  if minimum == 0 || minimum > maximum then
+def createWithInitial
+    (minimum maximum initial : Nat) : IO (Except Error Controller) := do
+  if minimum == 0 || minimum > maximum || initial < minimum || initial > maximum then
     pure (.error (.invalidBounds minimum maximum))
   else
-    pure (.ok (.mk (← Std.Mutex.new { minimum, maximum, desired := minimum })))
+    pure (.ok (.mk (← Std.Mutex.new { minimum, maximum, desired := initial })))
+
+def create (minimum maximum : Nat) : IO (Except Error Controller) :=
+  createWithInitial minimum maximum minimum
 
 def snapshot (controller : Controller) : IO Snapshot :=
   controller.state.atomically do

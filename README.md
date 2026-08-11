@@ -388,6 +388,13 @@ capabilities, retain the highest version across connection generations, and
 honor the deprecated unversioned response as a fallback. Routing updates are
 applied atomically with long-poll ownership, and the configured poller count
 fails closed if it cannot cover every advised group.
+Explicit Workflow, Activity, and Nexus poller-scaling minima enable bounded
+server-advised scaling from that minimum to the corresponding configured
+maximum. When those settings are absent and the namespace advertises poller
+autoscaling auto-enrollment, each enabled normal poll stream instead starts at
+five pollers (clamped to its maximum), retains a minimum of one, and applies
+canonical signed scaling decisions. Explicit settings always win; reserved
+sticky Workflow pollers remain independently fixed.
 
 Workers can also opt into modern Worker Deployment routing with
 `Temporal.Worker.Runtime.WorkerDeploymentConfig`. Its canonical generated

@@ -93,6 +93,8 @@ structure NamespaceDescription where
   workerHeartbeatsSupported : Bool := false
   /-- Whether `ShutdownWorker` completes outstanding polls server-side. -/
   workerPollCompleteOnShutdownSupported : Bool := false
+  /-- Whether unset poller behavior should default to server autoscaling. -/
+  pollerAutoscalingAutoEnrollSupported : Bool := false
   /--
   Maximum cumulative encoded size of standalone Commands Temporal buffers
   across intermediate Workflow Task completion pages. The pagination-capable
@@ -255,6 +257,8 @@ def namespaceDescription
         (fun capabilities => capabilities.worker_heartbeats)
       workerPollCompleteOnShutdownSupported := info.capabilities.any
         (fun capabilities => capabilities.worker_poll_complete_on_shutdown)
+      pollerAutoscalingAutoEnrollSupported := info.capabilities.any
+        (fun capabilities => capabilities.poller_autoscaling_auto_enroll)
       workflowTaskCompletionSizeLimitError :=
         info.limits.map
           (fun limits => normalizeWorkflowTaskCompletionSizeLimit
