@@ -326,6 +326,7 @@ private def settleBody
 
 private inductive WaitEvent where
   | recorded
+  | serverCancelled
   | shutdown
   | bodySettled
   | timer
@@ -334,6 +335,7 @@ deriving BEq
 private def waitEvent
     (effects : Effects)
     (wake shutdown bodySettled : Cancellation)
+    (serverCancellation : Option Cancellation)
     (milliseconds : Option Nat) : IO (Except Error WaitEvent) := do
   let selected : Except IO.Error WaitEvent ← try
     let choices := #[
@@ -344,6 +346,11 @@ private def waitEvent
       Std.Async.Selectable.case wake.selector fun _ =>
         pure WaitEvent.recorded
     ]
+    let choices := match serverCancellation with
+      | none => choices
+      | some cancellation => choices.push <|
+          Std.Async.Selectable.case cancellation.selector fun _ =>
+            pure WaitEvent.serverCancelled
     match milliseconds with
     | none =>
         pure (Except.ok (← (Std.Async.Selectable.one choices).block))
@@ -456,6 +463,7 @@ private def earliestDelay
 private partial def supervise
     (effects : Effects)
     (shutdown bodySettled bodyCancellation : Cancellation)
+    (serverCancellation : Option Cancellation)
     (state : Std.Mutex (State Details))
     (sendHeartbeat : Details → IO (Except HeartbeatFailure HeartbeatResponse))
     (task : BodyTask BodyError Value)
@@ -483,6 +491,11 @@ private partial def supervise
   if stopped then
     bodySettled.wait
     return ← settleBody state task
+  if let some cancellation := serverCancellation then
+    if ← cancellation.isCancelled then
+      primaryInterruption state bodyCancellation .serverCancelled
+      bodySettled.wait
+      return ← settleBody state task
   if ← shutdown.isCancelled then
     primaryInterruption state bodyCancellation .workerShutdown
     bodySettled.wait
@@ -515,7 +528,8 @@ private partial def supervise
       let .ok sendTask := sendTask?
         | return (Except.error Error.allocation)
       let timeoutDelay := earliestDelay now heartbeatDeadline startToCloseDeadline
-      let event ← waitEvent effects sendDone shutdown bodySettled timeoutDelay
+      let event ← waitEvent effects sendDone shutdown bodySettled
+        serverCancellation timeoutDelay
       match event with
       | .error error =>
           if !(← IO.hasFinished sendTask) then IO.cancel sendTask
@@ -533,6 +547,17 @@ private partial def supervise
           return ← settleAfterClosingHeartbeat effects state task response
       | .ok .shutdown =>
           primaryInterruption state bodyCancellation .workerShutdown
+          let response : Except HeartbeatFailure HeartbeatResponse ←
+            match ← IO.wait sendTask with
+            | .ok response => pure response
+            | .error _ => pure (.error
+                (.other "the Activity heartbeat callback threw"))
+          if let .error .notFound := response then
+            primaryInterruption state bodyCancellation .notFound
+          bodySettled.wait
+          return ← settleBody state task
+      | .ok .serverCancelled =>
+          primaryInterruption state bodyCancellation .serverCancelled
           let response : Except HeartbeatFailure HeartbeatResponse ←
             match ← IO.wait sendTask with
             | .ok response => pure response
@@ -578,7 +603,8 @@ private partial def supervise
           | .ok response =>
               if let some info := responseInterruption? response then
                 signalInterruption state bodyCancellation info
-          supervise effects shutdown bodySettled bodyCancellation state
+          supervise effects shutdown bodySettled bodyCancellation
+            serverCancellation state
             sendHeartbeat task heartbeatTimeoutMilliseconds
             localTimeoutBufferMilliseconds throttleMilliseconds nextDeadline
             startToCloseDeadline (some now)
@@ -591,10 +617,12 @@ private partial def supervise
         | some left, some right => some (min left right)
         | some value, none | none, some value => some value
         | none, none => none
-      match ← waitEvent effects work.wake shutdown bodySettled delay with
+      match ← waitEvent effects work.wake shutdown bodySettled
+          serverCancellation delay with
       | .error error => return .error error
       | .ok _ =>
-          supervise effects shutdown bodySettled bodyCancellation state
+          supervise effects shutdown bodySettled bodyCancellation
+            serverCancellation state
             sendHeartbeat task heartbeatTimeoutMilliseconds
             localTimeoutBufferMilliseconds throttleMilliseconds heartbeatDeadline
             startToCloseDeadline lastSendStarted
@@ -613,6 +641,7 @@ def execute
       IO (Option CancellationInfo) →
       Cancellation → IO (Except BodyError Value))
     (effects : Effects := {})
+    (serverCancellation : Option Cancellation := none)
     (heartbeatTimeoutMilliseconds : Option Nat := none)
     (startToCloseTimeoutMilliseconds : Option Nat := none)
     (localTimeoutBufferMilliseconds : Nat :=
@@ -655,7 +684,7 @@ def execute
           heartbeatTimeoutMilliseconds defaultThrottleMilliseconds
           maximumThrottleMilliseconds
         pure (Except.ok (← supervise effects shutdown bodySettled bodyCancellation
-          state sendHeartbeat task heartbeatTimeoutMilliseconds
+          serverCancellation state sendHeartbeat task heartbeatTimeoutMilliseconds
           localTimeoutBufferMilliseconds throttle heartbeatDeadline
           startToCloseDeadline))
       catch _ =>

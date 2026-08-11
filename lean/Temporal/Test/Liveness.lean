@@ -666,6 +666,81 @@ private def testShutdownInterruptsAndJoinsBody : IO Unit := do
   expectEq (← heartbeatCalls.get) 0
     "a shut-down Activity emitted a heartbeat"
 
+/-- A Worker Command cancellation enters through the liveness owner. -/
+private def testServerCommandInterruptsAndJoinsBody : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let serverCancellation ← Temporal.Cancellation.create
+  serverCancellation.cancel
+  let heartbeatCalls ← IO.mkRef (0 : Nat)
+  let observed ← IO.mkRef (none : Option CancellationInfo)
+  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun _ => do
+      heartbeatCalls.modify (· + 1)
+      pure (.ok successfulHeartbeat))
+    (fun _ cancellationInfo cancellation => do
+      cancellation.wait
+      observed.set (← cancellationInfo)
+      bodyExited.resolve (some ())
+      pure (.error "server command"))
+    (serverCancellation := some serverCancellation)
+  let expected : CancellationInfo := { primary := .serverCancelled }
+  match result with
+  | .ok settlement =>
+      expectBodyError settlement.body "server command"
+        "Worker Command cancellation changed the joined body result"
+      expectEq settlement.interruption (some expected)
+        "Worker Command cancellation changed the settlement interruption"
+      expect (!settlement.suppressSettlement)
+        "Worker Command cancellation discarded terminal ownership"
+  | .error error =>
+      fail s!"Worker Command cancellation failed supervision: {repr error}"
+  expect (← bodyExited.isResolved)
+    "Worker Command cancellation returned before the Activity body joined"
+  expectEq (← observed.get) (some expected)
+    "Worker Command cancellation was not visible to the Activity body"
+  expectEq (← heartbeatCalls.get) 0
+    "a command-cancelled Activity emitted an unsolicited heartbeat"
+
+/-- Command cancellation joins an already in-flight heartbeat before eviction. -/
+private def testServerCommandJoinsInFlightHeartbeat : IO Unit := do
+  let shutdown ← Temporal.Cancellation.create
+  let serverCancellation ← Temporal.Cancellation.create
+  let heartbeatExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let observed ← IO.mkRef (none : Option CancellationInfo)
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun details => do
+      expectEq details "in-flight"
+        "the command-racing heartbeat received different details"
+      serverCancellation.cancel
+      IO.sleep 20
+      heartbeatExited.resolve (some ())
+      pure (.ok successfulHeartbeat))
+    (fun record cancellationInfo cancellation => do
+      expect (← record "in-flight")
+        "the owner rejected the command-racing heartbeat"
+      cancellation.wait
+      observed.set (← cancellationInfo)
+      bodyExited.resolve (some ())
+      pure (.error "server command"))
+    (serverCancellation := some serverCancellation)
+  let expected : CancellationInfo := { primary := .serverCancelled }
+  match result with
+  | .ok settlement =>
+      expectBodyError settlement.body "server command"
+        "in-flight Worker Command cancellation changed the body result"
+      expectEq settlement.interruption (some expected)
+        "in-flight Worker Command cancellation changed interruption evidence"
+  | .error error =>
+      fail s!"in-flight Worker Command cancellation failed: {repr error}"
+  expect (← heartbeatExited.isResolved)
+    "Worker Command cancellation abandoned an in-flight heartbeat"
+  expect (← bodyExited.isResolved)
+    "Worker Command cancellation abandoned the Activity body"
+  expectEq (← observed.get) (some expected)
+    "in-flight Worker Command cancellation lost server provenance"
+
 private def testBodyTaskExceptionIsJoinFailure : IO Unit := do
   let shutdown ← Temporal.Cancellation.create
   let result : Except Error (Settlement String String Unit) ← execute shutdown
@@ -719,6 +794,8 @@ def run : IO Unit := do
   testHeartbeatCompletionResetsBufferedTimeout
   testStartToCloseTimeoutInterruptsAndJoinsBody
   testShutdownInterruptsAndJoinsBody
+  testServerCommandInterruptsAndJoinsBody
+  testServerCommandJoinsInFlightHeartbeat
   testBodyTaskExceptionIsJoinFailure
   testPostAllocationExceptionCancelsAndJoinsBody
   IO.println "Temporal activity liveness tests passed"
