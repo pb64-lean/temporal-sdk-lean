@@ -8816,6 +8816,12 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
         version := "test-kernel"
         machine := "x86_64"
       }
+      workerDockerEnvironment := pure true
+      workerEnvironmentVariable := fun name => pure <| match name with
+        | "KUBERNETES_SERVICE_HOST" => some "10.0.0.1"
+        | "AWS_LAMBDA_FUNCTION_NAME" => some "worker-function"
+        | "AWS_LAMBDA_FUNCTION_VERSION" => some "17"
+        | _ => none
       reportWorkerHeartbeatFailure := fun detail => reports.modify (·.push detail)
     }
     (workerHeartbeatsSupported := true)
@@ -8868,7 +8874,12 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
           match environment.platform.bind (·.variant) with
           | some (.linux linux) =>
               linux.version == "6.1-test" &&
-                linux.architecture == .ARCHITECTURE_AMD64
+                linux.architecture == .ARCHITECTURE_AMD64 &&
+                environment.hosting_environments.map (·.type) == #[
+                  .HOSTING_ENVIRONMENT_TYPE_DOCKER,
+                  .HOSTING_ENVIRONMENT_TYPE_K8S,
+                  .HOSTING_ENVIRONMENT_TYPE_AWS_LAMBDA
+                ] && environment.hosting_environments[2]!.version == "17"
           | _ => false)
     "Worker heartbeat changed its identity or SDK envelope"
   expect requests[0]!.worker_heartbeat[0]!.elapsed_since_last_heartbeat.isNone

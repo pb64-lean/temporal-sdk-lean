@@ -968,6 +968,12 @@ structure Effects where
   /-- Operating-system identity sampled for canonical Worker environment visibility. -/
   workerSystemInfo : IO Std.Async.System.OSInfo :=
     Std.Async.System.getSystemInfo
+  /-- Read one hosting-environment marker for Worker visibility. -/
+  workerEnvironmentVariable : String → IO (Option String) :=
+    Std.Async.System.getEnvVar
+  /-- Detect the conventional Docker filesystem marker. -/
+  workerDockerEnvironment : IO Bool :=
+    System.FilePath.pathExists "/.dockerenv"
   /--
   Observation before a configured Workflow poller publishes its readiness.
   Production is inert; deterministic ownership tests may gate one indexed
@@ -5381,6 +5387,44 @@ private def workerPlatform?
     }
   | _ => none
 
+private def workerHostingEnvironments
+    (runtime : Runtime) : IO (Array
+      _root_.temporal.api.worker.v1.EnvironmentInfo.HostingEnvironment) := do
+  let read (name : String) : IO (Option String) :=
+    try runtime.effects.workerEnvironmentVariable name catch _ => pure none
+  let present (name : String) : IO Bool :=
+    return (← read name).any fun value => !value.isEmpty
+  let mut result := #[]
+  if ← (try runtime.effects.workerDockerEnvironment catch _ => pure false) then
+    result := result.push { type := .HOSTING_ENVIRONMENT_TYPE_DOCKER }
+  if ← present "KUBERNETES_SERVICE_HOST" then
+    result := result.push { type := .HOSTING_ENVIRONMENT_TYPE_K8S }
+  if ← present "AWS_LAMBDA_FUNCTION_NAME" then
+    result := result.push {
+      type := .HOSTING_ENVIRONMENT_TYPE_AWS_LAMBDA
+      version := (← read "AWS_LAMBDA_FUNCTION_VERSION").getD ""
+    }
+  if (← present "ECS_CONTAINER_METADATA_URI_V4") ||
+      (← present "ECS_CONTAINER_METADATA_URI") then
+    result := result.push { type := .HOSTING_ENVIRONMENT_TYPE_AWS_ECS }
+  if ← present "K_SERVICE" then
+    result := result.push { type := .HOSTING_ENVIRONMENT_TYPE_GOOGLE_CLOUD_RUN }
+  if ← present "GAE_SERVICE" then
+    result := result.push {
+      type := .HOSTING_ENVIRONMENT_TYPE_GOOGLE_APP_ENGINE
+      version := (← read "GAE_VERSION").getD ""
+    }
+  if ← present "WEBSITE_SITE_NAME" then
+    result := result.push { type := .HOSTING_ENVIRONMENT_TYPE_AZURE_APP_SERVICE }
+  if ← present "FUNCTIONS_EXTENSION_VERSION" then
+    result := result.push {
+      type := .HOSTING_ENVIRONMENT_TYPE_AZURE_FUNCTIONS
+      version := (← read "FUNCTIONS_EXTENSION_VERSION").getD ""
+    }
+  if ← present "CONTAINER_APP_NAME" then
+    result := result.push { type := .HOSTING_ENVIRONMENT_TYPE_AZURE_CONTAINER_APPS }
+  pure result
+
 private def workerHeartbeat
     (runtime : Runtime) (activities : ActivitySupervisor)
     (previousHeartbeatTime : Option _root_.google.protobuf.Timestamp := none)
@@ -5394,6 +5438,7 @@ private def workerHeartbeat
   let platform ← try
       workerPlatform? <$> runtime.effects.workerSystemInfo
     catch _ => pure none
+  let hostingEnvironments ← workerHostingEnvironments runtime
   let activity ← activities.snapshot
   let localActivity := match runtime.localActivityAdmission with
     | none => pure none
@@ -5529,6 +5574,7 @@ private def workerHeartbeat
         type := .RUNTIME_TYPE_NATIVE
         version := Lean.versionString
       }]
+      hosting_environments := hostingEnvironments
       platform
     }
   }
