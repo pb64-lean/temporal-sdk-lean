@@ -126,6 +126,14 @@ abbrev UpdateTaskQueueConfigResponse :=
   Temporal.WorkflowClient.UpdateTaskQueueConfigResponse
 abbrev WorkerConfig := _root_.temporal.api.sdk.v1.WorkerConfig
 abbrev WorkerSelector := _root_.temporal.api.common.v1.WorkerSelector
+abbrev WorkerDeploymentVersionMetadataUpdate :=
+  Temporal.WorkflowClient.UpdateWorkerDeploymentVersionMetadataRequest
+abbrev WorkerDeploymentVersionComputeConfigUpdate :=
+  Temporal.WorkflowClient.UpdateWorkerDeploymentVersionComputeConfigRequest
+abbrev WorkerDeploymentVersionComputeConfigValidation :=
+  Temporal.WorkflowClient.ValidateWorkerDeploymentVersionComputeConfigRequest
+abbrev WorkerDeploymentVersionMetadata :=
+  _root_.temporal.api.deployment.v1.VersionMetadata
 
 inductive Field where
   | temporalNamespace
@@ -3994,6 +4002,103 @@ def deleteWorkerDeployment
       deployment_name := deploymentName
       identity := client.config.identity
     } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.workerDeployment error))
+
+/-- Set the manager to this Client (`none`) or to an explicit identity (`some`). -/
+def setWorkerDeploymentManager
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName : String) (managerIdentity : Option String := none)
+    (conflictToken : ByteArray := ByteArray.empty) : IO (Except Error ByteArray) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  if managerIdentity.any (fun identity =>
+      !identity.isEmpty && !Temporal.Identifiers.isSafeNonBlank identity) then
+    return .error (.invalidField .identity (managerIdentity.getD ""))
+  let newManagerIdentity := match managerIdentity with
+    | some identity => some (.manager_identity identity)
+    | none => some (.self true)
+  match ← client.service.setWorkerDeploymentManager cancellation {
+      «namespace» := client.config.temporalNamespace
+      deployment_name := deploymentName
+      new_manager_identity := newManagerIdentity
+      conflict_token := conflictToken
+      identity := client.config.identity
+    } with
+  | .ok response => pure (.ok response.conflict_token)
+  | .error error => pure (.error (.workerDeployment error))
+
+def updateWorkerDeploymentVersionMetadata
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName buildId : String)
+    (update : WorkerDeploymentVersionMetadataUpdate) :
+    IO (Except Error WorkerDeploymentVersionMetadata) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateWorkerBuildId buildId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let request := { update with
+    «namespace» := client.config.temporalNamespace
+    version := ""
+    deployment_version := some (workerDeploymentVersion deploymentName buildId)
+    identity := client.config.identity
+  }
+  match ← client.service.updateWorkerDeploymentVersionMetadata cancellation request with
+  | .error error => pure (.error (.workerDeployment error))
+  | .ok response =>
+      let some metadata := response.metadata
+        | return .error (.workerDeployment .invalidWorkerDeploymentRequest)
+      pure (.ok metadata)
+
+private def deploymentComputeValidationRequest
+    (client : Client) (deploymentName buildId : String)
+    (update : WorkerDeploymentVersionComputeConfigUpdate) :
+    WorkerDeploymentVersionComputeConfigValidation := {
+  «namespace» := client.config.temporalNamespace
+  deployment_version := some (workerDeploymentVersion deploymentName buildId)
+  compute_config_scaling_groups := update.compute_config_scaling_groups
+  remove_compute_config_scaling_groups := update.remove_compute_config_scaling_groups
+  identity := client.config.identity
+}
+
+def validateWorkerDeploymentVersionComputeConfig
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName buildId : String)
+    (update : WorkerDeploymentVersionComputeConfigUpdate) : IO (Except Error Unit) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateWorkerBuildId buildId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match ← client.service.validateWorkerDeploymentVersionComputeConfig cancellation
+      (deploymentComputeValidationRequest client deploymentName buildId update) with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.workerDeployment error))
+
+def updateWorkerDeploymentVersionComputeConfig
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName buildId : String)
+    (update : WorkerDeploymentVersionComputeConfigUpdate) : IO (Except Error Unit) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateWorkerBuildId buildId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let requestId ← match ← client.nextRequestId with
+    | .ok requestId => pure requestId
+    | .error error => return .error error
+  let request := { update with
+    «namespace» := client.config.temporalNamespace
+    deployment_version := some (workerDeploymentVersion deploymentName buildId)
+    identity := client.config.identity
+    request_id := requestId
+  }
+  match ← client.service.updateWorkerDeploymentVersionComputeConfig cancellation request with
   | .ok () => pure (.ok ())
   | .error error => pure (.error (.workerDeployment error))
 

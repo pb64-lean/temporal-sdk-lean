@@ -151,6 +151,11 @@ ramping routing with the server conflict token; and delete drained versions or
 deployments. Mutating creation calls receive one SDK-generated request ID,
 every operation retains the configured namespace and identity, and deployment
 RPCs participate in the same ordered Client interceptor chain.
+Deployment management also supports conflict-token-fenced manager ownership,
+canonical version metadata mutations, and server-scaled compute configuration.
+Compute configuration can be validated without mutation or applied with one
+SDK-generated idempotency key; both paths preserve generated scaling-group
+updates and removals.
 Batch Operations expose a typed union covering the canonical bulk Workflow
 termination, Signal, cancellation, deletion, reset, and option-update variants,
 plus Activity unpause, reset, option update, cancellation, termination, and

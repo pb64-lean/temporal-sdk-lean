@@ -266,6 +266,18 @@ abbrev deleteWorkerDeploymentVersionMethod : Grpc.MethodName :=
 abbrev deleteWorkerDeploymentMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.DeleteWorkerDeploymentMethod
 
+abbrev setWorkerDeploymentManagerMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.SetWorkerDeploymentManagerMethod
+
+abbrev updateWorkerDeploymentVersionMetadataMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.UpdateWorkerDeploymentVersionMetadataMethod
+
+abbrev updateWorkerDeploymentVersionComputeConfigMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.UpdateWorkerDeploymentVersionComputeConfigMethod
+
+abbrev validateWorkerDeploymentVersionComputeConfigMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ValidateWorkerDeploymentVersionComputeConfigMethod
+
 abbrev taskQueueKindNormal :=
   _root_.temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_NORMAL
 

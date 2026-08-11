@@ -131,6 +131,8 @@ over generated WorkerConfig records, with validated fixed/autoscaling poller
 bounds and Client-owned namespace and identity.
 The Client also manages modern Worker Deployments and versions with canonical
 conflict-token routing and bounded opaque-token pagination.
+It also manages fenced deployment ownership, generated version metadata, and
+validated/idempotent server-scaled compute configuration.
 Workflow handles additionally provide idempotent pause and unpause control with
 exact-run or explicitly current-chain routing.
 They can update mutable running-execution options through typed canonical field

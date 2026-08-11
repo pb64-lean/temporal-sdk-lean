@@ -337,6 +337,18 @@ abbrev DeleteWorkerDeploymentRequest :=
   _root_.temporal.api.workflowservice.v1.DeleteWorkerDeploymentRequest
 abbrev DeleteWorkerDeploymentResponse :=
   _root_.temporal.api.workflowservice.v1.DeleteWorkerDeploymentResponse
+abbrev SetWorkerDeploymentManagerRequest :=
+  _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentManagerRequest
+abbrev SetWorkerDeploymentManagerResponse :=
+  _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentManagerResponse
+abbrev UpdateWorkerDeploymentVersionMetadataRequest :=
+  _root_.temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionMetadataRequest
+abbrev UpdateWorkerDeploymentVersionMetadataResponse :=
+  _root_.temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionMetadataResponse
+abbrev UpdateWorkerDeploymentVersionComputeConfigRequest :=
+  _root_.temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionComputeConfigRequest
+abbrev ValidateWorkerDeploymentVersionComputeConfigRequest :=
+  _root_.temporal.api.workflowservice.v1.ValidateWorkerDeploymentVersionComputeConfigRequest
 abbrev WorkflowExecutionInfo :=
   _root_.temporal.api.workflow.v1.WorkflowExecutionInfo
 abbrev HistoryEvent := _root_.temporal.api.history.v1.HistoryEvent
@@ -1979,6 +1991,56 @@ def deleteWorkerDeployment
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
 
+def setWorkerDeploymentManager
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : SetWorkerDeploymentManagerRequest) :
+    IO (Except Error SetWorkerDeploymentManagerResponse) := do
+  unless validWorkerDeploymentIdentity request.«namespace»
+      request.deployment_name request.identity && request.new_manager_identity.isSome do
+    return .error .invalidWorkerDeploymentRequest
+  invoke client Temporal.Proto.setWorkerDeploymentManagerMethod
+    _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentManagerRequest.encode
+    _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentManagerResponse.decode
+    none (some cancellation) request
+
+def updateWorkerDeploymentVersionMetadata
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : UpdateWorkerDeploymentVersionMetadataRequest) :
+    IO (Except Error UpdateWorkerDeploymentVersionMetadataResponse) := do
+  unless !request.«namespace».isEmpty && !request.identity.isEmpty &&
+      validWorkerDeploymentVersion request.deployment_version do
+    return .error .invalidWorkerDeploymentRequest
+  invoke client Temporal.Proto.updateWorkerDeploymentVersionMetadataMethod
+    _root_.temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionMetadataRequest.encode
+    _root_.temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionMetadataResponse.decode
+    none (some cancellation) request
+
+def updateWorkerDeploymentVersionComputeConfig
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : UpdateWorkerDeploymentVersionComputeConfigRequest) : IO (Except Error Unit) := do
+  unless !request.«namespace».isEmpty && !request.identity.isEmpty &&
+      !request.request_id.isEmpty && validWorkerDeploymentVersion request.deployment_version do
+    return .error .invalidWorkerDeploymentRequest
+  match ← invoke client Temporal.Proto.updateWorkerDeploymentVersionComputeConfigMethod
+      _root_.temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionComputeConfigRequest.encode
+      _root_.temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionComputeConfigResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def validateWorkerDeploymentVersionComputeConfig
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ValidateWorkerDeploymentVersionComputeConfigRequest) : IO (Except Error Unit) := do
+  unless !request.«namespace».isEmpty && !request.identity.isEmpty &&
+      validWorkerDeploymentVersion request.deployment_version do
+    return .error .invalidWorkerDeploymentRequest
+  match ← invoke client Temporal.Proto.validateWorkerDeploymentVersionComputeConfigMethod
+      _root_.temporal.api.workflowservice.v1.ValidateWorkerDeploymentVersionComputeConfigRequest.encode
+      _root_.temporal.api.workflowservice.v1.ValidateWorkerDeploymentVersionComputeConfigResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
 /--
 Query one exact Workflow run, or the current run when the canonical execution
 contains an empty run ID. The caller's cancellation capability owns the unary
@@ -2927,6 +2989,22 @@ structure Service where
     Temporal.Cancellation → DeleteWorkerDeploymentRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  setWorkerDeploymentManager :
+    Temporal.Cancellation → SetWorkerDeploymentManagerRequest →
+      IO (Except Error SetWorkerDeploymentManagerResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  updateWorkerDeploymentVersionMetadata :
+    Temporal.Cancellation → UpdateWorkerDeploymentVersionMetadataRequest →
+      IO (Except Error UpdateWorkerDeploymentVersionMetadataResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  updateWorkerDeploymentVersionComputeConfig :
+    Temporal.Cancellation → UpdateWorkerDeploymentVersionComputeConfigRequest →
+      IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  validateWorkerDeploymentVersionComputeConfig :
+    Temporal.Cancellation → ValidateWorkerDeploymentVersionComputeConfigRequest →
+      IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   query :
     Temporal.Cancellation →
       QueryRequest → IO (Except Error QueryOutcome) :=
@@ -3053,6 +3131,13 @@ def Client.service (client : Client) : Service := {
   deleteWorkerDeploymentVersion :=
     WorkflowClient.deleteWorkerDeploymentVersion client
   deleteWorkerDeployment := WorkflowClient.deleteWorkerDeployment client
+  setWorkerDeploymentManager := WorkflowClient.setWorkerDeploymentManager client
+  updateWorkerDeploymentVersionMetadata :=
+    WorkflowClient.updateWorkerDeploymentVersionMetadata client
+  updateWorkerDeploymentVersionComputeConfig :=
+    WorkflowClient.updateWorkerDeploymentVersionComputeConfig client
+  validateWorkerDeploymentVersionComputeConfig :=
+    WorkflowClient.validateWorkerDeploymentVersionComputeConfig client
   query := WorkflowClient.query client
   updateWorkflowExecution := WorkflowClient.updateWorkflowExecution client
   executeUpdateWithStart := WorkflowClient.executeUpdateWithStart client

@@ -296,6 +296,10 @@ private def testStandaloneActivityCoverage : IO Unit := do
     updateTaskQueueConfig := fun _ _ => pure (.ok {})
     fetchWorkerConfig := fun _ _ => pure (.ok {})
     updateWorkerConfig := fun _ _ => pure (.ok {})
+    setWorkerDeploymentManager := fun _ _ => pure (.ok {})
+    updateWorkerDeploymentVersionMetadata := fun _ _ => pure (.ok {})
+    updateWorkerDeploymentVersionComputeConfig := fun _ _ => pure (.ok ())
+    validateWorkerDeploymentVersionComputeConfig := fun _ _ => pure (.ok ())
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.startActivityExecution cancellation {}).isOk
@@ -384,8 +388,16 @@ private def testStandaloneActivityCoverage : IO Unit := do
     "intercepted Worker config Fetch lost success"
   expect (← service.updateWorkerConfig cancellation {}).isOk
     "intercepted Worker config Update lost success"
+  expect (← service.setWorkerDeploymentManager cancellation {}).isOk
+    "intercepted Worker Deployment manager lost success"
+  expect (← service.updateWorkerDeploymentVersionMetadata cancellation {}).isOk
+    "intercepted Worker Deployment metadata lost success"
+  expect (← service.updateWorkerDeploymentVersionComputeConfig cancellation {}).isOk
+    "intercepted Worker Deployment compute update lost success"
+  expect (← service.validateWorkerDeploymentVersionComputeConfig cancellation {}).isOk
+    "intercepted Worker Deployment compute validation lost success"
   let observed ← events.get
-  expect (observed.size == 86)
+  expect (observed.size == 94)
     "standalone execution calls did not all traverse both interceptor phases"
   for operation in #[
       "startActivityExecution", "describeActivityExecution",
@@ -405,7 +417,10 @@ private def testStandaloneActivityCoverage : IO Unit := do
       "registerNamespace", "describeNamespace", "listNamespaces",
       "updateNamespace", "deprecateNamespace", "describeTaskQueue",
       "listTaskQueuePartitions", "updateTaskQueueConfig", "fetchWorkerConfig",
-      "updateWorkerConfig"] do
+      "updateWorkerConfig", "setWorkerDeploymentManager",
+      "updateWorkerDeploymentVersionMetadata",
+      "updateWorkerDeploymentVersionComputeConfig",
+      "validateWorkerDeploymentVersionComputeConfig"] do
     expect (observed.contains
       s!"trace:before:Temporal.ClientInterceptor.Operation.{operation}")
       s!"standalone Activity operation {operation} bypassed interception"

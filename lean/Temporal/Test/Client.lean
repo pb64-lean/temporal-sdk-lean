@@ -3131,6 +3131,77 @@ private def testWorkerConfigManagement : IO Unit := do
   expect ((← updates.get).size == 1 && (← ids.calls.get) == 0)
     "invalid Worker config reached transport or consumed a request ID"
 
+private def testWorkerDeploymentAdvancedManagement : IO Unit := do
+  let h ← harness [started "unused"]
+  let managers ← IO.mkRef (#[] : Array Temporal.WorkflowClient.SetWorkerDeploymentManagerRequest)
+  let metadata ← IO.mkRef (#[] : Array Temporal.WorkflowClient.UpdateWorkerDeploymentVersionMetadataRequest)
+  let computeUpdates ← IO.mkRef (#[] : Array Temporal.WorkflowClient.UpdateWorkerDeploymentVersionComputeConfigRequest)
+  let computeValidations ← IO.mkRef (#[] : Array Temporal.WorkflowClient.ValidateWorkerDeploymentVersionComputeConfigRequest)
+  let service : Service := {
+    h.service with
+    setWorkerDeploymentManager := fun _ request => do
+      managers.modify (·.push request)
+      pure (.ok { conflict_token := "manager-token".toUTF8 })
+    updateWorkerDeploymentVersionMetadata := fun _ request => do
+      metadata.modify (·.push request)
+      pure (.ok { metadata := some {} })
+    updateWorkerDeploymentVersionComputeConfig := fun _ request => do
+      computeUpdates.modify (·.push request)
+      pure (.ok ())
+    validateWorkerDeploymentVersionComputeConfig := fun _ request => do
+      computeValidations.modify (·.push request)
+      pure (.ok ())
+  }
+  let ids ← generator ["compute-request"]
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error => fail s!"advanced Worker Deployment client failed: {repr error}"
+  let cancellation ← Temporal.Cancellation.create
+  match ← client.setWorkerDeploymentManager cancellation
+      "payments-workers" (some "release-controller") "describe-token".toUTF8 with
+  | .ok token => do
+      expect (token == "manager-token".toUTF8)
+        "Worker Deployment manager lost conflict token"
+  | .error error => fail s!"Worker Deployment manager failed: {repr error}"
+  expect ((← managers.get)[0]?.any fun request =>
+      request.«namespace» == "payments" && request.identity == "lean-client@test" &&
+        request.conflict_token == "describe-token".toUTF8 &&
+        request.new_manager_identity.any (fun
+          | .manager_identity identity => identity == "release-controller"
+          | _ => false))
+    "Worker Deployment manager lost authority, fence, or selection"
+  match ← client.updateWorkerDeploymentVersionMetadata cancellation
+      "payments-workers" "build-1" { remove_entries := #["retired"] } with
+  | .ok _ => pure ()
+  | .error error => fail s!"Worker Deployment metadata update failed: {repr error}"
+  expect ((← metadata.get)[0]?.any fun request =>
+      request.«namespace» == "payments" && request.identity == "lean-client@test" &&
+        request.remove_entries == #["retired"] &&
+        request.deployment_version.any (fun version =>
+          version.deployment_name == "payments-workers" && version.build_id == "build-1"))
+    "Worker Deployment metadata update lost version or generated mutation"
+  let compute : WorkerDeploymentVersionComputeConfigUpdate := {
+    remove_compute_config_scaling_groups := #["legacy"]
+  }
+  match ← client.validateWorkerDeploymentVersionComputeConfig cancellation
+      "payments-workers" "build-1" compute with
+  | .ok () => pure ()
+  | .error error => fail s!"Worker Deployment compute validation failed: {repr error}"
+  expect ((← computeValidations.get)[0]?.any fun request =>
+      request.identity == "lean-client@test" &&
+        request.remove_compute_config_scaling_groups == #["legacy"])
+    "Worker Deployment compute validation changed generated configuration"
+  match ← client.updateWorkerDeploymentVersionComputeConfig cancellation
+      "payments-workers" "build-1" compute with
+  | .ok () => pure ()
+  | .error error => fail s!"Worker Deployment compute update failed: {repr error}"
+  expect ((← computeUpdates.get)[0]?.any fun request =>
+      request.identity == "lean-client@test" && request.request_id == "compute-request" &&
+        request.remove_compute_config_scaling_groups == #["legacy"])
+    "Worker Deployment compute update lost identity, idempotency, or configuration"
+  expect ((← ids.calls.get) == 1)
+    "compute validation consumed an ID or update did not consume exactly one"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -3154,6 +3225,7 @@ def run : IO Unit := do
   testNamespaceManagementLifecycle
   testTaskQueueManagement
   testWorkerConfigManagement
+  testWorkerDeploymentAdvancedManagement
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

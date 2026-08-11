@@ -90,6 +90,10 @@ inductive Operation where
   | createWorkerDeploymentVersion
   | deleteWorkerDeploymentVersion
   | deleteWorkerDeployment
+  | setWorkerDeploymentManager
+  | updateWorkerDeploymentVersionMetadata
+  | updateWorkerDeploymentVersionComputeConfig
+  | validateWorkerDeploymentVersionComputeConfig
   | queryWorkflow
   | updateWorkflow
   | updateWithStartWorkflow
@@ -414,6 +418,18 @@ def intercept
   deleteWorkerDeployment := fun cancellation request =>
     invoke interceptors .deleteWorkerDeployment clientReject
       (service.deleteWorkerDeployment cancellation request)
+  setWorkerDeploymentManager := fun cancellation request =>
+    invoke interceptors .setWorkerDeploymentManager clientReject
+      (service.setWorkerDeploymentManager cancellation request)
+  updateWorkerDeploymentVersionMetadata := fun cancellation request =>
+    invoke interceptors .updateWorkerDeploymentVersionMetadata clientReject
+      (service.updateWorkerDeploymentVersionMetadata cancellation request)
+  updateWorkerDeploymentVersionComputeConfig := fun cancellation request =>
+    invoke interceptors .updateWorkerDeploymentVersionComputeConfig clientReject
+      (service.updateWorkerDeploymentVersionComputeConfig cancellation request)
+  validateWorkerDeploymentVersionComputeConfig := fun cancellation request =>
+    invoke interceptors .validateWorkerDeploymentVersionComputeConfig clientReject
+      (service.validateWorkerDeploymentVersionComputeConfig cancellation request)
   query := fun cancellation request =>
     invoke interceptors .queryWorkflow clientReject
       (service.query cancellation request)

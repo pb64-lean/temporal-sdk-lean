@@ -3561,6 +3561,71 @@ private def testWorkerConfigMethodsUseCanonicalTransport : IO Unit := do
   expectEq (← calls.get) #["fetch:grouping-1", "update:grouping-1"]
     "Worker config methods did not use canonical RPC bindings"
 
+private def testWorkerDeploymentManagementMethodsUseCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect cancellation.isSome "Worker Deployment management RPC lost cancellation"
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes | .error _ => return .error .requestEncoding
+      let response ←
+        if method == Temporal.Proto.setWorkerDeploymentManagerMethod then
+          match _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentManagerRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"manager:{request.deployment_name}")
+              pure (_root_.temporal.api.workflowservice.v1.SetWorkerDeploymentManagerResponse.encode {
+                conflict_token := "manager-token".toUTF8 })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.updateWorkerDeploymentVersionMetadataMethod then
+          match _root_.temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionMetadataRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"metadata:{request.identity}")
+              pure (_root_.temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionMetadataResponse.encode {
+                metadata := some {} })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.updateWorkerDeploymentVersionComputeConfigMethod then
+          match _root_.temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionComputeConfigRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"compute:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.UpdateWorkerDeploymentVersionComputeConfigResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.validateWorkerDeploymentVersionComputeConfigMethod then
+          match _root_.temporal.api.workflowservice.v1.ValidateWorkerDeploymentVersionComputeConfigRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"validate:{request.identity}")
+              pure (_root_.temporal.api.workflowservice.v1.ValidateWorkerDeploymentVersionComputeConfigResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else return .error .requestEncoding
+      match response with
+      | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+      | .error _ => pure (.error .responseDecoding)
+  }
+  let version : _root_.temporal.api.deployment.v1.WorkerDeploymentVersion := {
+    deployment_name := "payments", build_id := "build-1"
+  }
+  let cancellation ← Temporal.Cancellation.create
+  expectClientOk "Worker Deployment manager transport failed" <|
+    WorkflowClient.setWorkerDeploymentManager client cancellation {
+      «namespace» := "default", deployment_name := "payments"
+      new_manager_identity := some (.self true), identity := "client"
+    }
+  expectClientOk "Worker Deployment metadata transport failed" <|
+    WorkflowClient.updateWorkerDeploymentVersionMetadata client cancellation {
+      «namespace» := "default", deployment_version := some version, identity := "client"
+    }
+  expectClientOk "Worker Deployment compute update transport failed" <|
+    WorkflowClient.updateWorkerDeploymentVersionComputeConfig client cancellation {
+      «namespace» := "default", deployment_version := some version
+      identity := "client", request_id := "request-1"
+    }
+  expectClientOk "Worker Deployment compute validation transport failed" <|
+    WorkflowClient.validateWorkerDeploymentVersionComputeConfig client cancellation {
+      «namespace» := "default", deployment_version := some version, identity := "client"
+    }
+  expectEq (← calls.get)
+    #["manager:payments", "metadata:client", "compute:request-1", "validate:client"]
+    "Worker Deployment management methods did not use canonical RPC bindings"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3594,6 +3659,7 @@ def run : IO Unit := do
   testNamespaceMethodsUseCanonicalTransport
   testTaskQueueMethodsUseCanonicalTransport
   testWorkerConfigMethodsUseCanonicalTransport
+  testWorkerDeploymentManagementMethodsUseCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient
