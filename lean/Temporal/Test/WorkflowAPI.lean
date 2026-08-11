@@ -603,6 +603,44 @@ private def testOperationOrdering : IO Unit := do
   expect result.completion.forceCreateNewWorkflowTask
     "explicit quiescence did not request another Workflow Task"
 
+private def typedSearchAttributeWorkflow (_ : Unit) : Workflow Unit := do
+  let tenant ← match Temporal.SearchAttributes.keywordKey "Tenant" with
+    | .ok key => pure key
+    | .error error => Workflow.failMessage s!"typed key failed: {repr error}"
+  let enabled ← match Temporal.SearchAttributes.boolKey "Enabled" with
+    | .ok key => pure key
+    | .error error => Workflow.failMessage s!"typed key failed: {repr error}"
+  let tenantValue ← match tenant.value "tenant-a" with
+    | .ok value => pure value
+    | .error error => Workflow.failMessage s!"typed value failed: {repr error}"
+  Workflow.upsertTypedSearchAttributes #[tenantValue.update, enabled.unset]
+  Workflow.quiesce
+
+private def typedSearchAttributeRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := typedSearchAttributeWorkflow
+}
+
+private def testTypedSearchAttributeWorkflowAPI : IO Unit := do
+  let result ← getOk "typed Search Attribute Workflow failed" <|
+    Engine.run "payments" typedSearchAttributeRegistration.frontend firstTask
+  let some intent := result.completion.intents[0]?
+    | fail "typed Search Attribute Workflow omitted its upsert command"
+  let attributes ← match intent with
+    | Command.Intent.upsertSearchAttributes attributes => pure attributes
+    | _ => fail "typed Search Attribute Workflow emitted the wrong command"
+  let some fields := attributes.search_attributes
+    | fail "typed Search Attribute Workflow omitted its generated message"
+  let some tenant := fields.indexed_fields.get? "Tenant"
+    | fail "typed Search Attribute Workflow omitted its set"
+  let some enabled := fields.indexed_fields.get? "Enabled"
+    | fail "typed Search Attribute Workflow omitted its unset"
+  expect (tenant.metadata.get? "type" == some "Keyword".toUTF8 &&
+      String.fromUTF8? tenant.data == some "\"tenant-a\"" &&
+      Temporal.Payloads.isNullPayload enabled)
+    "typed Search Attribute Workflow changed its set or unset envelopes"
+
 private def invalidMarkerWorkflow (_ : Unit) : Workflow Unit := do
   Workflow.recordMarker {}
 
@@ -5272,6 +5310,7 @@ private def testFiberTaskProcessingErrors : IO Unit := do
 
 def runTests : IO Unit := do
   testOperationOrdering
+  testTypedSearchAttributeWorkflowAPI
   testImmediateCommandValidation
   testDeterministicRandomLanguageAPI
   testSynchronousWorkflowUpdate

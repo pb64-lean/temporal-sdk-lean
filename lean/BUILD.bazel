@@ -17,6 +17,7 @@ lean_library(
         "//lean/Temporal:nexus",
         "//lean/Temporal:payloads",
         "//lean/Temporal:payload_codec",
+        "//lean/Temporal:search_attributes",
         "//lean/Temporal:telemetry",
         "//lean/Temporal/Net:native",
         "//lean/Temporal/Net:posix",

@@ -33,6 +33,13 @@ lean_test(
 )
 
 lean_test(
+    name = "search_attributes_test",
+    srcs = ["SearchAttributes.lean"],
+    deps = ["//lean/Temporal:search_attributes"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "context_propagation_test",
     srcs = ["ContextPropagation.lean"],
     deps = [

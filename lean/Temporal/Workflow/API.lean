@@ -2,6 +2,7 @@ import Temporal.Activity
 import Temporal.Identifiers
 import Temporal.Nexus
 import Temporal.Payloads
+import Temporal.SearchAttributes
 import Temporal.Workflow.CancellationScope
 import Temporal.Workflow.Deterministic
 import Temporal.Workflow.Definition
@@ -461,6 +462,14 @@ def upsertSearchAttributes
     StatefulWorkflow Shared Unit :=
   ⟨fun next =>
     .emit (.emitImmediate (.upsertSearchAttributes attributes)) (next ())⟩
+
+/-- Set or unset typed Search Attributes in deterministic Workflow order. -/
+def upsertTypedSearchAttributes
+    (updates : Array Temporal.SearchAttributes.Update) :
+    StatefulWorkflow Shared Unit :=
+  upsertSearchAttributes {
+    search_attributes := some (Temporal.SearchAttributes.ofUpdates updates)
+  }
 
 def modifyProperties
     (attributes : Command.ModifyWorkflowPropertiesAttributes) :

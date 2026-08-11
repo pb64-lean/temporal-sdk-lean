@@ -95,6 +95,12 @@ the result-anchored handle. `Runtime.eagerWorkflowTaskHandoff` runs transferred
 work through the ordinary supervised Workflow engine and settlement path.
 Supplied Retry Policies require a positive maximum-attempt count so event-1
 reconciliation cannot depend on a cluster-level default.
+`Temporal.SearchAttributes` supplies typed Text, Keyword, Bool, signed Int,
+finite Double, ISO-8601 Datetime, and KeywordList keys. Values encode directly
+to Temporal's generated `SearchAttributes` message with canonical JSON and
+registered-type metadata, and typed reads reject mismatched envelopes. Initial
+attributes exclude unsets by construction; `Workflow.upsertTypedSearchAttributes`
+supports explicit canonical null-envelope removal as well as typed sets.
 Typed Signal-With-Start uses the canonical single RPC with independently
 converted Workflow and Signal inputs. It fixes running-ID conflicts to `USE_EXISTING`,
 closed-ID reuse to `ALLOW_DUPLICATE`, and returns an exact-run handle; ambiguous

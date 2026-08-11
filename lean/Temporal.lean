@@ -18,6 +18,7 @@ import Temporal.Proto.Wire
 import Temporal.Proto.WorkerWire
 import Temporal.Payloads
 import Temporal.PayloadCodec
+import Temporal.SearchAttributes
 import Temporal.Telemetry
 import Temporal.Client.WorkflowClient
 import Temporal.Client.AsyncActivityHandle
@@ -142,6 +143,8 @@ Workflow handles additionally provide idempotent pause and unpause control with
 exact-run or explicitly current-chain routing.
 They can update mutable running-execution options through typed canonical field
 selection while preserving generated option and response records.
+Typed Search Attribute keys cover every indexed value family, canonical
+metadata-checked reads, initial values, and deterministic set/unset upserts.
 They can long-poll configured time-skipping fast-forward outcomes against the
 exact result run with caller cancellation and strict response correlation.
 Exact-run History can be paged or boundedly collected in forward or

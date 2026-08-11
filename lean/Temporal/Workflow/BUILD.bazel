@@ -366,6 +366,7 @@ lean_library(
         "//lean/Temporal:identifiers",
         "//lean/Temporal:nexus",
         "//lean/Temporal:payloads",
+        "//lean/Temporal:search_attributes",
     ],
     strip_module_prefix = "lean",
 )

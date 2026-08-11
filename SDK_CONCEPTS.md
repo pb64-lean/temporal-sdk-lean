@@ -359,6 +359,11 @@ Archived Workflow visibility remains separate from active visibility, matching
 Temporal's canonical service boundary. The Client supports both direct pages
 and bounded collection while preserving generated execution records and opaque
 continuation tokens.
+Typed Search Attribute keys cover every Temporal indexed value family and
+produce the generated canonical message used across Client, Schedule,
+standalone execution, Child, and Continue-As-New options. Reads verify both
+encoding and registered-type metadata; deterministic Workflow upserts support
+typed sets and explicit canonical null-envelope unsets.
 Task Queue discovery uses canonical Describe responses for pollers, backlog
 statistics, deployment routing, and effective configuration, and exposes
 partition ownership without reconstructing the API schema. Configuration
