@@ -350,6 +350,9 @@ losing registration, and resolves already-readable ties by argument order.
 Deterministic channel closure drains existing buffered values before publishing
 closed status, wakes every parked receiver, and turns blocked or future sends
 into ordinary fiber failures rather than scheduler leaks.
+Timed channel receive uses one durable Timer and symmetric waiter retirement:
+delivery cancels and consumes the Timer, while timeout or cancellation removes
+the channel registration before resuming.
 Workflow code can also inspect or await complete settlement of retained
 asynchronous handler lineages, allowing root completion to drain accepted
 Update work deliberately rather than abandoning it implicitly.

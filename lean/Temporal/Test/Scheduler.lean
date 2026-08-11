@@ -206,6 +206,7 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .receiveChannel _ _
   | .tryReceiveChannel _ _
   | .channelLength _ _
+  | .receiveChannelOrTimer _ _ _
   | .receiveFirstChannel _ _
   | .closeChannel _ _
   | .waitCondition _ _ _

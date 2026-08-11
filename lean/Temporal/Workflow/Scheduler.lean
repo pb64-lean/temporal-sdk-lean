@@ -58,6 +58,10 @@ inductive ChannelPoll (Result : Type) where
   | empty
   | closed
 
+inductive ChannelTimerResult (Result : Type) where
+  | channel (result : ChannelReceive Result)
+  | timer (resolution : Activation.TimerResolution)
+
 inductive ChannelSendStatus where
   | sent
   | full
@@ -313,6 +317,9 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | tryReceiveChannel
       (channelId : ChannelId) (resume : ChannelPoll Result → Program)
   | channelLength (channelId : ChannelId) (resume : Nat → Program)
+  | receiveChannelOrTimer
+      (channelId : ChannelId) (seq : OperationSeq)
+      (resume : ChannelTimerResult Result → Program)
   | receiveFirstChannel
       (channelIds : List ChannelId)
       (resume : ChannelId → ChannelReceive Result → Program)
@@ -435,6 +442,9 @@ inductive Step (Program Action Result : Type) where
   | tryReceiveChannel
       (channelId : ChannelId) (resume : ChannelPoll Result → Program)
   | channelLength (channelId : ChannelId) (resume : Nat → Program)
+  | receiveChannelOrTimer
+      (channelId : ChannelId) (seq : OperationSeq)
+      (resume : ChannelTimerResult Result → Program)
   | receiveFirstChannel
       (channelIds : List ChannelId)
       (resume : ChannelId → ChannelReceive Result → Program)
@@ -532,6 +542,8 @@ def toStateful
   | .receiveChannel channelId resume => .receiveChannel channelId resume
   | .tryReceiveChannel channelId resume => .tryReceiveChannel channelId resume
   | .channelLength channelId resume => .channelLength channelId resume
+  | .receiveChannelOrTimer channelId seq resume =>
+      .receiveChannelOrTimer channelId seq resume
   | .receiveFirstChannel channelIds resume =>
       .receiveFirstChannel channelIds resume
   | .closeChannel channelId next => .closeChannel channelId next
@@ -605,6 +617,8 @@ def toStateless :
   | .receiveChannel channelId resume => .receiveChannel channelId resume
   | .tryReceiveChannel channelId resume => .tryReceiveChannel channelId resume
   | .channelLength channelId resume => .channelLength channelId resume
+  | .receiveChannelOrTimer channelId seq resume =>
+      .receiveChannelOrTimer channelId seq resume
   | .receiveFirstChannel channelIds resume =>
       .receiveFirstChannel channelIds resume
   | .closeChannel channelId next => .closeChannel channelId next
@@ -1468,6 +1482,10 @@ private def resolveOperation
             operationWaiters := remaining
             conditionWaiters := scheduler.conditionWaiters.filter fun fiber =>
               fiber.id != waiter.fiberId
+            channels := scheduler.channels.map fun channel => { channel with
+              receivers := channel.receivers.filter fun receiver =>
+                receiver.fiberId != waiter.fiberId
+            }
             resolutions := scheduler.resolutions ++ [{
               seq
               kind := resolutionKind
@@ -1949,6 +1967,8 @@ private def removeChannelReceivers
     receivers := channel.receivers.filter fun receiver =>
       receiver.fiberId != fiberId
   }
+  operationWaiters := scheduler.operationWaiters.filter fun waiter =>
+    waiter.fiberId != fiberId
 }
 
 private def sendChannel
@@ -2534,6 +2554,24 @@ private def applyStatefulStep
       pure (enqueue scheduler {
         fiber with program := resume (channel.values.length + channel.senders.length)
       }, shared, actions)
+  | .receiveChannelOrTimer channelId seq resume => do
+      let some channel := channelState? scheduler channelId
+        | throw (.unknownChannel channelId)
+      if channelReady channel then
+        let scheduler ← receiveChannel scheduler fiber channelId fun result =>
+          resume (.channel result)
+        pure (scheduler, shared, actions)
+      else
+        let scheduler ← registerOperation scheduler fiber.id seq .timer
+          (fun resolution => match resolution with
+            | .timer _ value => some (resume (.timer value))
+            | _ => none)
+        if scheduler.ready.any fun ready => ready.id == fiber.id then
+          pure (scheduler, shared, actions)
+        else
+          let scheduler ← receiveChannel scheduler fiber channelId fun result =>
+            resume (.channel result)
+          pure (scheduler, shared, actions)
   | .receiveFirstChannel channelIds resume => do
       let scheduler ← receiveFirstChannel scheduler fiber channelIds resume
       pure (scheduler, shared, actions)

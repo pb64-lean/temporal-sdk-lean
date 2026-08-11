@@ -6343,6 +6343,121 @@ private def testChannelClose : IO Unit := do
     "receiver closed:cannot send on closed channel 2"
     closedBlockedChannelRegistration
 
+private def timedChannelWorkflow (mode : String) (_ : Unit) : Workflow String := do
+  let channel ← Channel.create stringCodec (if mode == "immediate" then 1 else 0)
+  if mode == "immediate" then Channel.send channel "buffered"
+  if mode == "closed" then Channel.close channel
+  let sender ← if mode == "channel" then
+      Fiber.spawn unitCodec do
+        Workflow.yieldNow
+        Channel.send channel "delivered"
+    else Fiber.spawn unitCodec (pure ())
+  let outcome ← Channel.receiveFor channel { seconds := 10 }
+  let _ ← Fiber.joinOrFail sender
+  let lateSend ← if mode == "timeout" then
+      Channel.trySend channel "late"
+    else pure false
+  let rendered := match outcome with
+    | .value value => s!"value:{value}"
+    | .closed => "closed"
+    | .timedOut => "timedOut"
+    | .canceled => "canceled"
+  pure s!"{rendered}:{lateSend}"
+
+private def timedChannelRegistration (mode : String) : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := timedChannelWorkflow mode
+}
+
+private def testTimedChannelReceive : IO Unit := do
+  let immediate ← getOk "immediate timed Channel receive failed" <|
+    Engine.run "payments" (timedChannelRegistration "immediate").frontend
+      firstTask
+  expect (immediate.completion.intents.map commandKind == #[.terminal] &&
+      immediate.finalStore.timers.isEmpty)
+    "ready timed Channel receive allocated a Timer"
+  expectCompletedString "immediate timed Channel receive"
+    "value:buffered:false" (timedChannelRegistration "immediate")
+  expectCompletedString "closed timed Channel receive"
+    "closed:false" (timedChannelRegistration "closed")
+
+  let channelWin ← getOk "Channel-winning timed receive failed" <|
+    Engine.run "payments" (timedChannelRegistration "channel").frontend
+      firstTask
+  let some channelScheduler := channelWin.finalState.scheduler
+    | fail "Channel-winning timed receive lost its scheduler"
+  expect (channelWin.completion.intents.map commandKind == #[.terminal] &&
+      channelScheduler.operationWaitCount == 0)
+    "Channel-winning timed receive leaked its timeout waiter"
+  expectCompletedString "Channel-winning timed receive"
+    "value:delivered:false" (timedChannelRegistration "channel")
+
+  let timeoutInitial ← getOk "timed Channel receive start failed" <|
+    Engine.run "payments" (timedChannelRegistration "timeout").frontend
+      firstTask
+  match timeoutInitial.completion.intents[0]? with
+  | some (Command.Intent.startTimer attributes) =>
+      expect (attributes.timer_id == "temporal-lean-timer-1")
+        "timed Channel receive changed its durable Timer identity"
+  | _ => fail "timed Channel receive omitted its timeout Timer"
+  let timeoutTask := {
+    task #[
+      workflowStarted,
+      workflowTaskScheduled 2,
+      workflowTaskStarted 3 2 1_700_000_000 7,
+      workflowTaskCompleted 4 2 3,
+      timerStarted 5 4 "temporal-lean-timer-1",
+      timerFired 6 5 "temporal-lean-timer-1",
+      workflowTaskScheduled 7,
+      workflowTaskStarted 8 7 1_700_000_100 8
+    ] 8 with previous_started_event_id := 3
+  }
+  let timeout ← getOk "timed Channel receive replay failed" <|
+    Engine.run "payments" (timedChannelRegistration "timeout").frontend
+      timeoutTask
+  let some timeoutScheduler := timeout.finalState.scheduler
+    | fail "timed Channel receive replay lost its scheduler"
+  expect (timeoutScheduler.operationWaitCount == 0)
+    "Timer-winning Channel receive retained its Timer waiter"
+  let some terminal := timeout.completion.intents.back?
+    | fail "Timer-winning Channel receive omitted completion"
+  match terminal with
+  | .completeWorkflow attributes =>
+      let some payloads := attributes.result
+        | fail "Timer-winning Channel receive omitted result"
+      match stringCodec.decode payloads with
+      | .ok "timedOut:false" => pure ()
+      | .ok value => fail s!"Timer-winning Channel receive returned {value}"
+      | .error error => fail s!"timed Channel result was invalid: {repr error}"
+  | _ => fail "Timer-winning Channel receive selected the wrong terminal"
+
+  let canceledTask := task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    cancellationRequestedAt 3 "timed channel cancellation",
+    workflowTaskStarted 4 2 1_700_000_000 7
+  ] 4
+  let canceled ← getOk "canceled timed Channel receive failed" <|
+    Engine.run "payments" (timedChannelRegistration "canceled").frontend
+      canceledTask
+  let some canceledScheduler := canceled.finalState.scheduler
+    | fail "canceled timed Channel receive lost its scheduler"
+  expect (canceledScheduler.operationWaitCount == 0)
+    "canceled timed Channel receive leaked its race"
+  let some canceledTerminal := canceled.completion.intents.back?
+    | fail "canceled timed Channel receive omitted completion"
+  match canceledTerminal with
+  | .completeWorkflow attributes =>
+      let some payloads := attributes.result
+        | fail "canceled timed Channel receive omitted result"
+      match stringCodec.decode payloads with
+      | .ok "canceled:false" => pure ()
+      | .ok value => fail s!"canceled timed Channel receive returned {value}"
+      | .error error =>
+          fail s!"canceled timed Channel result was invalid: {repr error}"
+  | _ => fail "canceled timed Channel receive selected the wrong terminal"
+
 private def testTypedFibers : IO Unit := do
   let result ← getOk "typed deterministic fibers failed" <|
     Engine.run "payments" fiberRegistration.frontend firstTask
@@ -6726,6 +6841,7 @@ def runTests : IO Unit := do
   testDeterministicChannels
   testChannelReceiveFirst
   testChannelClose
+  testTimedChannelReceive
   testFiberFailureValues
   testFiberTaskProcessingErrors
   IO.println "Temporal public deterministic Workflow API tests passed"

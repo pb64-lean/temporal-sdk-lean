@@ -456,6 +456,9 @@ Closing a channel preserves and drains buffered values, wakes parked receivers
 with an explicit closed result, and resumes blocked senders with a joinable
 application failure. Close-aware `poll`, `receiveOrClosed`, and `trySendStatus`
 distinguish temporary backpressure from terminal closure.
+`Channel.receiveFor` races an empty open channel against one durable Timer,
+returns distinct value, closed, timeout, and cancellation outcomes, and
+deterministically cancels and consumes the losing Timer when delivery wins.
 Queries and Update validators receive read-only snapshots; accepted Update
 handlers and ordinary Workflow code can change the live state through
 deterministic instructions.

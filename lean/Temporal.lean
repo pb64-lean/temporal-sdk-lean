@@ -116,6 +116,8 @@ Pairwise typed channel selection provides stable ready-order ties and removes
 the losing receive registration without consuming its channel.
 Channel closure drains buffered values and exposes explicit closed status while
 waking blocked receivers and converting blocked sends into joinable failures.
+Timed channel receive races delivery against a durable Timer and retires both
+the losing scheduler waiter and its protocol operation deterministically.
 Workflow roots can inspect and await settlement of retained asynchronous
 handler lineages before selecting a terminal result.
 It also exposes exact-run and opaque-task-token asynchronous Activity handles

@@ -172,6 +172,9 @@ inductive Program (Shared : Type := Unit) where
       (resume : Scheduler.ChannelPoll ResultEnvelope → Program Shared)
   | channelLength
       (channelId : Scheduler.ChannelId) (resume : Nat → Program Shared)
+  | receiveChannelOrTimer
+      (channelId : Scheduler.ChannelId) (seq : Activation.OperationSeq)
+      (resume : Scheduler.ChannelTimerResult ResultEnvelope → Program Shared)
   | receiveFirstChannel
       (channelIds : List Scheduler.ChannelId)
       (resume : Scheduler.ChannelId →
@@ -408,6 +411,8 @@ def statefulDriver
     | .tryReceiveChannel channelId resume =>
         .tryReceiveChannel channelId resume
     | .channelLength channelId resume => .channelLength channelId resume
+    | .receiveChannelOrTimer channelId seq resume =>
+        .receiveChannelOrTimer channelId seq resume
     | .receiveFirstChannel channelIds resume =>
         .receiveFirstChannel channelIds resume
     | .closeChannel channelId next => .closeChannel channelId next
@@ -1088,6 +1093,12 @@ inductive Poll (α : Type) where
   | empty
   | closed
 
+inductive TimedReceive (α : Type) where
+  | value (value : α)
+  | closed
+  | timedOut
+  | canceled
+
 /-- Allocate a channel; capacity zero selects rendezvous semantics. -/
 def create
     (codec : Payloads.Codec α) (capacity : Nat := 0) :
@@ -1258,6 +1269,41 @@ def sleepFor
   await handle
 
 end Timer
+
+namespace Channel
+
+/--
+Receive one value or race an empty open channel against a durable Timer. If the
+channel wins, the losing Timer is canceled and consumed before this returns.
+-/
+def receiveFor
+    (handle : Handle α) (duration : Timer.Duration)
+    (cancellationScope : CancellationScope := .inherit) :
+    StatefulWorkflow Shared (TimedReceive α) := do
+  match ← poll handle with
+  | .value value => pure (.value value)
+  | .closed => pure .closed
+  | .empty =>
+      let timer ← Timer.startFor duration cancellationScope
+      let outcome ← ⟨fun next =>
+        .receiveChannelOrTimer handle.id timer.seq next⟩
+      match outcome with
+      | .timer .fired => pure .timedOut
+      | .timer .canceled => pure .canceled
+      | .channel result =>
+          Timer.cancel timer
+          match ← Timer.await timer with
+          | .fired =>
+              ⟨fun _ => .abort (.nondeterminism
+                "channel receive won after its timeout Timer fired")⟩
+          | .canceled =>
+              match result with
+              | .closed => pure .closed
+              | .value result =>
+                  ⟨fun next => decode handle result fun value =>
+                    next (.value value)⟩
+
+end Channel
 
 namespace WorkflowState
 
