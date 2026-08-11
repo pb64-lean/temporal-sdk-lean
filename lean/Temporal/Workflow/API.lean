@@ -128,6 +128,8 @@ inductive Program (Shared : Type := Unit) where
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
       (mutexId : Scheduler.MutexId) (resume : Bool → Program Shared)
+  | mutexLocked
+      (mutexId : Scheduler.MutexId) (resume : Bool → Program Shared)
   | unlockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | handlersFinished (resume : Bool → Program Shared)
   | waitHandlersFinished (next : Program Shared)
@@ -166,6 +168,8 @@ inductive Program (Shared : Type := Unit) where
   | tryReceiveChannel
       (channelId : Scheduler.ChannelId)
       (resume : Scheduler.ChannelPoll ResultEnvelope → Program Shared)
+  | channelLength
+      (channelId : Scheduler.ChannelId) (resume : Nat → Program Shared)
   | receiveFirstChannel
       (channelIds : List Scheduler.ChannelId)
       (resume : Scheduler.ChannelId →
@@ -375,6 +379,7 @@ def statefulDriver
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
+    | .mutexLocked mutexId resume => .mutexLocked mutexId resume
     | .unlockMutex mutexId next => .unlockMutex mutexId next
     | .handlersFinished resume => .handlersFinished resume
     | .waitHandlersFinished next => .waitHandlersFinished next
@@ -399,6 +404,7 @@ def statefulDriver
     | .receiveChannel channelId resume => .receiveChannel channelId resume
     | .tryReceiveChannel channelId resume =>
         .tryReceiveChannel channelId resume
+    | .channelLength channelId resume => .channelLength channelId resume
     | .receiveFirstChannel channelIds resume =>
         .receiveFirstChannel channelIds resume
     | .closeChannel channelId next => .closeChannel channelId next
@@ -942,6 +948,10 @@ def lock (handle : Handle) : StatefulWorkflow Shared Unit :=
 def tryLock (handle : Handle) : StatefulWorkflow Shared Bool :=
   ⟨fun next => .tryLockMutex handle.id next⟩
 
+/-- Observe whether any fiber currently owns the mutex. -/
+def isLocked (handle : Handle) : StatefulWorkflow Shared Bool :=
+  ⟨fun next => .mutexLocked handle.id next⟩
+
 /-- Release a mutex owned by the current fiber. -/
 def unlock (handle : Handle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .unlockMutex handle.id (next ())⟩
@@ -1139,6 +1149,10 @@ def tryReceive (handle : Handle α) : StatefulWorkflow Shared (Option α) :=
     match ← poll handle with
     | .value value => pure (some value)
     | .empty | .closed => pure none
+
+/-- Return buffered values plus blocked sends, matching receive-ready depth. -/
+def length (handle : Handle α) : StatefulWorkflow Shared Nat :=
+  ⟨fun next => .channelLength handle.id next⟩
 
 /--
 Receive from the first of two readable channels. If both are already readable,

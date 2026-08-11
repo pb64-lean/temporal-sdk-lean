@@ -187,6 +187,7 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .allocateMutex _
   | .lockMutex _ _
   | .tryLockMutex _ _
+  | .mutexLocked _ _
   | .unlockMutex _ _
   | .handlersFinished _
   | .waitHandlersFinished _
@@ -203,6 +204,7 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .trySendChannel _ _ _
   | .receiveChannel _ _
   | .tryReceiveChannel _ _
+  | .channelLength _ _
   | .receiveFirstChannel _ _
   | .closeChannel _ _
   | .waitCondition _ _ _

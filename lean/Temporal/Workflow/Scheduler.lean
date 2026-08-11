@@ -281,6 +281,7 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
+  | mutexLocked (mutexId : MutexId) (resume : Bool → Program)
   | unlockMutex (mutexId : MutexId) (next : Program)
   | handlersFinished (resume : Bool → Program)
   | waitHandlersFinished (next : Program)
@@ -310,6 +311,7 @@ inductive StatefulStep (Program Action Result Shared : Type) where
       (channelId : ChannelId) (resume : ChannelReceive Result → Program)
   | tryReceiveChannel
       (channelId : ChannelId) (resume : ChannelPoll Result → Program)
+  | channelLength (channelId : ChannelId) (resume : Nat → Program)
   | receiveFirstChannel
       (channelIds : List ChannelId)
       (resume : ChannelId → ChannelReceive Result → Program)
@@ -400,6 +402,7 @@ inductive Step (Program Action Result : Type) where
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
+  | mutexLocked (mutexId : MutexId) (resume : Bool → Program)
   | unlockMutex (mutexId : MutexId) (next : Program)
   | handlersFinished (resume : Bool → Program)
   | waitHandlersFinished (next : Program)
@@ -429,6 +432,7 @@ inductive Step (Program Action Result : Type) where
       (channelId : ChannelId) (resume : ChannelReceive Result → Program)
   | tryReceiveChannel
       (channelId : ChannelId) (resume : ChannelPoll Result → Program)
+  | channelLength (channelId : ChannelId) (resume : Nat → Program)
   | receiveFirstChannel
       (channelIds : List ChannelId)
       (resume : ChannelId → ChannelReceive Result → Program)
@@ -500,6 +504,7 @@ def toStateful
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
+  | .mutexLocked mutexId resume => .mutexLocked mutexId resume
   | .unlockMutex mutexId next => .unlockMutex mutexId next
   | .handlersFinished resume => .handlersFinished resume
   | .waitHandlersFinished next => .waitHandlersFinished next
@@ -523,6 +528,7 @@ def toStateful
       .trySendChannel channelId value resume
   | .receiveChannel channelId resume => .receiveChannel channelId resume
   | .tryReceiveChannel channelId resume => .tryReceiveChannel channelId resume
+  | .channelLength channelId resume => .channelLength channelId resume
   | .receiveFirstChannel channelIds resume =>
       .receiveFirstChannel channelIds resume
   | .closeChannel channelId next => .closeChannel channelId next
@@ -570,6 +576,7 @@ def toStateless :
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
+  | .mutexLocked mutexId resume => .mutexLocked mutexId resume
   | .unlockMutex mutexId next => .unlockMutex mutexId next
   | .handlersFinished resume => .handlersFinished resume
   | .waitHandlersFinished next => .waitHandlersFinished next
@@ -593,6 +600,7 @@ def toStateless :
       .trySendChannel channelId value resume
   | .receiveChannel channelId resume => .receiveChannel channelId resume
   | .tryReceiveChannel channelId resume => .tryReceiveChannel channelId resume
+  | .channelLength channelId resume => .channelLength channelId resume
   | .receiveFirstChannel channelIds resume =>
       .receiveFirstChannel channelIds resume
   | .closeChannel channelId next => .closeChannel channelId next
@@ -2419,6 +2427,12 @@ private def applyStatefulStep
   | .tryLockMutex mutexId resume => do
       let scheduler ← tryLockMutex scheduler fiber mutexId resume
       pure (scheduler, shared, actions)
+  | .mutexLocked mutexId resume => do
+      let some mutex := mutexState? scheduler mutexId
+        | throw (.unknownMutex mutexId)
+      pure (enqueue scheduler {
+        fiber with program := resume mutex.owner.isSome
+      }, shared, actions)
   | .unlockMutex mutexId next => do
       let scheduler ← unlockMutex scheduler fiber mutexId next
       pure (scheduler, shared, actions)
@@ -2502,6 +2516,12 @@ private def applyStatefulStep
   | .tryReceiveChannel channelId resume => do
       let scheduler ← tryReceiveChannel scheduler fiber channelId resume
       pure (scheduler, shared, actions)
+  | .channelLength channelId resume => do
+      let some channel := channelState? scheduler channelId
+        | throw (.unknownChannel channelId)
+      pure (enqueue scheduler {
+        fiber with program := resume (channel.values.length + channel.senders.length)
+      }, shared, actions)
   | .receiveFirstChannel channelIds resume => do
       let scheduler ← receiveFirstChannel scheduler fiber channelIds resume
       pure (scheduler, shared, actions)

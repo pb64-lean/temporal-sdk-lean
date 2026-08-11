@@ -430,7 +430,8 @@ when both are already complete, preserves failures as typed exit values, and
 leaves the unselected handle independently joinable.
 Scheduler-owned `Mutex` values provide Workflow-safe mutual exclusion without
 host threads or locks. Acquisitions queue FIFO, `tryLock` never parks, misuse
-fails deterministic task processing, and a terminating owner hands the mutex
+fails deterministic task processing, `isLocked` observes current ownership,
+and a terminating owner hands the mutex
 to its oldest waiter so failed child fibers cannot orphan it.
 Weighted `Semaphore` values provide deterministic bounded concurrency. Permit
 requests are positive and capacity-bounded, queued requests cannot be bypassed
@@ -444,7 +445,8 @@ deterministic task processing.
 Codec-backed `Channel` values carry typed streams between Workflow fibers.
 Capacity zero uses synchronous rendezvous; positive capacities provide bounded
 FIFO buffering and sender backpressure. `trySend` and `tryReceive` expose the
-same ordering without parking, and malformed values fail task processing.
+same ordering without parking, while `length` counts buffered values plus
+blocked sends. Malformed values fail task processing.
 `Channel.receiveFirst` waits on two heterogeneous channels, removes the losing
 registration when one becomes readable, and uses left argument order when both
 are already ready without consuming the loser.

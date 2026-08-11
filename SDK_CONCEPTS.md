@@ -330,7 +330,8 @@ children are already complete, application failures remain values, and the
 unselected child is neither canceled nor consumed.
 Workflow-safe mutexes are scheduler state rather than host synchronization:
 they use deterministic FIFO handoff, support nonblocking acquisition, reject
-reentrant or non-owner misuse, and release ownership when a fiber terminates.
+reentrant or non-owner misuse, expose replay-stable ownership state, and
+release ownership when a fiber terminates.
 Weighted Workflow semaphores add deterministic bounded admission with strict
 FIFO non-barging, nonblocking probes, owner-checked release, and automatic
 permit reclamation when an owning fiber terminates.
@@ -340,7 +341,8 @@ zero-delta or underflow misuse rather than corrupting the counter. Managed
 spawns register atomically and settle exactly once on success or failure.
 Typed Workflow channels use scheduler-owned FIFO queues and payload codecs,
 with zero-capacity rendezvous, bounded buffering, backpressure, and nonblocking
-send/receive probes. No host queue or thread synchronization participates.
+send/receive probes. Their observable length includes buffered values and
+blocked sends. No host queue or thread synchronization participates.
 Pairwise typed receive selection parks one fiber on two channels, retires the
 losing registration, and resolves already-readable ties by argument order.
 Deterministic channel closure drains existing buffered values before publishing

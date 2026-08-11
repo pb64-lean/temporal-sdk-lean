@@ -101,14 +101,16 @@ Deterministic Workflow concurrency includes typed child fibers and pairwise
 first-completion selection with stable tie breaking and independently joinable
 losers.
 Scheduler-owned Workflow mutexes provide FIFO acquisition, nonblocking probes,
-owner validation, and failure-safe handoff without host synchronization.
+replay-stable ownership inspection, owner validation, and failure-safe handoff
+without host synchronization.
 Weighted Workflow semaphores provide FIFO non-barging admission, nonblocking
 probes, owner-checked release, and failure-safe permit reclamation.
 Deterministic Workflow wait groups coordinate dynamically sized fiber work,
 wake every zero-count waiter, automatically settle managed child fibers on
 success or failure, and reject invalid counter transitions.
 Typed Workflow channels provide FIFO rendezvous or bounded buffering with
-deterministic backpressure and nonblocking send/receive probes.
+deterministic backpressure, queue-depth inspection, and nonblocking
+send/receive probes.
 Pairwise typed channel selection provides stable ready-order ties and removes
 the losing receive registration without consuming its channel.
 Channel closure drains buffered values and exposes explicit closed status while

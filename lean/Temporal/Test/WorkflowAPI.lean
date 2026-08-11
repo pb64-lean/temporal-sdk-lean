@@ -5959,7 +5959,9 @@ private def mutexOrderWorkflow : StatefulWorkflowStart (List String) String := {
   state := []
   workflow := do
     let mutex ← Mutex.create
+    let initiallyLocked ← Mutex.isLocked mutex
     Mutex.lock mutex
+    let owned ← Mutex.isLocked mutex
     let first ← Fiber.spawn unitCodec do
       Mutex.lock mutex
       WorkflowState.modify (· ++ ["first"])
@@ -5974,8 +5976,9 @@ private def mutexOrderWorkflow : StatefulWorkflowStart (List String) String := {
     let _ ← Fiber.joinOrFail second
     let free ← Mutex.tryLock mutex
     Mutex.unlock mutex
+    let released ← Mutex.isLocked mutex
     let order ← WorkflowState.get
-    pure s!"{busy}:{free}:{String.intercalate ":" order}"
+    pure s!"{initiallyLocked}:{owned}:{released}:{busy}:{free}:{String.intercalate ":" order}"
 }
 
 private def mutexOwnerFailureWorkflow : StatefulWorkflowStart Bool String := {
@@ -6030,7 +6033,7 @@ private def expectStatefulCompletedString {State : Type}
 
 private def testDeterministicMutex : IO Unit := do
   expectStatefulCompletedString "deterministic mutex FIFO"
-    "false:true:first:second" mutexOrderRegistration.frontend
+    "false:true:false:false:true:first:second" mutexOrderRegistration.frontend
   expectStatefulCompletedString "mutex owner failure handoff"
     "owner failed:waiter acquired" mutexOwnerFailureRegistration.frontend
 
@@ -6188,14 +6191,18 @@ private def bufferedChannelWorkflow (_ : Unit) : Workflow String := do
   let channel ← Channel.create stringCodec 2
   Channel.send channel "first"
   Channel.send channel "second"
+  let buffered ← Channel.length channel
   let full ← Channel.trySend channel "barged"
   let sender ← Fiber.spawn unitCodec (Channel.send channel "third")
+  let withBlockedSender ← Channel.length channel
   let first ← Channel.receive channel
+  let afterReceive ← Channel.length channel
   let _ ← Fiber.joinOrFail sender
   let second ← Channel.receive channel
   let third ← Channel.receive channel
+  let drained ← Channel.length channel
   let empty ← Channel.tryReceive channel
-  pure s!"{full}:{first}:{second}:{third}:{empty.isNone}"
+  pure s!"{buffered}:{withBlockedSender}:{afterReceive}:{drained}:{full}:{first}:{second}:{third}:{empty.isNone}"
 
 private def rendezvousChannelRegistration : Registered Unit String := {
   inputCodec := unitCodec
@@ -6212,7 +6219,8 @@ private def bufferedChannelRegistration : Registered Unit String := {
 private def testDeterministicChannels : IO Unit := do
   expectCompletedString "rendezvous channel" "true:false:true:ready"
     rendezvousChannelRegistration
-  expectCompletedString "buffered channel" "false:first:second:third:true"
+  expectCompletedString "buffered channel"
+    "2:3:2:0:false:first:second:third:true"
     bufferedChannelRegistration
 
 private def selectedRendezvousChannelWorkflow (_ : Unit) : Workflow String := do
