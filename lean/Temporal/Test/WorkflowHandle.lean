@@ -73,6 +73,8 @@ private def completedPage (value : String) :
 private structure Captured where
   requests : Array Temporal.WorkflowClient.HistoryRequest := #[]
   cancellations : Array Temporal.Cancellation := #[]
+  reverseRequests : Array Temporal.WorkflowClient.ReverseHistoryRequest := #[]
+  reverseCancellations : Array Temporal.Cancellation := #[]
   signals : Array Temporal.WorkflowClient.SignalRequest := #[]
   cancelRequests : Array Temporal.WorkflowClient.CancelRequest := #[]
   terminations : Array Temporal.WorkflowClient.TerminateRequest := #[]
@@ -94,6 +96,9 @@ private structure Harness where
   historyPages : IO.Ref
     (List (Except Temporal.WorkflowClient.Error
       Temporal.WorkflowClient.HistoryPage))
+  reverseHistoryPages : IO.Ref
+    (List (Except Temporal.WorkflowClient.Error
+      Temporal.WorkflowClient.ReverseHistoryPage))
 
 private def Harness.service (harness : Harness) :
     Temporal.WorkflowClient.Service := {
@@ -176,6 +181,17 @@ private def Harness.service (harness : Harness) :
     | page :: rest =>
         harness.historyPages.set rest
         pure page
+  getReverseHistoryPage := fun cancellation request => do
+    harness.captured.modify fun captured => {
+      captured with
+      reverseRequests := captured.reverseRequests.push request
+      reverseCancellations := captured.reverseCancellations.push cancellation
+    }
+    match ← harness.reverseHistoryPages.get with
+    | [] => fail "fake reverse-history service ran out of pages"
+    | page :: rest =>
+        harness.reverseHistoryPages.set rest
+        pure page
 }
 
 private def harness
@@ -185,12 +201,16 @@ private def harness
         Temporal.WorkflowClient.QueryOutcome) := [])
     (historyPages :
       List (Except Temporal.WorkflowClient.Error
-        Temporal.WorkflowClient.HistoryPage) := []) : IO Harness := do
+        Temporal.WorkflowClient.HistoryPage) := [])
+    (reverseHistoryPages :
+      List (Except Temporal.WorkflowClient.Error
+        Temporal.WorkflowClient.ReverseHistoryPage) := []) : IO Harness := do
   pure {
     captured := ← IO.mkRef {}
     pages := ← IO.mkRef pages
     queryOutcomes := ← IO.mkRef queryOutcomes
     historyPages := ← IO.mkRef historyPages
+    reverseHistoryPages := ← IO.mkRef reverseHistoryPages
   }
 
 private def expectCompleted
@@ -323,6 +343,67 @@ private def testFullHistoryPagination : IO Unit := do
   | .ok _ => fail "zero History page bound was accepted"
   expect ((← invalid.captured.get).requests.isEmpty)
     "invalid History collection issued a service call"
+
+private def testReverseHistoryPagination : IO Unit := do
+  let token := ByteArray.mk #[9, 8, 7]
+  let newest : Temporal.WorkflowClient.HistoryEvent := { event_id := 20 }
+  let older : Temporal.WorkflowClient.HistoryEvent := { event_id := 19 }
+  let h ← harness [] [] [] [
+    .ok { events := #[newest], nextPageToken := token },
+    .ok { events := #[older], nextPageToken := ByteArray.empty },
+  ]
+  let handle : Handle String :=
+    Handle.ofService h.service (← identity) stringCodec
+  let cancellation ← Temporal.Cancellation.create
+  let events ← match ← handle.fetchReverseHistory cancellation {
+      pageSize := 11
+      maximumPages := 2
+    } with
+    | .ok events => pure events
+    | .error error => fail s!"reverse History collection failed: {repr error}"
+  expect (events.map (·.event_id) == #[20, 19])
+    "reverse History collection changed newest-to-oldest order"
+  let captured ← h.captured.get
+  expect (captured.reverseRequests.size == 2 &&
+      captured.reverseRequests.map (·.next_page_token) ==
+        #[ByteArray.empty, token])
+    "reverse History changed continuation-token flow"
+  for request in captured.reverseRequests do
+    expect (request.maximum_page_size == 11 &&
+        request.execution.any fun execution =>
+          execution.workflow_id == "workflow-1" &&
+            execution.run_id == "run-1")
+      "reverse History changed its exact canonical selector"
+  for observed in captured.reverseCancellations do
+    expect (← Temporal.Cancellation.same observed cancellation)
+      "reverse History substituted the caller cancellation"
+
+  let bounded ← harness [] [] [] [
+    .ok { events := #[newest], nextPageToken := token },
+  ]
+  let boundedHandle : Handle String :=
+    Handle.ofService bounded.service (← identity) stringCodec
+  match ← boundedHandle.fetchReverseHistory (← Temporal.Cancellation.create) {
+      maximumPages := 1 } with
+  | .error (.historyPageLimitExceeded 1) => pure ()
+  | .error error => fail s!"reverse History page bound returned {repr error}"
+  | .ok _ => fail "reverse History accepted an unfinished page token"
+
+  let invalid ← harness []
+  let invalidHandle : Handle String :=
+    Handle.ofService invalid.service (← identity) stringCodec
+  match ← invalidHandle.fetchReverseHistory (← Temporal.Cancellation.create) {
+      pageSize := 0 } with
+  | .error (.invalidHistoryPageSize 0) => pure ()
+  | .error error => fail s!"zero reverse History page size returned {repr error}"
+  | .ok _ => fail "zero reverse History page size was accepted"
+  match ← invalidHandle.fetchReverseHistory (← Temporal.Cancellation.create) {
+      maximumPages := 0 } with
+  | .error (.invalidHistoryPageLimit 0) => pure ()
+  | .error error => fail s!"zero reverse History bound returned {repr error}"
+  | .ok _ => fail "zero reverse History page bound was accepted"
+  expect ((← invalid.captured.get).reverseRequests.isEmpty)
+    "invalid reverse History collection issued a service call"
 
 private def continuedPage (runId : String) :
     Temporal.WorkflowClient.ClosePage := {
@@ -1088,6 +1169,7 @@ def run : IO Unit := do
   testIdentityRefinement
   testPaginationAndCancellation
   testFullHistoryPagination
+  testReverseHistoryPagination
   testContinueAsNew
   testLinkedRunsAndCycles
   testEmptyCompletedResult

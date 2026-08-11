@@ -119,6 +119,10 @@ abbrev HistoryRequest :=
   _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest
 abbrev HistoryResponse :=
   _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse
+abbrev ReverseHistoryRequest :=
+  _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryReverseRequest
+abbrev ReverseHistoryResponse :=
+  _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryReverseResponse
 abbrev ListRequest :=
   _root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest
 abbrev ListResponse :=
@@ -1445,6 +1449,11 @@ structure HistoryPage where
   events : Array HistoryEvent
   nextPageToken : ByteArray
 
+/-- One canonical reverse-ordered Workflow History page. -/
+structure ReverseHistoryPage where
+  events : Array HistoryEvent
+  nextPageToken : ByteArray
+
 /--
 Normalize the two mutually-exclusive history response encodings. `DataBlob`
 describes protobuf serialization only; compression, when used by a transport,
@@ -1496,6 +1505,26 @@ def getHistoryPage
   | .error error => pure (.error error)
   | .ok normalized => pure (.ok {
       events := normalized.events
+      nextPageToken := response.next_page_token
+    })
+
+/--
+Fetch one reverse-ordered Workflow History page. Unlike the forward endpoint,
+the canonical reverse response has no raw-history alternative.
+-/
+def getReverseHistoryPage
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : ReverseHistoryRequest) :
+    IO (Except Error ReverseHistoryPage) := do
+  match ← invoke client
+      Temporal.Proto.getWorkflowExecutionHistoryReverseMethod
+      _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryReverseRequest.encode
+      _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryReverseResponse.decode
+      none (some cancellation) request with
+  | .error error => pure (.error error)
+  | .ok response => pure (.ok {
+      events := response.history.map (·.events) |>.getD #[]
       nextPageToken := response.next_page_token
     })
 
@@ -1783,6 +1812,10 @@ structure Service where
     Temporal.Cancellation →
       HistoryRequest → IO (Except Error HistoryPage) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  getReverseHistoryPage :
+    Temporal.Cancellation →
+      ReverseHistoryRequest → IO (Except Error ReverseHistoryPage) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
 
 def Client.service (client : Client) : Service := {
   start := WorkflowClient.start client
@@ -1825,6 +1858,7 @@ def Client.service (client : Client) : Service := {
     WorkflowClient.pollWorkflowExecutionUpdate client
   getClosePage := WorkflowClient.getClosePage client
   getHistoryPage := WorkflowClient.getHistoryPage client
+  getReverseHistoryPage := WorkflowClient.getReverseHistoryPage client
 }
 
 /--

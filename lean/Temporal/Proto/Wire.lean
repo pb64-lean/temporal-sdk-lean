@@ -80,6 +80,9 @@ abbrev executeMultiOperationMethod : Grpc.MethodName :=
 abbrev getWorkflowExecutionHistoryMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.GetWorkflowExecutionHistoryMethod
 
+abbrev getWorkflowExecutionHistoryReverseMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.GetWorkflowExecutionHistoryReverseMethod
+
 abbrev listWorkflowExecutionsMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.ListWorkflowExecutionsMethod
 

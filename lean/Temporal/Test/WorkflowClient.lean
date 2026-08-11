@@ -55,6 +55,7 @@ private structure Captured where
   queries : Array QueryRequest := #[]
   queryCancellations : Array Temporal.Cancellation := #[]
   histories : Array HistoryRequest := #[]
+  reverseHistories : Array ReverseHistoryRequest := #[]
 
 private structure Harness where
   captured : IO.Ref Captured
@@ -67,6 +68,7 @@ private structure Harness where
   countResponse : IO.Ref CountResponse
   queryResponse : IO.Ref QueryResponse
   historyResponse : IO.Ref HistoryResponse
+  reverseHistoryResponse : IO.Ref ReverseHistoryResponse
 
 private structure UpdateWithStartCaptured where
   calls : Array CallShape := #[]
@@ -321,6 +323,23 @@ private def Harness.client (h : Harness) : Client :=
                 (_root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode
                   (← h.historyResponse.get))
                 |>.mapError fun _ => .responseDecoding
+        else if method ==
+            Temporal.Proto.getWorkflowExecutionHistoryReverseMethod then
+          match
+              _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryReverseRequest.decode
+                encodedRequest with
+          | .error _ => pure (Except.error .requestEncoding)
+          | .ok decoded => do
+              h.captured.modify fun state =>
+                { state with
+                  reverseHistories := state.reverseHistories.push decoded }
+              match cancellation with
+              | some signal => Temporal.Cancellation.cancel signal
+              | none => pure ()
+              pure <|
+                (_root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryReverseResponse.encode
+                  (← h.reverseHistoryResponse.get))
+                |>.mapError fun _ => .responseDecoding
         else
           pure (Except.error .actionFailed)
       match response with
@@ -358,6 +377,7 @@ private def harness : IO Harness := do
     }
   } : DescribeResponse)
   let historyResponse ← IO.mkRef ({} : HistoryResponse)
+  let reverseHistoryResponse ← IO.mkRef ({} : ReverseHistoryResponse)
   let listResponse ← IO.mkRef ({} : ListResponse)
   let countResponse ← IO.mkRef ({} : CountResponse)
   let queryResponse ← IO.mkRef ({
@@ -374,6 +394,7 @@ private def harness : IO Harness := do
     countResponse
     queryResponse
     historyResponse
+    reverseHistoryResponse
   }
 
 private def updateWithStartHarness
@@ -1266,6 +1287,51 @@ private def testFullHistoryPageNormalization : IO Unit := do
     "full History page changed its transport policy or call count"
   expect ((← encodeHistory captured.histories[0]!) == (← encodeHistory request))
     "full History page changed the canonical request"
+
+private def testReverseHistoryPageTransport : IO Unit := do
+  let h ← harness
+  let nextToken := ByteArray.mk #[6, 5, 4]
+  h.reverseHistoryResponse.set {
+    history := some { events := #[
+      { event_id := 9 }, { event_id := 8 }
+    ] }
+    next_page_token := nextToken
+  }
+  let cancellation ← Temporal.Cancellation.create
+  let request : ReverseHistoryRequest := {
+    «namespace» := "default"
+    execution := some {
+      workflow_id := "workflow-reverse"
+      run_id := "run-reverse"
+    }
+    maximum_page_size := 27
+    next_page_token := ByteArray.mk #[1, 2]
+  }
+  let page ← match ← WorkflowClient.getReverseHistoryPage
+      (Harness.client h) cancellation request with
+    | .ok page => pure page
+    | .error error => fail s!"reverse History page failed: {repr error}"
+  expect (page.events.map (·.event_id) == #[9, 8] &&
+      page.nextPageToken == nextToken)
+    "reverse History changed canonical event or token order"
+  expect (← cancellation.isCancelled)
+    "reverse History lost the caller cancellation capability"
+  let captured ← h.captured.get
+  expect (captured.calls == #[{
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistoryReverse"
+      deadlineSeconds := none
+      cancellation := true
+    }] && captured.reverseHistories.size == 1)
+    "reverse History changed its transport policy or call count"
+  let observed := captured.reverseHistories[0]!
+  expect (observed.«namespace» == "default" &&
+      observed.maximum_page_size == 27 &&
+      observed.next_page_token == ByteArray.mk #[1, 2] &&
+      observed.execution.any fun execution =>
+        execution.workflow_id == "workflow-reverse" &&
+          execution.run_id == "run-reverse")
+    "reverse History changed the canonical request"
 
 private def testCancellableStartFailureParity : IO Unit := do
   let h ← harness
@@ -2834,6 +2900,7 @@ def run : IO Unit := do
   testStartOwnershipEvidence
   testCancellableStartCapability
   testFullHistoryPageNormalization
+  testReverseHistoryPageTransport
   testCancellableStartFailureParity
   testSignalWithStartTransportAndResponse
   testSignalWithStartErrors

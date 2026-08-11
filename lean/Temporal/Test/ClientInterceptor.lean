@@ -141,14 +141,22 @@ private def testHistoryPageCoverage : IO Unit := do
       events := #[]
       nextPageToken := ByteArray.empty
     })
+    getReverseHistoryPage := fun _ _ => pure (.ok {
+      events := #[]
+      nextPageToken := ByteArray.empty
+    })
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.getHistoryPage cancellation {}).isOk
     "intercepted full History page lost success"
+  expect (← service.getReverseHistoryPage cancellation {}).isOk
+    "intercepted reverse History page lost success"
   expect ((← events.get) == #[
       "trace:before:Temporal.ClientInterceptor.Operation.getWorkflowHistoryPage",
       "trace:after:Temporal.ClientInterceptor.Operation.getWorkflowHistoryPage:Temporal.ClientInterceptor.Outcome.succeeded",
-    ]) "full History page did not traverse the Client interceptor chain"
+      "trace:before:Temporal.ClientInterceptor.Operation.getWorkflowReverseHistoryPage",
+      "trace:after:Temporal.ClientInterceptor.Operation.getWorkflowReverseHistoryPage:Temporal.ClientInterceptor.Outcome.succeeded",
+    ]) "History pages did not traverse the Client interceptor chain"
 
 private def testDeleteCoverage : IO Unit := do
   let starts ← IO.mkRef 0

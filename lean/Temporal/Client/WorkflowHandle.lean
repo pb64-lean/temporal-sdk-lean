@@ -138,6 +138,16 @@ structure HistoryOptions extends HistoryPageOptions where
   maximumPages : Nat := 10_000
 deriving BEq, DecidableEq, Repr
 
+/-- Bounds for one canonical reverse-ordered Workflow History page. -/
+structure ReverseHistoryPageOptions where
+  pageSize : Nat := 1000
+deriving BEq, DecidableEq, Repr
+
+/-- Bounds for collecting reverse-ordered canonical Workflow History. -/
+structure ReverseHistoryOptions extends ReverseHistoryPageOptions where
+  maximumPages : Nat := 10_000
+deriving BEq, DecidableEq, Repr
+
 /-- Server-side state under which a Workflow Query should be rejected. -/
 inductive QueryRejectCondition where
   /-- Never reject solely because the exact run has closed. -/
@@ -940,6 +950,68 @@ def fetchHistory
   match historyPageSize options.pageSize with
   | .error error => pure (.error error)
   | .ok _ => handle.fetchHistoryFrom cancellation options 0 ByteArray.empty #[]
+
+private def reverseHistoryRequest
+    (handle : Handle Result) (nextPageToken : ByteArray)
+    (options : ReverseHistoryPageOptions) :
+    Except Error Temporal.WorkflowClient.ReverseHistoryRequest := do
+  pure {
+    «namespace» := handle.identity.temporalNamespace
+    execution := some {
+      workflow_id := handle.identity.workflowId
+      run_id := handle.identity.runId
+    }
+    maximum_page_size := ← historyPageSize options.pageSize
+    next_page_token := nextPageToken
+  }
+
+/-- Fetch one newest-to-oldest page from this handle's exact result run. -/
+def fetchReverseHistoryPage
+    (handle : Handle Result)
+    (cancellation : Temporal.Cancellation)
+    (nextPageToken : ByteArray := ByteArray.empty)
+    (options : ReverseHistoryPageOptions := {}) :
+    IO (Except Error Temporal.WorkflowClient.ReverseHistoryPage) := do
+  let request ← match handle.reverseHistoryRequest nextPageToken options with
+    | .ok request => pure request
+    | .error error => return .error error
+  match ← handle.service.getReverseHistoryPage cancellation request with
+  | .ok page => pure (.ok page)
+  | .error error => pure (.error (.client error))
+
+private partial def fetchReverseHistoryFrom
+    (handle : Handle Result)
+    (cancellation : Temporal.Cancellation)
+    (options : ReverseHistoryOptions)
+    (pageNumber : Nat)
+    (nextPageToken : ByteArray)
+    (events : Array Temporal.WorkflowClient.HistoryEvent) :
+    IO (Except Error (Array Temporal.WorkflowClient.HistoryEvent)) := do
+  if pageNumber >= options.maximumPages then
+    return .error (.historyPageLimitExceeded options.maximumPages)
+  match ← handle.fetchReverseHistoryPage cancellation nextPageToken
+      options.toReverseHistoryPageOptions with
+  | .error error => pure (.error error)
+  | .ok page =>
+      let events := events ++ page.events
+      if page.nextPageToken.isEmpty then
+        pure (.ok events)
+      else
+        handle.fetchReverseHistoryFrom cancellation options (pageNumber + 1)
+          page.nextPageToken events
+
+/-- Collect this exact run's History newest-to-oldest under a page bound. -/
+def fetchReverseHistory
+    (handle : Handle Result)
+    (cancellation : Temporal.Cancellation)
+    (options : ReverseHistoryOptions := {}) :
+    IO (Except Error (Array Temporal.WorkflowClient.HistoryEvent)) := do
+  if options.maximumPages == 0 then
+    return .error (.invalidHistoryPageLimit options.maximumPages)
+  match historyPageSize options.pageSize with
+  | .error error => pure (.error error)
+  | .ok _ =>
+      handle.fetchReverseHistoryFrom cancellation options 0 ByteArray.empty #[]
 
 end Handle
 

@@ -105,12 +105,13 @@ chain-aware handles. The canonical Delete request has neither a first-run fence
 nor an idempotency key, so the SDK never substitutes a mutable current-run
 selector; callers can resolve a current handle immediately before deletion
 when that behavior is intended. Workflow handles likewise expose one-page and
-bounded full-History retrieval
-for their exact result run. The caller's cancellation capability owns every
-page RPC, canonical event order and opaque continuation tokens are preserved,
-and protobuf `raw_history` batches pass through the same strict normalizer used
-by Worker recovery; mixed or unsupported encodings fail rather than degrading
-to a lossy SDK-owned representation.
+bounded full-History retrieval in both forward and newest-to-oldest order for
+their exact result run. The caller's cancellation capability owns every page
+RPC, canonical event order and opaque continuation tokens are preserved, and
+forward protobuf `raw_history` batches pass through the same strict normalizer
+used by Worker recovery; mixed or unsupported encodings fail rather than
+degrading to a lossy SDK-owned representation. Reverse retrieval reflects its
+distinct canonical API, which has neither raw-history nor archival controls.
 Client construction accepts ordered `ClientInterceptor.Interceptor` values.
 They wrap the complete WorkflowService capability used by Workflow and
 Schedule handles, visibility pagination, Update polling, reconciliation, and

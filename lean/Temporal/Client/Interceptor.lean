@@ -45,6 +45,7 @@ inductive Operation where
   | pollWorkflowUpdate
   | getWorkflowClosePage
   | getWorkflowHistoryPage
+  | getWorkflowReverseHistoryPage
 deriving BEq, DecidableEq, Repr
 
 inductive Outcome where
@@ -224,6 +225,9 @@ def intercept
   getHistoryPage := fun cancellation request =>
     invoke interceptors .getWorkflowHistoryPage clientReject
       (service.getHistoryPage cancellation request)
+  getReverseHistoryPage := fun cancellation request =>
+    invoke interceptors .getWorkflowReverseHistoryPage clientReject
+      (service.getReverseHistoryPage cancellation request)
 }
 
 end Temporal.ClientInterceptor
