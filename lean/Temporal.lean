@@ -112,6 +112,8 @@ pre-handoff and policy-correct retained in-flight cancellation.
 The Workflow boundary includes canonical protocol-message Update delivery and
 synchronous acceptance, rejection, and completion handling, plus durable
 patch/deprecation decisions for replay-compatible Workflow code evolution.
+Workflow context retains canonical run-chain identity and retry-attempt data
+from event 1 across replay and retained execution.
 Workflow-originated Nexus operations support asynchronous and synchronous
 completion, generated Core cancellation policies, and sticky/full replay.
 -/

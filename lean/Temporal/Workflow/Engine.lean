@@ -186,8 +186,8 @@ private structure Cursor (State : Type) where
   pendingReplayLocalActivityMarkerEventIds : Array Int64 := #[]
   /-- Logical activation retained across physical Local Activity heartbeat tasks. -/
   localActivityContinuation : Option Activation.WorkflowActivation := none
-  /-- Immutable Core defaults captured from this run's start event. -/
-  workflowStartProperties : Option Activation.WorkflowStartProperties := none
+  /-- Immutable event-1 identity, retry information, and Core defaults. -/
+  workflowStart : Option Activation.WorkflowStart := none
   /-- Initial Search Attributes plus every deterministic language upsert. -/
   currentSearchAttributes :
     Std.HashMap String _root_.temporal.api.common.v1.Payload := {}
@@ -532,11 +532,11 @@ private def observeWorkflowStartLedger
   if starts.size > 1 then
     throw .duplicateWorkflowStartLedger
   let some start := starts[0]? | return cursor
-  if cursor.workflowStartProperties.isSome then
+  if cursor.workflowStart.isSome then
     throw .duplicateWorkflowStartLedger
   pure {
     cursor with
-    workflowStartProperties := some start.properties
+    workflowStart := some start
     currentSearchAttributes :=
       start.properties.searchAttributes.map (·.indexed_fields) |>.getD {}
   }
@@ -764,7 +764,7 @@ private def settleChunk
   else
     deduplicated
   let materialized ← materializeContinueAsNewDefaults
-    cursor.workflowStartProperties currentSearchAttributes
+    (cursor.workflowStart.map (·.properties)) currentSearchAttributes
     progress.activation.metadata.workflowTaskQueue commands
   let commands := materialized.commands
   let patchBaseIds := cursor.patchIds
@@ -952,6 +952,8 @@ private def applyChunk
       | some activation => pure activation
       | none => throw (.activationBuilder .unorderedJobs)
   let cursor ← observeWorkflowStartLedger cursor activation.jobs
+  let activation := activation.withMetadata
+    (activation.metadata.withWorkflowStart cursor.workflowStart)
   let cursor :=
     if chunk.replayActivation && checkLocalActivityIdentity then
       { cursor with idAndTypeChecksEnabled := true }
@@ -1425,6 +1427,8 @@ private def answerQuerySnapshot
       temporalNamespace task queryBoundary delivery.jobs absoluteHistoryLength with
   | .ok activation => pure activation
   | .error error => throw (.activationBuilder error)
+  let activation := activation.withMetadata
+    (activation.metadata.withWorkflowStart cursor.workflowStart)
   let turn ← match frontend.activate cursor.state cursor.store activation with
   | .ok turn => pure turn
   | .error error => throw (.frontendFailure 0 error)

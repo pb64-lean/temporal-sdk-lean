@@ -996,6 +996,10 @@ private def sameDurableContext
     left.runId == right.runId &&
     left.workflowType == right.workflowType &&
     left.taskQueue == right.taskQueue &&
+    left.originalExecutionRunId == right.originalExecutionRunId &&
+    left.firstExecutionRunId == right.firstExecutionRunId &&
+    left.continuedExecutionRunId == right.continuedExecutionRunId &&
+    left.attempt == right.attempt &&
     left.historyLength == right.historyLength &&
     left.historySizeBytes == right.historySizeBytes &&
     left.continueAsNewSuggested == right.continueAsNewSuggested &&
@@ -1022,6 +1026,10 @@ private def expectedContext
   runId := "run-1"
   workflowType := "EngineWorkflow"
   taskQueue := "workflow-queue"
+  originalExecutionRunId := "run-1"
+  firstExecutionRunId := "run-1"
+  continuedExecutionRunId := ""
+  attempt := 1
   isReplaying
   historyLength
   historySizeBytes

@@ -2527,7 +2527,15 @@ private def contextTask
   }
 
 private def contextInitialHistory : Array Event := #[
-  workflowStarted,
+  { workflowStarted with
+    attributes := some (.workflow_execution_started_event_attributes {
+      workflow_type := some { name := "PublicWorkflow" }
+      original_execution_run_id := "run-original"
+      first_execution_run_id := "run-first"
+      continued_execution_run_id := "run-previous"
+      attempt := 4
+    })
+  },
   workflowTaskScheduled 2,
   contextInitialStarted
 ]
@@ -2563,6 +2571,10 @@ private def renderStableContext
     context.runId,
     context.workflowType,
     context.taskQueue,
+    context.originalExecutionRunId,
+    context.firstExecutionRunId,
+    context.continuedExecutionRunId,
+    toString context.attempt,
     toString context.historyLength,
     toString context.historySizeBytes,
     toString context.continueAsNewSuggested,
@@ -2577,6 +2589,10 @@ private def expectedInitialContext
   runId := "run-1"
   workflowType := "PublicWorkflow"
   taskQueue := "context-queue"
+  originalExecutionRunId := "run-original"
+  firstExecutionRunId := "run-first"
+  continuedExecutionRunId := "run-previous"
+  attempt := 4
   isReplaying
   historyLength := 3
   historySizeBytes := 0
@@ -2592,6 +2608,10 @@ private def expectedCurrentContext : Temporal.Workflow.Context := {
   runId := "run-1"
   workflowType := "PublicWorkflow"
   taskQueue := "context-queue"
+  originalExecutionRunId := "run-original"
+  firstExecutionRunId := "run-first"
+  continuedExecutionRunId := "run-previous"
+  attempt := 4
   isReplaying := false
   historyLength := 8
   historySizeBytes := 8192

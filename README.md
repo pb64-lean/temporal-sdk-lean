@@ -308,10 +308,12 @@ decision is reconstructed from full History or retained with the sticky
 session and remains fixed across completion pagination and retries.
 
 `Workflow.context` exposes the current namespace, execution and Workflow type,
-normal Task Queue, History frontier and size, and canonical Continue-As-New
-advisories. These replay-stable values refresh across sticky tasks, full
-replay, and Local Activity heartbeat continuations. Its `isReplaying` field is
-diagnostic only and must not control durable Workflow decisions.
+normal Task Queue, immutable original/first/continued run-chain identities and
+Workflow retry attempt, History frontier and size, and canonical
+Continue-As-New advisories. These replay-stable values refresh across sticky
+tasks, full replay, direct Query snapshots, and Local Activity heartbeat
+continuations. Its `isReplaying` field is diagnostic only and must not control
+durable Workflow decisions.
 `Workflow.continueAsNewTyped` takes the next `Workflow.Definition`, encodes its
 fresh input with that definition's codec, and accepts typed Task Queue, timeout,
 backoff, Header, Memo, Search Attribute, RetryPolicy, and initial-versioning

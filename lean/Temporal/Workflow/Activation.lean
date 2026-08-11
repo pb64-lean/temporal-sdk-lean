@@ -389,6 +389,14 @@ structure WorkflowContext where
   runId : String
   workflowType : String
   taskQueue : String
+  /-- Original run in this retry or Continue-As-New execution chain. -/
+  originalExecutionRunId : String := ""
+  /-- First run in this execution chain. -/
+  firstExecutionRunId : String := ""
+  /-- Immediately preceding run when this run followed Continue-As-New. -/
+  continuedExecutionRunId : String := ""
+  /-- One-based Workflow execution attempt recorded by event 1. -/
+  attempt : Nat := 1
   isReplaying : Bool
   /-- Event ID of the most recently processed History event. -/
   historyLength : Nat
@@ -411,6 +419,10 @@ structure Metadata where
   timestamp : WorkflowTimestamp
   replaying : Bool
   workflowTaskAttempt : Nat := 1
+  originalExecutionRunId : String := ""
+  firstExecutionRunId : String := ""
+  continuedExecutionRunId : String := ""
+  workflowAttempt : Nat := 1
   historyLength : Nat := 0
   historySizeBytes : UInt64 := 0
   continueAsNewSuggested : Bool := false
@@ -424,6 +436,10 @@ def Metadata.workflowContext (metadata : Metadata) : WorkflowContext := {
   runId := metadata.runId
   workflowType := metadata.workflowType
   taskQueue := metadata.workflowTaskQueue
+  originalExecutionRunId := metadata.originalExecutionRunId
+  firstExecutionRunId := metadata.firstExecutionRunId
+  continuedExecutionRunId := metadata.continuedExecutionRunId
+  attempt := metadata.workflowAttempt
   isReplaying := metadata.replaying
   historyLength := metadata.historyLength
   historySizeBytes := metadata.historySizeBytes
@@ -432,6 +448,19 @@ def Metadata.workflowContext (metadata : Metadata) : WorkflowContext := {
   targetWorkerDeploymentVersionChanged :=
     metadata.targetWorkerDeploymentVersionChanged
 }
+
+/-- Attach immutable event-1 run-chain information to physical task metadata. -/
+def Metadata.withWorkflowStart
+    (metadata : Metadata) (start : Option WorkflowStart) : Metadata :=
+  match start with
+  | none => metadata
+  | some start => {
+      metadata with
+      originalExecutionRunId := start.originalExecutionRunId
+      firstExecutionRunId := start.firstExecutionRunId
+      continuedExecutionRunId := start.continuedExecutionRunId
+      workflowAttempt := start.attempt
+    }
 
 private def orderedFrom : Option EventId → List Job → Bool
   | _, [] => true
