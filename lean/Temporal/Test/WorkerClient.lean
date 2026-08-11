@@ -49,6 +49,7 @@ private def encodeResponse
           id := "00000000-0000-0000-0000-0000000000cc"
           capabilities := pagination.map fun supported => {
             workflow_task_completion_pagination := supported
+            worker_heartbeats := supported
           }
           limits := completionLimit.map fun limit => {
             workflow_task_completion_size_limit_error := limit
@@ -91,6 +92,10 @@ private def encodeResponse
   else if method == Temporal.Proto.shutdownWorkerMethod then
     pure <|
       (_root_.temporal.api.workflowservice.v1.ShutdownWorkerResponse.encode
+        {}).mapError fun _ => .responseDecoding
+  else if method == Temporal.Proto.recordWorkerHeartbeatMethod then
+    pure <|
+      (_root_.temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse.encode
         {}).mapError fun _ => .responseDecoding
   else if method == Temporal.Proto.pollActivityTaskQueueMethod then
     pure <|
@@ -244,6 +249,8 @@ private def testNamespaceDescriptionCarriesInitialRouting : IO Unit := do
         "namespace description changed the immutable identity"
       expect description.workflowTaskCompletionPaginationSupported
         "namespace description lost Workflow Task completion pagination support"
+      expect description.workerHeartbeatsSupported
+        "namespace description lost Worker heartbeat support"
       expectEq description.workflowTaskCompletionSizeLimitError 1024
         "namespace description changed the Workflow Task completion size limit"
       let some groups := description.pollerGroupsInfo
@@ -256,6 +263,8 @@ private def testNamespaceCompletionCapabilityNormalization : IO Unit := do
   let defaults : NamespaceDescription := { identity := "namespace-id" }
   expect (!defaults.workflowTaskCompletionPaginationSupported)
     "namespace description default fabricated completion pagination support"
+  expect (!defaults.workerHeartbeatsSupported)
+    "namespace description default fabricated Worker heartbeat support"
   expectEq defaults.workflowTaskCompletionSizeLimitError 0
     "namespace description default fabricated a completion size limit"
 
@@ -756,6 +765,27 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
         "Nexus poll discarded its scaling-only response"
   | _ => fail "Nexus poll discarded a scaling-only response"
 
+private def testRecordWorkerHeartbeatUsesCanonicalRpc : IO Unit := do
+  let h ← harness
+  let cancellation ← Temporal.Cancellation.create
+  match ← recordWorkerHeartbeat (Harness.client h) cancellation {
+      «namespace» := "default"
+      identity := "worker-1"
+      resource_id := "worker-group-1"
+      worker_heartbeat := #[{
+        worker_instance_key := "instance-1"
+        worker_identity := "worker-1"
+        task_queue := "queue-1"
+      }]
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"Worker heartbeat RPC failed: {repr error}"
+  expectEq (← h.calls.get) #[{
+    path := "/temporal.api.workflowservice.v1.WorkflowService/RecordWorkerHeartbeat"
+    deadlineSeconds := none
+    cancellation := true
+  }] "Worker heartbeat used the wrong RPC policy"
+
 private def testProtocolFieldNumbersAndPeerStatus : IO Unit := do
   let encoded ← match
       _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest.encode {
@@ -835,6 +865,7 @@ def main : IO Unit := do
   testWorkerMethodsAndOwnership
   testStickyControlMethods
   testEmptyPollsAndTokenBearingResponses
+  testRecordWorkerHeartbeatUsesCanonicalRpc
   testProtocolFieldNumbersAndPeerStatus
   IO.println "Temporal worker transport tests passed"
 

@@ -8462,6 +8462,102 @@ private def testServerAdvisedWorkflowPollerScaling : IO Unit := do
   expectEq (← blockedPolls.get) 0
     "scaled Workflow pollers were not joined on shutdown"
 
+private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
+  let heartbeats ← IO.mkRef
+    (#[] : Array Temporal.WorkerClient.RecordWorkerHeartbeatRequest)
+  let published : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let reports ← IO.mkRef (#[] : Array String)
+  let service : Service := {
+    baseService
+      (fun _ _ => fail "heartbeat-only test polled Workflow Tasks")
+      (fun cancellation _ => do
+        activityEntered.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled)) with
+    recordWorkerHeartbeat := fun _ request => do
+      heartbeats.modify (·.push request)
+      if (← heartbeats.get).size == 2 then published.resolve (some ())
+      if (← heartbeats.get).size == 1 then pure (.error unavailable)
+      else pure (.ok ())
+  }
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .activityOnly
+  }
+  let configured := Temporal.Worker.Runtime.Runtime.createForTest service
+    "default" "queue-1" "worker-1" activityOnly
+    { reportWorkerHeartbeatFailure := fun detail => reports.modify (·.push detail) }
+    (workerHeartbeatsSupported := true)
+    (workerHeartbeatIntervalMilliseconds := 1)
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"Worker heartbeat runtime failed to start: {repr error}"
+  awaitSignal activityEntered
+  awaitSignal published
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"Worker heartbeat runtime failed to close: {repr error}"
+  let requests ← heartbeats.get
+  expect (requests.size >= 2)
+    "Worker heartbeat owner did not publish periodically"
+  expectEq (← reports.get).size 1
+    "Worker heartbeat rejection was not reported exactly once"
+  let request := requests[0]!
+  expect (request.«namespace» == "default" && request.identity == "worker-1" &&
+      request.resource_id == "worker-1" && request.worker_heartbeat.size == 1)
+    "Worker heartbeat changed its canonical request ownership"
+  let heartbeat := request.worker_heartbeat[0]!
+  expect (heartbeat.worker_instance_key == "worker-1" &&
+      heartbeat.worker_identity == "worker-1" &&
+      heartbeat.task_queue == "queue-1" &&
+      heartbeat.sdk_name == Temporal.Worker.Capabilities.sdkName &&
+      heartbeat.sdk_version == Temporal.Worker.Capabilities.sdkVersion &&
+      heartbeat.status == .WORKER_STATUS_RUNNING &&
+      heartbeat.start_time.isSome && heartbeat.heartbeat_time.isSome &&
+      heartbeat.elapsed_since_last_heartbeat.isNone)
+    "Worker heartbeat changed its identity or SDK envelope"
+  expect (requests[1]!.worker_heartbeat[0]!.elapsed_since_last_heartbeat.isSome)
+    "successive Worker heartbeat omitted elapsed time"
+  expect (heartbeat.activity_task_slots_info.any fun slots =>
+      slots.current_available_slots + slots.current_used_slots == 512 &&
+        slots.current_used_slots >= 0 &&
+        slots.slot_supplier_kind == "Fixed")
+    "Worker heartbeat omitted Activity slot ownership"
+  expect (heartbeat.local_activity_slots_info.any fun slots =>
+      slots.current_available_slots == 100 && slots.current_used_slots == 0)
+    "Worker heartbeat omitted Local Activity slot ownership"
+  expect (heartbeat.activity_poller_info.any fun pollers =>
+      pollers.current_pollers == 1 && !pollers.is_autoscaling)
+    "Worker heartbeat omitted Activity poller ownership"
+
+private def testUnsupportedWorkerHeartbeatsStaySilent : IO Unit := do
+  let calls ← IO.mkRef (0 : Nat)
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let service : Service := {
+    baseService
+      (fun _ _ => fail "heartbeat capability test polled Workflow Tasks")
+      (fun cancellation _ => do
+        entered.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled)) with
+    recordWorkerHeartbeat := fun _ _ => do
+      calls.modify (· + 1)
+      pure (.ok ())
+  }
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .activityOnly
+  }
+  let owner ← match ← (runtime service activityOnly).start with
+    | .ok owner => pure owner
+    | .error error => fail s!"heartbeat capability test failed: {repr error}"
+  awaitSignal entered
+  IO.sleep 5
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"heartbeat capability close failed: {repr error}"
+  expectEq (← calls.get) 0
+    "Worker published heartbeats without namespace capability"
+
 private def testActivityTaskQueueRateReachesPollMetadata : IO Unit := do
   let observed : IO.Promise (Option Float) ← IO.Promise.new
   let pollActivity := fun cancellation request => do
@@ -8664,6 +8760,8 @@ def main : IO Unit := do
   testPartialWorkflowPollerAllocationDoesNotPoll
   testAllWorkflowPollersReachReadinessAndJoin
   testServerAdvisedWorkflowPollerScaling
+  testCapabilityGatedWorkerHeartbeats
+  testUnsupportedWorkerHeartbeatsStaySilent
   testServerAdvisedActivityPollerScaling
   testActivityTaskQueueRateReachesPollMetadata
   testInvalidActivityTaskQueueRatesFailBeforePolling

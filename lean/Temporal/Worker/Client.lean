@@ -74,6 +74,8 @@ abbrev ShutdownWorkerRequest :=
   _root_.temporal.api.workflowservice.v1.ShutdownWorkerRequest
 abbrev ShutdownWorkerResponse :=
   _root_.temporal.api.workflowservice.v1.ShutdownWorkerResponse
+abbrev RecordWorkerHeartbeatRequest :=
+  _root_.temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest
 abbrev PollerGroupInfo :=
   _root_.temporal.api.taskqueue.v1.PollerGroupInfo
 abbrev PollerGroupsInfo :=
@@ -87,6 +89,8 @@ structure NamespaceDescription where
   identity : String
   /-- Whether this namespace accepts paginated Workflow Task completions. -/
   workflowTaskCompletionPaginationSupported : Bool := false
+  /-- Whether this namespace accepts Worker heartbeat snapshots. -/
+  workerHeartbeatsSupported : Bool := false
   /--
   Maximum cumulative encoded size of standalone Commands Temporal buffers
   across intermediate Workflow Task completion pages. The pagination-capable
@@ -245,6 +249,8 @@ def namespaceDescription
         info.capabilities.any
           (fun capabilities =>
             capabilities.workflow_task_completion_pagination)
+      workerHeartbeatsSupported := info.capabilities.any
+        (fun capabilities => capabilities.worker_heartbeats)
       workflowTaskCompletionSizeLimitError :=
         info.limits.map
           (fun limits => normalizeWorkflowTaskCompletionSizeLimit
@@ -358,6 +364,16 @@ def shutdownWorker
       _root_.temporal.api.workflowservice.v1.ShutdownWorkerRequest.encode
       _root_.temporal.api.workflowservice.v1.ShutdownWorkerResponse.decode
       none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def recordWorkerHeartbeat
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : RecordWorkerHeartbeatRequest) : IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.recordWorkerHeartbeatMethod
+      _root_.temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest.encode
+      _root_.temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse.decode
+      none (some cancellation) request with
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
 
@@ -487,6 +503,9 @@ structure Service where
   shutdownWorker :
     ShutdownWorkerRequest → IO (Except Error Unit) :=
       fun _ => pure (.error (.transport .channelClosed))
+  recordWorkerHeartbeat :
+    Temporal.Cancellation → RecordWorkerHeartbeatRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   failWorkflowTask : FailWorkflowRequest → IO (Except Error Unit)
   respondQueryTaskCompleted :
     CompleteQueryRequest → IO (Except Error Unit) :=
@@ -514,6 +533,7 @@ def Client.service (client : Client) : Service := {
   completeWorkflowTask := WorkerClient.completeWorkflowTask client
   resetStickyTaskQueue := WorkerClient.resetStickyTaskQueue client
   shutdownWorker := WorkerClient.shutdownWorker client
+  recordWorkerHeartbeat := WorkerClient.recordWorkerHeartbeat client
   failWorkflowTask := WorkerClient.failWorkflowTask client
   respondQueryTaskCompleted := WorkerClient.respondQueryTaskCompleted client
   completeActivityTask := WorkerClient.completeActivityTask client

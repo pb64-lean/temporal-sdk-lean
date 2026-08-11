@@ -16,6 +16,7 @@ import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.SdkMetadata
 import Temporal.Workflow.TaskFailure
 import Std.Sync.Mutex
+import Std.Time
 
 /-!
 # Owned Temporal worker poll supervisor
@@ -1014,6 +1015,10 @@ structure Effects where
   reportAbandonedNexusSettlement : String → IO Unit :=
     fun detail => do
       try IO.eprintln detail catch _ => pure ()
+  /-- Visible report for a rejected periodic Worker heartbeat. -/
+  reportWorkerHeartbeatFailure : String → IO Unit :=
+    fun detail => do
+      try IO.eprintln detail catch _ => pure ()
   /-- Visible report when server-side sticky routing could not be cleared. -/
   reportStickyResetFailure : String → IO Unit :=
     fun detail => do
@@ -1108,6 +1113,8 @@ structure Runtime where
   size. Zero disables this buffer cap; it does not disable pagination.
   -/
   workflowTaskCompletionSizeLimitError : Nat := 0
+  /-- Generation-local namespace support for Worker heartbeat publication. -/
+  workerHeartbeatsSupported : Bool := false
   /--
   Local transport ceiling for one encoded Workflow Task completion request.
   This stays stable across connection generations.
@@ -1121,6 +1128,8 @@ structure Runtime where
   temporalNamespace : String
   taskQueue : String
   identity : String
+  /-- Period between Worker heartbeat snapshots when the namespace supports it. -/
+  workerHeartbeatIntervalMilliseconds : Nat := 30000
   /-- Modern Worker Deployment identity and default Workflow routing policy. -/
   deployment : Option WorkerDeploymentConfig := none
   handlers : Handlers
@@ -1197,6 +1206,7 @@ structure Runtime where
   private nexusPollerScalingIndex : Nat := 0
   private activityRateLimiter : Option
     Temporal.Worker.ActivityRateLimiter.Limiter := none
+  private workerStartTime : Option _root_.google.protobuf.Timestamp := none
 
 /--
 Build a production runtime over one connection owner.  The immutable server
@@ -1229,7 +1239,8 @@ def Runtime.ofConnection
     (taskQueueActivitiesPerSecond : Option Float := none)
     (workerActivitiesPerSecond : Option Float := none)
     (nexusPollerScalingMinimum : Option Nat := none)
-    (workerLocalActivitiesPerSecond : Option Float := none) : Runtime := {
+    (workerLocalActivitiesPerSecond : Option Float := none)
+    (workerHeartbeatIntervalMilliseconds : Nat := 30000) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -1237,6 +1248,7 @@ def Runtime.ofConnection
   temporalNamespace := connection.temporalNamespace
   taskQueue := connection.taskQueue
   identity := connection.identity
+  workerHeartbeatIntervalMilliseconds
   deployment
   handlers
   effects
@@ -1289,17 +1301,21 @@ def Runtime.createForTest
     (taskQueueActivitiesPerSecond : Option Float := none)
     (workerActivitiesPerSecond : Option Float := none)
     (nexusPollerScalingMinimum : Option Nat := none)
-    (workerLocalActivitiesPerSecond : Option Float := none) : Runtime := {
+    (workerLocalActivitiesPerSecond : Option Float := none)
+    (workerHeartbeatsSupported : Bool := false)
+    (workerHeartbeatIntervalMilliseconds : Nat := 30000) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
   workflowTaskCompletionPaginationSupported
   workflowTaskCompletionSizeLimitError
+  workerHeartbeatsSupported
   workflowTaskCompletionMaximumRequestBytes
   runWorkerGenerationForTest
   temporalNamespace
   taskQueue
   identity
+  workerHeartbeatIntervalMilliseconds
   deployment
   handlers
   effects
@@ -4878,6 +4894,136 @@ private def supervised
 private abbrev PollTask :=
   Task (Except IO.Error (Except Error Unit))
 
+private def boundedInt32 (value : Nat) : Int32 :=
+  Int32.ofNat (min value 2147483647)
+
+private def wallClockTimestamp : IO _root_.google.protobuf.Timestamp := do
+  let timestamp ← Std.Time.Timestamp.now
+  let nanoseconds := timestamp.val.toNanoseconds.val
+  pure {
+    seconds := Int64.ofInt (nanoseconds.ediv 1000000000)
+    nanos := Int32.ofInt (nanoseconds.emod 1000000000)
+  }
+
+private def elapsedDuration
+    (earlier later : _root_.google.protobuf.Timestamp) :
+    _root_.google.protobuf.Duration :=
+  let earlierNanos := earlier.seconds.toInt * 1000000000 + earlier.nanos.toInt
+  let laterNanos := later.seconds.toInt * 1000000000 + later.nanos.toInt
+  let elapsed := max 0 (laterNanos - earlierNanos)
+  {
+    seconds := Int64.ofInt (elapsed.ediv 1000000000)
+    nanos := Int32.ofInt (elapsed.emod 1000000000)
+  }
+
+private def pollerCount
+    (fixed : Nat)
+    (scaling : Option Temporal.Worker.PollerScaling.Controller) : IO Nat :=
+  match scaling with
+  | none => pure fixed
+  | some controller => do
+      let snapshot ← controller.snapshot
+      pure snapshot.desired
+
+private def workerHeartbeat
+    (runtime : Runtime) (activities : ActivitySupervisor)
+    (previousHeartbeatTime : Option _root_.google.protobuf.Timestamp := none) :
+    IO _root_.temporal.api.worker.v1.WorkerHeartbeat := do
+  let activity ← activities.snapshot
+  let localActivity := match runtime.localActivityAdmission with
+    | none => pure none
+    | some admission => some <$> admission.snapshot
+  let localActivity ← localActivity
+  let workflowPollers ← pollerCount (normalWorkflowPollerCount runtime)
+    runtime.workflowPollerScaling
+  let activityPollers ← pollerCount runtime.maxConcurrentActivityPollers
+    runtime.activityPollerScaling
+  let nexusPollers ← pollerCount runtime.maxConcurrentNexusPollers
+    runtime.nexusPollerScaling
+  let heartbeatTime ← wallClockTimestamp
+  pure {
+    worker_instance_key := runtime.identity
+    worker_identity := runtime.identity
+    host_info := some { worker_grouping_key := runtime.identity }
+    task_queue := runtime.taskQueue
+    deployment_version := runtime.deployment.bind fun deployment =>
+      let options := deployment.options
+      if options.deployment_name.isEmpty || options.build_id.isEmpty then none
+      else some {
+        deployment_name := options.deployment_name
+        build_id := options.build_id
+      }
+    sdk_name := Temporal.Worker.Capabilities.sdkName
+    sdk_version := Temporal.Worker.Capabilities.sdkVersion
+    status := .WORKER_STATUS_RUNNING
+    start_time := runtime.workerStartTime
+    heartbeat_time := some heartbeatTime
+    elapsed_since_last_heartbeat := previousHeartbeatTime.map fun previous =>
+      elapsedDuration previous heartbeatTime
+    activity_task_slots_info := some {
+      current_available_slots := boundedInt32
+        (activity.configuredCapacity - activity.owned)
+      current_used_slots := boundedInt32 activity.owned
+      slot_supplier_kind := "Fixed"
+    }
+    local_activity_slots_info := localActivity.map fun snapshot => {
+      current_available_slots := boundedInt32
+        (snapshot.capacity - snapshot.activeLeaseIds.size)
+      current_used_slots := boundedInt32 snapshot.activeLeaseIds.size
+      slot_supplier_kind := "Fixed"
+    }
+    workflow_poller_info := some {
+      current_pollers := boundedInt32 workflowPollers
+      is_autoscaling := runtime.workflowPollerScaling.isSome
+    }
+    workflow_sticky_poller_info := runtime.sticky.map fun sticky => {
+      current_pollers := boundedInt32 sticky.pollerCount
+    }
+    activity_poller_info := some {
+      current_pollers := boundedInt32 activityPollers
+      is_autoscaling := runtime.activityPollerScaling.isSome
+    }
+    nexus_poller_info := if runtime.handlers.nexus.isSome then some {
+      current_pollers := boundedInt32 nexusPollers
+      is_autoscaling := runtime.nexusPollerScaling.isSome
+    } else none
+  }
+
+private partial def waitWorkerHeartbeatInterval
+    (runtime : Runtime) (shutdown : Temporal.Cancellation)
+    (remaining : Nat) : IO Bool := do
+  if ← shutdown.isCancelled then return false
+  if remaining == 0 then return true
+  let chunk := min remaining 100
+  runtime.effects.sleepMs chunk
+  waitWorkerHeartbeatInterval runtime shutdown (remaining - chunk)
+
+private partial def workerHeartbeatLoop
+    (runtime : Runtime) (signals : StopSignals)
+    (activities : ActivitySupervisor)
+    (previousHeartbeatTime : Option _root_.google.protobuf.Timestamp := none) :
+    IO (Except Error Unit) := do
+  if ← signals.shutdown.isCancelled then return .ok ()
+  let heartbeat ← workerHeartbeat runtime activities previousHeartbeatTime
+  match ← runtime.service.recordWorkerHeartbeat signals.shutdown {
+      «namespace» := runtime.temporalNamespace
+      identity := runtime.identity
+      worker_heartbeat := #[heartbeat]
+      resource_id := runtime.identity
+    } with
+  | .ok () => pure ()
+  | .error error =>
+      if !(← signals.shutdown.isCancelled) then
+        runtime.effects.reportWorkerHeartbeatFailure
+          s!"Temporal Worker heartbeat was rejected: {repr error}"
+      if error.peerStatus?.any (fun status => status.code == .unimplemented) then
+        return .ok ()
+  if ← waitWorkerHeartbeatInterval runtime signals.shutdown
+      runtime.workerHeartbeatIntervalMilliseconds then
+    workerHeartbeatLoop runtime signals activities heartbeat.heartbeat_time
+  else
+    pure (.ok ())
+
 private def joinTask
     (task : PollTask) (context : String) : IO (Except Error Unit) := do
   match ← IO.wait task with
@@ -5129,6 +5275,30 @@ private def joinOwned
   | some error => pure (.error error)
   | none => pure (.ok ())
 
+private def joinOwnedWithHeartbeat
+    (runtime : Runtime) (signals : StopSignals)
+    (activities : ActivitySupervisor)
+    (workflow activity nexus : Array PollTask)
+    (reaper : PollTask) : IO (Except Error Unit) := do
+  let heartbeatTask? : Option PollTask ←
+    if runtime.workerHeartbeatsSupported then
+      try
+        some <$> IO.asTask (workerHeartbeatLoop runtime signals activities)
+          Task.Priority.dedicated
+      catch _ =>
+        activities.recordFailure (.localFailure .supervisor
+          "could not allocate the Temporal Worker heartbeat owner")
+        pure none
+    else
+      pure none
+  let result ← joinOwned activities workflow activity nexus reaper
+  match heartbeatTask? with
+  | none => pure result
+  | some task =>
+      match ← joinTask task "Temporal Worker heartbeat owner" with
+      | .ok () => pure result
+      | .error error => pure (.error error)
+
 private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
   let invalidAdmission :=
     match runtime.handlers.supportedWorkflowTypes with
@@ -5195,12 +5365,22 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       (runtime.handlers.nexus.isSome &&
         runtime.maxConcurrentNexusPollers == 0) ||
       runtime.defaultActivityHeartbeatThrottleMilliseconds == 0 ||
+      (runtime.workerHeartbeatsSupported &&
+        runtime.workerHeartbeatIntervalMilliseconds == 0) ||
       runtime.maximumActivityHeartbeatThrottleMilliseconds == 0 then
     return .error (.localFailure .configuration
       "Temporal worker settings are incomplete")
   match ← runtime.seedPollerGroupRouters with
   | .ok () => pure ()
   | .error error => return .error error
+  let runtime ← if runtime.workerHeartbeatsSupported then
+      try
+        pure { runtime with workerStartTime := some (← wallClockTimestamp) }
+      catch _ =>
+        return .error (.localFailure .supervisor
+          "could not read the Worker heartbeat wall clock")
+    else
+      pure runtime
   let runtime ← match runtime.sticky with
     | none => pure runtime
     | some sticky =>
@@ -5335,7 +5515,8 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
               "could not allocate a Temporal Nexus poller")
   let coordinatorResult : Except IO.Error PollTask ← try
     pure (Except.ok (← IO.asTask
-      (joinOwned activities workflow activity nexus reaper)
+      (joinOwnedWithHeartbeat runtime signals activities workflow activity
+        nexus reaper)
       Task.Priority.dedicated))
   catch error =>
     pure (Except.error error)
@@ -5654,6 +5835,8 @@ private def Runtime.startOnGeneration
                     namespaceDescription.workflowTaskCompletionPaginationSupported
                   workflowTaskCompletionSizeLimitError :=
                     namespaceDescription.workflowTaskCompletionSizeLimitError
+                  workerHeartbeatsSupported :=
+                    namespaceDescription.workerHeartbeatsSupported
                   initialPollerGroupsInfo :=
                     namespaceDescription.pollerGroupsInfo
                   initialLegacyPollerGroups :=
