@@ -39,6 +39,15 @@ inductive Operation where
   | listSchedules
   | listScheduleMatchingTimes
   | countSchedules
+  | createWorkerDeployment
+  | describeWorkerDeployment
+  | listWorkerDeployments
+  | setWorkerDeploymentCurrentVersion
+  | setWorkerDeploymentRampingVersion
+  | describeWorkerDeploymentVersion
+  | createWorkerDeploymentVersion
+  | deleteWorkerDeploymentVersion
+  | deleteWorkerDeployment
   | queryWorkflow
   | updateWorkflow
   | updateWithStartWorkflow
@@ -207,6 +216,33 @@ def intercept
   countSchedules := fun cancellation request =>
     invoke interceptors .countSchedules clientReject
       (service.countSchedules cancellation request)
+  createWorkerDeployment := fun cancellation request =>
+    invoke interceptors .createWorkerDeployment clientReject
+      (service.createWorkerDeployment cancellation request)
+  describeWorkerDeployment := fun cancellation request =>
+    invoke interceptors .describeWorkerDeployment clientReject
+      (service.describeWorkerDeployment cancellation request)
+  listWorkerDeployments := fun cancellation request =>
+    invoke interceptors .listWorkerDeployments clientReject
+      (service.listWorkerDeployments cancellation request)
+  setWorkerDeploymentCurrentVersion := fun cancellation request =>
+    invoke interceptors .setWorkerDeploymentCurrentVersion clientReject
+      (service.setWorkerDeploymentCurrentVersion cancellation request)
+  setWorkerDeploymentRampingVersion := fun cancellation request =>
+    invoke interceptors .setWorkerDeploymentRampingVersion clientReject
+      (service.setWorkerDeploymentRampingVersion cancellation request)
+  describeWorkerDeploymentVersion := fun cancellation request =>
+    invoke interceptors .describeWorkerDeploymentVersion clientReject
+      (service.describeWorkerDeploymentVersion cancellation request)
+  createWorkerDeploymentVersion := fun cancellation request =>
+    invoke interceptors .createWorkerDeploymentVersion clientReject
+      (service.createWorkerDeploymentVersion cancellation request)
+  deleteWorkerDeploymentVersion := fun cancellation request =>
+    invoke interceptors .deleteWorkerDeploymentVersion clientReject
+      (service.deleteWorkerDeploymentVersion cancellation request)
+  deleteWorkerDeployment := fun cancellation request =>
+    invoke interceptors .deleteWorkerDeployment clientReject
+      (service.deleteWorkerDeployment cancellation request)
   query := fun cancellation request =>
     invoke interceptors .queryWorkflow clientReject
       (service.query cancellation request)

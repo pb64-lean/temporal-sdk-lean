@@ -128,6 +128,13 @@ Typed Schedule actions reuse `Workflow.Definition` input codecs and the same
 timeout, Retry Policy, Memo, Search Attribute, versioning, and Priority
 validation/defaulting as ordinary typed Starts. Matching-time calculation and
 canonical visibility counts round out the Schedule read surface.
+Modern Worker Deployment management uses the generated Temporal messages
+without duplicating their schema. The Client can create, describe, and page
+deployments; create, describe, and delete versions; atomically move current or
+ramping routing with the server conflict token; and delete drained versions or
+deployments. Mutating creation calls receive one SDK-generated request ID,
+every operation retains the configured namespace and identity, and deployment
+RPCs participate in the same ordered Client interceptor chain.
 
 `PayloadCodec.Chain` provides the raw envelope layer required by compression,
 encryption, and external codec implementations. Encoding applies named stages

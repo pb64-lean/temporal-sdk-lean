@@ -96,6 +96,8 @@ for out-of-band typed heartbeats and terminal completion, failure, or
 cancellation reporting.
 Registered Activity handlers can transfer their opaque task token to such a
 handle without automatic Worker settlement.
+The Client also manages modern Worker Deployments and versions with canonical
+conflict-token routing and bounded opaque-token pagination.
 Workflow handles additionally provide idempotent pause and unpause control with
 exact-run or explicitly current-chain routing.
 They can update mutable running-execution options through typed canonical field

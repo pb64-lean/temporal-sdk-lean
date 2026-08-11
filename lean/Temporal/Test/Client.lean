@@ -302,6 +302,24 @@ private structure Captured where
   signals : Array Temporal.WorkflowClient.SignalRequest := #[]
   cancelRequests : Array Temporal.WorkflowClient.CancelRequest := #[]
   descriptions : Array Temporal.WorkflowClient.DescribeRequest := #[]
+  createdDeployments : Array
+    Temporal.WorkflowClient.CreateWorkerDeploymentRequest := #[]
+  describedDeployments : Array
+    Temporal.WorkflowClient.DescribeWorkerDeploymentRequest := #[]
+  listedDeployments : Array
+    Temporal.WorkflowClient.ListWorkerDeploymentsRequest := #[]
+  currentVersions : Array
+    Temporal.WorkflowClient.SetWorkerDeploymentCurrentVersionRequest := #[]
+  rampingVersions : Array
+    Temporal.WorkflowClient.SetWorkerDeploymentRampingVersionRequest := #[]
+  createdVersions : Array
+    Temporal.WorkflowClient.CreateWorkerDeploymentVersionRequest := #[]
+  describedVersions : Array
+    Temporal.WorkflowClient.DescribeWorkerDeploymentVersionRequest := #[]
+  deletedVersions : Array
+    Temporal.WorkflowClient.DeleteWorkerDeploymentVersionRequest := #[]
+  deletedDeployments : Array
+    Temporal.WorkflowClient.DeleteWorkerDeploymentRequest := #[]
 
 private structure Harness where
   captured : IO.Ref Captured
@@ -357,6 +375,42 @@ private def Harness.service (harness : Harness) : Service := {
     | result :: rest =>
         harness.signalWithStartResults.set rest
         pure result
+  createWorkerDeployment := fun _ request => do
+    harness.captured.modify fun captured =>
+      { captured with createdDeployments := captured.createdDeployments.push request }
+    pure (.ok { conflict_token := "create-token".toUTF8 })
+  describeWorkerDeployment := fun _ request => do
+    harness.captured.modify fun captured =>
+      { captured with describedDeployments := captured.describedDeployments.push request }
+    pure (.ok { conflict_token := "describe-token".toUTF8 })
+  listWorkerDeployments := fun _ request => do
+    harness.captured.modify fun captured =>
+      { captured with listedDeployments := captured.listedDeployments.push request }
+    pure (.ok { next_page_token := "next-token".toUTF8 })
+  setWorkerDeploymentCurrentVersion := fun _ request => do
+    harness.captured.modify fun captured =>
+      { captured with currentVersions := captured.currentVersions.push request }
+    pure (.ok { conflict_token := "current-token".toUTF8 })
+  setWorkerDeploymentRampingVersion := fun _ request => do
+    harness.captured.modify fun captured =>
+      { captured with rampingVersions := captured.rampingVersions.push request }
+    pure (.ok { conflict_token := "ramping-token".toUTF8 })
+  createWorkerDeploymentVersion := fun _ request => do
+    harness.captured.modify fun captured =>
+      { captured with createdVersions := captured.createdVersions.push request }
+    pure (.ok ())
+  describeWorkerDeploymentVersion := fun _ request => do
+    harness.captured.modify fun captured =>
+      { captured with describedVersions := captured.describedVersions.push request }
+    pure (.ok {})
+  deleteWorkerDeploymentVersion := fun _ request => do
+    harness.captured.modify fun captured =>
+      { captured with deletedVersions := captured.deletedVersions.push request }
+    pure (.ok ())
+  deleteWorkerDeployment := fun _ request => do
+    harness.captured.modify fun captured =>
+      { captured with deletedDeployments := captured.deletedDeployments.push request }
+    pure (.ok ())
   updateWorkflowExecution := fun _ request => do
     harness.captured.modify fun captured =>
       { captured with updates := captured.updates.push request }
@@ -2040,6 +2094,90 @@ private def testCurrentWorkflowHandle : IO Unit := do
   | .error error => fail s!"current Describe error changed: {repr error}"
   | .ok _ => fail "failed current Describe produced a handle"
 
+private def testWorkerDeploymentManagement : IO Unit := do
+  let h ← harness []
+  let ids ← generator ["deployment-request", "version-request"]
+  let client ← makeClient h ids (effects (← IO.mkRef 0))
+  let cancellation ← Temporal.Cancellation.create
+  match ← client.createWorkerDeployment cancellation "payments-workers" with
+  | .ok response =>
+      expect (response.conflict_token == "create-token".toUTF8)
+        "Worker Deployment create lost its conflict token"
+  | .error error => fail s!"Worker Deployment create failed: {repr error}"
+  match ← client.describeWorkerDeployment cancellation "payments-workers" with
+  | .ok response =>
+      expect (response.conflict_token == "describe-token".toUTF8)
+        "Worker Deployment describe lost its conflict token"
+  | .error error => fail s!"Worker Deployment describe failed: {repr error}"
+  match ← client.listWorkerDeploymentsPage cancellation 25 "page-token".toUTF8 with
+  | .ok response =>
+      expect (response.next_page_token == "next-token".toUTF8)
+        "Worker Deployment list lost its next-page token"
+  | .error error => fail s!"Worker Deployment list failed: {repr error}"
+  match ← client.setWorkerDeploymentCurrentVersion cancellation
+      "payments-workers" "build-2" "describe-token".toUTF8 true true with
+  | .ok token =>
+      expect (token == "current-token".toUTF8)
+        "current Worker Deployment version lost its conflict token"
+  | .error error => fail s!"setting current Worker Deployment failed: {repr error}"
+  match ← client.setWorkerDeploymentRampingVersion cancellation
+      "payments-workers" "build-3" 12.5 "current-token".toUTF8 true with
+  | .ok token =>
+      expect (token == "ramping-token".toUTF8)
+        "ramping Worker Deployment version lost its conflict token"
+  | .error error => fail s!"setting ramping Worker Deployment failed: {repr error}"
+  match ← client.createWorkerDeploymentVersion cancellation
+      "payments-workers" "build-4" with
+  | .ok () => pure ()
+  | .error error => fail s!"Worker Deployment version create failed: {repr error}"
+  match ← client.describeWorkerDeploymentVersion cancellation
+      "payments-workers" "build-4" true with
+  | .ok _ => pure ()
+  | .error error => fail s!"Worker Deployment version describe failed: {repr error}"
+  match ← client.deleteWorkerDeploymentVersion cancellation
+      "payments-workers" "build-4" true with
+  | .ok () => pure ()
+  | .error error => fail s!"Worker Deployment version delete failed: {repr error}"
+  match ← client.deleteWorkerDeployment cancellation "payments-workers" with
+  | .ok () => pure ()
+  | .error error => fail s!"Worker Deployment delete failed: {repr error}"
+  let captured ← h.captured.get
+  expect (captured.createdDeployments[0]?.any fun request =>
+      request.«namespace» == "payments" &&
+      request.deployment_name == "payments-workers" &&
+      request.identity == "lean-client@test" &&
+      request.request_id == "deployment-request")
+    "Worker Deployment create changed its authority or request ID"
+  expect (captured.listedDeployments[0]?.any fun request =>
+      request.page_size == 25 && request.next_page_token == "page-token".toUTF8)
+    "Worker Deployment list changed its pagination"
+  expect (captured.currentVersions[0]?.any fun request =>
+      request.build_id == "build-2" && request.ignore_missing_task_queues &&
+      request.allow_no_pollers && request.conflict_token == "describe-token".toUTF8)
+    "current Worker Deployment update changed its routing fence"
+  expect (captured.rampingVersions[0]?.any fun request =>
+      request.build_id == "build-3" &&
+      request.percentage == (12.5 : Float32) &&
+      request.conflict_token == "current-token".toUTF8)
+    "ramping Worker Deployment update changed its percentage or fence"
+  expect (captured.createdVersions[0]?.any fun request =>
+      request.request_id == "version-request" &&
+      request.deployment_version.any fun version =>
+        version.deployment_name == "payments-workers" &&
+          version.build_id == "build-4")
+    "Worker Deployment version create changed its identity or request ID"
+  expect (captured.describedVersions.size == 1 &&
+      captured.deletedVersions.size == 1 &&
+      captured.deletedDeployments.size == 1)
+    "Worker Deployment lifecycle calls were not issued exactly once"
+  match ← client.setWorkerDeploymentRampingVersion cancellation
+      "payments-workers" "build-3" 101.0 ByteArray.empty with
+  | .error (.workerDeployment .invalidWorkerDeploymentRequest) => pure ()
+  | .error error => fail s!"invalid ramp percentage returned {repr error}"
+  | .ok _ => fail "invalid ramp percentage issued an RPC"
+  expect ((← h.captured.get).rampingVersions.size == 1)
+    "invalid ramp percentage reached the service"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -2053,6 +2191,7 @@ def run : IO Unit := do
   testSignalWithStartErrorCustody
   testExistingHandle
   testCurrentWorkflowHandle
+  testWorkerDeploymentManagement
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

@@ -163,6 +163,42 @@ abbrev CountSchedulesRequest :=
   _root_.temporal.api.workflowservice.v1.CountSchedulesRequest
 abbrev CountSchedulesResponse :=
   _root_.temporal.api.workflowservice.v1.CountSchedulesResponse
+abbrev CreateWorkerDeploymentRequest :=
+  _root_.temporal.api.workflowservice.v1.CreateWorkerDeploymentRequest
+abbrev CreateWorkerDeploymentResponse :=
+  _root_.temporal.api.workflowservice.v1.CreateWorkerDeploymentResponse
+abbrev DescribeWorkerDeploymentRequest :=
+  _root_.temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest
+abbrev DescribeWorkerDeploymentResponse :=
+  _root_.temporal.api.workflowservice.v1.DescribeWorkerDeploymentResponse
+abbrev ListWorkerDeploymentsRequest :=
+  _root_.temporal.api.workflowservice.v1.ListWorkerDeploymentsRequest
+abbrev ListWorkerDeploymentsResponse :=
+  _root_.temporal.api.workflowservice.v1.ListWorkerDeploymentsResponse
+abbrev SetWorkerDeploymentCurrentVersionRequest :=
+  _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest
+abbrev SetWorkerDeploymentCurrentVersionResponse :=
+  _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionResponse
+abbrev SetWorkerDeploymentRampingVersionRequest :=
+  _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest
+abbrev SetWorkerDeploymentRampingVersionResponse :=
+  _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionResponse
+abbrev DescribeWorkerDeploymentVersionRequest :=
+  _root_.temporal.api.workflowservice.v1.DescribeWorkerDeploymentVersionRequest
+abbrev DescribeWorkerDeploymentVersionResponse :=
+  _root_.temporal.api.workflowservice.v1.DescribeWorkerDeploymentVersionResponse
+abbrev CreateWorkerDeploymentVersionRequest :=
+  _root_.temporal.api.workflowservice.v1.CreateWorkerDeploymentVersionRequest
+abbrev CreateWorkerDeploymentVersionResponse :=
+  _root_.temporal.api.workflowservice.v1.CreateWorkerDeploymentVersionResponse
+abbrev DeleteWorkerDeploymentVersionRequest :=
+  _root_.temporal.api.workflowservice.v1.DeleteWorkerDeploymentVersionRequest
+abbrev DeleteWorkerDeploymentVersionResponse :=
+  _root_.temporal.api.workflowservice.v1.DeleteWorkerDeploymentVersionResponse
+abbrev DeleteWorkerDeploymentRequest :=
+  _root_.temporal.api.workflowservice.v1.DeleteWorkerDeploymentRequest
+abbrev DeleteWorkerDeploymentResponse :=
+  _root_.temporal.api.workflowservice.v1.DeleteWorkerDeploymentResponse
 abbrev WorkflowExecutionInfo :=
   _root_.temporal.api.workflow.v1.WorkflowExecutionInfo
 abbrev HistoryEvent := _root_.temporal.api.history.v1.HistoryEvent
@@ -182,6 +218,7 @@ inductive Error where
   | invalidListRequest
   | invalidCountRequest
   | invalidScheduleRequest
+  | invalidWorkerDeploymentRequest
   | invalidHistoryResponse
   | invalidRawHistory
   | unsupportedHistoryEncoding (encoding : Int32)
@@ -1041,6 +1078,129 @@ def countSchedules
     _root_.temporal.api.workflowservice.v1.CountSchedulesResponse.decode
     none (some cancellation) request
 
+private def validWorkerDeploymentIdentity
+    (temporalNamespace deploymentName identity : String) : Bool :=
+  !temporalNamespace.isEmpty && !deploymentName.isEmpty && !identity.isEmpty
+
+/-- Create a named Worker Deployment with caller-owned request idempotency. -/
+def createWorkerDeployment
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : CreateWorkerDeploymentRequest) :
+    IO (Except Error CreateWorkerDeploymentResponse) := do
+  unless validWorkerDeploymentIdentity request.«namespace»
+      request.deployment_name request.identity && !request.request_id.isEmpty do
+    return .error .invalidWorkerDeploymentRequest
+  invoke client Temporal.Proto.createWorkerDeploymentMethod
+    _root_.temporal.api.workflowservice.v1.CreateWorkerDeploymentRequest.encode
+    _root_.temporal.api.workflowservice.v1.CreateWorkerDeploymentResponse.decode
+    none (some cancellation) request
+
+def describeWorkerDeployment
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DescribeWorkerDeploymentRequest) :
+    IO (Except Error DescribeWorkerDeploymentResponse) := do
+  if request.«namespace».isEmpty || request.deployment_name.isEmpty then
+    return .error .invalidWorkerDeploymentRequest
+  invoke client Temporal.Proto.describeWorkerDeploymentMethod
+    _root_.temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest.encode
+    _root_.temporal.api.workflowservice.v1.DescribeWorkerDeploymentResponse.decode
+    none (some cancellation) request
+
+def listWorkerDeployments
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ListWorkerDeploymentsRequest) :
+    IO (Except Error ListWorkerDeploymentsResponse) := do
+  if request.«namespace».isEmpty || request.page_size < 0 then
+    return .error .invalidWorkerDeploymentRequest
+  invoke client Temporal.Proto.listWorkerDeploymentsMethod
+    _root_.temporal.api.workflowservice.v1.ListWorkerDeploymentsRequest.encode
+    _root_.temporal.api.workflowservice.v1.ListWorkerDeploymentsResponse.decode
+    none (some cancellation) request
+
+def setWorkerDeploymentCurrentVersion
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : SetWorkerDeploymentCurrentVersionRequest) :
+    IO (Except Error SetWorkerDeploymentCurrentVersionResponse) := do
+  unless validWorkerDeploymentIdentity request.«namespace»
+      request.deployment_name request.identity && !request.build_id.isEmpty do
+    return .error .invalidWorkerDeploymentRequest
+  invoke client Temporal.Proto.setWorkerDeploymentCurrentVersionMethod
+    _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest.encode
+    _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionResponse.decode
+    none (some cancellation) request
+
+def setWorkerDeploymentRampingVersion
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : SetWorkerDeploymentRampingVersionRequest) :
+    IO (Except Error SetWorkerDeploymentRampingVersionResponse) := do
+  unless validWorkerDeploymentIdentity request.«namespace»
+      request.deployment_name request.identity && !request.build_id.isEmpty &&
+      request.percentage.isFinite && request.percentage >= 0.0 &&
+      request.percentage <= 100.0 do
+    return .error .invalidWorkerDeploymentRequest
+  invoke client Temporal.Proto.setWorkerDeploymentRampingVersionMethod
+    _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest.encode
+    _root_.temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionResponse.decode
+    none (some cancellation) request
+
+private def validWorkerDeploymentVersion
+    (version : Option _root_.temporal.api.deployment.v1.WorkerDeploymentVersion) : Bool :=
+  match version with
+  | some version => !version.deployment_name.isEmpty && !version.build_id.isEmpty
+  | none => false
+
+def describeWorkerDeploymentVersion
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DescribeWorkerDeploymentVersionRequest) :
+    IO (Except Error DescribeWorkerDeploymentVersionResponse) := do
+  unless !request.«namespace».isEmpty &&
+      validWorkerDeploymentVersion request.deployment_version do
+    return .error .invalidWorkerDeploymentRequest
+  invoke client Temporal.Proto.describeWorkerDeploymentVersionMethod
+    _root_.temporal.api.workflowservice.v1.DescribeWorkerDeploymentVersionRequest.encode
+    _root_.temporal.api.workflowservice.v1.DescribeWorkerDeploymentVersionResponse.decode
+    none (some cancellation) request
+
+def createWorkerDeploymentVersion
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : CreateWorkerDeploymentVersionRequest) : IO (Except Error Unit) := do
+  unless !request.«namespace».isEmpty && !request.identity.isEmpty &&
+      !request.request_id.isEmpty &&
+      validWorkerDeploymentVersion request.deployment_version do
+    return .error .invalidWorkerDeploymentRequest
+  match ← invoke client Temporal.Proto.createWorkerDeploymentVersionMethod
+      _root_.temporal.api.workflowservice.v1.CreateWorkerDeploymentVersionRequest.encode
+      _root_.temporal.api.workflowservice.v1.CreateWorkerDeploymentVersionResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def deleteWorkerDeploymentVersion
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DeleteWorkerDeploymentVersionRequest) : IO (Except Error Unit) := do
+  unless !request.«namespace».isEmpty && !request.identity.isEmpty &&
+      validWorkerDeploymentVersion request.deployment_version do
+    return .error .invalidWorkerDeploymentRequest
+  match ← invoke client Temporal.Proto.deleteWorkerDeploymentVersionMethod
+      _root_.temporal.api.workflowservice.v1.DeleteWorkerDeploymentVersionRequest.encode
+      _root_.temporal.api.workflowservice.v1.DeleteWorkerDeploymentVersionResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def deleteWorkerDeployment
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DeleteWorkerDeploymentRequest) : IO (Except Error Unit) := do
+  unless validWorkerDeploymentIdentity request.«namespace»
+      request.deployment_name request.identity do
+    return .error .invalidWorkerDeploymentRequest
+  match ← invoke client Temporal.Proto.deleteWorkerDeploymentMethod
+      _root_.temporal.api.workflowservice.v1.DeleteWorkerDeploymentRequest.encode
+      _root_.temporal.api.workflowservice.v1.DeleteWorkerDeploymentResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
 /--
 Query one exact Workflow run, or the current run when the canonical execution
 contains an empty run ID. The caller's cancellation capability owns the unary
@@ -1787,6 +1947,42 @@ structure Service where
     Temporal.Cancellation → CountSchedulesRequest →
       IO (Except Error CountSchedulesResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  createWorkerDeployment :
+    Temporal.Cancellation → CreateWorkerDeploymentRequest →
+      IO (Except Error CreateWorkerDeploymentResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  describeWorkerDeployment :
+    Temporal.Cancellation → DescribeWorkerDeploymentRequest →
+      IO (Except Error DescribeWorkerDeploymentResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  listWorkerDeployments :
+    Temporal.Cancellation → ListWorkerDeploymentsRequest →
+      IO (Except Error ListWorkerDeploymentsResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  setWorkerDeploymentCurrentVersion :
+    Temporal.Cancellation → SetWorkerDeploymentCurrentVersionRequest →
+      IO (Except Error SetWorkerDeploymentCurrentVersionResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  setWorkerDeploymentRampingVersion :
+    Temporal.Cancellation → SetWorkerDeploymentRampingVersionRequest →
+      IO (Except Error SetWorkerDeploymentRampingVersionResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  describeWorkerDeploymentVersion :
+    Temporal.Cancellation → DescribeWorkerDeploymentVersionRequest →
+      IO (Except Error DescribeWorkerDeploymentVersionResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  createWorkerDeploymentVersion :
+    Temporal.Cancellation → CreateWorkerDeploymentVersionRequest →
+      IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  deleteWorkerDeploymentVersion :
+    Temporal.Cancellation → DeleteWorkerDeploymentVersionRequest →
+      IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  deleteWorkerDeployment :
+    Temporal.Cancellation → DeleteWorkerDeploymentRequest →
+      IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   query :
     Temporal.Cancellation →
       QueryRequest → IO (Except Error QueryOutcome) :=
@@ -1851,6 +2047,20 @@ def Client.service (client : Client) : Service := {
   listSchedules := WorkflowClient.listSchedules client
   listScheduleMatchingTimes := WorkflowClient.listScheduleMatchingTimes client
   countSchedules := WorkflowClient.countSchedules client
+  createWorkerDeployment := WorkflowClient.createWorkerDeployment client
+  describeWorkerDeployment := WorkflowClient.describeWorkerDeployment client
+  listWorkerDeployments := WorkflowClient.listWorkerDeployments client
+  setWorkerDeploymentCurrentVersion :=
+    WorkflowClient.setWorkerDeploymentCurrentVersion client
+  setWorkerDeploymentRampingVersion :=
+    WorkflowClient.setWorkerDeploymentRampingVersion client
+  describeWorkerDeploymentVersion :=
+    WorkflowClient.describeWorkerDeploymentVersion client
+  createWorkerDeploymentVersion :=
+    WorkflowClient.createWorkerDeploymentVersion client
+  deleteWorkerDeploymentVersion :=
+    WorkflowClient.deleteWorkerDeploymentVersion client
+  deleteWorkerDeployment := WorkflowClient.deleteWorkerDeployment client
   query := WorkflowClient.query client
   updateWorkflowExecution := WorkflowClient.updateWorkflowExecution client
   executeUpdateWithStart := WorkflowClient.executeUpdateWithStart client

@@ -69,6 +69,8 @@ inductive Field where
   | signalName
   | requestId
   | scheduleId
+  | workerDeploymentName
+  | workerBuildId
 deriving BEq, DecidableEq, Repr
 
 /-- Duration-bearing fields whose wire values are validated before Start. -/
@@ -118,9 +120,13 @@ inductive Error where
   | invalidSchedulePageSize (pageSize : Nat)
   | invalidSchedulePageLimit (maximumPages : Nat)
   | schedulePageLimitExceeded (maximumPages : Nat)
+  | invalidWorkerDeploymentPageSize (pageSize : Nat)
+  | invalidWorkerDeploymentPageLimit (maximumPages : Nat)
+  | workerDeploymentPageLimitExceeded (maximumPages : Nat)
   | invalidScheduleWorkflowReusePolicy (value : Int32)
   | visibility (error : ClientError)
   | schedule (error : ClientError)
+  | workerDeployment (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
@@ -633,6 +639,14 @@ deriving BEq, Repr
 structure ScheduleListOptions extends ScheduleListPageOptions where
   maximumPages : Nat := 100
 deriving BEq, Repr
+
+structure WorkerDeploymentListOptions where
+  pageSize : Nat := 100
+  maximumPages : Nat := 100
+deriving BEq, Repr
+
+abbrev WorkerDeploymentSummary :=
+  _root_.temporal.api.workflowservice.v1.ListWorkerDeploymentsResponse.WorkerDeploymentSummary
 
 /-- Stable Schedule identity and the capabilities needed for later mutations. -/
 structure ScheduleHandle where
@@ -1290,6 +1304,7 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .invalidListRequest
   | .invalidCountRequest
   | .invalidScheduleRequest
+  | .invalidWorkerDeploymentRequest
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false
@@ -1761,6 +1776,222 @@ def countSchedules
     } with
   | .ok response => pure (.ok response)
   | .error error => pure (.error (.schedule error))
+
+private def validateWorkerDeploymentName (name : String) : Except Error Unit :=
+  Config.validateField .workerDeploymentName name
+
+private def validateWorkerBuildId (buildId : String) : Except Error Unit :=
+  Config.validateField .workerBuildId buildId
+
+/-- Create a modern Worker Deployment with an SDK-generated idempotency key. -/
+def createWorkerDeployment
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName : String) :
+    IO (Except Error Temporal.WorkflowClient.CreateWorkerDeploymentResponse) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let requestId ← match ← client.nextRequestId with
+    | .ok requestId => pure requestId
+    | .error error => return .error error
+  match ← client.service.createWorkerDeployment cancellation {
+      «namespace» := client.config.temporalNamespace
+      deployment_name := deploymentName
+      identity := client.config.identity
+      request_id := requestId
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.workerDeployment error))
+
+def describeWorkerDeployment
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName : String) :
+    IO (Except Error Temporal.WorkflowClient.DescribeWorkerDeploymentResponse) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match ← client.service.describeWorkerDeployment cancellation {
+      «namespace» := client.config.temporalNamespace
+      deployment_name := deploymentName
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.workerDeployment error))
+
+/-- Fetch one Worker Deployment page while preserving its opaque token. -/
+def listWorkerDeploymentsPage
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (pageSize : Nat := 1000)
+    (nextPageToken : ByteArray := ByteArray.empty) :
+    IO (Except Error Temporal.WorkflowClient.ListWorkerDeploymentsResponse) := do
+  if maximumWorkflowListPageSize < pageSize then
+    return .error (.invalidWorkerDeploymentPageSize pageSize)
+  match ← client.service.listWorkerDeployments cancellation {
+      «namespace» := client.config.temporalNamespace
+      page_size := Int32.ofInt (Int.ofNat pageSize)
+      next_page_token := nextPageToken
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.workerDeployment error))
+
+private partial def collectWorkerDeploymentPages
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : WorkerDeploymentListOptions) (nextPageToken : ByteArray)
+    (pagesFetched : Nat) (accumulated : Array WorkerDeploymentSummary) :
+    IO (Except Error (Array WorkerDeploymentSummary)) := do
+  let response ← match ← client.listWorkerDeploymentsPage cancellation
+      options.pageSize nextPageToken with
+    | .ok response => pure response
+    | .error error => return .error error
+  let accumulated := accumulated ++ response.worker_deployments
+  if response.next_page_token.isEmpty then
+    pure (.ok accumulated)
+  else if options.maximumPages <= pagesFetched + 1 then
+    pure (.error (.workerDeploymentPageLimitExceeded options.maximumPages))
+  else
+    collectWorkerDeploymentPages client cancellation options
+      response.next_page_token (pagesFetched + 1) accumulated
+
+/-- Collect Worker Deployments under a bounded opaque-token pagination loop. -/
+def listWorkerDeployments
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : WorkerDeploymentListOptions := {}) :
+    IO (Except Error (Array WorkerDeploymentSummary)) := do
+  if options.maximumPages == 0 then
+    return .error (.invalidWorkerDeploymentPageLimit options.maximumPages)
+  if maximumWorkflowListPageSize < options.pageSize then
+    return .error (.invalidWorkerDeploymentPageSize options.pageSize)
+  collectWorkerDeploymentPages client cancellation options ByteArray.empty 0 #[]
+
+def setWorkerDeploymentCurrentVersion
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName buildId : String) (conflictToken : ByteArray)
+    (ignoreMissingTaskQueues : Bool := false)
+    (allowNoPollers : Bool := false) : IO (Except Error ByteArray) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateWorkerBuildId buildId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match ← client.service.setWorkerDeploymentCurrentVersion cancellation {
+      «namespace» := client.config.temporalNamespace
+      deployment_name := deploymentName
+      build_id := buildId
+      conflict_token := conflictToken
+      identity := client.config.identity
+      ignore_missing_task_queues := ignoreMissingTaskQueues
+      allow_no_pollers := allowNoPollers
+    } with
+  | .ok response => pure (.ok response.conflict_token)
+  | .error error => pure (.error (.workerDeployment error))
+
+def setWorkerDeploymentRampingVersion
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName buildId : String) (percentage : Float32)
+    (conflictToken : ByteArray) (ignoreMissingTaskQueues : Bool := false)
+    (allowNoPollers : Bool := false) : IO (Except Error ByteArray) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateWorkerBuildId buildId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  if !percentage.isFinite || percentage < 0.0 || percentage > 100.0 then
+    return .error (.workerDeployment .invalidWorkerDeploymentRequest)
+  match ← client.service.setWorkerDeploymentRampingVersion cancellation {
+      «namespace» := client.config.temporalNamespace
+      deployment_name := deploymentName
+      build_id := buildId
+      percentage
+      conflict_token := conflictToken
+      identity := client.config.identity
+      ignore_missing_task_queues := ignoreMissingTaskQueues
+      allow_no_pollers := allowNoPollers
+    } with
+  | .ok response => pure (.ok response.conflict_token)
+  | .error error => pure (.error (.workerDeployment error))
+
+private def workerDeploymentVersion
+    (deploymentName buildId : String) :
+    _root_.temporal.api.deployment.v1.WorkerDeploymentVersion := {
+  deployment_name := deploymentName
+  build_id := buildId
+}
+
+def createWorkerDeploymentVersion
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName buildId : String)
+    (computeConfig : Option _root_.temporal.api.compute.v1.ComputeConfig := none) :
+    IO (Except Error Unit) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateWorkerBuildId buildId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let requestId ← match ← client.nextRequestId with
+    | .ok requestId => pure requestId
+    | .error error => return .error error
+  match ← client.service.createWorkerDeploymentVersion cancellation {
+      «namespace» := client.config.temporalNamespace
+      deployment_version := some (workerDeploymentVersion deploymentName buildId)
+      compute_config := computeConfig
+      identity := client.config.identity
+      request_id := requestId
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.workerDeployment error))
+
+def describeWorkerDeploymentVersion
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName buildId : String) (reportTaskQueueStats : Bool := false) :
+    IO (Except Error Temporal.WorkflowClient.DescribeWorkerDeploymentVersionResponse) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateWorkerBuildId buildId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match ← client.service.describeWorkerDeploymentVersion cancellation {
+      «namespace» := client.config.temporalNamespace
+      deployment_version := some (workerDeploymentVersion deploymentName buildId)
+      report_task_queue_stats := reportTaskQueueStats
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.workerDeployment error))
+
+def deleteWorkerDeploymentVersion
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName buildId : String) (skipDrainage : Bool := false) :
+    IO (Except Error Unit) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateWorkerBuildId buildId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match ← client.service.deleteWorkerDeploymentVersion cancellation {
+      «namespace» := client.config.temporalNamespace
+      deployment_version := some (workerDeploymentVersion deploymentName buildId)
+      skip_drainage := skipDrainage
+      identity := client.config.identity
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.workerDeployment error))
+
+def deleteWorkerDeployment
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (deploymentName : String) : IO (Except Error Unit) := do
+  match validateWorkerDeploymentName deploymentName with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match ← client.service.deleteWorkerDeployment cancellation {
+      «namespace» := client.config.temporalNamespace
+      deployment_name := deploymentName
+      identity := client.config.identity
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.workerDeployment error))
 
 /-- Exact Start followed by cancellable, codec-based close-result retrieval. -/
 def executeWorkflow
