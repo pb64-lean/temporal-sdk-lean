@@ -190,6 +190,10 @@ structure WorkflowStartProperties where
 structure WorkflowStart where
   arguments : Option Payloads := none
   headers : Option Header := none
+  /-- Last successful result carried into a cron or scheduled run. -/
+  lastCompletionResult : Option Payloads := none
+  /-- Failure of the immediately preceding cron or scheduled run. -/
+  continuedFailure : Option Failure := none
   /-- Deterministic random seed derived from the run recorded at event 1. -/
   randomnessSeed : UInt64 := 0
   originalExecutionRunId : String

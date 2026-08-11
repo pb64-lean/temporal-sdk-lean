@@ -49,6 +49,8 @@ private def workflowStarted (event : Event) : Except Error Job := do
     variant := .startWorkflow {
       arguments := attributes.input
       headers := attributes.header
+      lastCompletionResult := attributes.last_completion_result
+      continuedFailure := attributes.continued_failure
       randomnessSeed :=
         Temporal.Workflow.Random.seedOfRunId attributes.original_execution_run_id
       originalExecutionRunId := attributes.original_execution_run_id

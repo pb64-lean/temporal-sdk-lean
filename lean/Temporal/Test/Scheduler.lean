@@ -193,6 +193,8 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .currentUpdateInfo _
   | .currentDetails _
   | .setCurrentDetails _ _
+  | .lastCompletionResult _
+  | .lastError _
   | .yieldNow _
   | .allocateMutex _
   | .lockMutex _ _

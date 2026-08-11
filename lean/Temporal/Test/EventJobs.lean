@@ -68,6 +68,10 @@ private def richStart : Event := {
     memo := some richMemo
     retry_policy := some richRetryPolicy
     search_attributes := some richSearchAttributes
+    last_completion_result := some {
+      payloads := #[{ data := "prior-result".toUTF8 }]
+    }
+    continued_failure := some { «message» := "prior failure" }
   })
 }
 
@@ -201,6 +205,15 @@ private def testRichStartPropertiesProjection : IO Unit := do
         "projected start Search Attributes changed their payload"
       expect (tenant.metadata.get? "type" == some "Keyword".toUTF8)
         "projected start Search Attributes changed payload metadata"
+      let some completion := value.lastCompletionResult
+        | fail "last completion result was not preserved"
+      expect (completion.payloads[0]?.map (·.data) ==
+          some "prior-result".toUTF8)
+        "projected last completion result changed its payload"
+      let some failure := value.continuedFailure
+        | fail "continued failure was not preserved"
+      expectEq failure.«message» "prior failure"
+        "projected continued failure changed its message"
   | _ => fail "rich Workflow start became another job family"
 
 private def testMalformedDirectEvents : IO Unit := do

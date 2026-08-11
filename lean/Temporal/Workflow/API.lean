@@ -170,6 +170,9 @@ inductive Program (Shared : Type := Unit) where
   | currentUpdateInfo (resume : Option Scheduler.UpdateInfo → Program Shared)
   | currentDetails (resume : String → Program Shared)
   | setCurrentDetails (details : String) (next : Program Shared)
+  | lastCompletionResult
+      (resume : Option Activation.Payloads → Program Shared)
+  | lastError (resume : Option Activation.Failure → Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -514,6 +517,8 @@ def statefulDriver
     | .currentUpdateInfo resume => .currentUpdateInfo resume
     | .currentDetails resume => .currentDetails resume
     | .setCurrentDetails details next => .setCurrentDetails details next
+    | .lastCompletionResult resume => .lastCompletionResult resume
+    | .lastError resume => .lastError resume
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -673,6 +678,28 @@ def currentDetails : StatefulWorkflow Shared String :=
 /-- Replace the long-form UI details exposed by Workflow metadata queries. -/
 def setCurrentDetails (details : String) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .setCurrentDetails details (next ())⟩
+
+/-- Return whether a prior successful cron or scheduled run supplied a result. -/
+def hasLastCompletionResult : StatefulWorkflow Shared Bool :=
+  ⟨fun next => .lastCompletionResult fun result => next result.isSome⟩
+
+/--
+Decode the result of the most recent successful cron or scheduled run. A
+malformed carryover payload fails the Workflow Task at the data boundary.
+-/
+def getLastCompletionResult
+    (codec : Payloads.Codec α) : StatefulWorkflow Shared (Option α) :=
+  ⟨fun next => .lastCompletionResult fun
+    | none => next none
+    | some payloads =>
+        match codec.decode payloads with
+        | .ok value => next (some value)
+        | .error error => .abort (.malformedData
+            s!"last completion result is invalid: {repr error}")⟩
+
+/-- Failure of the immediately preceding cron or scheduled run, if any. -/
+def getLastError : StatefulWorkflow Shared (Option Activation.Failure) :=
+  ⟨fun next => .lastError next⟩
 
 def yieldNow : StatefulWorkflow Shared Unit :=
   ⟨fun next => .yieldNow (next ())⟩

@@ -2936,6 +2936,104 @@ private def testWorkflowMetadataQuery : IO Unit := do
       definition.update_definitions.map (·.name) == #["revise"])
     s!"Workflow metadata changed its type, details, descriptions, or ordering: type={definition.type}, details={decoded.current_details}, queries={repr (definition.query_definitions.map (·.name))}, signals={repr (definition.signal_definitions.map (·.name))}, updates={repr (definition.update_definitions.map (·.name))}"
 
+private def previousRunRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    unless ← Workflow.hasLastCompletionResult do
+      Workflow.failMessage "previous completion result was reported absent"
+    let result ← Workflow.getLastCompletionResult stringCodec
+    unless result == some "prior-result" do
+      Workflow.failMessage "previous completion result changed"
+    let failure ← Workflow.getLastError
+    unless failure.map (·.«message») == some "prior failure" do
+      Workflow.failMessage "previous failure changed"
+}
+
+private def firstRunRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    if ← Workflow.hasLastCompletionResult then
+      Workflow.failMessage "first run reported a previous completion"
+    unless (← Workflow.getLastCompletionResult stringCodec).isNone do
+      Workflow.failMessage "first run returned a previous completion"
+    unless (← Workflow.getLastError).isNone do
+      Workflow.failMessage "first run returned a previous failure"
+}
+
+private def previousRunActivation
+    (replaying : Bool) (completion : Option Activation.Payloads)
+    (failure : Option Activation.Failure :=
+      some { «message» := "prior failure" }) :
+    IO Activation.WorkflowActivation := do
+  let some startEventId := Activation.EventId.ofInt64? 1
+    | fail "valid previous-run start Event ID was rejected"
+  let some taskEventId := Activation.EventId.ofInt64? 3
+    | fail "valid previous-run task Event ID was rejected"
+  let some timestamp := Activation.WorkflowTimestamp.ofParts?
+      1_700_000_125 789
+    | fail "valid previous-run timestamp was rejected"
+  let jobs : Array Activation.Job := #[{
+    sourceEventId := some startEventId
+    variant := .startWorkflow {
+      arguments := some (unitCodec.encode ())
+      lastCompletionResult := completion
+      continuedFailure := failure
+      originalExecutionRunId := "run-1"
+      firstExecutionRunId := "run-1"
+      attempt := 1
+    }
+  }]
+  let metadata : Activation.Metadata := {
+    temporalNamespace := "payments"
+    workflowId := "workflow-1"
+    runId := "run-1"
+    workflowType := "PreviousRunWorkflow"
+    workflowTaskStartedEventId := some taskEventId
+    timestamp
+    replaying
+    historyLength := 3
+  }
+  let some activation := Activation.WorkflowActivation.create? metadata jobs
+    | fail "previous-run activation was rejected"
+  pure activation
+
+private def testPreviousRunAccessors : IO Unit := do
+  for replaying in [false, true] do
+    let activation ← previousRunActivation replaying
+      (some (stringCodec.encode "prior-result"))
+    let frontend := previousRunRegistration.frontend
+    let turn ← match frontend.activate frontend.initial Machine.Store.empty
+        activation with
+      | .ok turn => pure turn
+      | .error error =>
+          fail s!"previous-run access failed (replaying={replaying}): {repr error}"
+    expect (turn.state.terminalSelected &&
+        turn.queryResults.isEmpty && turn.updateResults.isEmpty)
+      "previous-run accessors changed Workflow completion"
+
+  let firstActivation ← previousRunActivation false none none
+  let firstFrontend := firstRunRegistration.frontend
+  match firstFrontend.activate firstFrontend.initial Machine.Store.empty
+      firstActivation with
+  | .ok turn =>
+      expect turn.state.terminalSelected
+        "first-run absence accessors changed Workflow completion"
+  | .error error => fail s!"first-run absence access failed: {repr error}"
+
+  let malformed ← previousRunActivation false (some {
+    payloads := #[Payloads.jsonPayload "17"]
+  })
+  let frontend := previousRunRegistration.frontend
+  match frontend.activate frontend.initial Machine.Store.empty malformed with
+  | .error (.scheduler (.driverAbort (.malformedData detail))) =>
+      expect (detail.contains "last completion result")
+        "malformed previous-run data lost its boundary provenance"
+  | .error error =>
+      fail s!"malformed previous-run data changed classification: {repr error}"
+  | .ok _ => fail "malformed previous-run data was accepted"
+
 private def completedUpdateValue
     (turn : Engine.FrontendTurn CounterFrontendState)
     (detail : String) : IO String := do
@@ -7956,6 +8054,7 @@ def runTests : IO Unit := do
   testWorkflowStateAwait
   testWorkflowStateAwaitFor
   testWorkflowMetadataQuery
+  testPreviousRunAccessors
   testStatefulSignalUpdateAndQuery
   testStatefulNonStickyReplay
   testStatefulAsyncUpdateAcrossSuspension

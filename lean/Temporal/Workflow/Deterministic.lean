@@ -295,7 +295,8 @@ private def initializeScheduler
       let initialized ← match definition.start start with
         | .ok initialized => pure initialized
         | .error error => throw (.definition error)
-      pure (Scheduler.Scheduler.create initialized.program start.randomnessSeed,
+      pure (Scheduler.Scheduler.create initialized.program start.randomnessSeed
+          start.lastCompletionResult start.continuedFailure,
         initialized.shared)
   | _, _, _ => throw .inconsistentWorkflowState
 
