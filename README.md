@@ -432,7 +432,9 @@ leaves the unselected handle independently joinable.
 failed result and remains true after the handle is joined.
 Typed deterministic `Promise` values separate reusable `Future` readers from
 an exactly-once `Resolver`; settlement wakes every parked reader and remains
-available to later readiness checks and awaits.
+available to later readiness checks and awaits. `Promise.awaitFirst` selects
+between heterogeneous futures, uses left-argument order for ready ties, and
+leaves the unselected future reusable.
 Scheduler-owned `Mutex` values provide Workflow-safe mutual exclusion without
 host threads or locks. Acquisitions queue FIFO, `tryLock` never parks, misuse
 fails deterministic task processing, `isLocked` observes current ownership,

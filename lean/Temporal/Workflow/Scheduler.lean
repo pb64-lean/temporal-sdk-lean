@@ -222,6 +222,9 @@ inductive Error where
   | duplicateJoinRaceTarget (fiberId : FiberId)
   | unknownPromise (promiseId : PromiseId)
   | duplicatePromiseResolution (promiseId : PromiseId)
+  | duplicatePromiseSelectTarget (promiseId : PromiseId)
+  | emptyPromiseSelect
+  | promiseSelectionInvariant (promiseId : PromiseId)
   | unknownMutex (mutexId : MutexId)
   | reentrantMutexLock (mutexId : MutexId) (fiberId : FiberId)
   | mutexUnlockByNonOwner (mutexId : MutexId) (fiberId : FiberId)
@@ -296,6 +299,9 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | promiseReady (promiseId : PromiseId) (resume : Bool → Program)
   | waitPromise
       (promiseId : PromiseId) (resume : FiberExit Result → Program)
+  | waitFirstPromise
+      (promiseIds : List PromiseId)
+      (resume : PromiseId → FiberExit Result → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -427,6 +433,9 @@ inductive Step (Program Action Result : Type) where
   | promiseReady (promiseId : PromiseId) (resume : Bool → Program)
   | waitPromise
       (promiseId : PromiseId) (resume : FiberExit Result → Program)
+  | waitFirstPromise
+      (promiseIds : List PromiseId)
+      (resume : PromiseId → FiberExit Result → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -538,6 +547,7 @@ def toStateful
       .resolvePromise promiseId exit next
   | .promiseReady promiseId resume => .promiseReady promiseId resume
   | .waitPromise promiseId resume => .waitPromise promiseId resume
+  | .waitFirstPromise promiseIds resume => .waitFirstPromise promiseIds resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -618,6 +628,7 @@ def toStateless :
       .resolvePromise promiseId exit next
   | .promiseReady promiseId resume => .promiseReady promiseId resume
   | .waitPromise promiseId resume => .waitPromise promiseId resume
+  | .waitFirstPromise promiseIds resume => .waitFirstPromise promiseIds resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -1708,6 +1719,15 @@ private def replacePromise
     if promise.id == replacement.id then replacement else promise
 }
 
+private def removePromiseWaiters
+    (scheduler : Scheduler Program Result) (fiberId : FiberId) :
+    Scheduler Program Result := {
+  scheduler with
+  promises := scheduler.promises.map fun promise => { promise with
+    waiters := promise.waiters.filter fun waiter => waiter.fiberId != fiberId
+  }
+}
+
 private def resolvePromise
     (scheduler : Scheduler Program Result) (fiber : Fiber Program)
     (promiseId : PromiseId) (exit : FiberExit Result) (next : Program) :
@@ -1719,8 +1739,10 @@ private def resolvePromise
     promise with outcome := some exit, waiters := []
   }
   let scheduler := promise.waiters.foldl (fun scheduler waiter =>
-    enqueue scheduler { id := waiter.fiberId, program := waiter.resume exit })
-    scheduler
+    enqueue (removePromiseWaiters scheduler waiter.fiberId) {
+      id := waiter.fiberId
+      program := waiter.resume exit
+    }) scheduler
   pure <| enqueue scheduler { fiber with program := next }
 
 private def waitPromise
@@ -1734,6 +1756,35 @@ private def waitPromise
   | none => pure <| replacePromise scheduler { promise with
       waiters := promise.waiters ++ [{ fiberId := fiber.id, resume }]
     }
+
+private def waitFirstPromise
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (promiseIds : List PromiseId)
+    (resume : PromiseId → FiberExit Result → Program) :
+    Except Error (Scheduler Program Result) := do
+  if promiseIds.isEmpty then throw .emptyPromiseSelect
+  let mut promises : List (PromiseState Program Result) := []
+  for promiseId in promiseIds do
+    if (promiseIds.filter (· == promiseId)).length > 1 then
+      throw (.duplicatePromiseSelectTarget promiseId)
+    let some promise := promiseState? scheduler promiseId
+      | throw (.unknownPromise promiseId)
+    promises := promises ++ [promise]
+  match promises.find? (fun promise => promise.outcome.isSome) with
+  | some promise =>
+      let some exit := promise.outcome
+        | throw (.promiseSelectionInvariant promise.id)
+      pure <| enqueue scheduler {
+        fiber with program := resume promise.id exit
+      }
+  | none =>
+      pure <| promises.foldl (fun scheduler promise =>
+        replacePromise scheduler { promise with
+          waiters := promise.waiters ++ [{
+            fiberId := fiber.id
+            resume := resume promise.id
+          }]
+        }) scheduler
 
 private def mutexState?
     (scheduler : Scheduler Program Result) (mutexId : MutexId) :
@@ -2549,6 +2600,9 @@ private def applyStatefulStep
       }, shared, actions)
   | .waitPromise promiseId resume => do
       let scheduler ← waitPromise scheduler fiber promiseId resume
+      pure (scheduler, shared, actions)
+  | .waitFirstPromise promiseIds resume => do
+      let scheduler ← waitFirstPromise scheduler fiber promiseIds resume
       pure (scheduler, shared, actions)
   | .allocateMutex resume =>
       let mutexId : MutexId := { value := scheduler.nextMutexValue }

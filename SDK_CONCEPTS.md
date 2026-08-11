@@ -332,7 +332,8 @@ Fiber readiness can be inspected without consuming its eventual typed result
 and remains observable after a join.
 Reusable deterministic promises separate read and settlement authority,
 support any number of current or future readers, preserve application failures
-as values, and reject a second resolution.
+as values, and reject a second resolution. Pairwise first-ready selection is
+stable by argument order and does not consume the unselected future.
 Workflow-safe mutexes are scheduler state rather than host synchronization:
 they use deterministic FIFO handoff, support nonblocking acquisition, reject
 reentrant or non-owner misuse, expose replay-stable ownership state, and

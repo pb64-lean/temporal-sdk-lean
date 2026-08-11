@@ -5932,6 +5932,31 @@ private def failedPromiseWorkflow (_ : Unit) : Workflow String := do
     | .completed _ => Workflow.failMessage "failed promise later completed"
   pure s!"{waited}:{later}"
 
+private def selectedPromiseWorkflow (_ : Unit) : Workflow String := do
+  let (left, leftResolver) ← Promise.create stringCodec
+  let (right, rightResolver) ← Promise.create stringCodec
+  let selector ← Fiber.spawn stringCodec do
+    match ← Promise.awaitFirst left right with
+    | .right (.completed value) => pure value
+    | _ => Workflow.failMessage "Promise.awaitFirst selected the wrong future"
+  Workflow.yieldNow
+  Promise.resolve rightResolver "right"
+  let selected ← Fiber.joinOrFail selector
+  Promise.resolve leftResolver "left"
+  let loser ← Promise.awaitOrFail left
+  pure s!"{selected}:{loser}"
+
+private def readyPromiseTieWorkflow (_ : Unit) : Workflow String := do
+  let (left, leftResolver) ← Promise.create stringCodec
+  let (right, rightResolver) ← Promise.create stringCodec
+  Promise.resolve rightResolver "right"
+  Promise.resolve leftResolver "left"
+  let selected ← match ← Promise.awaitFirst left right with
+    | .left (.completed value) => pure value
+    | _ => Workflow.failMessage "Promise ready tie ignored left order"
+  let loser ← Promise.awaitOrFail right
+  pure s!"{selected}:{loser}"
+
 private def reusablePromiseRegistration : Registered Unit String := {
   inputCodec := unitCodec
   resultCodec := stringCodec
@@ -5942,6 +5967,18 @@ private def failedPromiseRegistration : Registered Unit String := {
   inputCodec := unitCodec
   resultCodec := stringCodec
   workflow := failedPromiseWorkflow
+}
+
+private def selectedPromiseRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := selectedPromiseWorkflow
+}
+
+private def readyPromiseTieRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := readyPromiseTieWorkflow
 }
 
 private def completedFiberTieWorkflow (_ : Unit) : Workflow String := do
@@ -6004,6 +6041,10 @@ private def testDeterministicPromises : IO Unit := do
     "false:true:settled:settled:settled" reusablePromiseRegistration
   expectCompletedString "failed deterministic Promise"
     "promised failure:promised failure" failedPromiseRegistration
+  expectCompletedString "parked Promise selection"
+    "right:left" selectedPromiseRegistration
+  expectCompletedString "ready Promise selection tie"
+    "left:right" readyPromiseTieRegistration
 
 private def testFiberJoinFirst : IO Unit := do
   let first ← getOk "Fiber.joinFirst completion race" <|
@@ -6735,6 +6776,16 @@ private def duplicatePromiseResolutionRegistration : Registered Unit Unit := {
   workflow := duplicatePromiseResolutionWorkflow
 }
 
+private def duplicatePromiseSelectWorkflow (_ : Unit) : Workflow Unit := do
+  let (future, _) ← Promise.create unitCodec
+  let _ ← Promise.awaitFirst future future
+
+private def duplicatePromiseSelectRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := duplicatePromiseSelectWorkflow
+}
+
 private def duplicateChannelSelectWorkflow (_ : Unit) : Workflow Unit := do
   let channel ← Channel.create unitCodec
   let _ ← Channel.receiveFirst channel channel
@@ -6835,6 +6886,12 @@ private def testFiberTaskProcessingErrors : IO Unit := do
   | .error error =>
       fail s!"duplicate Promise resolution error changed: {repr error}"
   | .ok _ => fail "duplicate Promise resolution did not fail task processing"
+  match Engine.run "payments" duplicatePromiseSelectRegistration.frontend
+      firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.duplicatePromiseSelectTarget _))) => pure ()
+  | .error error => fail s!"duplicate Promise selector error changed: {repr error}"
+  | .ok _ => fail "duplicate Promise selector did not fail task processing"
 
 def runTests : IO Unit := do
   testOperationOrdering

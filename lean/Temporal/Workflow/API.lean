@@ -135,6 +135,10 @@ inductive Program (Shared : Type := Unit) where
   | waitPromise
       (promiseId : Scheduler.PromiseId)
       (resume : Scheduler.FiberExit ResultEnvelope → Program Shared)
+  | waitFirstPromise
+      (promiseIds : List Scheduler.PromiseId)
+      (resume : Scheduler.PromiseId →
+        Scheduler.FiberExit ResultEnvelope → Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -396,6 +400,8 @@ def statefulDriver
         .resolvePromise promiseId exit next
     | .promiseReady promiseId resume => .promiseReady promiseId resume
     | .waitPromise promiseId resume => .waitPromise promiseId resume
+    | .waitFirstPromise promiseIds resume =>
+        .waitFirstPromise promiseIds resume
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -968,6 +974,10 @@ structure Resolver (α : Type) where
   id : Scheduler.PromiseId
   codec : Payloads.Codec α
 
+inductive First (left right : Type) where
+  | left (exit : Fiber.Exit left)
+  | right (exit : Fiber.Exit right)
+
 /-- Allocate one unresolved future and its resolver atomically. -/
 def create
     (codec : Payloads.Codec α) :
@@ -1014,6 +1024,33 @@ def awaitOrFail (future : Future α) : StatefulWorkflow Shared α := do
   match ← await future with
   | .completed value => pure value
   | .failed failure => Workflow.fail failure
+
+/--
+Wait for the first of two reusable futures. Ready ties use left argument order;
+the losing future remains independently awaitable.
+-/
+def awaitFirst
+    (left : Future α) (right : Future β) :
+    StatefulWorkflow Shared (First α β) :=
+  ⟨fun next => .waitFirstPromise [left.id, right.id] fun selected exit =>
+    if selected == left.id then
+      match exit with
+      | .failed failure => next (.left (.failed failure))
+      | .completed (.value payloads) =>
+          match left.codec.decode payloads with
+          | .ok value => next (.left (.completed value))
+          | .error error => malformedResult left.id error
+      | .completed (.terminal _) => .abort (.nondeterminism
+          s!"promise {left.id.value} contained a root-only terminal result")
+    else
+      match exit with
+      | .failed failure => next (.right (.failed failure))
+      | .completed (.value payloads) =>
+          match right.codec.decode payloads with
+          | .ok value => next (.right (.completed value))
+          | .error error => malformedResult right.id error
+      | .completed (.terminal _) => .abort (.nondeterminism
+          s!"promise {right.id.value} contained a root-only terminal result")⟩
 
 end Promise
 
