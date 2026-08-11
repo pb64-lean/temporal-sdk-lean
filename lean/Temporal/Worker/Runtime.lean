@@ -115,6 +115,8 @@ structure WorkflowReply where
   messages : Array ProtocolMessage := #[]
   /-- Core feature flags first used by this Workflow Task. -/
   coreUsedFlags : Array UInt32 := #[]
+  /-- Cumulative metadata observed before this completion, when retained. -/
+  sdkMetadata : Option Temporal.Workflow.SdkMetadata.Ledger := none
   /-- Results for keyed queries delivered in this exact Workflow Task. -/
   queryResults :
     Std.HashMap String _root_.temporal.api.query.v1.WorkflowQueryResult := {}
@@ -2694,10 +2696,11 @@ private def sdkMetadataTaskFailure
 
 private def validateWorkflowTaskSdkMetadata
     (task : WorkflowTask) :
-    Except Temporal.Workflow.TaskFailure.TaskFailure Unit :=
-  match Temporal.Workflow.SdkMetadata.validateEvents
+    Except Temporal.Workflow.TaskFailure.TaskFailure
+      Temporal.Workflow.SdkMetadata.Ledger :=
+  match Temporal.Workflow.SdkMetadata.Ledger.empty.observeEvents
       (task.history.map (·.events) |>.getD #[]) with
-  | .ok () => pure ()
+  | .ok ledger => pure ledger
   | .error error => throw (sdkMetadataTaskFailure error)
 
 private def sameHistoryEvent
@@ -2918,6 +2921,15 @@ private def completeWorkflowLease
     (advertiseSticky : Bool := false) :
     IO (Except WorkflowCompletionError
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse) := do
+  let sdkMetadataLedger ← match reply.sdkMetadata with
+    | some ledger => pure ledger
+    | none =>
+        match Temporal.Workflow.SdkMetadata.Ledger.empty.observeEvents
+            (task.history.map (·.events) |>.getD #[]) with
+        | .ok ledger => pure ledger
+        | .error error =>
+            return .error (.safeToSettle (.localFailure .workflowResponse
+              s!"Workflow SDK metadata changed after validation: {repr error}"))
   let request :
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest := {
     task_token := task.task_token
@@ -2945,8 +2957,8 @@ private def completeWorkflowLease
     «namespace» := runtime.temporalNamespace
     resource_id := resourceId
     sdk_metadata := some
-      (Temporal.Worker.Capabilities.workflowTaskCompletedMetadataWithCoreFlags
-        reply.coreUsedFlags)
+      (Temporal.Worker.Capabilities.workflowTaskCompletedMetadataForLedger
+        sdkMetadataLedger reply.coreUsedFlags)
     versioning_behavior := effectiveWorkflowVersioningBehavior runtime reply
     deployment_options := runtime.deployment.map (·.options)
   }
@@ -3694,7 +3706,7 @@ private def prepareWorkflow
           match validateWorkflowTaskSdkMetadata task with
           | .error failure =>
               return .ok (.handlerFailure (.taskFailure failure))
-          | .ok () => pure ()
+          | .ok _ => pure ()
           pure (.ok (.ofHandlerResult <| (← rawWorkflowAttempt runtime signals.shutdown
               ingestionTimeMilliseconds task).map fun reply => {
             task, reply, execution := some execution
@@ -3721,7 +3733,7 @@ private def prepareWorkflow
           match ← rollbackWorkflowCacheLease runtime acquisition.lease with
           | .ok () => return .ok (.handlerFailure (.taskFailure failure))
           | .error cleanup => return .error cleanup
-      | .ok () => pure ()
+      | .ok _ => pure ()
       if completeHistoryPresent task then
         if let some retained := acquisition.session then
           match ← disposeRetainedWorkflow retained with
@@ -3799,7 +3811,7 @@ private def prepareLegacyQuery
           match validateWorkflowTaskSdkMetadata task with
           | .error failure =>
               return .ok (.handlerFailure (.taskFailure failure))
-          | .ok () => pure ()
+          | .ok _ => pure ()
           pure (.ok (.ofHandlerResult <| (← rawWorkflowAttempt runtime signals.shutdown
               ingestionTimeMilliseconds task).map fun reply => {
             task, reply, execution := some execution
@@ -3954,7 +3966,7 @@ private partial def workflowLoop
           | .ok () =>
               return ← workflowLoop runtime signals activities readiness .clear
           | .error cleanup => return .error cleanup
-      | .ok () => pure ()
+      | .ok _ => pure ()
       let workflowType := task.workflow_type.map (·.name) |>.getD ""
       if let some admitted := runtime.handlers.supportedWorkflowTypes then
         if !admitted.contains workflowType then

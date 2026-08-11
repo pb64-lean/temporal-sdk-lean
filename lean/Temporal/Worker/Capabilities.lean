@@ -1,4 +1,5 @@
 import Temporal.Proto.WorkerWire
+import Temporal.Workflow.SdkMetadata
 
 /-!
 # Worker protocol capability advertisement
@@ -16,10 +17,10 @@ abbrev CompletionMetadata :=
   _root_.temporal.api.sdk.v1.WorkflowTaskCompletedMetadata
 
 /-- Stable SDK name recorded by the Temporal service. -/
-def sdkName : String := "temporal-sdk-lean"
+def sdkName : String := Temporal.Workflow.SdkMetadata.sdkName
 
 /-- SDK release identifier advertised on Workflow Task completions. -/
-def sdkVersion : String := "0.1.0"
+def sdkVersion : String := Temporal.Workflow.SdkMetadata.sdkVersion
 
 /--
 Metadata for the currently implemented protocol surface and the Core flags
@@ -32,6 +33,12 @@ def workflowTaskCompletedMetadataWithCoreFlags
   sdk_name := sdkName
   sdk_version := sdkVersion
 }
+
+/-- Completion metadata relative to identity already recorded in this run. -/
+def workflowTaskCompletedMetadataForLedger
+    (ledger : Temporal.Workflow.SdkMetadata.Ledger)
+    (coreUsedFlags : Array UInt32) : CompletionMetadata :=
+  ledger.nextCompletionMetadata coreUsedFlags
 
 def workflowTaskCompletedMetadata : CompletionMetadata :=
   workflowTaskCompletedMetadataWithCoreFlags #[]

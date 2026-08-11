@@ -333,6 +333,42 @@ private def testLedgerKnownFlagsAreCumulative : IO Unit := do
     ]
   expect exact "exact completion lookup lost known Core flag 2"
 
+private def testSdkIdentityIsEmittedOnlyWhenChanged : IO Unit := do
+  let initial := SdkMetadata.Ledger.empty.nextCompletionMetadata #[]
+  expect (initial.sdk_name == SdkMetadata.sdkName &&
+      initial.sdk_version == SdkMetadata.sdkVersion)
+    "first completion did not record the SDK identity"
+  let recordedEvent := {
+    workflowTaskCompleted 4 2 3 with
+    attributes := some (.workflow_task_completed_event_attributes {
+      scheduled_event_id := 2
+      started_event_id := 3
+      sdk_metadata := some initial
+    })
+  }
+  let recorded ← getMetadataOk "SDK identity metadata failed" <|
+    SdkMetadata.Ledger.empty.observeEvent recordedEvent
+  let unchanged := recorded.nextCompletionMetadata #[SdkMetadata.corePatchUpsert]
+  expect (unchanged.sdk_name.isEmpty && unchanged.sdk_version.isEmpty &&
+      unchanged.core_used_flags == #[SdkMetadata.corePatchUpsert])
+    "unchanged SDK identity was emitted again"
+  let versionOnlyEvent := {
+    workflowTaskCompleted 7 5 6 with
+    attributes := some (.workflow_task_completed_event_attributes {
+      scheduled_event_id := 5
+      started_event_id := 6
+      sdk_metadata := some {
+        sdk_name := SdkMetadata.sdkName
+        sdk_version := "older"
+      }
+    })
+  }
+  let older ← getMetadataOk "older SDK identity metadata failed" <|
+    SdkMetadata.Ledger.empty.observeEvent versionOnlyEvent
+  let changed := older.nextCompletionMetadata #[]
+  expect (changed.sdk_name.isEmpty && changed.sdk_version == SdkMetadata.sdkVersion)
+    "SDK identity fields were not compared independently"
+
 private def testLedgerRejectsUnsupportedFlags : IO Unit := do
   expectMetadataCoreError 4 0
     (SdkMetadata.Ledger.empty.observeEvent
@@ -679,6 +715,7 @@ private def testRetainedSessionRejectsCompletionMetadata : IO Unit := do
 
 def runTests : IO Unit := do
   testLedgerKnownFlagsAreCumulative
+  testSdkIdentityIsEmittedOnlyWhenChanged
   testLedgerRejectsUnsupportedFlags
   testMatcherRejectsUnsupportedFlags
   testMatcherInfersExactIdAndTypeFlag

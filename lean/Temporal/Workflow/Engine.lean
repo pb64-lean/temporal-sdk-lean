@@ -81,6 +81,8 @@ structure ValidatedCompletion where
   forceCreateNewWorkflowTask : Bool
   /-- Core flags first used by the current Workflow Task. -/
   coreUsedFlags : Array UInt32 := #[]
+  /-- SDK metadata observed before this completion in the current run. -/
+  sdkMetadata : SdkMetadata.Ledger := SdkMetadata.Ledger.empty
 
 /-- Pure replay result.  A non-sticky Worker normally discards the final state. -/
 structure Result (State : Type) where
@@ -1245,6 +1247,7 @@ private def finishCurrent
       legacyQueryResult := encodedQueries.legacyResult
       forceCreateNewWorkflowTask := cursor.forceCreateNewWorkflowTask
       coreUsedFlags
+      sdkMetadata := cursor.sdkMetadata
     }
     activationCount := cursor.activationCount
     matchedCommands := cursor.matchedCommands

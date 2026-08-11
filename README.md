@@ -187,6 +187,10 @@ scripted replay paths accept Core flags 1 (ID/type determinism checks) and 2
 or out-of-order occurrences. Unsupported Core flags and every language flag fail
 closed as unsupported Workflow Task features while retaining the completion
 Event ID and offending flag in the typed error.
+The SDK name and version are recorded on the first successful Workflow Task
+completion and thereafter only when the corresponding value changes. This
+decision is reconstructed from full History or retained with the sticky
+session and remains fixed across completion pagination and retries.
 
 `Workflow.context` exposes the current namespace, execution and Workflow type,
 normal Task Queue, History frontier and size, and canonical Continue-As-New

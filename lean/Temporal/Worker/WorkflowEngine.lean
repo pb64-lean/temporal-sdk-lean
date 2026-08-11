@@ -75,6 +75,7 @@ private def workflowReply
   commands := result.completion.commands
   messages := result.completion.messages
   coreUsedFlags := result.completion.coreUsedFlags
+  sdkMetadata := some result.completion.sdkMetadata
   queryResults := result.completion.queryResults
   legacyQueryResult := result.completion.legacyQueryResult
   forceCreateNewWorkflowTask :=

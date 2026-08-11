@@ -20,6 +20,12 @@ abbrev Event := Temporal.Workflow.History.Event
 abbrev CompletionMetadata :=
   _root_.temporal.api.sdk.v1.WorkflowTaskCompletedMetadata
 
+/-- Stable public identity recorded in Workflow Task completion metadata. -/
+def sdkName := "temporal-sdk-lean"
+
+/-- Version of this SDK recorded in Workflow Task completion metadata. -/
+def sdkVersion := "0.1.0"
+
 /-- Core compatibility flag for operation ID and type determinism checks. -/
 def coreIdAndTypeChecks : UInt32 := 1
 
@@ -39,6 +45,8 @@ structure Ledger where
   private mk ::
   coreUsedFlags : Array UInt32 := #[]
   langUsedFlags : Array UInt32 := #[]
+  recordedSdkName : Option String := none
+  recordedSdkVersion : Option String := none
 deriving BEq, DecidableEq, Repr
 
 /-- The empty beginning-of-run compatibility ledger. -/
@@ -66,7 +74,23 @@ private def Ledger.observeMetadata
   let langUsedFlags ← metadata.lang_used_flags.foldlM (fun _ flag =>
     throw (.unsupportedLangFlag workflowTaskCompletedEventId flag))
       ledger.langUsedFlags
-  pure { coreUsedFlags, langUsedFlags }
+  let recordedSdkName :=
+    if metadata.sdk_name.isEmpty then ledger.recordedSdkName
+    else some metadata.sdk_name
+  let recordedSdkVersion :=
+    if metadata.sdk_version.isEmpty then ledger.recordedSdkVersion
+    else some metadata.sdk_version
+  pure { coreUsedFlags, langUsedFlags, recordedSdkName, recordedSdkVersion }
+
+/-- Metadata for the next successful completion, omitting unchanged identity. -/
+def Ledger.nextCompletionMetadata
+    (ledger : Ledger) (coreUsedFlags : Array UInt32) : CompletionMetadata := {
+  core_used_flags := coreUsedFlags
+  lang_used_flags := #[]
+  sdk_name := if ledger.recordedSdkName == some sdkName then "" else sdkName
+  sdk_version :=
+    if ledger.recordedSdkVersion == some sdkVersion then "" else sdkVersion
+}
 
 /--
 Observe one History event. Only a successful Workflow Task completion changes

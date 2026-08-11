@@ -34,7 +34,10 @@ lean_library(
 lean_library(
     name = "capabilities",
     srcs = ["Capabilities.lean"],
-    deps = ["//lean/Temporal/Proto:worker_wire"],
+    deps = [
+        "//lean/Temporal/Proto:worker_wire",
+        "//lean/Temporal/Workflow:sdk_metadata",
+    ],
     strip_module_prefix = "lean",
 )
 
