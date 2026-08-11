@@ -1417,17 +1417,22 @@ def createWithNamespaceProbe
         Temporal.ExactStart.startWithOwnershipMode mode decorated
           startEffects .plain request)
       requestIds
-  match config.externalStorage with
-  | none => pure (.ok (finish client))
-  | some storage =>
-      match Temporal.WorkflowClient.Client.withExternalStorage client storage {
-          target := some (.workflow {
-            temporalNamespace := config.temporalNamespace
-          })
-        } with
-      | .ok client => pure (.ok (finish client))
-      | .error error =>
-          pure (.error (.externalStorageConfiguration (reprStr error)))
+  let storage : Except Temporal.ExternalStorage.Error
+      Temporal.ExternalStorage.Config := match config.externalStorage with
+    | some storage => .ok storage
+    | none => Temporal.ExternalStorage.Config.create #[]
+  match storage with
+  | .error error =>
+      pure (.error (.externalStorageConfiguration (reprStr error)))
+  | .ok storage =>
+    match Temporal.WorkflowClient.Client.withExternalStorage client storage {
+        target := some (.workflow {
+          temporalNamespace := config.temporalNamespace
+        })
+      } with
+    | .ok client => pure (.ok (finish client))
+    | .error error =>
+        pure (.error (.externalStorageConfiguration (reprStr error)))
 
 /--
 Create a production façade over an existing low-level client. The namespace

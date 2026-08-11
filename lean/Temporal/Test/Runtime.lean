@@ -1756,6 +1756,63 @@ private def testWorkflowExternalStorageFailureClassification : IO Unit := do
       requests[0]!.task_token == workflowTask.task_token)
     "external storage rejection changed Workflow Task failure classification"
 
+private def testWorkflowExternalReferenceWithoutDriver : IO Unit := do
+  let reference ← match Temporal.ExternalStorage.encodeReference {
+      driver_name := "acme:absent"
+      claim_data := ({} : Std.HashMap String String).insert "key" "input"
+    } 64 with
+    | .ok reference => pure reference
+    | .error error => fail s!"driverless external reference failed: {repr error}"
+  let task := {
+    workflowTask with
+    history := some { events := #[{
+      event_id := 1
+      event_type := Temporal.Proto.eventWorkflowExecutionStarted
+      attributes := some (.workflow_execution_started_event_attributes {
+        input := some { payloads := #[reference] }
+      })
+    }] }
+  }
+  let delivered ← IO.mkRef false
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let handlerCalls ← IO.mkRef 0
+  let failures ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let service : Service := {
+    baseService
+      (fun cancellation _ => do
+        if !(← delivered.get) then
+          delivered.set true
+          pure (.ok (some task))
+        else
+          Temporal.Cancellation.wait cancellation
+          pure (.error cancelled))
+      (fun _ _ => fail "driverless Workflow test polled Activity Tasks") with
+    failWorkflowTask := fun request => do
+      failures.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let driverlessHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    pollerMode := .workflowOnly
+    workflow := fun _ => do
+      handlerCalls.modify (· + 1)
+      pure (.ok { commands := #[] })
+  }
+  let owner ← match ← (runtime service driverlessHandlers).start with
+    | .ok owner => pure owner
+    | .error error => fail s!"driverless external Worker failed to start: {repr error}"
+  awaitSignal settled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"driverless external Worker failed to close: {repr error}"
+  let requests ← failures.get
+  expect ((← handlerCalls.get) == 0 && requests.size == 1 &&
+      requests[0]!.cause == .WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE)
+    "a driverless external reference reached Workflow application code"
+
 private def testActivityExternalStorageBoundaries : IO Unit := do
   let delivered ← IO.mkRef false
   let repolled : IO.Promise (Option Unit) ← IO.Promise.new
@@ -9995,6 +10052,7 @@ def main : IO Unit := do
   testAdditionalWorkflowTypeDispatch
   testWorkflowExternalStorageBoundaries
   testWorkflowExternalStorageFailureClassification
+  testWorkflowExternalReferenceWithoutDriver
   testActivityExternalStorageBoundaries
   testNexusExternalStorageBoundaries
   testKeyedQueriesReachWorkflowCompletion

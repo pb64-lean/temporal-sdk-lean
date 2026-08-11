@@ -3823,6 +3823,57 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
   match wrapped with
   | .ok client => exercise client
   | .error error => fail s!"Client external storage wrapper failed: {repr error}"
+  let unresolved ← match Temporal.ExternalStorage.encodeReference {
+      driver_name := "acme:absent"
+      claim_data := ({} : Std.HashMap String String).insert "key" "missing"
+    } 64 with
+    | .ok reference => pure reference
+    | .error error => fail s!"Client driverless reference failed: {repr error}"
+  let driverlessRaw := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ _ request => do
+      if method != Temporal.Proto.startWorkflowExecutionMethod then
+        return .error .actionFailed
+      match encode request with
+      | .error _ => return .error .requestEncoding
+      | .ok _ => pure ()
+      let response ← match
+          _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode {
+            run_id := "run-driverless"
+            started := true
+            eager_workflow_task := some {
+              task_token := ByteArray.mk #[2]
+              query := some {
+                query_type := "status"
+                query_args := some { payloads := #[unresolved] }
+              }
+            }
+          } with
+        | .ok response => pure response
+        | .error _ => return .error .responseDecoding
+      pure <| (decode response).mapError fun _ => .responseDecoding
+  }
+  let emptyStorage ← match Temporal.ExternalStorage.Config.create #[] with
+    | .ok storage => pure storage
+    | .error error => fail s!"empty Client storage config failed: {repr error}"
+  let driverless := Client.withExternalStorage driverlessRaw emptyStorage {
+    target := some (.workflow { temporalNamespace := "default" })
+  }
+  let exerciseDriverless (client : Temporal.WorkflowClient.Client) : IO Unit := do
+    match ← WorkflowClient.start client {
+        «namespace» := "default"
+        workflow_id := "workflow-driverless"
+        workflow_type := some { name := "ExampleWorkflow" }
+        task_queue := some { name := "queue-1" }
+        identity := "client-1"
+        request_id := "request-driverless"
+        request_eager_execution := true
+      } with
+    | .error (.transport .responseDecoding) => pure ()
+    | .error error => fail s!"driverless Client error changed: {repr error}"
+    | .ok _ => fail "Client accepted an external reference without a driver"
+  match driverless with
+  | .ok client => exerciseDriverless client
+  | .error error => fail s!"driverless Client wrapper failed: {repr error}"
 
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers

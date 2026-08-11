@@ -3221,11 +3221,11 @@ private def failExternalStorageWorkflowLease
     .WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
     { «message» := Temporal.Payloads.boundedFailureDetail detail }
 
-private def workflowPayloadSchema :
-    Except String Temporal.ProtoPayloadVisitor.Schema :=
+initialize workflowPayloadSchema :
+    Except String Temporal.ProtoPayloadVisitor.Schema ← pure (
   Temporal.ProtoPayloadVisitor.Schema.create
-    _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«service_files»
-  |>.mapError fun error => s!"Temporal API payload schema is invalid: {repr error}"
+      _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«service_files»
+    |>.mapError fun error => s!"Temporal API payload schema is invalid: {repr error}")
 
 private def visitApiPayloadBytes
     (rootMessage : String) (bytes : ByteArray)
@@ -3246,15 +3246,29 @@ private def visitApiPayloadBytes
 private def retrieveWorkflowTaskPayloads
     (runtime : Runtime) (task : WorkflowTask) :
     IO (Except String WorkflowTask) := do
-  let some storage := runtime.externalStorage | return .ok task
   let encoded ← match
       _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode task with
     | .ok encoded => pure encoded
     | .error error => return .error s!"could not encode Workflow Task for external retrieval: {error}"
+  if runtime.externalStorage.isNone then
+    let found ← IO.mkRef false
+    let detector : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
+      if payloads.payloads.any Temporal.ExternalStorage.isReference then
+        found.set true
+      pure (.ok payloads)
+    let _ ← visitApiPayloadBytes
+      "temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse"
+      encoded detector
+    if ← found.get then
+      return .error "externally stored payload encountered without a configured driver"
+    return .ok task
+  let some storage := runtime.externalStorage
+    | return .error "external storage configuration disappeared"
   let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
     match ← Temporal.ExternalStorage.retrieve storage payloads with
     | .ok restored => pure (.ok restored)
-    | .error error => pure (.error s!"external payload retrieval failed: {repr error}")
+    | .error error =>
+        pure (.error s!"external payload retrieval failed: {repr error}")
   let visited ← match ← visitApiPayloadBytes
       "temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse"
       encoded visitor with
@@ -3385,15 +3399,29 @@ private def visitStoredApiMessage
 private def retrieveActivityTaskPayloads
     (runtime : Runtime) (task : ActivityTask) :
     IO (Except String ActivityTask) := do
-  let some storage := runtime.externalStorage | return .ok task
   let encoded ← match
       _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode task with
     | .ok encoded => pure encoded
     | .error error => return .error s!"could not encode Activity Task for external retrieval: {error}"
+  if runtime.externalStorage.isNone then
+    let found ← IO.mkRef false
+    let detector : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
+      if payloads.payloads.any Temporal.ExternalStorage.isReference then
+        found.set true
+      pure (.ok payloads)
+    let _ ← visitApiPayloadBytes
+      "temporal.api.workflowservice.v1.PollActivityTaskQueueResponse"
+      encoded detector
+    if ← found.get then
+      return .error "externally stored payload encountered without a configured driver"
+    return .ok task
+  let some storage := runtime.externalStorage
+    | return .error "external storage configuration disappeared"
   let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
     match ← Temporal.ExternalStorage.retrieve storage payloads with
     | .ok restored => pure (.ok restored)
-    | .error error => pure (.error s!"external payload retrieval failed: {repr error}")
+    | .error error =>
+        pure (.error s!"external payload retrieval failed: {repr error}")
   let visited ← match ← visitApiPayloadBytes
       "temporal.api.workflowservice.v1.PollActivityTaskQueueResponse"
       encoded visitor with
@@ -3408,15 +3436,29 @@ private def nexusStoreContext : Temporal.ExternalStorage.StoreContext := {}
 private def retrieveNexusTaskPayloads
     (runtime : Runtime) (task : NexusTask) :
     IO (Except String NexusTask) := do
-  let some storage := runtime.externalStorage | return .ok task
   let encoded ← match
       _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode task with
     | .ok encoded => pure encoded
     | .error error => return .error s!"could not encode Nexus Task for external retrieval: {error}"
+  if runtime.externalStorage.isNone then
+    let found ← IO.mkRef false
+    let detector : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
+      if payloads.payloads.any Temporal.ExternalStorage.isReference then
+        found.set true
+      pure (.ok payloads)
+    let _ ← visitApiPayloadBytes
+      "temporal.api.workflowservice.v1.PollNexusTaskQueueResponse"
+      encoded detector
+    if ← found.get then
+      return .error "externally stored payload encountered without a configured driver"
+    return .ok task
+  let some storage := runtime.externalStorage
+    | return .error "external storage configuration disappeared"
   let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
     match ← Temporal.ExternalStorage.retrieve storage payloads with
     | .ok restored => pure (.ok restored)
-    | .error error => pure (.error s!"external payload retrieval failed: {repr error}")
+    | .error error =>
+        pure (.error s!"external payload retrieval failed: {repr error}")
   let visited ← match ← visitApiPayloadBytes
       "temporal.api.workflowservice.v1.PollNexusTaskQueueResponse"
       encoded visitor with
