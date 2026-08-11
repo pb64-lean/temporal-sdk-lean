@@ -2865,51 +2865,6 @@ private def closeWorkflowCache (runtime : Runtime) :
           s!"could not close the Workflow session cache: {repr error}"))
       | .ok evicted => disposeOwnedEvictions runtime evicted
 
-private def notifyWorkerShutdown (runtime : Runtime) : IO Unit := do
-  let workflowTypes :=
-    if runtime.handlers.pollerMode.pollsWorkflow then
-      #[Temporal.Proto.taskQueueTypeWorkflow]
-    else
-      #[]
-  let activityTypes :=
-    if runtime.handlers.pollerMode.pollsActivity then
-      #[Temporal.Proto.taskQueueTypeActivity]
-    else
-      #[]
-  let nexusTypes :=
-    if runtime.handlers.nexus.isSome then
-      #[Temporal.Proto.taskQueueTypeNexus]
-    else
-      #[]
-  let result ← try
-    runtime.service.shutdownWorker {
-      «namespace» := runtime.temporalNamespace
-      sticky_task_queue := runtime.sticky.map (·.taskQueue) |>.getD ""
-      identity := runtime.identity
-      worker_instance_key := runtime.identity
-      reason := "worker shutdown"
-      task_queue := runtime.taskQueue
-      task_queue_types := workflowTypes ++ activityTypes ++ nexusTypes
-    }
-  catch _ => pure (.error (.transport .actionFailed))
-  match result with
-  | .ok () => pure ()
-  | .error error =>
-      match error.peerStatus? with
-      | some status =>
-          if status.code == .unimplemented then
-            pure ()
-          else
-            try
-              runtime.effects.reportWorkerShutdownFailure
-                s!"Temporal rejected the worker shutdown notification: {repr error}"
-            catch _ => pure ()
-      | none =>
-          try
-            runtime.effects.reportWorkerShutdownFailure
-              s!"Temporal rejected the worker shutdown notification: {repr error}"
-          catch _ => pure ()
-
 private def failWorkflowLease
     (runtime : Runtime) (task : WorkflowTask)
     (resourceId : String)
@@ -4927,7 +4882,9 @@ private def pollerCount
 
 private def workerHeartbeat
     (runtime : Runtime) (activities : ActivitySupervisor)
-    (previousHeartbeatTime : Option _root_.google.protobuf.Timestamp := none) :
+    (previousHeartbeatTime : Option _root_.google.protobuf.Timestamp := none)
+    (status : _root_.temporal.api.enums.v1.WorkerStatus :=
+      .WORKER_STATUS_RUNNING) :
     IO _root_.temporal.api.worker.v1.WorkerHeartbeat := do
   let activity ← activities.snapshot
   let localActivity := match runtime.localActivityAdmission with
@@ -4955,7 +4912,7 @@ private def workerHeartbeat
       }
     sdk_name := Temporal.Worker.Capabilities.sdkName
     sdk_version := Temporal.Worker.Capabilities.sdkVersion
-    status := .WORKER_STATUS_RUNNING
+    status
     start_time := runtime.workerStartTime
     heartbeat_time := some heartbeatTime
     elapsed_since_last_heartbeat := previousHeartbeatTime.map fun previous =>
@@ -4988,6 +4945,60 @@ private def workerHeartbeat
       is_autoscaling := runtime.nexusPollerScaling.isSome
     } else none
   }
+
+private def notifyWorkerShutdown
+    (runtime : Runtime) (activities : ActivitySupervisor) : IO Unit := do
+  let workflowTypes :=
+    if runtime.handlers.pollerMode.pollsWorkflow then
+      #[Temporal.Proto.taskQueueTypeWorkflow]
+    else
+      #[]
+  let activityTypes :=
+    if runtime.handlers.pollerMode.pollsActivity then
+      #[Temporal.Proto.taskQueueTypeActivity]
+    else
+      #[]
+  let nexusTypes :=
+    if runtime.handlers.nexus.isSome then
+      #[Temporal.Proto.taskQueueTypeNexus]
+    else
+      #[]
+  let finalHeartbeat ← if runtime.workerHeartbeatsSupported then
+      try
+        some <$> workerHeartbeat runtime activities none
+          .WORKER_STATUS_SHUTTING_DOWN
+      catch _ => pure none
+    else
+      pure none
+  let result ← try
+    runtime.service.shutdownWorker {
+      «namespace» := runtime.temporalNamespace
+      sticky_task_queue := runtime.sticky.map (·.taskQueue) |>.getD ""
+      identity := runtime.identity
+      worker_instance_key := runtime.identity
+      reason := "worker shutdown"
+      worker_heartbeat := finalHeartbeat
+      task_queue := runtime.taskQueue
+      task_queue_types := workflowTypes ++ activityTypes ++ nexusTypes
+    }
+  catch _ => pure (.error (.transport .actionFailed))
+  match result with
+  | .ok () => pure ()
+  | .error error =>
+      match error.peerStatus? with
+      | some status =>
+          if status.code == .unimplemented then
+            pure ()
+          else
+            try
+              runtime.effects.reportWorkerShutdownFailure
+                s!"Temporal rejected the worker shutdown notification: {repr error}"
+            catch _ => pure ()
+      | none =>
+          try
+            runtime.effects.reportWorkerShutdownFailure
+              s!"Temporal rejected the worker shutdown notification: {repr error}"
+          catch _ => pure ()
 
 private partial def waitWorkerHeartbeatInterval
     (runtime : Runtime) (shutdown : Temporal.Cancellation)
@@ -5270,7 +5281,6 @@ private def joinOwned
   match reaperResult with
   | .ok () => pure ()
   | .error error => activities.recordFailure error
-  notifyWorkerShutdown activities.runtime
   match ← activities.failure? with
   | some error => pure (.error error)
   | none => pure (.ok ())
@@ -5289,15 +5299,17 @@ private def joinOwnedWithHeartbeat
         activities.recordFailure (.localFailure .supervisor
           "could not allocate the Temporal Worker heartbeat owner")
         pure none
-    else
-      pure none
+  else
+    pure none
   let result ← joinOwned activities workflow activity nexus reaper
-  match heartbeatTask? with
+  let result ← match heartbeatTask? with
   | none => pure result
   | some task =>
       match ← joinTask task "Temporal Worker heartbeat owner" with
       | .ok () => pure result
       | .error error => pure (.error error)
+  notifyWorkerShutdown runtime activities
+  pure result
 
 private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
   let invalidAdmission :=

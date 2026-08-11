@@ -8468,6 +8468,8 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
   let published : IO.Promise (Option Unit) ← IO.Promise.new
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let reports ← IO.mkRef (#[] : Array String)
+  let shutdownRequest ← IO.mkRef
+    (none : Option Temporal.WorkerClient.ShutdownWorkerRequest)
   let service : Service := {
     baseService
       (fun _ _ => fail "heartbeat-only test polled Workflow Tasks")
@@ -8480,6 +8482,9 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       if (← heartbeats.get).size == 2 then published.resolve (some ())
       if (← heartbeats.get).size == 1 then pure (.error unavailable)
       else pure (.ok ())
+    shutdownWorker := fun request => do
+      shutdownRequest.set (some request)
+      pure (.ok ())
   }
   let activityOnly : Temporal.Worker.Runtime.Handlers := {
     handlers with pollerMode := .activityOnly
@@ -8529,6 +8534,21 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
   expect (heartbeat.activity_poller_info.any fun pollers =>
       pollers.current_pollers == 1 && !pollers.is_autoscaling)
     "Worker heartbeat omitted Activity poller ownership"
+  let some shutdown := ← shutdownRequest.get
+    | fail "Worker heartbeat runtime omitted its shutdown notification"
+  let sameStartTime := match heartbeat.start_time,
+      shutdown.worker_heartbeat.bind (·.start_time) with
+    | some started, some finalStarted =>
+        started.seconds == finalStarted.seconds &&
+          started.nanos == finalStarted.nanos
+    | _, _ => false
+  expect (shutdown.worker_instance_key == "worker-1" &&
+      shutdown.worker_heartbeat.any fun finalHeartbeat =>
+        finalHeartbeat.worker_instance_key == "worker-1" &&
+          finalHeartbeat.status == .WORKER_STATUS_SHUTTING_DOWN &&
+          sameStartTime &&
+          finalHeartbeat.heartbeat_time.isSome)
+    "Worker shutdown omitted its final canonical heartbeat"
 
 private def testUnsupportedWorkerHeartbeatsStaySilent : IO Unit := do
   let calls ← IO.mkRef (0 : Nat)
