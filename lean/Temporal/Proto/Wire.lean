@@ -92,6 +92,9 @@ abbrev taskQueueKindNormal :=
 abbrev historyCloseEventFilter :=
   _root_.temporal.api.enums.v1.HistoryEventFilterType.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT
 
+abbrev historyAllEventFilter :=
+  _root_.temporal.api.enums.v1.HistoryEventFilterType.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT
+
 abbrev encodingTypeUnspecified :=
   _root_.temporal.api.enums.v1.EncodingType.ENCODING_TYPE_UNSPECIFIED
 

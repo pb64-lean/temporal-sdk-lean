@@ -1278,6 +1278,11 @@ private structure HistoryEvents where
   events : Array HistoryEvent
   fromRawHistory : Bool
 
+/-- One normalized canonical Workflow History page. -/
+structure HistoryPage where
+  events : Array HistoryEvent
+  nextPageToken : ByteArray
+
 /--
 Normalize the two mutually-exclusive history response encodings. `DataBlob`
 describes protobuf serialization only; compression, when used by a transport,
@@ -1309,6 +1314,28 @@ private def historyEventsOf
         throw .invalidRawHistory
       events := events ++ history.events
     pure { events, fromRawHistory := true }
+
+/--
+Fetch one Workflow History page and normalize canonical message or protobuf
+raw-history encoding. The caller owns cancellation of the exact unary RPC.
+-/
+def getHistoryPage
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : HistoryRequest) : IO (Except Error HistoryPage) := do
+  let response ← match ← invoke client
+      Temporal.Proto.getWorkflowExecutionHistoryMethod
+      _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.encode
+      _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  match historyEventsOf response with
+  | .error error => pure (.error error)
+  | .ok normalized => pure (.ok {
+      events := normalized.events
+      nextPageToken := response.next_page_token
+    })
 
 /--
 Fetch and validate event 1 of one exact workflow run. Ambiguous Start recovery
@@ -1553,6 +1580,10 @@ structure Service where
   getClosePage :
     Temporal.Cancellation →
       HistoryRequest → IO (Except Error ClosePage)
+  getHistoryPage :
+    Temporal.Cancellation →
+      HistoryRequest → IO (Except Error HistoryPage) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
 
 def Client.service (client : Client) : Service := {
   start := WorkflowClient.start client
@@ -1582,6 +1613,7 @@ def Client.service (client : Client) : Service := {
   pollWorkflowExecutionUpdate :=
     WorkflowClient.pollWorkflowExecutionUpdate client
   getClosePage := WorkflowClient.getClosePage client
+  getHistoryPage := WorkflowClient.getHistoryPage client
 }
 
 /--

@@ -1142,6 +1142,47 @@ private def testCancellableStartCapability : IO Unit := do
       observedCancellation cancellation)
     "Start transport received a different cancellation capability"
 
+private def testFullHistoryPageNormalization : IO Unit := do
+  let h ← harness
+  let raw ← match _root_.temporal.api.history.v1.History.encode {
+      events := #[startedEvent, firstWorkflowTaskScheduledEvent]
+    } with
+    | .ok bytes => pure bytes
+    | .error error => fail s!"could not encode raw History page: {repr error}"
+  let nextToken := ByteArray.mk #[4, 2]
+  h.historyResponse.set {
+    raw_history := #[{
+      encoding_type := Temporal.Proto.encodingTypeProto3
+      data := raw
+    }]
+    next_page_token := nextToken
+  }
+  let cancellation ← Temporal.Cancellation.create
+  let request : HistoryRequest := {
+    startHistoryRequest with
+    maximum_page_size := 50
+    history_event_filter_type := Temporal.Proto.historyAllEventFilter
+  }
+  let page ← match ← WorkflowClient.getHistoryPage
+      (Harness.client h) cancellation request with
+    | .ok page => pure page
+    | .error error => fail s!"full History page failed: {repr error}"
+  expect (page.events.map (·.event_id) == #[1, 2] &&
+      page.nextPageToken == nextToken)
+    "full History page changed raw protobuf event or token order"
+  expect (← cancellation.isCancelled)
+    "full History page lost the caller cancellation capability"
+  let captured ← h.captured.get
+  expect (captured.calls == #[{
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory"
+      deadlineSeconds := none
+      cancellation := true
+    }] && captured.histories.size == 1)
+    "full History page changed its transport policy or call count"
+  expect ((← encodeHistory captured.histories[0]!) == (← encodeHistory request))
+    "full History page changed the canonical request"
+
 private def testCancellableStartFailureParity : IO Unit := do
   let h ← harness
   h.startResponse.set { run_id := "" }
@@ -2635,6 +2676,7 @@ def run : IO Unit := do
   testQueryWireNumbers
   testStartOwnershipEvidence
   testCancellableStartCapability
+  testFullHistoryPageNormalization
   testCancellableStartFailureParity
   testSignalWithStartTransportAndResponse
   testSignalWithStartErrors

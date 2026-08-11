@@ -131,12 +131,32 @@ private def testResetCoverage : IO Unit := do
       "trace:after:Temporal.ClientInterceptor.Operation.resetWorkflow:Temporal.ClientInterceptor.Outcome.succeeded",
     ]) "Reset did not traverse the Client interceptor chain"
 
+private def testHistoryPageCoverage : IO Unit := do
+  let starts ← IO.mkRef 0
+  let signals ← IO.mkRef 0
+  let events ← IO.mkRef #[]
+  let service := intercept {
+    baseService starts signals with
+    getHistoryPage := fun _ _ => pure (.ok {
+      events := #[]
+      nextPageToken := ByteArray.empty
+    })
+  } #[recording "trace" events]
+  let cancellation ← Temporal.Cancellation.create
+  expect (← service.getHistoryPage cancellation {}).isOk
+    "intercepted full History page lost success"
+  expect ((← events.get) == #[
+      "trace:before:Temporal.ClientInterceptor.Operation.getWorkflowHistoryPage",
+      "trace:after:Temporal.ClientInterceptor.Operation.getWorkflowHistoryPage:Temporal.ClientInterceptor.Outcome.succeeded",
+    ]) "full History page did not traverse the Client interceptor chain"
+
 def run : IO Unit := do
   testNestedOrdering
   testRejectionAndOuterUnwind
   testAfterFailureIsolation
   testTypedUpdateRejections
   testResetCoverage
+  testHistoryPageCoverage
   IO.println "Temporal client interceptor tests passed"
 
 end Temporal.Test.ClientInterceptor

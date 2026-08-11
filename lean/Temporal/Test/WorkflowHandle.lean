@@ -87,6 +87,9 @@ private structure Harness where
   queryOutcomes : IO.Ref
     (List (Except Temporal.WorkflowClient.Error
       Temporal.WorkflowClient.QueryOutcome))
+  historyPages : IO.Ref
+    (List (Except Temporal.WorkflowClient.Error
+      Temporal.WorkflowClient.HistoryPage))
 
 private def Harness.service (harness : Harness) :
     Temporal.WorkflowClient.Service := {
@@ -140,17 +143,31 @@ private def Harness.service (harness : Harness) :
     | page :: rest =>
         harness.pages.set rest
         pure (.ok page)
+  getHistoryPage := fun cancellation request => do
+    harness.captured.modify fun captured => {
+      requests := captured.requests.push request
+      cancellations := captured.cancellations.push cancellation
+    }
+    match ← harness.historyPages.get with
+    | [] => fail "fake full-history service ran out of pages"
+    | page :: rest =>
+        harness.historyPages.set rest
+        pure page
 }
 
 private def harness
     (pages : List Temporal.WorkflowClient.ClosePage)
     (queryOutcomes :
       List (Except Temporal.WorkflowClient.Error
-        Temporal.WorkflowClient.QueryOutcome) := []) : IO Harness := do
+        Temporal.WorkflowClient.QueryOutcome) := [])
+    (historyPages :
+      List (Except Temporal.WorkflowClient.Error
+        Temporal.WorkflowClient.HistoryPage) := []) : IO Harness := do
   pure {
     captured := ← IO.mkRef {}
     pages := ← IO.mkRef pages
     queryOutcomes := ← IO.mkRef queryOutcomes
+    historyPages := ← IO.mkRef historyPages
   }
 
 private def expectCompleted
@@ -221,6 +238,68 @@ private def testPaginationAndCancellation : IO Unit := do
   for observed in captured.cancellations do
     expect (← Temporal.Cancellation.same observed cancellation)
       "pagination substituted the caller's cancellation capability"
+
+private def testFullHistoryPagination : IO Unit := do
+  let token := ByteArray.mk #[7, 8, 9]
+  let first : Temporal.WorkflowClient.HistoryEvent := { event_id := 1 }
+  let second : Temporal.WorkflowClient.HistoryEvent := { event_id := 2 }
+  let h ← harness [] [] [
+    .ok { events := #[first], nextPageToken := token },
+    .ok { events := #[second], nextPageToken := ByteArray.empty },
+  ]
+  let handle : Handle String :=
+    Handle.ofService h.service (← identity) stringCodec
+  let cancellation ← Temporal.Cancellation.create
+  let events ← match ← handle.fetchHistory cancellation {
+      pageSize := 17
+      maximumPages := 2
+      skipArchival := true
+    } with
+    | .ok events => pure events
+    | .error error => fail s!"full History collection failed: {repr error}"
+  expect (events.map (·.event_id) == #[1, 2])
+    "full History collection changed page or event order"
+  let captured ← h.captured.get
+  expect (captured.requests.size == 2 &&
+      captured.requests.map (·.next_page_token) == #[ByteArray.empty, token])
+    "full History collection changed continuation-token flow"
+  for request in captured.requests do
+    let exact := request.execution.any fun execution =>
+      execution.workflow_id == "workflow-1" && execution.run_id == "run-1"
+    expect (request.maximum_page_size == 17 && !request.wait_new_event &&
+        request.history_event_filter_type == Temporal.Proto.historyAllEventFilter &&
+        request.skip_archival && exact)
+      "full History collection changed its exact canonical selector"
+  for observed in captured.cancellations do
+    expect (← Temporal.Cancellation.same observed cancellation)
+      "full History collection substituted its cancellation capability"
+
+  let bounded ← harness [] [] [
+    .ok { events := #[first], nextPageToken := token },
+  ]
+  let boundedHandle : Handle String :=
+    Handle.ofService bounded.service (← identity) stringCodec
+  match ← boundedHandle.fetchHistory (← Temporal.Cancellation.create) {
+      maximumPages := 1 } with
+  | .error (.historyPageLimitExceeded 1) => pure ()
+  | .error error => fail s!"History page bound returned {repr error}"
+  | .ok _ => fail "History page bound accepted an unfinished token"
+
+  let invalid ← harness []
+  let invalidHandle : Handle String :=
+    Handle.ofService invalid.service (← identity) stringCodec
+  match ← invalidHandle.fetchHistory (← Temporal.Cancellation.create) {
+      pageSize := 0 } with
+  | .error (.invalidHistoryPageSize 0) => pure ()
+  | .error error => fail s!"zero History page size returned {repr error}"
+  | .ok _ => fail "zero History page size was accepted"
+  match ← invalidHandle.fetchHistory (← Temporal.Cancellation.create) {
+      maximumPages := 0 } with
+  | .error (.invalidHistoryPageLimit 0) => pure ()
+  | .error error => fail s!"zero History page bound returned {repr error}"
+  | .ok _ => fail "zero History page bound was accepted"
+  expect ((← invalid.captured.get).requests.isEmpty)
+    "invalid History collection issued a service call"
 
 private def continuedPage (runId : String) :
     Temporal.WorkflowClient.ClosePage := {
@@ -871,6 +950,7 @@ private def testLifecycleValidationAndErrors : IO Unit := do
 def run : IO Unit := do
   testIdentityRefinement
   testPaginationAndCancellation
+  testFullHistoryPagination
   testContinueAsNew
   testLinkedRunsAndCycles
   testEmptyCompletedResult

@@ -83,6 +83,9 @@ inductive Error where
   | runChainCycle (runId : String)
   | currentRunUpdateRequiresExactReference
   | invalidResetEventId (eventId : Int64)
+  | invalidHistoryPageSize (pageSize : Nat)
+  | invalidHistoryPageLimit (maximumPages : Nat)
+  | historyPageLimitExceeded (maximumPages : Nat)
 deriving Repr
 
 /-- Canonical controls for resetting a Workflow at a Workflow Task boundary. -/
@@ -92,6 +95,17 @@ structure ResetOptions where
   requestId : String
   reapplyExcludeTypes : Array ResetReapplyExcludeType := #[]
   postResetOperations : Array PostResetOperation := #[]
+
+/-- Bounds and archival policy for one canonical Workflow History page. -/
+structure HistoryPageOptions where
+  pageSize : Nat := 1000
+  skipArchival : Bool := false
+deriving BEq, DecidableEq, Repr
+
+/-- Bounds for collecting a complete canonical Workflow History. -/
+structure HistoryOptions extends HistoryPageOptions where
+  maximumPages : Nat := 10_000
+deriving BEq, DecidableEq, Repr
 
 /-- Server-side state under which a Workflow Query should be rejected. -/
 inductive QueryRejectCondition where
@@ -735,6 +749,73 @@ def describe
     } with
   | .ok description => pure (.ok description)
   | .error error => pure (.error (.client error))
+
+private def historyPageSize (pageSize : Nat) : Except Error Int32 := do
+  if pageSize == 0 || pageSize > 2_147_483_647 then
+    throw (.invalidHistoryPageSize pageSize)
+  pure (Int32.ofInt (Int.ofNat pageSize))
+
+private def historyRequest
+    (handle : Handle Result) (nextPageToken : ByteArray)
+    (options : HistoryPageOptions) : Except Error Temporal.WorkflowClient.HistoryRequest := do
+  pure {
+    «namespace» := handle.identity.temporalNamespace
+    execution := some {
+      workflow_id := handle.identity.workflowId
+      run_id := handle.identity.runId
+    }
+    maximum_page_size := ← historyPageSize options.pageSize
+    next_page_token := nextPageToken
+    wait_new_event := false
+    history_event_filter_type := Temporal.Proto.historyAllEventFilter
+    skip_archival := options.skipArchival
+  }
+
+/-- Fetch one normalized canonical page from this handle's exact result run. -/
+def fetchHistoryPage
+    (handle : Handle Result)
+    (cancellation : Temporal.Cancellation)
+    (nextPageToken : ByteArray := ByteArray.empty)
+    (options : HistoryPageOptions := {}) :
+    IO (Except Error Temporal.WorkflowClient.HistoryPage) := do
+  let request ← match handle.historyRequest nextPageToken options with
+    | .ok request => pure request
+    | .error error => return .error error
+  match ← handle.service.getHistoryPage cancellation request with
+  | .ok page => pure (.ok page)
+  | .error error => pure (.error (.client error))
+
+private partial def fetchHistoryFrom
+    (handle : Handle Result)
+    (cancellation : Temporal.Cancellation)
+    (options : HistoryOptions)
+    (pageNumber : Nat)
+    (nextPageToken : ByteArray)
+    (events : Array Temporal.WorkflowClient.HistoryEvent) :
+    IO (Except Error (Array Temporal.WorkflowClient.HistoryEvent)) := do
+  if pageNumber >= options.maximumPages then
+    return .error (.historyPageLimitExceeded options.maximumPages)
+  match ← handle.fetchHistoryPage cancellation nextPageToken options.toHistoryPageOptions with
+  | .error error => pure (.error error)
+  | .ok page =>
+      let events := events ++ page.events
+      if page.nextPageToken.isEmpty then
+        pure (.ok events)
+      else
+        handle.fetchHistoryFrom cancellation options (pageNumber + 1)
+          page.nextPageToken events
+
+/-- Collect this handle's exact run History under an explicit page bound. -/
+def fetchHistory
+    (handle : Handle Result)
+    (cancellation : Temporal.Cancellation)
+    (options : HistoryOptions := {}) :
+    IO (Except Error (Array Temporal.WorkflowClient.HistoryEvent)) := do
+  if options.maximumPages == 0 then
+    return .error (.invalidHistoryPageLimit options.maximumPages)
+  match historyPageSize options.pageSize with
+  | .error error => pure (.error error)
+  | .ok _ => handle.fetchHistoryFrom cancellation options 0 ByteArray.empty #[]
 
 end Handle
 

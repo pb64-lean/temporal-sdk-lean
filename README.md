@@ -78,6 +78,12 @@ RPCs or replaying it across a possible Workflow lifecycle boundary.
 Visibility callers can fetch one canonical page directly or
 use the bounded collector; opaque continuation tokens are preserved exactly,
 and grouped Count responses retain their canonical Payload values.
+Workflow handles likewise expose one-page and bounded full-History retrieval
+for their exact result run. The caller's cancellation capability owns every
+page RPC, canonical event order and opaque continuation tokens are preserved,
+and protobuf `raw_history` batches pass through the same strict normalizer used
+by Worker recovery; mixed or unsupported encodings fail rather than degrading
+to a lossy SDK-owned representation.
 Client construction accepts ordered `ClientInterceptor.Interceptor` values.
 They wrap the complete WorkflowService capability used by Workflow and
 Schedule handles, visibility pagination, Update polling, reconciliation, and
