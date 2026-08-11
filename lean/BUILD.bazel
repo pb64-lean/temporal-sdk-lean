@@ -34,6 +34,7 @@ lean_library(
         "//lean/Temporal/Worker:capabilities",
         "//lean/Temporal/Worker:connection",
         "//lean/Temporal/Worker:liveness",
+        "//lean/Temporal/Worker:nexus",
         "//lean/Temporal/Worker:interceptor",
         "//lean/Temporal/Worker:local_activity",
         "//lean/Temporal/Worker:poller_groups",

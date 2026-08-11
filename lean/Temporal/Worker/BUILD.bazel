@@ -123,6 +123,13 @@ lean_library(
 )
 
 lean_library(
+    name = "nexus",
+    srcs = ["Nexus.lean"],
+    deps = ["//lean/Temporal/Proto:worker_wire"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "runtime",
     srcs = ["Runtime.lean"],
     deps = [

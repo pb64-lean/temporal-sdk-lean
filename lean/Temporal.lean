@@ -28,6 +28,7 @@ import Temporal.Client.Connection
 import Temporal.Worker.Client
 import Temporal.Worker.Capabilities
 import Temporal.Worker.Liveness
+import Temporal.Worker.Nexus
 import Temporal.Worker.Interceptor
 import Temporal.Worker.Connection
 import Temporal.Worker.LocalActivity

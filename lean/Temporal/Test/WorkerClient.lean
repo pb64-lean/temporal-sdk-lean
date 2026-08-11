@@ -34,6 +34,7 @@ private structure Harness where
   sdkMetadata : IO.Ref Bool
   workflowResponse : IO.Ref PollWorkflowResponse
   activityResponse : IO.Ref PollActivityResponse
+  nexusResponse : IO.Ref PollNexusResponse
 
 private def encodeResponse
     (method : Grpc.MethodName) (h : Harness) :
@@ -119,6 +120,15 @@ private def encodeResponse
     pure <|
       (_root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode
         { history := some {} }).mapError fun _ => .responseDecoding
+  else if method == Temporal.Proto.pollNexusTaskQueueMethod then
+    pure <| (_root_.temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode
+      (← h.nexusResponse.get)).mapError fun _ => .responseDecoding
+  else if method == Temporal.Proto.respondNexusTaskCompletedMethod then
+    pure <| (_root_.temporal.api.workflowservice.v1.RespondNexusTaskCompletedResponse.encode
+      {}).mapError fun _ => .responseDecoding
+  else if method == Temporal.Proto.respondNexusTaskFailedMethod then
+    pure <| (_root_.temporal.api.workflowservice.v1.RespondNexusTaskFailedResponse.encode
+      {}).mapError fun _ => .responseDecoding
   else
     pure (.error .actionFailed)
 
@@ -172,6 +182,15 @@ private def harness : IO Harness := do
     input := some { payloads := #[] }
     attempt := 1
   } : PollActivityResponse)
+  let nexusResponse ← IO.mkRef ({
+    task_token := ByteArray.mk #[5, 6]
+    poller_group_id := "nexus-group"
+    request := some {
+      variant := some (.start_operation {
+        service := "payments", operation := "charge"
+      })
+    }
+  } : PollNexusResponse)
   pure {
     calls
     requests
@@ -180,6 +199,7 @@ private def harness : IO Harness := do
     sdkMetadata
     workflowResponse
     activityResponse
+    nexusResponse
   }
 
 private def workflowPollRequest : PollWorkflowRequest := {
@@ -189,6 +209,12 @@ private def workflowPollRequest : PollWorkflowRequest := {
 }
 
 private def activityPollRequest : PollActivityRequest := {
+  «namespace» := "default"
+  task_queue := some { name := "queue-1" }
+  identity := "worker-1"
+}
+
+private def nexusPollRequest : PollNexusRequest := {
   «namespace» := "default"
   task_queue := some { name := "queue-1" }
   identity := "worker-1"
@@ -310,6 +336,30 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
   expect (← activityCancellation.isCancelled)
     "activity poll did not carry the exact cancellation capability"
 
+  let nexusCancellation ← Temporal.Cancellation.create
+  match ← pollNexusTask client nexusCancellation nexusPollRequest with
+  | .ok (some response) =>
+      expect (response.task_token == ByteArray.mk #[5, 6] &&
+          response.poller_group_id == "nexus-group")
+        "Nexus poll changed its settlement fence"
+  | _ => fail "valid Nexus task was not returned"
+  expect (← nexusCancellation.isCancelled)
+    "Nexus poll did not carry the exact cancellation capability"
+  match ← completeNexusTask client {
+      «namespace» := "default", identity := "worker-1"
+      task_token := ByteArray.mk #[5, 6], poller_group_id := "nexus-group"
+      response := some { variant := some (.cancel_operation {}) }
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"Nexus completion failed: {repr error}"
+  match ← failNexusTask client {
+      «namespace» := "default", identity := "worker-1"
+      task_token := ByteArray.mk #[5, 6], poller_group_id := "nexus-group"
+      failure := some { «message» := "handler failed" }
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"Nexus failure response failed: {repr error}"
+
   match ← completeWorkflowTask client {
       task_token := ByteArray.mk #[1, 2]
       commands := #[]
@@ -399,41 +449,41 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
     "history continuation did not carry shutdown cancellation"
 
   let requests ← h.requests.get
-  expectEq requests.size 10
+  expectEq requests.size 13
     "worker request-shape capture count changed"
   let workflowCompleted ← match
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode
-        requests[2]! with
+        requests[5]! with
     | .ok request => pure request
     | .error _ => fail "workflow completion request did not decode"
   let workflowFailed ← match
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode
-        requests[3]! with
+        requests[6]! with
     | .ok request => pure request
     | .error _ => fail "workflow failure request did not decode"
   let queryCompleted ← match
       _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.decode
-        requests[4]! with
+        requests[7]! with
     | .ok request => pure request
     | .error _ => fail "query completion request did not decode"
   let activityCompleted ← match
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.decode
-        requests[5]! with
+        requests[8]! with
     | .ok request => pure request
     | .error _ => fail "activity completion request did not decode"
   let activityFailed ← match
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode
-        requests[6]! with
+        requests[9]! with
     | .ok request => pure request
     | .error _ => fail "activity failure request did not decode"
   let activityCanceled ← match
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.decode
-        requests[7]! with
+        requests[10]! with
     | .ok request => pure request
     | .error _ => fail "activity cancellation request did not decode"
   let activityHeartbeat ← match
       _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.decode
-        requests[8]! with
+        requests[11]! with
     | .ok request => pure request
     | .error _ => fail "activity heartbeat request did not decode"
   let some sticky := workflowCompleted.sticky_attributes
@@ -477,6 +527,21 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
         "/temporal.api.workflowservice.v1.WorkflowService/PollActivityTaskQueue"
       deadlineSeconds := some 70
       cancellation := true
+    },
+    {
+      path := "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue"
+      deadlineSeconds := some 70
+      cancellation := true
+    },
+    {
+      path := "/temporal.api.workflowservice.v1.WorkflowService/RespondNexusTaskCompleted"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path := "/temporal.api.workflowservice.v1.WorkflowService/RespondNexusTaskFailed"
+      deadlineSeconds := none
+      cancellation := false
     },
     {
       path :=

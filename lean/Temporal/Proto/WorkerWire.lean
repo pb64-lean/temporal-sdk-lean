@@ -50,6 +50,15 @@ abbrev respondActivityTaskCanceledMethod : Grpc.MethodName :=
 abbrev recordActivityTaskHeartbeatMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.RecordActivityTaskHeartbeatMethod
 
+abbrev pollNexusTaskQueueMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.PollNexusTaskQueueMethod
+
+abbrev respondNexusTaskCompletedMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.RespondNexusTaskCompletedMethod
+
+abbrev respondNexusTaskFailedMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.RespondNexusTaskFailedMethod
+
 abbrev taskQueueKindSticky :=
   _root_.temporal.api.enums.v1.TaskQueueKind.TASK_QUEUE_KIND_STICKY
 

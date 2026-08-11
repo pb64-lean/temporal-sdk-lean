@@ -48,6 +48,18 @@ abbrev HeartbeatRequest :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest
 abbrev HeartbeatResponse :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse
+abbrev PollNexusRequest :=
+  _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueRequest
+abbrev PollNexusResponse :=
+  _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueResponse
+abbrev CompleteNexusRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest
+abbrev CompleteNexusResponse :=
+  _root_.temporal.api.workflowservice.v1.RespondNexusTaskCompletedResponse
+abbrev FailNexusRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest
+abbrev FailNexusResponse :=
+  _root_.temporal.api.workflowservice.v1.RespondNexusTaskFailedResponse
 abbrev HistoryRequest :=
   _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest
 abbrev HistoryResponse :=
@@ -297,6 +309,25 @@ def pollActivityTask
   else
     pure (.ok (some response))
 
+/-- Poll one canonical Nexus task. Metadata-only responses are surfaced. -/
+def pollNexusTask
+    (client : Client)
+    (cancellation : Temporal.Cancellation)
+    (request : PollNexusRequest) :
+    IO (Except Error (Option PollNexusResponse)) := do
+  let response ← match ← invoke client
+      Temporal.Proto.pollNexusTaskQueueMethod
+      _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueRequest.encode
+      _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.decode
+      (some pollDeadline) (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.task_token.isEmpty && response.poller_groups_info.isNone &&
+      response.poller_group_infos.isEmpty && response.poller_group_id.isEmpty then
+    pure (.ok none)
+  else
+    pure (.ok (some response))
+
 def completeWorkflowTask
     (client : Client) (request : CompleteWorkflowRequest) :
     IO (Except Error CompleteWorkflowResponse) :=
@@ -384,6 +415,26 @@ def heartbeatActivityTask
     _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.encode
     _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse.decode
     none none request
+
+def completeNexusTask
+    (client : Client) (request : CompleteNexusRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.respondNexusTaskCompletedMethod
+      _root_.temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest.encode
+      _root_.temporal.api.workflowservice.v1.RespondNexusTaskCompletedResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def failNexusTask
+    (client : Client) (request : FailNexusRequest) :
+    IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.respondNexusTaskFailedMethod
+      _root_.temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest.encode
+      _root_.temporal.api.workflowservice.v1.RespondNexusTaskFailedResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
 
 /--
 Fetch one non-long-poll history continuation for a workflow task. The caller
