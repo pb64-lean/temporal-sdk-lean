@@ -8832,7 +8832,11 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       heartbeat.elapsed_since_last_heartbeat.isNone &&
       heartbeat.plugins.size == 1 &&
       heartbeat.plugins[0]!.name == "heartbeat-plugin" &&
-      heartbeat.plugins[0]!.version == "1.2.3")
+      heartbeat.plugins[0]!.version == "1.2.3" &&
+      heartbeat.environment.any fun environment =>
+        environment.runtimes.size == 1 &&
+          environment.runtimes[0]!.type == .RUNTIME_TYPE_NATIVE &&
+          environment.runtimes[0]!.version == Lean.versionString)
     "Worker heartbeat changed its identity or SDK envelope"
   expect (requests[1]!.worker_heartbeat[0]!.elapsed_since_last_heartbeat.isSome)
     "successive Worker heartbeat omitted elapsed time"

@@ -5408,6 +5408,12 @@ private def workerHeartbeat
       name := plugin.name
       version := plugin.version
     }
+    environment := some {
+      runtimes := #[{
+        type := .RUNTIME_TYPE_NATIVE
+        version := Lean.versionString
+      }]
+    }
   }
 
 private def notifyWorkerShutdown
