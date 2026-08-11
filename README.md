@@ -75,6 +75,12 @@ RPCs or replaying it across a possible Workflow lifecycle boundary.
 Visibility callers can fetch one canonical page directly or
 use the bounded collector; opaque continuation tokens are preserved exactly,
 and grouped Count responses retain their canonical Payload values.
+Schedule clients can create, describe, conflict-token-fenced update, pause,
+unpause, trigger, backfill, delete, and list durable Schedules. Handles retain
+the configured namespace and client identity, every mutation receives one
+stable generated request ID, canonical Schedule/Memo/Search Attribute values
+cross without SDK-owned schema copies, and bounded listing preserves opaque
+continuation tokens across one caller-owned cancellation capability.
 
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,

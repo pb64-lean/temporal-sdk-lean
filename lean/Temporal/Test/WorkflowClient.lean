@@ -16,6 +16,12 @@ private def expectEq [BEq α] [Repr α]
   unless actual == expected do
     fail s!"{detail}: expected {repr expected}, got {repr actual}"
 
+private def expectClientOk
+    (detail : String) (action : IO (Except Error α)) : IO Unit := do
+  match ← action with
+  | .ok _ => pure ()
+  | .error error => fail s!"{detail}: {repr error}"
+
 private def exampleWorkflowType : String := "ExampleWorkflow"
 
 private def exampleSignal : String := "example-signal"
@@ -2444,6 +2450,98 @@ private def testInvalidResponsesAndPeerStatus : IO Unit := do
         "local transport failure fabricated a peer status"
   | .ok _ => fail "local Temporal transport failure was accepted"
 
+private def testScheduleMethodsUseCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      unless cancellation.isSome do return .error .channelClosed
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes
+        | .error _ => return .error .requestEncoding
+      let response ←
+        if method == Temporal.Proto.createScheduleMethod then
+          match _root_.temporal.api.workflowservice.v1.CreateScheduleRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"create:{request.schedule_id}:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.CreateScheduleResponse.encode {
+                conflict_token := "token".toUTF8
+              })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.describeScheduleMethod then
+          match _root_.temporal.api.workflowservice.v1.DescribeScheduleRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"describe:{request.schedule_id}")
+              pure (_root_.temporal.api.workflowservice.v1.DescribeScheduleResponse.encode { schedule := some {} })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.updateScheduleMethod then
+          match _root_.temporal.api.workflowservice.v1.UpdateScheduleRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"update:{request.schedule_id}:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.UpdateScheduleResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.patchScheduleMethod then
+          match _root_.temporal.api.workflowservice.v1.PatchScheduleRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"patch:{request.schedule_id}:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.PatchScheduleResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.deleteScheduleMethod then
+          match _root_.temporal.api.workflowservice.v1.DeleteScheduleRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"delete:{request.schedule_id}")
+              pure (_root_.temporal.api.workflowservice.v1.DeleteScheduleResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.listSchedulesMethod then
+          match _root_.temporal.api.workflowservice.v1.ListSchedulesRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"list:{request.maximum_page_size}")
+              pure (_root_.temporal.api.workflowservice.v1.ListSchedulesResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else
+          return .error .requestEncoding
+      match response with
+      | .error _ => pure (.error .responseDecoding)
+      | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+  }
+  let cancellation ← Temporal.Cancellation.create
+  let create : CreateScheduleRequest := {
+    «namespace» := "default", schedule_id := "daily", schedule := some {},
+    identity := "worker", request_id := "create-id"
+  }
+  let describe : DescribeScheduleRequest := {
+    «namespace» := "default", schedule_id := "daily"
+  }
+  let update : UpdateScheduleRequest := {
+    «namespace» := "default", schedule_id := "daily", schedule := some {},
+    identity := "worker", request_id := "update-id"
+  }
+  let patch : PatchScheduleRequest := {
+    «namespace» := "default", schedule_id := "daily", patch := some {},
+    identity := "worker", request_id := "patch-id"
+  }
+  let delete : DeleteScheduleRequest := {
+    «namespace» := "default", schedule_id := "daily", identity := "worker"
+  }
+  let list : ListSchedulesRequest := {
+    «namespace» := "default", maximum_page_size := 17
+  }
+  expectClientOk "CreateSchedule transport failed" <|
+    WorkflowClient.createSchedule client cancellation create
+  expectClientOk "DescribeSchedule transport failed" <|
+    WorkflowClient.describeSchedule client cancellation describe
+  expectClientOk "UpdateSchedule transport failed" <|
+    WorkflowClient.updateSchedule client cancellation update
+  expectClientOk "PatchSchedule transport failed" <|
+    WorkflowClient.patchSchedule client cancellation patch
+  expectClientOk "DeleteSchedule transport failed" <|
+    WorkflowClient.deleteSchedule client cancellation delete
+  expectClientOk "ListSchedules transport failed" <|
+    WorkflowClient.listSchedules client cancellation list
+  expectEq (← calls.get) #[
+    "create:daily:create-id", "describe:daily", "update:daily:update-id",
+    "patch:daily:patch-id", "delete:daily", "list:17"
+  ] "Schedule methods did not use their canonical generated RPC bindings"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -2464,6 +2562,7 @@ def run : IO Unit := do
   testEmptyAndTerminalHistoryMapping
   testCloseEnvelopeValidation
   testInvalidResponsesAndPeerStatus
+  testScheduleMethodsUseCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

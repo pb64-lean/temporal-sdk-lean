@@ -32,6 +32,11 @@ abbrev ListWorkflowExecutionsResponse :=
   Temporal.WorkflowClient.ListResponse
 abbrev CountWorkflowExecutionsResponse :=
   Temporal.WorkflowClient.CountResponse
+abbrev Schedule := _root_.temporal.api.schedule.v1.Schedule
+abbrev SchedulePatch := _root_.temporal.api.schedule.v1.SchedulePatch
+abbrev ScheduleDescription := Temporal.WorkflowClient.DescribeScheduleResponse
+abbrev ScheduleListEntry := _root_.temporal.api.schedule.v1.ScheduleListEntry
+abbrev ListSchedulesResponse := Temporal.WorkflowClient.ListSchedulesResponse
 abbrev Duration := _root_.google.protobuf.Duration
 abbrev RetryPolicy := _root_.temporal.api.common.v1.RetryPolicy
 abbrev Header := _root_.temporal.api.common.v1.Header
@@ -58,6 +63,7 @@ inductive Field where
   | taskQueue
   | signalName
   | requestId
+  | scheduleId
 deriving BEq, DecidableEq, Repr
 
 /-- Duration-bearing fields whose wire values are validated before Start. -/
@@ -104,7 +110,11 @@ inductive Error where
   | invalidVisibilityPageSize (pageSize : Nat)
   | invalidVisibilityPageLimit (maximumPages : Nat)
   | visibilityPageLimitExceeded (maximumPages : Nat)
+  | invalidSchedulePageSize (pageSize : Nat)
+  | invalidSchedulePageLimit (maximumPages : Nat)
+  | schedulePageLimitExceeded (maximumPages : Nat)
   | visibility (error : ClientError)
+  | schedule (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
@@ -576,6 +586,131 @@ inductive ExecuteResult (Result : Type) where
   /-- Result polling never starts when Start ownership remains uncertain. -/
   | uncertainStart (request : StartRequest)
 
+/-- Canonical values required to create one durable Schedule. -/
+structure ScheduleCreateOptions where
+  scheduleId : String
+  schedule : Schedule
+  initialPatch : Option SchedulePatch := none
+  memo : Option Memo := none
+  searchAttributes : Option SearchAttributes := none
+
+/-- Values replaced atomically by one conflict-token-fenced Schedule update. -/
+structure ScheduleUpdateOptions where
+  schedule : Schedule
+  conflictToken : ByteArray
+  memo : Option Memo := none
+  searchAttributes : Option SearchAttributes := none
+
+structure ScheduleListPageOptions where
+  query : String := ""
+  pageSize : Nat := 100
+deriving BEq, Repr
+
+structure ScheduleListOptions extends ScheduleListPageOptions where
+  maximumPages : Nat := 100
+deriving BEq, Repr
+
+/-- Stable Schedule identity and the capabilities needed for later mutations. -/
+structure ScheduleHandle where
+  private mk ::
+  temporalNamespace : String
+  scheduleId : String
+  identity : String
+  private service : Service
+  private requestIds : RequestIdGenerator
+
+/-- A created Schedule handle plus the server's initial optimistic-lock token. -/
+structure CreatedSchedule where
+  handle : ScheduleHandle
+  conflictToken : ByteArray
+
+namespace ScheduleHandle
+
+private def nextRequestId (handle : ScheduleHandle) : IO (Except Error String) := do
+  let requestId ← handle.requestIds.next
+  if Temporal.Identifiers.isSafeNonBlank requestId then pure (.ok requestId)
+  else pure (.error .requestIdGeneration)
+
+def describe
+    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation) :
+    IO (Except Error ScheduleDescription) := do
+  match ← handle.service.describeSchedule cancellation {
+      «namespace» := handle.temporalNamespace
+      schedule_id := handle.scheduleId
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.schedule error))
+
+def update
+    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (options : ScheduleUpdateOptions) : IO (Except Error Unit) := do
+  let requestId ← match ← handle.nextRequestId with
+    | .ok requestId => pure requestId
+    | .error error => return .error error
+  match ← handle.service.updateSchedule cancellation {
+      «namespace» := handle.temporalNamespace
+      schedule_id := handle.scheduleId
+      schedule := some options.schedule
+      conflict_token := options.conflictToken
+      identity := handle.identity
+      request_id := requestId
+      search_attributes := options.searchAttributes
+      memo := options.memo
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.schedule error))
+
+def patch
+    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (patch : SchedulePatch) : IO (Except Error Unit) := do
+  let requestId ← match ← handle.nextRequestId with
+    | .ok requestId => pure requestId
+    | .error error => return .error error
+  match ← handle.service.patchSchedule cancellation {
+      «namespace» := handle.temporalNamespace
+      schedule_id := handle.scheduleId
+      patch := some patch
+      identity := handle.identity
+      request_id := requestId
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.schedule error))
+
+def pause
+    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (note : String) : IO (Except Error Unit) :=
+  handle.patch cancellation { pause := note }
+
+def unpause
+    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (note : String) : IO (Except Error Unit) :=
+  handle.patch cancellation { unpause := note }
+
+def trigger
+    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (request : _root_.temporal.api.schedule.v1.TriggerImmediatelyRequest := {}) :
+    IO (Except Error Unit) :=
+  handle.patch cancellation { trigger_immediately := some request }
+
+def backfill
+    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (requests : Array _root_.temporal.api.schedule.v1.BackfillRequest) :
+    IO (Except Error Unit) :=
+  handle.patch cancellation { backfill_request := requests }
+
+def delete
+    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation) :
+    IO (Except Error Unit) := do
+  match ← handle.service.deleteSchedule cancellation {
+      «namespace» := handle.temporalNamespace
+      schedule_id := handle.scheduleId
+      identity := handle.identity
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.schedule error))
+
+end ScheduleHandle
+
 structure Client where
   private mk ::
   config : Config
@@ -612,6 +747,46 @@ private def productionScope
 }
 
 namespace Client
+
+private def validateScheduleId (scheduleId : String) : Except Error Unit :=
+  Config.validateField .scheduleId scheduleId
+
+private def scheduleHandle
+    (client : Client) (scheduleId : String) : Except Error ScheduleHandle := do
+  validateScheduleId scheduleId
+  pure (.mk client.config.temporalNamespace scheduleId client.config.identity
+    client.service client.requestIds)
+
+/-- Obtain a capability for an existing Schedule without issuing an RPC. -/
+def getScheduleHandle
+    (client : Client) (scheduleId : String) : Except Error ScheduleHandle :=
+  client.scheduleHandle scheduleId
+
+/-- Create one durable Schedule and retain its initial conflict token. -/
+def createSchedule
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : ScheduleCreateOptions) : IO (Except Error CreatedSchedule) := do
+  let handle ← match client.scheduleHandle options.scheduleId with
+    | .ok handle => pure handle
+    | .error error => return .error error
+  let requestId ← match ← handle.nextRequestId with
+    | .ok requestId => pure requestId
+    | .error error => return .error error
+  match ← client.service.createSchedule cancellation {
+      «namespace» := client.config.temporalNamespace
+      schedule_id := options.scheduleId
+      schedule := some options.schedule
+      initial_patch := options.initialPatch
+      identity := client.config.identity
+      request_id := requestId
+      memo := options.memo
+      search_attributes := options.searchAttributes
+    } with
+  | .ok response => pure (.ok {
+      handle
+      conflictToken := response.conflict_token
+    })
+  | .error error => pure (.error (.schedule error))
 
 /-- Trusted fake-service constructor used by deterministic adapters/tests. -/
 def ofService
@@ -971,6 +1146,7 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .invalidQueryResponse
   | .invalidListRequest
   | .invalidCountRequest
+  | .invalidScheduleRequest
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false
@@ -1293,6 +1469,58 @@ def countWorkflowExecutions
     } with
   | .ok response => pure (.ok response)
   | .error error => pure (.error (.visibility error))
+
+private def schedulePageSize (pageSize : Nat) : Except Error Int32 := do
+  if maximumWorkflowListPageSize < pageSize then
+    throw (.invalidSchedulePageSize pageSize)
+  pure (Int32.ofInt (Int.ofNat pageSize))
+
+/-- Fetch one Schedule visibility page, preserving its opaque token. -/
+def listSchedulesPage
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : ScheduleListPageOptions := {})
+    (nextPageToken : ByteArray := ByteArray.empty) :
+    IO (Except Error ListSchedulesResponse) := do
+  let pageSize ← match schedulePageSize options.pageSize with
+    | .ok pageSize => pure pageSize
+    | .error error => return .error error
+  match ← client.service.listSchedules cancellation {
+      «namespace» := client.config.temporalNamespace
+      maximum_page_size := pageSize
+      next_page_token := nextPageToken
+      query := options.query
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.schedule error))
+
+private partial def collectSchedulePages
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : ScheduleListOptions) (nextPageToken : ByteArray)
+    (pagesFetched : Nat) (accumulated : Array ScheduleListEntry) :
+    IO (Except Error (Array ScheduleListEntry)) := do
+  let response ← match ← client.listSchedulesPage cancellation
+      { query := options.query, pageSize := options.pageSize } nextPageToken with
+    | .ok response => pure response
+    | .error error => return .error error
+  let accumulated := accumulated ++ response.schedules
+  if response.next_page_token.isEmpty then
+    pure (.ok accumulated)
+  else if options.maximumPages <= pagesFetched + 1 then
+    pure (.error (.schedulePageLimitExceeded options.maximumPages))
+  else
+    collectSchedulePages client cancellation options response.next_page_token
+      (pagesFetched + 1) accumulated
+
+/-- Collect Schedule visibility pages under one cancellation capability. -/
+def listSchedules
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : ScheduleListOptions := {}) :
+    IO (Except Error (Array ScheduleListEntry)) := do
+  if options.maximumPages == 0 then
+    return .error (.invalidSchedulePageLimit options.maximumPages)
+  match schedulePageSize options.pageSize with
+  | .error error => pure (.error error)
+  | .ok _ => collectSchedulePages client cancellation options ByteArray.empty 0 #[]
 
 /-- Exact Start followed by cancellable, codec-based close-result retrieval. -/
 def executeWorkflow

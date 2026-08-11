@@ -74,6 +74,30 @@ abbrev CountRequest :=
   _root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest
 abbrev CountResponse :=
   _root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse
+abbrev CreateScheduleRequest :=
+  _root_.temporal.api.workflowservice.v1.CreateScheduleRequest
+abbrev CreateScheduleResponse :=
+  _root_.temporal.api.workflowservice.v1.CreateScheduleResponse
+abbrev DescribeScheduleRequest :=
+  _root_.temporal.api.workflowservice.v1.DescribeScheduleRequest
+abbrev DescribeScheduleResponse :=
+  _root_.temporal.api.workflowservice.v1.DescribeScheduleResponse
+abbrev UpdateScheduleRequest :=
+  _root_.temporal.api.workflowservice.v1.UpdateScheduleRequest
+abbrev UpdateScheduleResponse :=
+  _root_.temporal.api.workflowservice.v1.UpdateScheduleResponse
+abbrev PatchScheduleRequest :=
+  _root_.temporal.api.workflowservice.v1.PatchScheduleRequest
+abbrev PatchScheduleResponse :=
+  _root_.temporal.api.workflowservice.v1.PatchScheduleResponse
+abbrev DeleteScheduleRequest :=
+  _root_.temporal.api.workflowservice.v1.DeleteScheduleRequest
+abbrev DeleteScheduleResponse :=
+  _root_.temporal.api.workflowservice.v1.DeleteScheduleResponse
+abbrev ListSchedulesRequest :=
+  _root_.temporal.api.workflowservice.v1.ListSchedulesRequest
+abbrev ListSchedulesResponse :=
+  _root_.temporal.api.workflowservice.v1.ListSchedulesResponse
 abbrev WorkflowExecutionInfo :=
   _root_.temporal.api.workflow.v1.WorkflowExecutionInfo
 abbrev HistoryEvent := _root_.temporal.api.history.v1.HistoryEvent
@@ -90,6 +114,7 @@ inductive Error where
   | invalidQueryResponse
   | invalidListRequest
   | invalidCountRequest
+  | invalidScheduleRequest
   | invalidHistoryResponse
   | invalidRawHistory
   | unsupportedHistoryEncoding (encoding : Int32)
@@ -719,6 +744,86 @@ def countWorkflowExecutions
     _root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse.decode
     none (some cancellation) request
 
+private def validScheduleIdentity
+    (temporalNamespace scheduleId : String) : Bool :=
+  !temporalNamespace.isEmpty && !scheduleId.isEmpty
+
+def createSchedule
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : CreateScheduleRequest) :
+    IO (Except Error CreateScheduleResponse) := do
+  unless validScheduleIdentity request.«namespace» request.schedule_id &&
+      !request.identity.isEmpty && !request.request_id.isEmpty &&
+      request.schedule.isSome do
+    return .error .invalidScheduleRequest
+  invoke client Temporal.Proto.createScheduleMethod
+    _root_.temporal.api.workflowservice.v1.CreateScheduleRequest.encode
+    _root_.temporal.api.workflowservice.v1.CreateScheduleResponse.decode
+    none (some cancellation) request
+
+def describeSchedule
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DescribeScheduleRequest) :
+    IO (Except Error DescribeScheduleResponse) := do
+  unless validScheduleIdentity request.«namespace» request.schedule_id do
+    return .error .invalidScheduleRequest
+  invoke client Temporal.Proto.describeScheduleMethod
+    _root_.temporal.api.workflowservice.v1.DescribeScheduleRequest.encode
+    _root_.temporal.api.workflowservice.v1.DescribeScheduleResponse.decode
+    none (some cancellation) request
+
+def updateSchedule
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : UpdateScheduleRequest) : IO (Except Error Unit) := do
+  unless validScheduleIdentity request.«namespace» request.schedule_id &&
+      !request.identity.isEmpty && !request.request_id.isEmpty &&
+      request.schedule.isSome do
+    return .error .invalidScheduleRequest
+  match ← invoke client Temporal.Proto.updateScheduleMethod
+      _root_.temporal.api.workflowservice.v1.UpdateScheduleRequest.encode
+      _root_.temporal.api.workflowservice.v1.UpdateScheduleResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def patchSchedule
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : PatchScheduleRequest) : IO (Except Error Unit) := do
+  unless validScheduleIdentity request.«namespace» request.schedule_id &&
+      !request.identity.isEmpty && !request.request_id.isEmpty &&
+      request.patch.isSome do
+    return .error .invalidScheduleRequest
+  match ← invoke client Temporal.Proto.patchScheduleMethod
+      _root_.temporal.api.workflowservice.v1.PatchScheduleRequest.encode
+      _root_.temporal.api.workflowservice.v1.PatchScheduleResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def deleteSchedule
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DeleteScheduleRequest) : IO (Except Error Unit) := do
+  unless validScheduleIdentity request.«namespace» request.schedule_id &&
+      !request.identity.isEmpty do
+    return .error .invalidScheduleRequest
+  match ← invoke client Temporal.Proto.deleteScheduleMethod
+      _root_.temporal.api.workflowservice.v1.DeleteScheduleRequest.encode
+      _root_.temporal.api.workflowservice.v1.DeleteScheduleResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def listSchedules
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ListSchedulesRequest) :
+    IO (Except Error ListSchedulesResponse) := do
+  if request.«namespace».isEmpty || request.maximum_page_size < 0 then
+    return .error .invalidScheduleRequest
+  invoke client Temporal.Proto.listSchedulesMethod
+    _root_.temporal.api.workflowservice.v1.ListSchedulesRequest.encode
+    _root_.temporal.api.workflowservice.v1.ListSchedulesResponse.decode
+    none (some cancellation) request
+
 /--
 Query one exact Workflow run, or the current run when the canonical execution
 contains an empty run ID. The caller's cancellation capability owns the unary
@@ -1345,6 +1450,27 @@ structure Service where
     Temporal.Cancellation →
       CountRequest → IO (Except Error CountResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  createSchedule :
+    Temporal.Cancellation → CreateScheduleRequest →
+      IO (Except Error CreateScheduleResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  describeSchedule :
+    Temporal.Cancellation → DescribeScheduleRequest →
+      IO (Except Error DescribeScheduleResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  updateSchedule :
+    Temporal.Cancellation → UpdateScheduleRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  patchSchedule :
+    Temporal.Cancellation → PatchScheduleRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  deleteSchedule :
+    Temporal.Cancellation → DeleteScheduleRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  listSchedules :
+    Temporal.Cancellation → ListSchedulesRequest →
+      IO (Except Error ListSchedulesResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   query :
     Temporal.Cancellation →
       QueryRequest → IO (Except Error QueryOutcome) :=
@@ -1380,6 +1506,12 @@ def Client.service (client : Client) : Service := {
   signalWithStart := WorkflowClient.signalWithStart client
   listWorkflowExecutions := WorkflowClient.listWorkflowExecutions client
   countWorkflowExecutions := WorkflowClient.countWorkflowExecutions client
+  createSchedule := WorkflowClient.createSchedule client
+  describeSchedule := WorkflowClient.describeSchedule client
+  updateSchedule := WorkflowClient.updateSchedule client
+  patchSchedule := WorkflowClient.patchSchedule client
+  deleteSchedule := WorkflowClient.deleteSchedule client
+  listSchedules := WorkflowClient.listSchedules client
   query := WorkflowClient.query client
   updateWorkflowExecution := WorkflowClient.updateWorkflowExecution client
   executeUpdateWithStart := WorkflowClient.executeUpdateWithStart client
