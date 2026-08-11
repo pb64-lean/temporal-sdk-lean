@@ -631,16 +631,17 @@ Workflow Task handler adapter, production closed-history replay, and a
 lower-level scripted command-matching replayer are available. Offline replay
 accepts an explicitly bounded canonical protobuf encoding of
 `temporal.api.history.v1.History`; Temporal JSON exports are not decoded.
-The replay conformance test consumes six lossless hexadecimal representations
-of canonical persisted Timer, Activity, Child Workflow, and external Signal
-History. They come
+The replay conformance test consumes seven lossless hexadecimal representations
+of canonical persisted Timer, Activity, Child Workflow, external Signal, and
+external cancellation History. They come
 from Temporal's
 official SDK Core repository at an exact upstream commit, a provenance-labelled
 same-build capture produced by this SDK at commit `df3508b`, and live Go SDK
-1.47.0 Timer, Activity, Child, and external Signal captures produced at commit
-`a8750ab4`. All five live histories came from Temporal server 1.31.1 with
+1.47.0 Timer, Activity, Child, external Signal, and external cancellation
+captures produced at commit `a8750ab4`. All six live histories came from
+Temporal server 1.31.1 with
 PostgreSQL persistence and visibility. The test checks every SHA-256 digest,
-replays all six through the production engine, verifies that
+replays all seven through the production engine, verifies that
 changed Workflow code reports nondeterminism, and confirms the SDK identity
 persisted by each live producer. This corpus does not yet establish backward
 compatibility with a released Lean SDK version, broad command-family or

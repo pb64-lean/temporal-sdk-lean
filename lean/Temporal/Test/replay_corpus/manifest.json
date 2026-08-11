@@ -373,6 +373,70 @@
         "compatibility with other Temporal server versions",
         "a broad replay corpus or cross-version release matrix"
       ]
+    },
+    {
+      "id": "temporal-sdk-go-a8750ab-cancel",
+      "file": "temporal-sdk-go-a8750ab-cancel.history.pb.hex",
+      "wireType": "temporal.api.history.v1.History",
+      "encoding": "lowercase-hex-of-protobuf-binary",
+      "decodedBytes": 1425,
+      "sourceBinarySha256": "a9b316c4eede8c8d6d4c7637d18f951f1d47c68f646cdc46201718d7beeaba06",
+      "transformation": "Lossless lowercase hexadecimal of deterministic canonical protobuf binary; decoding removes ASCII whitespace only.",
+      "source": {
+        "project": "temporalio/sdk-go",
+        "repositoryUrl": "https://github.com/temporalio/sdk-go",
+        "commit": "a8750ab4caa9470a1f74f05956deebc7eda5e916",
+        "sdkName": "temporal-go",
+        "sdkVersionRecordedInHistory": "1.47.0",
+        "apiDependency": "go.temporal.io/api v1.63.4",
+        "goVersion": "1.26.5"
+      },
+      "capture": {
+        "kind": "live-cross-sdk-execute-save-replay",
+        "capturedAt": "2026-08-11T08:35:26-04:00",
+        "producerSdk": "temporal-go 1.47.0 at a8750ab4caa9470a1f74f05956deebc7eda5e916",
+        "serverVersion": "1.31.1",
+        "clusterId": "e3e722b3-2b2a-4662-a4a8-df06008a178c",
+        "persistence": "PostgreSQL",
+        "visibility": "PostgreSQL",
+        "historyPageCount": 1,
+        "cleanup": "The exact completed sender and canceled target executions were deleted after successful sender History encoding and hashing.",
+        "method": "A disposable Go SDK Worker started a blocking target Workflow and a sender Workflow on the local default namespace. The sender awaited RequestCancelExternalWorkflow acknowledgment for the target's exact run, every sender event was fetched through GetWorkflowHistory, temporal.api.history.v1.History was deterministically encoded and hashed, and both exact runs were deleted."
+      },
+      "workflow": {
+        "type": "LeanConformanceGoCancelSenderA8750ab",
+        "taskQueue": "temporal-sdk-lean-conformance",
+        "workerIdentity": "3009051@bill-nixos-beta@",
+        "targetWorkflowId": "temporal-sdk-lean-conformance-go-cancel-target-a8750ab-20260811",
+        "targetRunId": "019ff0d2-1254-7322-846c-c7ebd1f2902e",
+        "targetWorkflowType": "LeanConformanceGoCancelTargetA8750ab",
+        "targetResult": "canceled",
+        "semantics": "request cancellation of one exact external Workflow run, await server acknowledgment, then complete"
+      },
+      "replayEnvelope": {
+        "namespace": "default",
+        "workflowId": "temporal-sdk-lean-conformance-go-cancel-a8750ab-20260811",
+        "runId": "019ff0d2-1259-793d-9cfc-538c565d3e90",
+        "identitySource": "The exact sender and target executions came from their Go SDK ExecuteWorkflow results; the cancellation initiation and acknowledgment independently retain the target identity and initiation Event ID."
+      },
+      "expected": {
+        "activationCount": 2,
+        "terminalEventId": 10,
+        "matchedCommandEventIds": [5, 10],
+        "matchedCommandKinds": ["requestCancelExternalWorkflow", "completeWorkflow"]
+      },
+      "evidence": [
+        "full deterministic Engine replay of a live external cancellation history produced by the Go SDK",
+        "exact-run external cancellation initiation, acknowledgment, and terminal-command interoperability with temporal-go 1.47.0",
+        "compatibility with Temporal server 1.31.1 using PostgreSQL persistence and visibility",
+        "changed Lean Workflow code is rejected as nondeterministic against the Go-produced external cancellation history"
+      ],
+      "notEvidence": [
+        "backward compatibility with a released temporal-sdk-lean version",
+        "interoperability for command families other than Timer, Activity, Child Workflow, external Signal, external cancellation, and Workflow completion",
+        "compatibility with other Temporal server versions",
+        "a broad replay corpus or cross-version release matrix"
+      ]
     }
   ]
 }

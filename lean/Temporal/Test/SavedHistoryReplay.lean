@@ -102,6 +102,7 @@ private structure FixtureDigests where
   goActivity : String
   goChild : String
   goSignal : String
+  goCancel : String
 
 private def fixtureById?
     (fixtures : Array Temporal.Json.Value) (id : String) :
@@ -114,8 +115,8 @@ private def testManifest : IO FixtureDigests := do
     "saved replay manifest format version changed"
   let some fixtures := arrayField? manifest "fixtures"
     | fail "saved replay manifest has no fixtures array"
-  expect (fixtures.size == 6)
-    "saved replay manifest must describe exactly six checked-in fixtures"
+  expect (fixtures.size == 7)
+    "saved replay manifest must describe exactly seven checked-in fixtures"
   let some upstream := fixtureById? fixtures "sdk-core-e3f54276-timer"
     | fail "saved upstream replay fixture is missing"
   let some sameBuild :=
@@ -130,6 +131,8 @@ private def testManifest : IO FixtureDigests := do
     | fail "saved Go SDK Child replay fixture is missing"
   let some goSignal := fixtureById? fixtures "temporal-sdk-go-a8750ab-signal"
     | fail "saved Go SDK Signal replay fixture is missing"
+  let some goCancel := fixtureById? fixtures "temporal-sdk-go-a8750ab-cancel"
+    | fail "saved Go SDK cancellation replay fixture is missing"
   let some upstreamDigest := stringField? upstream "sourceBinarySha256"
     | fail "saved upstream replay fixture SHA-256 is missing"
   let some sameBuildDigest := stringField? sameBuild "sourceBinarySha256"
@@ -142,6 +145,8 @@ private def testManifest : IO FixtureDigests := do
     | fail "saved Go SDK Child replay fixture SHA-256 is missing"
   let some goSignalDigest := stringField? goSignal "sourceBinarySha256"
     | fail "saved Go SDK Signal replay fixture SHA-256 is missing"
+  let some goCancelDigest := stringField? goCancel "sourceBinarySha256"
+    | fail "saved Go SDK cancellation replay fixture SHA-256 is missing"
   expect (stringField? upstream "file" ==
         some "sdk-core-e3f54276-timer.history.pb.hex" &&
       stringField? upstream "wireType" ==
@@ -404,6 +409,49 @@ private def testManifest : IO FixtureDigests := do
       stringArrayField? goSignalExpected "matchedCommandKinds" ==
         some #["signalExternalWorkflow", "completeWorkflow"])
     "saved Go SDK Signal replay expectations changed"
+  expect (stringField? goCancel "file" ==
+        some "temporal-sdk-go-a8750ab-cancel.history.pb.hex" &&
+      stringField? goCancel "wireType" ==
+        some "temporal.api.history.v1.History" &&
+      integerField? goCancel "decodedBytes" == some 1425 &&
+      goCancelDigest ==
+        "a9b316c4eede8c8d6d4c7637d18f951f1d47c68f646cdc46201718d7beeaba06")
+    "saved Go SDK cancellation fixture identity or integrity metadata changed"
+  let some goCancelSource := objectField? goCancel "source"
+    | fail "saved Go SDK cancellation producer provenance is missing"
+  expect (stringField? goCancelSource "project" == some "temporalio/sdk-go" &&
+      stringField? goCancelSource "commit" ==
+        some "a8750ab4caa9470a1f74f05956deebc7eda5e916" &&
+      stringField? goCancelSource "sdkVersionRecordedInHistory" == some "1.47.0")
+    "saved Go SDK cancellation producer provenance changed"
+  let some goCancelCapture := objectField? goCancel "capture"
+    | fail "saved Go SDK cancellation server provenance is missing"
+  expect (stringField? goCancelCapture "kind" ==
+        some "live-cross-sdk-execute-save-replay" &&
+      stringField? goCancelCapture "serverVersion" == some "1.31.1" &&
+      stringField? goCancelCapture "clusterId" ==
+        some "e3e722b3-2b2a-4662-a4a8-df06008a178c" &&
+      stringField? goCancelCapture "persistence" == some "PostgreSQL" &&
+      stringField? goCancelCapture "visibility" == some "PostgreSQL" &&
+      integerField? goCancelCapture "historyPageCount" == some 1)
+    "saved Go SDK cancellation server provenance changed"
+  let some goCancelEnvelope := objectField? goCancel "replayEnvelope"
+    | fail "saved Go SDK cancellation replay envelope is missing"
+  expect (stringField? goCancelEnvelope "namespace" == some "default" &&
+      stringField? goCancelEnvelope "workflowId" ==
+        some "temporal-sdk-lean-conformance-go-cancel-a8750ab-20260811" &&
+      stringField? goCancelEnvelope "runId" ==
+        some "019ff0d2-1259-793d-9cfc-538c565d3e90")
+    "saved Go SDK cancellation replay envelope changed"
+  let some goCancelExpected := objectField? goCancel "expected"
+    | fail "saved Go SDK cancellation expectations are missing"
+  expect (integerField? goCancelExpected "activationCount" == some 2 &&
+      integerField? goCancelExpected "terminalEventId" == some 10 &&
+      integerArrayField? goCancelExpected "matchedCommandEventIds" ==
+        some #[5, 10] &&
+      stringArrayField? goCancelExpected "matchedCommandKinds" ==
+        some #["requestCancelExternalWorkflow", "completeWorkflow"])
+    "saved Go SDK cancellation replay expectations changed"
   pure {
     upstream := upstreamDigest
     sameBuild := sameBuildDigest
@@ -411,6 +459,7 @@ private def testManifest : IO FixtureDigests := do
     goActivity := goActivityDigest
     goChild := goChildDigest
     goSignal := goSignalDigest
+    goCancel := goCancelDigest
   }
 
 private def lowercaseHexNibble? (character : Char) : Option UInt8 :=
@@ -529,6 +578,22 @@ private def goSignalRegistration : Registered Unit Unit := {
     | _ => Workflow.failMessage "Go external Signal failed"
 }
 
+private def goCancelRegistration : Registered Unit Unit := {
+  inputCodec := { unitCodec with decode := fun _ => pure () }
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let handle ← External.requestCancellation {
+      «namespace» := "default"
+      workflow_id :=
+        "temporal-sdk-lean-conformance-go-cancel-target-a8750ab-20260811"
+      run_id := "019ff0d2-1254-7322-846c-c7ebd1f2902e"
+      control := "5"
+    }
+    match ← External.awaitCancellation handle with
+    | .succeeded => pure ()
+    | _ => Workflow.failMessage "Go external cancellation failed"
+}
+
 private def upstreamExecution : Activation.WorkflowExecution := {
   workflow_id := "timer_workflow_NqA7v+rB"
   run_id := "8212ae33-7a76-4bb1-8496-5e0515d2ce1a"
@@ -584,6 +649,15 @@ private def goSignalExecution : Activation.WorkflowExecution := {
 
 private def goSignalWorkflowType : Engine.WireWorkflowType := {
   name := "LeanConformanceGoSignalSenderA8750ab"
+}
+
+private def goCancelExecution : Activation.WorkflowExecution := {
+  workflow_id := "temporal-sdk-lean-conformance-go-cancel-a8750ab-20260811"
+  run_id := "019ff0d2-1259-793d-9cfc-538c565d3e90"
+}
+
+private def goCancelWorkflowType : Engine.WireWorkflowType := {
+  name := "LeanConformanceGoCancelSenderA8750ab"
 }
 
 private def loadHistoryBytes
@@ -827,6 +901,57 @@ private def testGoSignalHistoryProvenance (encoded : ByteArray) : IO Unit := do
         SdkMetadata.temporalGoProtocolMessageCommand)
     "Go SDK Signal History omitted producer SDK metadata"
 
+private def testGoCancelHistoryProvenance (encoded : ByteArray) : IO Unit := do
+  let history ← match _root_.temporal.api.history.v1.History.decode encoded with
+    | .ok history => pure history
+    | .error error =>
+        fail s!"Go SDK cancellation History did not decode: {repr error}"
+  expect (history.events.size == 10)
+    "Go SDK cancellation History event count changed"
+  let some first := history.events[0]?
+    | fail "Go SDK cancellation History omitted its start event"
+  let some (.workflow_execution_started_event_attributes started) :=
+      first.attributes
+    | fail "Go SDK cancellation History start attributes changed"
+  expect (started.workflow_id == goCancelExecution.workflow_id &&
+      started.original_execution_run_id == goCancelExecution.run_id &&
+      started.first_execution_run_id == goCancelExecution.run_id &&
+      started.workflow_type.map (·.name) == some goCancelWorkflowType.name)
+    "Go SDK cancellation sender execution identity changed"
+  let targetWorkflowId :=
+    "temporal-sdk-lean-conformance-go-cancel-target-a8750ab-20260811"
+  let targetRunId := "019ff0d2-1254-7322-846c-c7ebd1f2902e"
+  let some initiated := history.events[4]?
+    | fail "Go SDK cancellation History omitted initiation"
+  let some
+      (.request_cancel_external_workflow_execution_initiated_event_attributes
+        cancellation) := initiated.attributes
+    | fail "Go SDK cancellation initiation attributes changed"
+  expect (cancellation.workflow_execution.any fun execution =>
+      execution.workflow_id == targetWorkflowId &&
+      execution.run_id == targetRunId && cancellation.control == "5")
+    "Go SDK cancellation target or command control changed"
+  let some acknowledged := history.events[5]?
+    | fail "Go SDK cancellation History omitted acknowledgment"
+  let some (.external_workflow_execution_cancel_requested_event_attributes ack) :=
+      acknowledged.attributes
+    | fail "Go SDK cancellation acknowledgment attributes changed"
+  expect (ack.initiated_event_id == 5 &&
+      ack.workflow_execution.any fun execution =>
+        execution.workflow_id == targetWorkflowId &&
+        execution.run_id == targetRunId)
+    "Go SDK cancellation acknowledgment identity changed"
+  let some completion := history.events[3]?
+    | fail "Go SDK cancellation History omitted Workflow Task completion"
+  let some (.workflow_task_completed_event_attributes completed) :=
+      completion.attributes
+    | fail "Go SDK cancellation Workflow Task completion attributes changed"
+  expect (completed.sdk_metadata.any fun metadata =>
+      metadata.sdk_name == "temporal-go" && metadata.sdk_version == "1.47.0" &&
+      metadata.lang_used_flags.contains
+        SdkMetadata.temporalGoProtocolMessageCommand)
+    "Go SDK cancellation History omitted producer SDK metadata"
+
 private def testPersistedTimerReplay
     (label temporalNamespace timerId : String)
     (execution : Activation.WorkflowExecution)
@@ -974,6 +1099,49 @@ private def testChangedSignalWorkflowNondeterminism
       fail s!"changed Go SDK Signal nondeterminism error changed: {repr error}"
   | .ok _ => fail "a changed Timer Workflow replayed against Go SDK Signal History"
 
+private def testPersistedGoCancelReplay (encoded : ByteArray) : IO Unit := do
+  let result ← match goCancelRegistration.replayClosedProto "default"
+      goCancelExecution goCancelWorkflowType encoded {
+        maxMessageBytes := 4096
+        maxRecursionDepth := 64
+      } with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"persisted Go SDK cancellation History failed replay: {repr error}"
+  expect (result.activationCount == 2 && result.terminalEventId == 10 &&
+      result.finalState.terminalSelected &&
+      result.finalStore.externalCancels.size == 1 &&
+      result.finalStore.pendingJobs.isEmpty &&
+      Machine.Store.commandPlanSize result.finalStore == 0)
+    "persisted Go SDK cancellation History did not settle the engine"
+  match result.finalStore.terminal with
+  | .closed close =>
+      expect (close.family == .completed && close.eventId == 10)
+        "persisted Go SDK cancellation terminal machine result changed"
+  | _ => fail "persisted Go SDK cancellation did not close the terminal machine"
+  expect (result.matchedCommands.map (·.eventId) == #[5, 10] &&
+      result.matchedCommands.map (·.kind) ==
+        #[.requestCancelExternalWorkflow, .completeWorkflow])
+    "persisted Go SDK cancellation command matches changed"
+
+private def testChangedCancelWorkflowNondeterminism
+    (encoded : ByteArray) : IO Unit := do
+  let changed : Registered Unit Unit := {
+    timerRegistration "changed-timer" with
+    inputCodec := { unitCodec with decode := fun _ => pure () }
+  }
+  match changed.replayClosedProto "default"
+      goCancelExecution goCancelWorkflowType encoded {
+        maxMessageBytes := 4096
+        maxRecursionDepth := 64
+      } with
+  | .error (.replay (.commandReplay (.commandKindMismatch
+      5 0 .startTimer .requestCancelExternalWorkflow))) => pure ()
+  | .error error =>
+      fail s!"changed Go SDK cancellation nondeterminism error changed: {repr error}"
+  | .ok _ =>
+      fail "a changed Timer Workflow replayed against Go SDK cancellation History"
+
 private def testChangedWorkflowNondeterminism
     (label temporalNamespace : String)
     (execution : Activation.WorkflowExecution)
@@ -1029,6 +1197,11 @@ def runTests : IO Unit := do
   testGoSignalHistoryProvenance goSignal
   testPersistedGoSignalReplay goSignal
   testChangedSignalWorkflowNondeterminism goSignal
+  let goCancel ← loadHistoryBytes
+    "temporal-sdk-go-a8750ab-cancel.history.pb.hex" 1425 digests.goCancel
+  testGoCancelHistoryProvenance goCancel
+  testPersistedGoCancelReplay goCancel
+  testChangedCancelWorkflowNondeterminism goCancel
   IO.println "Temporal persisted History replay conformance tests passed"
 
 end Temporal.Test.SavedHistoryReplay
