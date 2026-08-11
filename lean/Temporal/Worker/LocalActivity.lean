@@ -121,18 +121,19 @@ private def find? (registry : Registry) (name : String) : Option Entry :=
 Register one safe, unique activity type. Type erasure happens only after the
 input codec, body, and output codec have been captured in one closure.
 -/
-def register
+private def registerConverted
     (registry : Registry)
     (name : String)
-    (inputCodec : Temporal.Payloads.Codec Input)
-    (outputCodec : Temporal.Payloads.Codec Output)
+    (decode : Temporal.Payloads.Payloads →
+      Except Temporal.PayloadCodec.Error Input)
+    (encode : Output → Except Temporal.PayloadCodec.Error Temporal.Payloads.Payloads)
     (handler : Handler Input Output) : Except RegistrationError Registry := do
   unless Temporal.Identifiers.isSafeNonBlank name do
     throw (.invalidName name)
   if (registry.find? name).isSome then
     throw (.duplicateName name)
   let run := fun context cancellation arguments => do
-    let input ← match inputCodec.decode { payloads := arguments } with
+    let input ← match decode { payloads := arguments } with
       | .ok value => pure value
       | .error _ =>
           return .failed
@@ -144,7 +145,11 @@ def register
         | .canceled _ => pure (.canceled failure)
         | _ => pure (.failed failure)
     | .ok output =>
-        let encoded := outputCodec.encode output
+        let encoded ← match encode output with
+          | .ok encoded => pure encoded
+          | .error _ =>
+              return .failed
+                (codecFailure "LocalActivityOutputEncodeError" "result") true
         if encoded.payloads.size != 1 then
           return .failed
             (codecFailure "LocalActivityOutputEncodeError" "result") true
@@ -154,6 +159,17 @@ def register
         pure (.succeeded result)
   pure { entries := registry.entries.push { name, run } }
 
+def register
+    (registry : Registry)
+    (name : String)
+    (inputCodec : Temporal.Payloads.Codec Input)
+    (outputCodec : Temporal.Payloads.Codec Output)
+    (handler : Handler Input Output) : Except RegistrationError Registry :=
+  registry.registerConverted name
+    (fun payloads => inputCodec.decode payloads
+      |>.mapError Temporal.PayloadCodec.Error.payloadConversion)
+    (fun output => pure (outputCodec.encode output)) handler
+
 /--
 Register a shared typed Activity definition for Local Activity execution.
 Validation and type erasure use the same path as direct registry registration.
@@ -162,8 +178,8 @@ def registerDefinition
     (registry : Registry)
     (definition : Temporal.Activity.Definition Input Output)
     (handler : Handler Input Output) : Except RegistrationError Registry :=
-  registry.register definition.name definition.inputCodec
-    definition.outputCodec handler
+  registry.registerConverted definition.name definition.inputConverter.decode
+    definition.outputConverter.encode handler
 
 end Registry
 

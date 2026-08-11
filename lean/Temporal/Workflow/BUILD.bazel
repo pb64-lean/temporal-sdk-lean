@@ -7,7 +7,7 @@ package(default_visibility = ["//visibility:public"])
 lean_library(
     name = "definition",
     srcs = ["Definition.lean"],
-    deps = ["//lean/Temporal:payloads"],
+    deps = ["//lean/Temporal:payload_codec"],
     strip_module_prefix = "lean",
 )
 

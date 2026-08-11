@@ -475,10 +475,13 @@ private def validRetryPolicyScalars : Option RetryPolicy → Bool
 def Options.toRequest
     (options : Options)
     (definition : _root_.Temporal.Workflow.Definition Input Output)
-    (input : Input) : Command.ContinueAsNewRequest := {
+    (input : Input) : Except String Command.ContinueAsNewRequest := do
+  let encoded ← definition.inputConverter.encode input
+    |>.mapError fun error => s!"Continue-As-New input encoding failed: {repr error}"
+  pure {
   workflow_type := definition.name
   task_queue := options.taskQueue.getD ""
-  arguments := (definition.inputCodec.encode input).payloads
+  arguments := encoded.payloads
   workflow_run_timeout := options.workflowRunTimeout
   workflow_task_timeout := options.workflowTaskTimeout
   backoff_start_interval := options.backoffStartInterval
@@ -533,11 +536,13 @@ def continueAsNewTyped
     (definition : _root_.Temporal.Workflow.Definition Input Output)
     (input : Input) (options : ContinueAsNew.Options := {}) :
     StatefulWorkflow Shared α :=
-  let request := options.toRequest definition input
-  match options.validate definition request with
+  match options.toRequest definition input with
   | .error detail => ⟨fun _ => .abort (.handlerFailure detail)⟩
-  | .ok () =>
-      ⟨fun _next => .rootTerminal (.continueAsNewRequest request)⟩
+  | .ok request =>
+      match options.validate definition request with
+      | .error detail => ⟨fun _ => .abort (.handlerFailure detail)⟩
+      | .ok () =>
+          ⟨fun _next => .rootTerminal (.continueAsNewRequest request)⟩
 
 end Workflow
 
@@ -721,7 +726,7 @@ structure TypedHandle (Output : Type) where
   private mk ::
   raw : Handle
   activityName : String
-  outputCodec : Payloads.Codec Output
+  outputConverter : _root_.Temporal.PayloadCodec.DataConverter Output
 
 /--
 The typed Activity result. Application, timeout, and cancellation failures
@@ -754,7 +759,7 @@ private def validCloseTimeouts : CloseTimeouts → Bool
 
 private def typedAttributes
     (definition : _root_.Temporal.Activity.Definition Input Output)
-    (input : Input) (options : Options)
+    (encodedInput : Activation.Payloads) (options : Options)
     (seq : Activation.OperationSeq) : Command.ScheduleActivityAttributes :=
   let (scheduleToClose, startToClose) :=
     closeTimeoutValues options.closeTimeouts
@@ -768,7 +773,7 @@ private def typedAttributes
       kind := Temporal.Proto.taskQueueKindNormal
     }
     header := options.header
-    input := some (definition.inputCodec.encode input)
+    input := some encodedInput
     schedule_to_close_timeout := scheduleToClose
     schedule_to_start_timeout := options.scheduleToStartTimeout
     start_to_close_timeout := startToClose
@@ -784,16 +789,20 @@ def startTyped
     (definition : _root_.Temporal.Activity.Definition Input Output)
     (input : Input) (options : Options) :
     StatefulWorkflow Shared (TypedHandle Output) :=
-  if validCloseTimeouts options.closeTimeouts then
-    ⟨fun next =>
-      .allocateOperation .activity fun seq =>
-        let attributes := typedAttributes definition input options seq
-        .emit (.createActivity seq options.cancellationPolicy attributes
-          options.cancellationScope)
-          (next ⟨⟨seq⟩, definition.name, definition.outputCodec⟩)⟩
-  else
+  if !validCloseTimeouts options.closeTimeouts then
     ⟨fun _ => .abort (.handlerFailure
       s!"Activity '{definition.name}' close timeouts must be positive canonical protobuf durations")⟩
+  else match definition.inputConverter.encode input with
+  | .error error =>
+      ⟨fun _ => .abort (.handlerFailure
+        s!"Activity '{definition.name}' input encoding failed: {repr error}")⟩
+  | .ok encodedInput =>
+      ⟨fun next =>
+        .allocateOperation .activity fun seq =>
+          let attributes := typedAttributes definition encodedInput options seq
+          .emit (.createActivity seq options.cancellationPolicy attributes
+            options.cancellationScope)
+            (next ⟨⟨seq⟩, definition.name, definition.outputConverter⟩)⟩
 
 /-- Request cancellation of a typed Activity future. -/
 def cancelTyped
@@ -803,7 +812,7 @@ def cancelTyped
   cancel handle.raw details
 
 private def malformedTypedResult
-    (handle : TypedHandle Output) (error : Payloads.Error) :
+    (handle : TypedHandle Output) (error : _root_.Temporal.PayloadCodec.Error) :
     StatefulWorkflow Shared α :=
   ⟨fun _ => .abort (.malformedData
     s!"Activity '{handle.activityName}' result data is invalid: {repr error}")⟩
@@ -814,7 +823,7 @@ def awaitTyped (handle : TypedHandle Output) :
   match ← await handle.raw with
   | .completed result =>
       let payloads := result.getD { payloads := #[] }
-      match handle.outputCodec.decode payloads with
+      match handle.outputConverter.decode payloads with
       | .ok value => pure (.completed value)
       | .error error => malformedTypedResult handle error
   | .failed failure => pure (.failed failure)
@@ -1101,7 +1110,7 @@ structure TypedHandle (Output : Type) where
   activityId : String
   private request : Request
   private cancellationScope : CancellationScope
-  private outputCodec : Payloads.Codec Output
+  private outputConverter : _root_.Temporal.PayloadCodec.DataConverter Output
 
 /--
 The resolution of one Local Activity attempt group. Durable backoff remains
@@ -1150,7 +1159,9 @@ private def normalizedRetryPolicy : Option RetryPolicy → Option RetryPolicy
 
 private def typedRequest
     (definition : _root_.Temporal.Activity.Definition Input Output)
-    (input : Input) (options : Options) (activityId : String) : Request :=
+    (encodedArguments : Array _root_.temporal.api.common.v1.Payload)
+    (options : Options)
+    (activityId : String) : Request :=
   let (scheduleToClose, requestedStartToClose) :=
     closeTimeoutValues options.closeTimeouts
   let scheduleToStart := match scheduleToClose,
@@ -1165,7 +1176,7 @@ private def typedRequest
     activity_id := activityId
     activity_type := definition.name
     headers := options.header.map (fun header => header.fields) |>.getD {}
-    arguments := (definition.inputCodec.encode input).payloads
+    arguments := encodedArguments
     schedule_to_close_timeout := scheduleToClose
     schedule_to_start_timeout := scheduleToStart
     start_to_close_timeout := startToClose
@@ -1189,15 +1200,20 @@ def startTyped
   match options.validate definition.name with
   | .error error => invalidTypedOptions definition error
   | .ok () =>
-      ⟨fun next =>
-        .allocateOperation .localActivity fun seq =>
-          let activityId :=
-            if options.activityId.isEmpty then toString seq.value
-            else options.activityId
-          let request := typedRequest definition input options activityId
-          .emit (.createLocalActivity seq request options.cancellationScope)
-            (next ⟨⟨seq⟩, definition.name, activityId, request,
-              options.cancellationScope, definition.outputCodec⟩)⟩
+      match definition.inputConverter.encode input with
+      | .error error =>
+          ⟨fun _ => .abort (.handlerFailure
+            s!"Local Activity '{definition.name}' input encoding failed: {repr error}")⟩
+      | .ok encoded =>
+          ⟨fun next =>
+            .allocateOperation .localActivity fun seq =>
+              let activityId :=
+                if options.activityId.isEmpty then toString seq.value
+                else options.activityId
+              let request := typedRequest definition encoded.payloads options activityId
+              .emit (.createLocalActivity seq request options.cancellationScope)
+                (next ⟨⟨seq⟩, definition.name, activityId, request,
+                  options.cancellationScope, definition.outputConverter⟩)⟩
 
 /-- Request cancellation of this exact typed Local Activity attempt group. -/
 def cancelTyped (handle : TypedHandle Output) :
@@ -1218,7 +1234,7 @@ private def decodeTypedResolution
   | some (.completed completed) =>
       let some payload := completed.result
         | malformedTypedResolution handle "completed result payload is missing"
-      match handle.outputCodec.decode { payloads := #[payload] } with
+      match handle.outputConverter.decode { payloads := #[payload] } with
       | .ok value => pure (.completed value)
       | .error error =>
           malformedTypedResolution handle
@@ -1455,7 +1471,7 @@ structure TypedHandle (Output : Type) where
   raw : Handle
   workflowName : String
   workflowId : String
-  resultCodec : Payloads.Codec Output
+  resultConverter : _root_.Temporal.PayloadCodec.DataConverter Output
 
 /-- Evidence that a typed Child has started and can produce a result. -/
 structure TypedStarted (Output : Type) where
@@ -1506,7 +1522,7 @@ private def normalizedInput (payloads : Activation.Payloads) :
 
 private def typedAttributes
     (definition : _root_.Temporal.Workflow.Definition Input Output)
-    (input : Input) (options : Options) :
+    (encodedInput : Activation.Payloads) (options : Options) :
     Command.StartChildWorkflowAttributes := {
   workflow_id := options.workflowId
   workflow_type := some { name := definition.name }
@@ -1514,7 +1530,7 @@ private def typedAttributes
     name
     kind := Temporal.Proto.taskQueueKindNormal
   }
-  input := normalizedInput (definition.inputCodec.encode input)
+  input := normalizedInput encodedInput
   workflow_execution_timeout := options.workflowExecutionTimeout
   workflow_run_timeout := options.workflowRunTimeout
   workflow_task_timeout := options.workflowTaskTimeout
@@ -1562,13 +1578,18 @@ def startTyped
     (definition : _root_.Temporal.Workflow.Definition Input Output)
     (input : Input) (options : Options) :
     StatefulWorkflow Shared (TypedHandle Output) :=
-  let attributes := typedAttributes definition input options
-  match validateTypedStart definition attributes options with
-  | .error detail => ⟨fun _ => .abort (.handlerFailure detail)⟩
-  | .ok () => do
-      let raw ← start attributes options.cancellationScope
-        options.cancellationType
-      pure ⟨raw, definition.name, options.workflowId, definition.resultCodec⟩
+  match definition.inputConverter.encode input with
+  | .error error => ⟨fun _ => .abort (.handlerFailure
+      s!"Child Workflow '{definition.name}' input encoding failed: {repr error}")⟩
+  | .ok encodedInput =>
+      let attributes := typedAttributes definition encodedInput options
+      match validateTypedStart definition attributes options with
+      | .error detail => ⟨fun _ => .abort (.handlerFailure detail)⟩
+      | .ok () => do
+          let raw ← start attributes options.cancellationScope
+            options.cancellationType
+          pure ⟨raw, definition.name, options.workflowId,
+            definition.resultConverter⟩
 
 /-- Request cancellation of a typed Child future. -/
 def cancelTyped
@@ -1595,7 +1616,7 @@ private def decodeTypedResult
             payloads := completed.result.map (fun payload => #[payload])
               |>.getD #[]
           }
-          match handle.resultCodec.decode payloads with
+          match handle.resultConverter.decode payloads with
           | .ok value => pure (.completed value)
           | .error error => malformedTypedResult handle s!"{repr error}"
       | some (.failed failed) =>
@@ -1798,10 +1819,16 @@ end External
 
 inductive RegistrationError where
   | inputDecode (error : Payloads.Error)
+  | payloadCodec (error : _root_.Temporal.PayloadCodec.Error)
   | resultEncode (payloadCount : Nat)
   | query (detail : String)
   | update (detail : String)
 deriving Repr
+
+private def registrationDecodeError :
+    _root_.Temporal.PayloadCodec.Error → RegistrationError
+  | .payloadConversion error => .inputDecode error
+  | error => .payloadCodec error
 
 private def workflowResultPayloads
     (payloads : Activation.Payloads) :
@@ -1914,6 +1941,7 @@ scheduler boundary.
 structure StatefulRegistered (Input Shared Result : Type) where
   inputCodec : Payloads.Codec Input
   resultCodec : Payloads.Codec Result
+  payloadCodecs : _root_.Temporal.PayloadCodec.Chain := .empty
   workflow : Input → StatefulWorkflowStart Shared Result
   /-- Optional start-aware entry point for replay-safe Header extraction. -/
   workflowWithStart? : Option
@@ -1935,6 +1963,7 @@ arguments and the result codec constructs the workflow-completion command.
 structure Registered (Input Result : Type) where
   inputCodec : Payloads.Codec Input
   resultCodec : Payloads.Codec Result
+  payloadCodecs : _root_.Temporal.PayloadCodec.Chain := .empty
   workflow : Input → Workflow Result
   /-- Optional start-aware entry point for replay-safe Header extraction. -/
   workflowWithStart? : Option
@@ -1970,13 +1999,20 @@ def definition
       Internal.Program Internal.ResultEnvelope RegistrationError := {
   start := fun start => do
     let arguments := start.arguments.getD { payloads := #[] }
-    let input ← registered.inputCodec.decode arguments
-      |>.mapError RegistrationError.inputDecode
+    let inputConverter := _root_.Temporal.PayloadCodec.DataConverter.withPayloadCodecs
+      registered.inputCodec registered.payloadCodecs
+    let resultConverter := _root_.Temporal.PayloadCodec.DataConverter.withPayloadCodecs
+      registered.resultCodec registered.payloadCodecs
+    let input ← inputConverter.decode arguments
+      |>.mapError registrationDecodeError
     let workflow := registered.workflowWithStart?
       |>.map (fun startAware => startAware start input)
       |>.getD (registered.workflow input)
     pure (workflow.run fun result =>
-      .done (.value (registered.resultCodec.encode result)))
+      match resultConverter.encode result with
+      | .ok encoded => .done (.value encoded)
+      | .error error => .abort (.handlerFailure
+          s!"Workflow result payload-codec encoding failed: {repr error}"))
   driver := Internal.driver { provider := registered.sideEffectProvider }
   driverForActivation := some fun activation => Internal.driver {
     replaying := activation.metadata.replaying
@@ -2019,6 +2055,8 @@ def definition
     | .query detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow query failed: {repr error}"
+    | .payloadCodec error =>
+        Payloads.failureOf s!"Workflow payload-codec failure: {repr error}"
     | .resultEncode count =>
         Payloads.failureOf
           s!"Workflow result codec produced {count} payloads; expected at most one"
@@ -2027,6 +2065,8 @@ def definition
     | .update detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow update failed: {repr error}"
+    | .payloadCodec error =>
+        Payloads.failureOf s!"Workflow payload-codec failure: {repr error}"
     | .resultEncode count =>
         Payloads.failureOf
           s!"Workflow result codec produced {count} payloads; expected at most one"
@@ -2127,15 +2167,22 @@ def definition
       RegistrationError := {
   start := fun start => do
     let arguments := start.arguments.getD { payloads := #[] }
-    let input ← registered.inputCodec.decode arguments
-      |>.mapError RegistrationError.inputDecode
+    let inputConverter := _root_.Temporal.PayloadCodec.DataConverter.withPayloadCodecs
+      registered.inputCodec registered.payloadCodecs
+    let resultConverter := _root_.Temporal.PayloadCodec.DataConverter.withPayloadCodecs
+      registered.resultCodec registered.payloadCodecs
+    let input ← inputConverter.decode arguments
+      |>.mapError registrationDecodeError
     let initialized := registered.workflowWithStart?
       |>.map (fun startAware => startAware start input)
       |>.getD (registered.workflow input)
     pure {
       shared := initialized.state
       program := initialized.workflow.run fun result =>
-        .done (.value (registered.resultCodec.encode result))
+        match resultConverter.encode result with
+        | .ok encoded => .done (.value encoded)
+        | .error error => .abort (.handlerFailure
+            s!"Workflow result payload-codec encoding failed: {repr error}")
     }
   driver := Internal.statefulDriver {
     provider := registered.sideEffectProvider
@@ -2180,6 +2227,8 @@ def definition
     | .query detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow query failed: {repr error}"
+    | .payloadCodec error =>
+        Payloads.failureOf s!"Workflow payload-codec failure: {repr error}"
     | .resultEncode count =>
         Payloads.failureOf
           s!"Workflow result codec produced {count} payloads; expected at most one"
@@ -2188,6 +2237,8 @@ def definition
     | .update detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow update failed: {repr error}"
+    | .payloadCodec error =>
+        Payloads.failureOf s!"Workflow payload-codec failure: {repr error}"
     | .resultEncode count =>
         Payloads.failureOf
           s!"Workflow result codec produced {count} payloads; expected at most one"

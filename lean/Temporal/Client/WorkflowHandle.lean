@@ -2,6 +2,7 @@ import Temporal.Client.WorkflowClient
 import Temporal.Failure
 import Temporal.Identifiers
 import Temporal.Payloads
+import Temporal.PayloadCodec
 
 /-!
 # Typed Workflow handles and terminal results
@@ -65,6 +66,7 @@ inductive Error where
   | client (error : ClientError)
   | updateClient (error : Temporal.WorkflowClient.UpdateError)
   | resultDecoding (error : Temporal.Payloads.Error)
+  | resultPayloadCodec (error : Temporal.PayloadCodec.Error)
   | queryDecoding (error : Temporal.Payloads.Error)
   | updateDecoding (error : Temporal.Payloads.Error)
   | queryRejected (status : Int32)
@@ -195,7 +197,7 @@ structure Handle (Result : Type) where
   private operationRunId : Option String
   private firstExecutionRunId : Option String
   private service : Service
-  private codec : Temporal.Payloads.Codec Result
+  private converter : Temporal.PayloadCodec.DataConverter Result
   private clientIdentity : String
 
 /--
@@ -250,7 +252,14 @@ def ofService
     (service : Service) (identity : Identity)
     (codec : Temporal.Payloads.Codec Result)
     (clientIdentity : String := defaultClientIdentity) : Handle Result :=
-  .mk identity (some identity.runId) none service codec clientIdentity
+  .mk identity (some identity.runId) none service
+    (.ofCodec codec) clientIdentity
+
+def ofServiceWithConverter
+    (service : Service) (identity : Identity)
+    (converter : Temporal.PayloadCodec.DataConverter Result)
+    (clientIdentity : String := defaultClientIdentity) : Handle Result :=
+  .mk identity (some identity.runId) none service converter clientIdentity
 
 /--
 Construct a handle whose results start at `identity.runId` while lifecycle
@@ -266,7 +275,18 @@ def ofServiceForChain
     Except Error (Handle Result) := do
   Identity.validate .firstExecutionRunId firstExecutionRunId
   Identity.validate .clientIdentity clientIdentity
-  pure (.mk identity none (some firstExecutionRunId) service codec
+  pure (.mk identity none (some firstExecutionRunId) service (.ofCodec codec)
+    clientIdentity)
+
+def ofServiceForChainWithConverter
+    (service : Service) (identity : Identity)
+    (firstExecutionRunId : String)
+    (converter : Temporal.PayloadCodec.DataConverter Result)
+    (clientIdentity : String := defaultClientIdentity) :
+    Except Error (Handle Result) := do
+  Identity.validate .firstExecutionRunId firstExecutionRunId
+  Identity.validate .clientIdentity clientIdentity
+  pure (.mk identity none (some firstExecutionRunId) service converter
     clientIdentity)
 
 /-- Construct a production handle without creating another transport owner. -/
@@ -760,9 +780,10 @@ private def nextRun
 private def completedOutcome
     (handle : Handle Result) (payloads : Payloads) :
     Except Error (Outcome Result) :=
-  match handle.codec.decode payloads with
+  match handle.converter.decode payloads with
   | .ok result => .ok (.completed result)
-  | .error error => .error (.resultDecoding error)
+  | .error (.payloadConversion error) => .error (.resultDecoding error)
+  | .error error => .error (.resultPayloadCodec error)
 
 private def failedOutcome
     (wireFailure : Temporal.WorkflowClient.WireFailure)

@@ -1,4 +1,4 @@
-import Temporal.Payloads
+import Temporal.PayloadCodec
 
 /-!
 # Typed Activity contract
@@ -19,5 +19,19 @@ structure Definition (Input Output : Type) where
   name : String
   inputCodec : Temporal.Payloads.Codec Input
   outputCodec : Temporal.Payloads.Codec Output
+  /-- Shared envelope pipeline applied to both arguments and successful results. -/
+  payloadCodecs : Temporal.PayloadCodec.Chain := .empty
+
+namespace Definition
+
+def inputConverter (definition : Definition Input Output) :
+    Temporal.PayloadCodec.DataConverter Input :=
+  .withPayloadCodecs definition.inputCodec definition.payloadCodecs
+
+def outputConverter (definition : Definition Input Output) :
+    Temporal.PayloadCodec.DataConverter Output :=
+  .withPayloadCodecs definition.outputCodec definition.payloadCodecs
+
+end Definition
 
 end Temporal.Activity

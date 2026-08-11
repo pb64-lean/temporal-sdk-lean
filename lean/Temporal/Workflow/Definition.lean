@@ -1,4 +1,4 @@
-import Temporal.Payloads
+import Temporal.PayloadCodec
 
 /-!
 # Typed Workflow definition
@@ -16,5 +16,19 @@ structure Definition (Input Result : Type) where
   name : String
   inputCodec : Temporal.Payloads.Codec Input
   resultCodec : Temporal.Payloads.Codec Result
+  /-- Shared envelope pipeline applied to arguments and successful results. -/
+  payloadCodecs : Temporal.PayloadCodec.Chain := .empty
+
+namespace Definition
+
+def inputConverter (definition : Definition Input Result) :
+    Temporal.PayloadCodec.DataConverter Input :=
+  .withPayloadCodecs definition.inputCodec definition.payloadCodecs
+
+def resultConverter (definition : Definition Input Result) :
+    Temporal.PayloadCodec.DataConverter Result :=
+  .withPayloadCodecs definition.resultCodec definition.payloadCodecs
+
+end Definition
 
 end Temporal.Workflow

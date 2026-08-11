@@ -390,6 +390,26 @@ private def typedActivityDefinition :
   outputCodec := stringCodec
 }
 
+private def typedActivityEnvelopeStage :
+    _root_.Temporal.PayloadCodec.Stage := {
+  name := "typed-activity-envelope"
+  encode := fun payloads => pure <| payloads.map fun payload =>
+    { payload with data := "A".toUTF8 ++ payload.data }
+  decode := fun payloads => payloads.mapM fun payload => do
+    unless payload.data.extract 0 1 == "A".toUTF8 do
+      throw "typed Activity envelope is absent"
+    pure { payload with data := payload.data.extract 1 payload.data.size }
+}
+
+private def typedEncodedActivityDefinition :
+    _root_.Temporal.Activity.Definition String String := {
+  typedActivityDefinition with
+  payloadCodecs := match _root_.Temporal.PayloadCodec.Chain.create
+      #[typedActivityEnvelopeStage] with
+    | .ok chain => chain
+    | .error _ => .empty
+}
+
 private def typedUnitActivityDefinition :
     _root_.Temporal.Activity.Definition String Unit := {
   name := "TypedActivity"
@@ -1984,6 +2004,20 @@ private def typedResultRegistration : Registered Unit String := {
   workflow := typedResultWorkflow
 }
 
+private def typedEncodedResultWorkflow (_ : Unit) : Workflow String := do
+  match ← Activity.executeTyped typedEncodedActivityDefinition
+      "request" typedActivityOptions with
+  | .completed value => pure s!"completed:{value}"
+  | .failed failure => pure s!"failed:{failure.«message»}"
+  | .timedOut failure => pure s!"timed-out:{failure.«message»}"
+  | .canceled failure => pure s!"canceled:{failure.«message»}"
+
+private def typedEncodedResultRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := typedEncodedResultWorkflow
+}
+
 private def terminalString
     (intents : Array Command.Intent) (detail : String) : IO String := do
   let some intent := intents[0]?
@@ -2332,6 +2366,28 @@ private def testTypedActivityResults : IO Unit := do
             some "propagated Activity failure")
         "typed Activity OrFail changed failure details"
   | _ => fail "typed Activity OrFail did not propagate its failure"
+
+private def testTypedActivityPayloadCodecs : IO Unit := do
+  let started ← getOk "payload-codec Activity start failed" <|
+    Engine.run "payments" typedEncodedResultRegistration.frontend firstTask
+  let scheduled ← scheduledActivityAt started.completion.intents 0
+    "payload-codec typed Activity"
+  let some encodedInput := scheduled.input
+    | fail "payload-codec typed Activity omitted input"
+  expect (encodedInput.payloads.all fun payload =>
+      payload.data.extract 0 1 == "A".toUTF8)
+    "typed server Activity input bypassed its payload-codec chain"
+  let encodedOutput ← match
+      typedEncodedActivityDefinition.outputConverter.encode "response" with
+    | .ok payloads => pure payloads
+    | .error error => fail s!"typed Activity result encoding failed: {repr error}"
+  let replayed ← getOk "payload-codec Activity result replay failed" <|
+    Engine.run "payments" typedEncodedResultRegistration.frontend
+      (typedActivityResultTask <| typedActivityCompleted 7 5 6
+        (some encodedOutput))
+  expect ((← terminalString replayed.completion.intents
+      "payload-codec typed Activity") == "completed:response")
+    "typed server Activity result bypassed reverse payload-codec decoding"
 
 private def testMalformedTypedActivityResult : IO Unit := do
   match Engine.run "payments" typedResultRegistration.frontend
@@ -4698,6 +4754,7 @@ def runTests : IO Unit := do
   testWorkflowContextDoesNotAllocate
   testTypedActivityOptions
   testTypedActivityResults
+  testTypedActivityPayloadCodecs
   testMalformedTypedActivityResult
   testInvalidTypedActivityCloseTimeouts
   testRootCancellationScopes

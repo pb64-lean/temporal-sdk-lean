@@ -35,6 +35,25 @@ private def rejectingDefinition :
   definition with outputCodec := rejectingCodec
 }
 
+private def envelopeStage : _root_.Temporal.PayloadCodec.Stage := {
+  name := "typed-local-envelope"
+  encode := fun payloads => pure <| payloads.map fun payload =>
+    { payload with data := "T".toUTF8 ++ payload.data }
+  decode := fun payloads => payloads.mapM fun payload => do
+    unless payload.data.extract 0 1 == "T".toUTF8 do
+      throw "typed Local Activity envelope is absent"
+    pure { payload with data := payload.data.extract 1 payload.data.size }
+}
+
+private def encodedDefinition :
+    _root_.Temporal.Activity.Definition String String := {
+  definition with
+  payloadCodecs := match
+      _root_.Temporal.PayloadCodec.Chain.create #[envelopeStage] with
+    | .ok chain => chain
+    | .error _ => .empty
+}
+
 private def duration
     (seconds : Int64) (nanos : Int32 := 0) :
     _root_.google.protobuf.Duration := {
@@ -282,6 +301,40 @@ private def testAttemptResultFamilies : IO Unit := do
       original_schedule_time := some (timestamp 100 7)
     })
   }
+
+private def testPayloadCodecChain : IO Unit := do
+  let root := (attemptWorkflow encodedDefinition).run fun value =>
+    .done (.value (stringCodec.encode value))
+  let first ← match
+      (Scheduler.Scheduler.create root).run (Internal.driver {}) with
+    | .ok result => pure result
+    | .error error => fail s!"payload-codec Activity start failed: {repr error}"
+  match (first.actions[0]? : Option Action.Action) with
+  | some (.createLocalActivity _ request _) =>
+      expect (request.arguments.all fun payload =>
+          payload.data.extract 0 1 == "T".toUTF8)
+        "typed Local Activity input bypassed its payload-codec chain"
+  | _ => fail "payload-codec Activity did not emit its Local Activity request"
+  let encodedOutput ← match encodedDefinition.outputConverter.encode "response" with
+    | .ok payloads => pure payloads
+    | .error error => fail s!"payload-codec result encoding failed: {repr error}"
+  let some output := encodedOutput.payloads[0]?
+    | fail "payload-codec result omitted its payload"
+  let resumed ← match first.scheduler.ingestAt (workflowTimestamp 10) #[{
+      sourceEventId := none
+      variant := .resolveLocalActivity {
+        seq := .ofNat 1
+        resolution := { status := some (.completed { result := some output }) }
+      }
+    }] with
+    | .ok scheduler => pure scheduler
+    | .error error => fail s!"payload-codec result ingestion failed: {repr error}"
+  let final ← match resumed.run (Internal.driver {}) with
+    | .ok result => pure result
+    | .error error => fail s!"payload-codec result decode failed: {repr error}"
+  expect ((← completedString final.outcome "payload-codec Activity") ==
+      "completed:response")
+    "typed Local Activity result bypassed reverse payload-codec decoding"
 
 private def durableWorkflowWithScope
     (cancellationScope : CancellationScope) : Workflow String := do
@@ -634,6 +687,7 @@ private def testOrFailPropagation : IO Unit := do
 def run : IO Unit := do
   testRequestProjectionAndDefaults
   testAttemptResultFamilies
+  testPayloadCodecChain
   testDurableBackoff
   testTypedBackoffTimerCancellation
   testMalformedResults

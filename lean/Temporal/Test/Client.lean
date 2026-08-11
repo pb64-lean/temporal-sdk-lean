@@ -115,6 +115,25 @@ private def workflow : Temporal.Workflow.Definition LaunchInput RunResult := {
   resultCodec
 }
 
+private def workflowEnvelopeStage : Temporal.PayloadCodec.Stage := {
+  name := "workflow-envelope"
+  encode := fun payloads => pure <| payloads.map fun payload =>
+    { payload with data := "W".toUTF8 ++ payload.data }
+  decode := fun payloads => payloads.mapM fun payload => do
+    unless payload.data.extract 0 1 == "W".toUTF8 do
+      throw "Workflow envelope is absent"
+    pure { payload with data := payload.data.extract 1 payload.data.size }
+}
+
+private def encodedWorkflow :
+    Temporal.Workflow.Definition LaunchInput RunResult := {
+  workflow with
+  payloadCodecs := match Temporal.PayloadCodec.Chain.create
+      #[workflowEnvelopeStage] with
+    | .ok chain => chain
+    | .error _ => .empty
+}
+
 private def adjustUpdate :
     Temporal.WorkflowHandle.UpdateDefinition AdjustInput AdjustResult := {
   name := "AdjustBalance"
@@ -663,6 +682,44 @@ private def testRequestConstructionAndDefaults : IO Unit := do
     "finite execution timeout defaults were not frozen before exact Start"
   expect ((← ids.calls.get) == 3 && (← sleeps.get) == 0)
     "successful Starts changed request-ID or retry effects"
+
+private def testWorkflowPayloadCodecs : IO Unit := do
+  let encodedResult ← match encodedWorkflow.resultConverter.encode {
+      summary := "encoded-result"
+    } with
+  | .ok payloads => pure payloads
+  | .error error => fail s!"Workflow test result encoding failed: {repr error}"
+  let h ← harness [started "encoded-run" "encoded-workflow"] [{
+    event := some (.completed {
+      result := encodedResult
+      workflowTaskCompletedEventId := 0
+      newExecutionRunId := ""
+    })
+    nextPageToken := ByteArray.empty
+  }]
+  let ids ← generator ["encoded-request"]
+  let sleeps ← IO.mkRef 0
+  let client ← makeClient h ids (effects sleeps)
+  let handle ← match ← client.startWorkflow encodedWorkflow {
+      name := "encoded-input", count := 3
+    } { workflowId := "encoded-workflow" } with
+  | .ok (.confirmed handle) => pure handle
+  | .ok (.uncertain _) => fail "payload-codec Start became uncertain"
+  | .error error => fail s!"payload-codec Start failed: {repr error}"
+  let captured ← h.captured.get
+  let some request := captured.starts[0]?
+    | fail "payload-codec Start was not issued"
+  let some encodedInput := request.input
+    | fail "payload-codec Start omitted input"
+  expect (encodedInput.payloads.all fun payload =>
+      payload.data.extract 0 1 == "W".toUTF8)
+    "typed Workflow Start bypassed its payload-codec chain"
+  match ← handle.result (← Temporal.Cancellation.create) with
+  | .ok (.completed result) =>
+      expect (result.summary == "encoded-result")
+        "Workflow handle bypassed reverse payload-codec decoding"
+  | .ok _ => fail "payload-codec Workflow returned the wrong outcome"
+  | .error error => fail s!"payload-codec Workflow result failed: {repr error}"
 
 private def testConfiguredWorkflowOptions : IO Unit := do
   let h ← harness [started "run-configured" "workflow-configured",
@@ -1866,6 +1923,7 @@ private def testExistingHandle : IO Unit := do
 
 def run : IO Unit := do
   testRequestConstructionAndDefaults
+  testWorkflowPayloadCodecs
   testConfiguredWorkflowOptions
   testSignalWithStartConstructionAndConfirmation
   testTypedExecute

@@ -556,10 +556,26 @@ private def staleStringCodec : Temporal.Payloads.Codec String := {
   decode := fun _ => throw (.invalidResult "stale String codec was used")
 }
 
+private def sharedWorkflowEnvelopeStage : Temporal.PayloadCodec.Stage := {
+  name := "shared-workflow-envelope"
+  encode := fun payloads => pure <| payloads.map fun payload =>
+    { payload with data := "D".toUTF8 ++ payload.data }
+  decode := fun payloads => payloads.mapM fun payload => do
+    unless payload.data.extract 0 1 == "D".toUTF8 do
+      throw "shared Workflow envelope is absent"
+    pure { payload with data := payload.data.extract 1 payload.data.size }
+}
+
+private def sharedWorkflowEnvelopeChain : Temporal.PayloadCodec.Chain :=
+  match Temporal.PayloadCodec.Chain.create #[sharedWorkflowEnvelopeStage] with
+  | .ok chain => chain
+  | .error _ => .empty
+
 private def sharedDefinition : Definition Unit String := {
   name := "SharedDefinitionWorkflow"
   inputCodec := unitCodec
   resultCodec := stringCodec
+  payloadCodecs := sharedWorkflowEnvelopeChain
 }
 
 private def staleRegistration : Registered Unit String := {
@@ -572,6 +588,7 @@ private def sharedStatefulDefinition : Definition String String := {
   name := "SharedStatefulDefinitionWorkflow"
   inputCodec := stringCodec
   resultCodec := stringCodec
+  payloadCodecs := sharedWorkflowEnvelopeChain
 }
 
 private def staleStatefulRegistration : StatefulRegistered String Nat String := {
@@ -2079,22 +2096,29 @@ private def testSharedWorkflowDefinitionRegistry : IO Unit := do
   | .ok reply =>
       let some result := completionResult? reply
         | fail "shared Workflow definition omitted its result"
-      match stringCodec.decode result with
+      unless result.payloads.all (fun payload =>
+          payload.data.extract 0 1 == "D".toUTF8) do
+        fail "shared Workflow result bypassed its payload-codec chain"
+      match sharedDefinition.resultConverter.decode result with
       | .ok "definition-output" => pure ()
       | .ok other =>
           fail s!"shared Workflow definition produced '{other}'"
       | .error error =>
           fail s!"shared Workflow definition result was invalid: {repr error}"
 
+  let encodedStatefulInput ← match
+      sharedStatefulDefinition.inputConverter.encode "stateful" with
+    | .ok payloads => pure payloads
+    | .error error => fail s!"shared stateful input conversion failed: {repr error}"
   match ← assembled.workflow
       (registeredTask sharedStatefulDefinition.name
-        (some (stringCodec.encode "stateful"))) with
+        (some encodedStatefulInput)) with
   | .error _ =>
       fail "shared stateful definition did not override its stale input codec"
   | .ok reply =>
       let some result := completionResult? reply
         | fail "shared stateful Workflow definition omitted its result"
-      match stringCodec.decode result with
+      match sharedStatefulDefinition.resultConverter.decode result with
       | .ok "stateful:8" => pure ()
       | .ok other =>
           fail s!"shared stateful Workflow definition produced '{other}'"

@@ -570,10 +570,10 @@ def names (registry : Registry) : Array String :=
 Register one typed activity.  Returns `none` for a blank/unsafe name or a
 duplicate registration; routing must stay unambiguous.
 -/
-def register?
+private def registerConverted?
     (registry : Registry) (name : String)
-    (decode : Payloads → Except Temporal.Payloads.Error Input)
-    (encode : Output → Payloads)
+    (decode : Payloads → Except String Input)
+    (encode : Output → Except String Payloads)
     (handler : ActivityHandler Input Output) : Option Registry :=
   if !Temporal.Identifiers.isSafeNonBlank name ||
       registry.entries.any (·.name == name) then
@@ -585,15 +585,28 @@ def register?
         run := fun context input => do
           match decode input with
           | .error error =>
-              pure (failureReply s!"{name} payload was invalid: {repr error}")
+              pure (failureReply s!"{name} payload was invalid: {error}")
           | .ok decoded =>
               match ← handler decoded context context.cancellation with
-              | .ok output => pure (.completed (some (encode output)))
+              | .ok output =>
+                  match encode output with
+                  | .ok encoded => pure (.completed (some encoded))
+                  | .error error =>
+                      pure (failureReply s!"{name} result encoding failed: {error}")
               | .error (.canceled details) => pure (.canceled details)
               | .error error =>
                   pure (.failed (Temporal.Payloads.failureOfError error))
       })
       registry.livenessEffects)
+
+def register?
+    (registry : Registry) (name : String)
+    (decode : Payloads → Except Temporal.Payloads.Error Input)
+    (encode : Output → Payloads)
+    (handler : ActivityHandler Input Output) : Option Registry :=
+  registry.registerConverted? name
+    (fun payloads => decode payloads |>.mapError fun error => toString (repr error))
+    (fun output => pure (encode output)) handler
 
 /--
 Register one shared typed Activity definition. Name validation, duplicate
@@ -603,8 +616,12 @@ def registerDefinition?
     (registry : Registry)
     (definition : Temporal.Activity.Definition Input Output)
     (handler : ActivityHandler Input Output) : Option Registry :=
-  registry.register? definition.name definition.inputCodec.decode
-    definition.outputCodec.encode handler
+  registry.registerConverted? definition.name
+    (fun payloads => definition.inputConverter.decode payloads
+      |>.mapError fun error => toString (repr error))
+    (fun output => definition.outputConverter.encode output
+      |>.mapError fun error => toString (repr error))
+    handler
 
 /--
 Route one polled activity task.  This dispatcher is exception-total at the

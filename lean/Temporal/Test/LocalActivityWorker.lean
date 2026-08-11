@@ -52,11 +52,27 @@ private def definitionOutputCodec : Payloads.Codec String := {
   decode := stringCodec.decode
 }
 
+private def definitionEnvelopeStage : Temporal.PayloadCodec.Stage := {
+  name := "definition-envelope"
+  encode := fun payloads => pure <| payloads.map fun payload =>
+    { payload with data := "L".toUTF8 ++ payload.data }
+  decode := fun payloads => payloads.mapM fun payload => do
+    unless payload.data.extract 0 1 == "L".toUTF8 do
+      throw "definition envelope is absent"
+    pure { payload with data := payload.data.extract 1 payload.data.size }
+}
+
+private def definitionEnvelopeChain : Temporal.PayloadCodec.Chain :=
+  match Temporal.PayloadCodec.Chain.create #[definitionEnvelopeStage] with
+  | .ok chain => chain
+  | .error _ => .empty
+
 private def localActivityDefinition :
     Temporal.Activity.Definition String String := {
   name := "definition-echo"
   inputCodec := definitionInputCodec
   outputCodec := definitionOutputCodec
+  payloadCodecs := definitionEnvelopeChain
 }
 
 private def durationMilliseconds (milliseconds : Nat) : LocalActivity.Duration := {
@@ -269,12 +285,21 @@ private def testRegisterDefinitionUsesSharedContract : IO Unit := do
   | .error error =>
       fail s!"definition duplicate changed error: {repr error}"
   | .ok _ => fail "duplicate definition registration succeeded"
-  let completion ← executeOk registry
-    (request (activityType := localActivityDefinition.name))
+  let encodedInput ← match
+      localActivityDefinition.inputConverter.encode "hello" with
+    | .ok payloads => pure payloads
+    | .error error => fail s!"definition input conversion failed: {repr error}"
+  let completion ← executeOk registry (request
+    (activityType := localActivityDefinition.name)
+    (arguments := encodedInput.payloads))
   expect (← sawHandler.get) "definition handler was not dispatched"
   match completedPayload? completion with
   | some payload =>
-      match Payloads.stringAt #[payload] 0 "definition result" with
+      expect (payload.data.extract 0 1 == "L".toUTF8)
+        "definition result bypassed its payload-codec chain"
+      match localActivityDefinition.outputConverter.decode {
+          payloads := #[payload]
+        } with
       | .ok value =>
           expectEq value
             "definition-output:definition-input:hello:handled"

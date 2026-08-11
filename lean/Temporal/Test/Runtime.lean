@@ -6862,11 +6862,27 @@ private def taggedCodec
     Temporal.Payloads.stringAt payloads.payloads 1 "value"
 }
 
+private def activityEnvelopeStage : Temporal.PayloadCodec.Stage := {
+  name := "test-envelope"
+  encode := fun payloads => pure <| payloads.map fun payload =>
+    { payload with data := "E".toUTF8 ++ payload.data }
+  decode := fun payloads => payloads.mapM fun payload => do
+    unless payload.data.extract 0 1 == "E".toUTF8 do
+      throw "test envelope is absent"
+    pure { payload with data := payload.data.extract 1 payload.data.size }
+}
+
+private def activityEnvelopeChain : Temporal.PayloadCodec.Chain :=
+  match Temporal.PayloadCodec.Chain.create #[activityEnvelopeStage] with
+  | .ok chain => chain
+  | .error _ => .empty
+
 private def sharedActivityDefinition :
     Temporal.Activity.Definition String String := {
   name := "SharedContractActivity"
   inputCodec := taggedCodec "shared-input" "shared Activity input"
   outputCodec := taggedCodec "shared-output" "shared Activity output"
+  payloadCodecs := activityEnvelopeChain
 }
 
 private def registryTask
@@ -6958,7 +6974,13 @@ private def testRegistrySharedDefinitionUsesExactContract : IO Unit := do
 
   let shutdown ← Temporal.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
-  let encodedInput := sharedActivityDefinition.inputCodec.encode "contract-input"
+  let encodedInput ← match
+      sharedActivityDefinition.inputConverter.encode "contract-input" with
+    | .ok payloads => pure payloads
+    | .error error => fail s!"shared Activity input conversion failed: {repr error}"
+  expect (encodedInput.payloads.all fun payload =>
+      payload.data.extract 0 1 == "E".toUTF8)
+    "shared Activity input bypassed its payload-codec chain"
   let context ← registryContext
     (registryTask sharedActivityDefinition.name (some encodedInput))
     shutdown heartbeats
@@ -6967,7 +6989,10 @@ private def testRegistrySharedDefinitionUsesExactContract : IO Unit := do
     | .error detail => fail s!"shared Activity dispatch failed: {detail}"
   match reply with
   | .completed (some encodedOutput) =>
-      match sharedActivityDefinition.outputCodec.decode encodedOutput with
+      expect (encodedOutput.payloads.all fun payload =>
+          payload.data.extract 0 1 == "E".toUTF8)
+        "shared Activity output bypassed its payload-codec chain"
+      match sharedActivityDefinition.outputConverter.decode encodedOutput with
       | .ok value =>
           expectEq value "contract-input-handled"
             "shared Activity output did not round-trip through its definition"

@@ -124,6 +124,7 @@ inductive Error where
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
   | handle (error : Temporal.WorkflowHandle.Error)
+  | payloadCodec (error : Temporal.PayloadCodec.Error)
 deriving Repr
 
 structure Config where
@@ -1044,9 +1045,11 @@ private def startRequest
     (workflow : WorkflowDefinition Input Result)
     (options : WorkflowOptions)
     (taskQueue requestId : String)
-    (input : Input) : StartRequest :=
+    (input : Input) : Except Error StartRequest := do
+  let encodedInput ← workflow.inputConverter.encode input
+    |>.mapError Error.payloadCodec
   let callbacks := requestCallbacks options.completionCallbacks
-  {
+  pure {
   «namespace» := client.config.temporalNamespace
   workflow_id := options.workflowId
   workflow_type := some { name := workflow.name }
@@ -1055,7 +1058,7 @@ private def startRequest
     kind := Temporal.Proto.taskQueueKindNormal
     normal_name := ""
   }
-  input := some (workflow.inputCodec.encode input)
+  input := some encodedInput
   workflow_execution_timeout := some (requestExecutionTimeout options)
   workflow_run_timeout := some (requestRunTimeout options)
   workflow_task_timeout := some (requestTaskTimeout options)
@@ -1128,7 +1131,8 @@ def scheduleWorkflowAction
         name := taskQueue
         kind := Temporal.Proto.taskQueueKindNormal
       }
-      input := some (workflow.inputCodec.encode input)
+      input := some (← workflow.inputConverter.encode input
+        |>.mapError Error.payloadCodec)
       workflow_execution_timeout := some
         (requestExecutionTimeout workflowOptions)
       workflow_run_timeout := some (requestRunTimeout workflowOptions)
@@ -1152,9 +1156,11 @@ private def signalWithStartRequest
     (workflowInput : Input)
     (signalInput : SignalInput)
     (signalCodec : Temporal.Payloads.Codec SignalInput) :
-    SignalWithStartRequest :=
+    Except Error SignalWithStartRequest := do
+  let encodedWorkflowInput ← workflow.inputConverter.encode workflowInput
+    |>.mapError Error.payloadCodec
   let workflowOptions := options.workflowOptions
-  {
+  pure {
     «namespace» := client.config.temporalNamespace
     workflow_id := options.workflowId
     workflow_type := some { name := workflow.name }
@@ -1163,7 +1169,7 @@ private def signalWithStartRequest
       kind := Temporal.Proto.taskQueueKindNormal
       normal_name := ""
     }
-    input := some (workflow.inputCodec.encode workflowInput)
+    input := some encodedWorkflowInput
     workflow_execution_timeout := some
       (requestExecutionTimeout workflowOptions)
     workflow_run_timeout := some (requestRunTimeout workflowOptions)
@@ -1198,8 +1204,8 @@ private def updateWithStartRequest
     (updateOptions : Temporal.WorkflowHandle.UpdateOptions)
     (options : UpdateWithStartOptions)
     (taskQueue startRequestId : String)
-    (waitFor : UpdateWithStartWaitStage) : UpdateWithStartRequest :=
-  let baseStart := client.startRequest workflow options.workflowOptions
+    (waitFor : UpdateWithStartWaitStage) : Except Error UpdateWithStartRequest := do
+  let baseStart ← client.startRequest workflow options.workflowOptions
     taskQueue startRequestId workflowInput
   let start : Temporal.WorkflowClient.StartRequest := {
     baseStart with
@@ -1233,7 +1239,7 @@ private def updateWithStartRequest
       links := updateOptions.links
     }
   }
-  {
+  pure {
     «namespace» := client.config.temporalNamespace
     operations := #[
       { operation := some (.start_workflow start) },
@@ -1293,7 +1299,9 @@ def startWorkflow
   let requestId ← match ← client.nextRequestId with
     | .ok value => pure value
     | .error error => return .error error
-  let request := client.startRequest workflow options taskQueue requestId input
+  let request ← match client.startRequest workflow options taskQueue requestId input with
+    | .ok request => pure request
+    | .error error => return .error error
   match ← client.startOwner request with
   | .error error => pure (.error (.exactStart error))
   | .ok (.uncertain retained) => pure (.ok (.uncertain retained))
@@ -1302,8 +1310,8 @@ def startWorkflow
           client.config.temporalNamespace chain.current with
       | .error error => pure (.error (.handle error))
       | .ok identity =>
-          match Temporal.WorkflowHandle.Handle.ofServiceForChain
-              client.service identity chain.firstRunId workflow.resultCodec
+          match Temporal.WorkflowHandle.Handle.ofServiceForChainWithConverter
+              client.service identity chain.firstRunId workflow.resultConverter
               client.config.identity with
           | .error error => pure (.error (.handle error))
           | .ok handle => pure (.ok (.confirmed handle))
@@ -1336,8 +1344,10 @@ def signalWithStartWorkflow
   let requestId ← match ← client.nextRequestId with
     | .ok value => pure value
     | .error error => return .error error
-  let request := client.signalWithStartRequest workflow options taskQueue
-    requestId signalName workflowInput signalInput signalCodec
+  let request ← match client.signalWithStartRequest workflow options taskQueue
+      requestId signalName workflowInput signalInput signalCodec with
+    | .ok request => pure request
+    | .error error => return .error error
   let attempted : Except ClientError Temporal.WorkflowClient.SignalWithStartOutcome ←
     try
       client.service.signalWithStart request
@@ -1359,8 +1369,8 @@ def signalWithStartWorkflow
           client.config.temporalNamespace outcome.execution with
         | .ok identity => pure identity
         | .error _ => return .ok (.uncertain request)
-      let handle := Temporal.WorkflowHandle.Handle.ofService
-        client.service identity workflow.resultCodec client.config.identity
+      let handle := Temporal.WorkflowHandle.Handle.ofServiceWithConverter
+        client.service identity workflow.resultConverter client.config.identity
       pure (.ok (.confirmed {
         handle
         disposition := outcome.disposition
@@ -1401,8 +1411,10 @@ def startUpdateWithStartWorkflow
   let startRequestId ← match ← client.nextRequestId with
     | .ok requestId => pure requestId
     | .error error => return .error error
-  let request := client.updateWithStartRequest workflow workflowInput update
-    updateInput updateOptions options taskQueue startRequestId waitFor
+  let request ← match client.updateWithStartRequest workflow workflowInput update
+      updateInput updateOptions options taskQueue startRequestId waitFor with
+    | .ok request => pure request
+    | .error error => return .error error
   let attempted : Except UpdateWithStartError
       Temporal.WorkflowClient.UpdateWithStartOutcome ← try
     client.service.executeUpdateWithStart cancellation request
@@ -1423,8 +1435,8 @@ def startUpdateWithStartWorkflow
             outcome
             error
           })
-      let workflowHandle := Temporal.WorkflowHandle.Handle.ofService
-        client.service identity workflow.resultCodec client.config.identity
+      let workflowHandle := Temporal.WorkflowHandle.Handle.ofServiceWithConverter
+        client.service identity workflow.resultConverter client.config.identity
       let updateHandle ← match
           workflowHandle.updateHandleFromObservation update updateOptions
             outcome.update with
@@ -1482,6 +1494,19 @@ def getWorkflowHandle
     | .error error => throw (.handle error)
   pure <| Temporal.WorkflowHandle.Handle.ofService
     client.service identity resultCodec client.config.identity
+
+/-- Obtain an existing-run handle using a fallible payload-codec pipeline. -/
+def getWorkflowHandleWithConverter
+    (client : Client)
+    (workflowId runId : String)
+    (resultConverter : Temporal.PayloadCodec.DataConverter Result) :
+    Except Error (Temporal.WorkflowHandle.Handle Result) := do
+  let identity ← match Temporal.WorkflowHandle.Identity.create
+      client.config.temporalNamespace workflowId runId with
+    | .ok identity => pure identity
+    | .error error => throw (.handle error)
+  pure <| Temporal.WorkflowHandle.Handle.ofServiceWithConverter
+    client.service identity resultConverter client.config.identity
 
 private def visibilityPageSize
     (pageSize : Nat) : Except Error Int32 := do

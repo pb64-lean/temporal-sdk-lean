@@ -67,6 +67,6 @@ lean_library(
 lean_library(
     name = "activity",
     srcs = ["Activity.lean"],
-    deps = [":payloads"],
+    deps = [":payload_codec"],
     strip_module_prefix = "lean",
 )

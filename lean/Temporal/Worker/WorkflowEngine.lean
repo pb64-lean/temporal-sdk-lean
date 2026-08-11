@@ -550,6 +550,7 @@ def registerDefinition?
     registered with
     inputCodec := definition.inputCodec
     resultCodec := definition.resultCodec
+    payloadCodecs := definition.payloadCodecs
   }
   registry.registerFrontend? definition.name registered.frontend
     registered.versioningBehavior
@@ -581,6 +582,7 @@ def registerStatefulDefinition?
     registered with
     inputCodec := definition.inputCodec
     resultCodec := definition.resultCodec
+    payloadCodecs := definition.payloadCodecs
   }
   registry.registerFrontend? definition.name registered.frontend
     registered.versioningBehavior

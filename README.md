@@ -100,6 +100,14 @@ input and stage output is bounded by configurable payload-count, individual
 protobuf-wire-size, and aggregate-wire-size limits. `PayloadCodec.DataConverter`
 lifts an existing typed `Payloads.Codec` into this fallible pipeline without
 changing identity behavior when the chain is empty.
+Shared `Workflow.Definition` and `Activity.Definition` values can select that
+chain once for both arguments and successful results. Workflow selection is
+honored by Client Start, Schedule actions, atomic starting operations, result
+handles, Worker registration/completion, Child Workflows, and Continue-As-New.
+Activity selection is honored by server and Local Activity scheduling, Worker
+registration/execution, and deterministic result decoding. Conversion failures
+remain typed at Client boundaries, become bounded Activity failures in Workers,
+or fail the deterministic Workflow Task before emitting an invalid command.
 
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,
