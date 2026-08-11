@@ -78,6 +78,8 @@ private structure Captured where
   terminations : Array Temporal.WorkflowClient.TerminateRequest := #[]
   resets : Array Temporal.WorkflowClient.ResetRequest := #[]
   deletes : Array Temporal.WorkflowClient.DeleteRequest := #[]
+  pauses : Array Temporal.WorkflowClient.PauseRequest := #[]
+  unpauses : Array Temporal.WorkflowClient.UnpauseRequest := #[]
   descriptions : Array Temporal.WorkflowClient.DescribeRequest := #[]
   queries : Array Temporal.WorkflowClient.QueryRequest := #[]
   queryCancellations : Array Temporal.Cancellation := #[]
@@ -126,6 +128,14 @@ private def Harness.service (harness : Harness) :
   delete := fun request => do
     harness.captured.modify fun captured =>
       { captured with deletes := captured.deletes.push request }
+    pure (.ok ())
+  pause := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with pauses := captured.pauses.push request }
+    pure (.ok ())
+  unpause := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with unpauses := captured.unpauses.push request }
     pure (.ok ())
   query := fun cancellation request => do
     harness.captured.modify fun captured => {
@@ -765,6 +775,12 @@ private def testLifecycleRequests : IO Unit := do
   match ← handle.delete with
   | .ok () => pure ()
   | .error error => fail s!"deletion failed: {repr error}"
+  match ← handle.pause "pause-request" "maintenance" with
+  | .ok () => pure ()
+  | .error error => fail s!"pause failed: {repr error}"
+  match ← handle.unpause "unpause-request" "maintenance complete" with
+  | .ok () => pure ()
+  | .error error => fail s!"unpause failed: {repr error}"
   let description ← match ← handle.describe with
     | .ok description => pure description
     | .error error => fail s!"exact Describe failed: {repr error}"
@@ -777,6 +793,7 @@ private def testLifecycleRequests : IO Unit := do
   expect (captured.signals.size == 1 && captured.cancelRequests.size == 1 &&
       captured.terminations.size == 2 && captured.resets.size == 1 &&
       captured.deletes.size == 1 &&
+      captured.pauses.size == 1 && captured.unpauses.size == 1 &&
       captured.descriptions.size == 1)
     "lifecycle conveniences issued the wrong RPC counts"
   let signal := captured.signals[0]!
@@ -845,6 +862,17 @@ private def testLifecycleRequests : IO Unit := do
   expect (deletion.«namespace» == "default" &&
       exactExecution deletion.workflow_execution)
     "Delete changed the handle's exact result-run identity"
+  expect (captured.pauses[0]!.«namespace» == "default" &&
+      captured.pauses[0]!.workflow_id == "workflow-1" &&
+      captured.pauses[0]!.run_id == "run-1" &&
+      captured.pauses[0]!.identity == "lean-client@test" &&
+      captured.pauses[0]!.request_id == "pause-request" &&
+      captured.pauses[0]!.reason == "maintenance")
+    "Pause changed exact routing or idempotency fields"
+  expect (captured.unpauses[0]!.run_id == "run-1" &&
+      captured.unpauses[0]!.request_id == "unpause-request" &&
+      captured.unpauses[0]!.reason == "maintenance complete")
+    "Unpause changed exact routing or idempotency fields"
 
 private def testCurrentChainLifecycleRequests : IO Unit := do
   let h ← harness [completedPage "chain-result"] [
@@ -874,6 +902,12 @@ private def testCurrentChainLifecycleRequests : IO Unit := do
   match ← handle.delete with
   | .ok () => pure ()
   | .error error => fail s!"current-chain exact deletion failed: {repr error}"
+  match ← handle.pause "pause-current" with
+  | .ok () => pure ()
+  | .error error => fail s!"current-chain pause failed: {repr error}"
+  match ← handle.unpause "unpause-current" with
+  | .ok () => pure ()
+  | .error error => fail s!"current-chain unpause failed: {repr error}"
   match ← handle.describe with
   | .ok _ => pure ()
   | .error error => fail s!"current-chain Describe failed: {repr error}"
@@ -897,6 +931,10 @@ private def testCurrentChainLifecycleRequests : IO Unit := do
       execution.workflow_id == "workflow-1" &&
         execution.run_id == "run-result")
     "chain-aware Delete used a mutable current-run selector"
+  expect (captured.pauses[0]!.workflow_id == "workflow-1" &&
+      captured.pauses[0]!.run_id.isEmpty &&
+      captured.unpauses[0]!.run_id.isEmpty)
+    "chain-aware pause/unpause lost current-run routing"
 
 private def expectInvalidLifecycle
     (actual : IO (Except Error Unit))
@@ -927,6 +965,15 @@ private def testLifecycleValidationAndErrors : IO Unit := do
   expectInvalidLifecycle
     (handle.terminate " ")
     .terminationReason "blank termination reason"
+  expectInvalidLifecycle
+    (handle.pause "" "maintenance")
+    .requestId "blank Pause request ID"
+  expectInvalidLifecycle
+    (handle.pause "pause" "bad\u0000reason")
+    .pauseReason "unsafe Pause reason"
+  expectInvalidLifecycle
+    (handle.unpause "unpause" "bad\u0000reason")
+    .unpauseReason "unsafe Unpause reason"
   match ← handle.reset {
       reason := "reset"
       workflowTaskFinishEventId := 0
@@ -953,7 +1000,8 @@ private def testLifecycleValidationAndErrors : IO Unit := do
   let captured ← h.captured.get
   expect (captured.signals.isEmpty && captured.cancelRequests.isEmpty &&
       captured.terminations.isEmpty && captured.resets.isEmpty &&
-      captured.deletes.isEmpty)
+      captured.deletes.isEmpty && captured.pauses.isEmpty &&
+      captured.unpauses.isEmpty)
     "lifecycle validation issued an RPC"
 
   let rejectingService := {
@@ -977,6 +1025,16 @@ private def testLifecycleValidationAndErrors : IO Unit := do
   | .error (.client .invalidHistoryResponse) => pure ()
   | .error error => fail s!"Delete client error changed: {repr error}"
   | .ok () => fail "Delete client error was accepted"
+
+  let rejectingPauseHandle : Handle String :=
+    Handle.ofService {
+      h.service with
+      pause := fun _ => pure (.error .invalidHistoryResponse)
+    } (← identity) stringCodec
+  match ← rejectingPauseHandle.pause "pause-request" with
+  | .error (.client .invalidHistoryResponse) => pure ()
+  | .error error => fail s!"Pause client error changed: {repr error}"
+  | .ok () => fail "Pause client error was accepted"
 
 def run : IO Unit := do
   testIdentityRefinement

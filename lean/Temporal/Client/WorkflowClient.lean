@@ -51,6 +51,14 @@ abbrev DeleteRequest :=
   _root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest
 abbrev DeleteResponse :=
   _root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionResponse
+abbrev PauseRequest :=
+  _root_.temporal.api.workflowservice.v1.PauseWorkflowExecutionRequest
+abbrev PauseResponse :=
+  _root_.temporal.api.workflowservice.v1.PauseWorkflowExecutionResponse
+abbrev UnpauseRequest :=
+  _root_.temporal.api.workflowservice.v1.UnpauseWorkflowExecutionRequest
+abbrev UnpauseResponse :=
+  _root_.temporal.api.workflowservice.v1.UnpauseWorkflowExecutionResponse
 abbrev HeartbeatActivityByIdRequest :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest
 abbrev HeartbeatActivityByIdResponse :=
@@ -738,6 +746,24 @@ def delete
       Temporal.Proto.deleteWorkflowExecutionMethod
       _root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest.encode
       _root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def pause
+    (client : Client) (request : PauseRequest) : IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.pauseWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.PauseWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.PauseWorkflowExecutionResponse.decode
+      none none request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def unpause
+    (client : Client) (request : UnpauseRequest) : IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.unpauseWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.UnpauseWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.UnpauseWorkflowExecutionResponse.decode
       none none request with
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
@@ -1643,6 +1669,10 @@ structure Service where
     fun _ => pure (.error (.transport .channelClosed))
   delete : DeleteRequest → IO (Except Error Unit) :=
     fun _ => pure (.error (.transport .channelClosed))
+  pause : PauseRequest → IO (Except Error Unit) :=
+    fun _ => pure (.error (.transport .channelClosed))
+  unpause : UnpauseRequest → IO (Except Error Unit) :=
+    fun _ => pure (.error (.transport .channelClosed))
   heartbeatActivityById :
     Temporal.Cancellation → HeartbeatActivityByIdRequest →
       IO (Except Error HeartbeatActivityByIdResponse) :=
@@ -1750,6 +1780,8 @@ def Client.service (client : Client) : Service := {
   terminate := WorkflowClient.terminate client
   reset := WorkflowClient.reset client
   delete := WorkflowClient.delete client
+  pause := WorkflowClient.pause client
+  unpause := WorkflowClient.unpause client
   heartbeatActivityById := WorkflowClient.heartbeatActivityById client
   completeActivityById := WorkflowClient.completeActivityById client
   failActivityById := WorkflowClient.failActivityById client

@@ -55,6 +55,8 @@ inductive RequestField where
   | cancellationReason
   | terminationReason
   | resetReason
+  | pauseReason
+  | unpauseReason
 deriving BEq, DecidableEq, Repr
 
 /-- One exact run, refined before it can enter a handle or RPC request. -/
@@ -751,6 +753,53 @@ def delete (handle : Handle Result) : IO (Except Error Unit) := do
     } with
   | .ok () => pure (.ok ())
   | .error error => pure (.error (.client error))
+
+private def setPaused
+    (handle : Handle Result) (paused : Bool) (requestId reason : String) :
+    IO (Except Error Unit) := do
+  match handle.validateClientIdentity with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateRequestText .requestId requestId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let reasonField := if paused then .pauseReason else .unpauseReason
+  match validateOptionalText reasonField reason with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let result ← if paused then
+      handle.service.pause {
+        «namespace» := handle.identity.temporalNamespace
+        workflow_id := handle.identity.workflowId
+        run_id := handle.operationRunId.getD ""
+        identity := handle.clientIdentity
+        reason
+        request_id := requestId
+      }
+    else
+      handle.service.unpause {
+        «namespace» := handle.identity.temporalNamespace
+        workflow_id := handle.identity.workflowId
+        run_id := handle.operationRunId.getD ""
+        identity := handle.clientIdentity
+        reason
+        request_id := requestId
+      }
+  match result with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.client error))
+
+/-- Pause this handle's exact or current-chain addressed run idempotently. -/
+def pause
+    (handle : Handle Result) (requestId : String) (reason : String := "") :
+    IO (Except Error Unit) :=
+  handle.setPaused true requestId reason
+
+/-- Unpause this handle's exact or current-chain addressed run idempotently. -/
+def unpause
+    (handle : Handle Result) (requestId : String) (reason : String := "") :
+    IO (Except Error Unit) :=
+  handle.setPaused false requestId reason
 
 /--
 Describe this handle's exact run or the Workflow ID's server-selected current

@@ -20,6 +20,8 @@ inductive Operation where
   | terminateWorkflow
   | resetWorkflow
   | deleteWorkflow
+  | pauseWorkflow
+  | unpauseWorkflow
   | heartbeatActivity
   | completeActivity
   | failActivity
@@ -137,6 +139,10 @@ def intercept
   delete := fun request =>
     invoke interceptors .deleteWorkflow clientReject
       (service.delete request)
+  pause := fun request =>
+    invoke interceptors .pauseWorkflow clientReject (service.pause request)
+  unpause := fun request =>
+    invoke interceptors .unpauseWorkflow clientReject (service.unpause request)
   heartbeatActivityById := fun cancellation request =>
     invoke interceptors .heartbeatActivity clientReject
       (service.heartbeatActivityById cancellation request)

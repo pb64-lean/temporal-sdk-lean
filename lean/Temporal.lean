@@ -92,6 +92,8 @@ evidence.
 It also exposes exact-run and opaque-task-token asynchronous Activity handles
 for out-of-band typed heartbeats and terminal completion, failure, or
 cancellation reporting.
+Workflow handles additionally provide idempotent pause and unpause control with
+exact-run or explicitly current-chain routing.
 It also provides durable Schedule handles with optimistic conflict-token
 updates, typed Workflow actions, control patches, matching-time calculation,
 deletion, counting, and bounded canonical visibility listing.

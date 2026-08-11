@@ -32,8 +32,8 @@ unary calls), generated canonical WorkflowService bindings, payload and
 recursive Failure conversion, and typed clients with exact-start ownership. The
 high-level Client and Workflow handles cover start, result polling across
 linked runs, atomic Signal-With-Start, Signals, Queries, Workflow Update
-start/poll/execute, cancellation, termination, exact-run deletion, describe,
-and cancellable Workflow visibility
+start/poll/execute, cancellation, termination, pause/unpause, exact-run
+deletion, describe, and cancellable Workflow visibility
 listing/counting. Handles can reset an addressed execution at a positive
 Workflow Task boundary Event ID while preserving canonical event-reapply
 exclusions and post-reset operations; the result is a capability pinned to the
@@ -48,6 +48,10 @@ Describe resolves the current execution and first-run fence, result and History
 traversal stay anchored to that exact resolved run, and later lifecycle calls
 use the same current-chain routing as a Start-derived handle. No Start or
 request-ID generation occurs during acquisition.
+Workflow handles pause and unpause exact or current-chain addressed runs with
+caller-owned idempotency request IDs. These canonical requests have no
+first-run fence, so chain-aware current-run routing retains the documented
+Workflow-ID reuse race; pin the handle first when exact-run control is required.
 Client-side asynchronous Activity handles target either one exact Workflow Run
 and Activity ID or the opaque task token transferred from an Activity Worker
 for out-of-band heartbeat, completion, failure, and cancellation reporting.

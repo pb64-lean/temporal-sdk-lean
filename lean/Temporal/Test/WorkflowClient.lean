@@ -43,6 +43,8 @@ private structure Captured where
   terminations : Array TerminateRequest := #[]
   resets : Array ResetRequest := #[]
   deletes : Array DeleteRequest := #[]
+  pauses : Array PauseRequest := #[]
+  unpauses : Array UnpauseRequest := #[]
   signals : Array SignalRequest := #[]
   signalWithStarts : Array SignalWithStartRequest := #[]
   lists : Array ListRequest := #[]
@@ -183,6 +185,24 @@ private def Harness.client (h : Harness) : Client :=
               pure <|
                 (_root_.temporal.api.workflowservice.v1.DeleteWorkflowExecutionResponse.encode
                   {})
+                |>.mapError fun _ => .responseDecoding
+        else if method == Temporal.Proto.pauseWorkflowExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.PauseWorkflowExecutionRequest.decode
+              encodedRequest with
+          | .error _ => pure (Except.error .requestEncoding)
+          | .ok decoded => do
+              h.captured.modify fun state =>
+                { state with pauses := state.pauses.push decoded }
+              pure <| _root_.temporal.api.workflowservice.v1.PauseWorkflowExecutionResponse.encode {}
+                |>.mapError fun _ => .responseDecoding
+        else if method == Temporal.Proto.unpauseWorkflowExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.UnpauseWorkflowExecutionRequest.decode
+              encodedRequest with
+          | .error _ => pure (Except.error .requestEncoding)
+          | .ok decoded => do
+              h.captured.modify fun state =>
+                { state with unpauses := state.unpauses.push decoded }
+              pure <| _root_.temporal.api.workflowservice.v1.UnpauseWorkflowExecutionResponse.encode {}
                 |>.mapError fun _ => .responseDecoding
         else if method ==
             Temporal.Proto.signalWorkflowExecutionMethod then
@@ -630,6 +650,24 @@ private def deleteRequest : DeleteRequest := {
     workflow_id := "workflow-7"
     run_id := "run-7"
   }
+}
+
+private def pauseRequest : PauseRequest := {
+  «namespace» := "default"
+  workflow_id := "workflow-7"
+  run_id := "run-7"
+  identity := "client-instance"
+  reason := "maintenance"
+  request_id := "pause-request"
+}
+
+private def unpauseRequest : UnpauseRequest := {
+  «namespace» := "default"
+  workflow_id := "workflow-7"
+  run_id := "run-7"
+  identity := "client-instance"
+  reason := "maintenance complete"
+  request_id := "unpause-request"
 }
 
 private def signalRequest : SignalRequest := {
@@ -1774,6 +1812,9 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   | .ok () => pure ()
   | .error error => fail s!"delete failed: {repr error}"
 
+  expectClientOk "pause failed" <| WorkflowClient.pause client pauseRequest
+  expectClientOk "unpause failed" <| WorkflowClient.unpause client unpauseRequest
+
   match ← WorkflowClient.signal client signalRequest with
   | .ok () => pure ()
   | .error error => fail s!"signal failed: {repr error}"
@@ -1869,6 +1910,18 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     },
     {
       path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/PauseWorkflowExecution"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/UnpauseWorkflowExecution"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
         "/temporal.api.workflowservice.v1.WorkflowService/SignalWorkflowExecution"
       deadlineSeconds := none
       cancellation := false
@@ -1897,6 +1950,8 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     "terminate request was not invoked exactly once"
   expectEq captured.resets.size 1 "reset request was not invoked exactly once"
   expectEq captured.deletes.size 1 "delete request was not invoked exactly once"
+  expectEq captured.pauses.size 1 "pause request was not invoked exactly once"
+  expectEq captured.unpauses.size 1 "unpause request was not invoked exactly once"
   expectEq captured.signals.size 1
     "signal request was not invoked exactly once"
   expectEq captured.queries.size 1
@@ -1951,6 +2006,20 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     | .error error => fail s!"expected delete did not encode: {repr error}"
   expect (encodedDelete == expectedDelete)
     "delete request changed across the typed invoker"
+  expect (captured.pauses[0]!.«namespace» == pauseRequest.«namespace» &&
+      captured.pauses[0]!.workflow_id == pauseRequest.workflow_id &&
+      captured.pauses[0]!.run_id == pauseRequest.run_id &&
+      captured.pauses[0]!.identity == pauseRequest.identity &&
+      captured.pauses[0]!.reason == pauseRequest.reason &&
+      captured.pauses[0]!.request_id == pauseRequest.request_id)
+    "pause request changed across the typed invoker"
+  expect (captured.unpauses[0]!.«namespace» == unpauseRequest.«namespace» &&
+      captured.unpauses[0]!.workflow_id == unpauseRequest.workflow_id &&
+      captured.unpauses[0]!.run_id == unpauseRequest.run_id &&
+      captured.unpauses[0]!.identity == unpauseRequest.identity &&
+      captured.unpauses[0]!.reason == unpauseRequest.reason &&
+      captured.unpauses[0]!.request_id == unpauseRequest.request_id)
+    "unpause request changed across the typed invoker"
   expect ((← encodeSignal captured.signals[0]!) ==
     (← encodeSignal signalRequest))
     "signal request changed across the typed invoker"

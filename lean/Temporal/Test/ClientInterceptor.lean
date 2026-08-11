@@ -165,6 +165,24 @@ private def testDeleteCoverage : IO Unit := do
       "trace:after:Temporal.ClientInterceptor.Operation.deleteWorkflow:Temporal.ClientInterceptor.Outcome.succeeded",
     ]) "Delete did not traverse the Client interceptor chain"
 
+private def testWorkflowPauseCoverage : IO Unit := do
+  let starts ← IO.mkRef 0
+  let signals ← IO.mkRef 0
+  let events ← IO.mkRef #[]
+  let service := intercept {
+    baseService starts signals with
+    pause := fun _ => pure (.ok ())
+    unpause := fun _ => pure (.ok ())
+  } #[recording "trace" events]
+  expect (← service.pause {}).isOk "intercepted Pause lost success"
+  expect (← service.unpause {}).isOk "intercepted Unpause lost success"
+  expect ((← events.get) == #[
+      "trace:before:Temporal.ClientInterceptor.Operation.pauseWorkflow",
+      "trace:after:Temporal.ClientInterceptor.Operation.pauseWorkflow:Temporal.ClientInterceptor.Outcome.succeeded",
+      "trace:before:Temporal.ClientInterceptor.Operation.unpauseWorkflow",
+      "trace:after:Temporal.ClientInterceptor.Operation.unpauseWorkflow:Temporal.ClientInterceptor.Outcome.succeeded",
+    ]) "Pause/Unpause did not traverse the Client interceptor chain"
+
 private def testAsyncActivityCoverage : IO Unit := do
   let starts ← IO.mkRef 0
   let signals ← IO.mkRef 0
@@ -224,6 +242,7 @@ def run : IO Unit := do
   testResetCoverage
   testHistoryPageCoverage
   testDeleteCoverage
+  testWorkflowPauseCoverage
   testAsyncActivityCoverage
   IO.println "Temporal client interceptor tests passed"
 
