@@ -124,6 +124,8 @@ abbrev UpdateTaskQueueConfigRequest :=
   Temporal.WorkflowClient.UpdateTaskQueueConfigRequest
 abbrev UpdateTaskQueueConfigResponse :=
   Temporal.WorkflowClient.UpdateTaskQueueConfigResponse
+abbrev WorkerConfig := _root_.temporal.api.sdk.v1.WorkerConfig
+abbrev WorkerSelector := _root_.temporal.api.common.v1.WorkerSelector
 
 inductive Field where
   | temporalNamespace
@@ -233,6 +235,8 @@ inductive Error where
   | namespacePageLimitExceeded (maximumPages : Nat)
   | invalidNamespaceManagementRequest (detail : String)
   | invalidTaskQueueOptions (detail : String)
+  | invalidWorkerConfigOptions (detail : String)
+  | invalidWorkerConfigOutcome
   | invalidActivityOptions (detail : String)
   | invalidActivityOutcome
   | activityFailureDecoding (error : Temporal.Failure.Error)
@@ -247,6 +251,7 @@ inductive Error where
   | workerVisibility (error : ClientError)
   | namespaceManagement (error : ClientError)
   | taskQueue (error : ClientError)
+  | workerConfig (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
@@ -1763,6 +1768,8 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .invalidWorkerVisibilityRequest
   | .invalidWorkerVisibilityResponse
   | .invalidTaskQueueRequest
+  | .invalidWorkerConfigRequest
+  | .invalidWorkerConfigResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false
@@ -3545,6 +3552,68 @@ def updateTaskQueueConfig
   match ← client.service.updateTaskQueueConfig cancellation request with
   | .ok response => pure (.ok response)
   | .error error => pure (.error (.taskQueue error))
+
+private def validWorkerConfig (config : WorkerConfig) : Bool :=
+  0 <= config.workflow_cache_size &&
+    match config.poller_behavior with
+    | none => true
+    | some (.simple_poller_behavior behavior) => 0 < behavior.max_pollers
+    | some (.autoscaling_poller_behavior behavior) =>
+        0 < behavior.min_pollers && behavior.min_pollers <= behavior.initial_pollers &&
+          behavior.initial_pollers <= behavior.max_pollers
+
+private def workerSelector (workerInstanceKey : String) : WorkerSelector := {
+  selector := some (.worker_instance_key workerInstanceKey)
+}
+
+def fetchWorkerConfig
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (workerInstanceKey resourceId reason : String) : IO (Except Error WorkerConfig) := do
+  unless Temporal.Identifiers.isSafeNonBlank workerInstanceKey &&
+      Temporal.Identifiers.isSafeNonBlank resourceId &&
+      Temporal.Identifiers.isSafeNonBlank reason do
+    return .error (.invalidWorkerConfigOptions "Worker selector, resource ID, or reason is invalid")
+  match ← client.service.fetchWorkerConfig cancellation {
+      «namespace» := client.config.temporalNamespace
+      identity := client.config.identity
+      reason
+      selector := some (workerSelector workerInstanceKey)
+      resource_id := resourceId
+    } with
+  | .error error => pure (.error (.workerConfig error))
+  | .ok response =>
+      let some config := response.worker_config | return .error .invalidWorkerConfigOutcome
+      if validWorkerConfig config then pure (.ok config)
+      else pure (.error .invalidWorkerConfigOutcome)
+
+def updateWorkerConfig
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (workerInstanceKey resourceId reason : String) (config : WorkerConfig)
+    (updatePaths : Array String) : IO (Except Error WorkerConfig) := do
+  unless Temporal.Identifiers.isSafeNonBlank workerInstanceKey &&
+      Temporal.Identifiers.isSafeNonBlank resourceId &&
+      Temporal.Identifiers.isSafeNonBlank reason do
+    return .error (.invalidWorkerConfigOptions "Worker selector, resource ID, or reason is invalid")
+  unless validWorkerConfig config do
+    return .error (.invalidWorkerConfigOptions "Worker configuration is invalid")
+  if updatePaths.isEmpty || updatePaths.any (fun path => !Temporal.Identifiers.isSafeNonBlank path) then
+    return .error (.invalidWorkerConfigOptions "Worker configuration update mask is invalid")
+  match ← client.service.updateWorkerConfig cancellation {
+      «namespace» := client.config.temporalNamespace
+      identity := client.config.identity
+      reason
+      worker_config := some config
+      update_mask := some { paths := updatePaths }
+      selector := some (workerSelector workerInstanceKey)
+      resource_id := resourceId
+    } with
+  | .error error => pure (.error (.workerConfig error))
+  | .ok response =>
+      match response.response with
+      | some (.worker_config observed) =>
+          if validWorkerConfig observed then pure (.ok observed)
+          else pure (.error .invalidWorkerConfigOutcome)
+      | _ => pure (.error .invalidWorkerConfigOutcome)
 
 /-- Publish one canonical heartbeat snapshot for a Worker grouping. -/
 def recordWorkerHeartbeat

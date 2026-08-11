@@ -3069,6 +3069,68 @@ private def testTaskQueueManagement : IO Unit := do
   expect ((← descriptions.get).size == 1 && (← ids.calls.get) == 0)
     "invalid Task Queue request reached transport or consumed a request ID"
 
+private def testWorkerConfigManagement : IO Unit := do
+  let h ← harness [started "unused"]
+  let fetches ← IO.mkRef (#[] : Array Temporal.WorkflowClient.FetchWorkerConfigRequest)
+  let updates ← IO.mkRef (#[] : Array Temporal.WorkflowClient.UpdateWorkerConfigRequest)
+  let current : WorkerConfig := {
+    workflow_cache_size := 128
+    poller_behavior := some (.autoscaling_poller_behavior {
+      min_pollers := 1, max_pollers := 8, initial_pollers := 2 })
+  }
+  let service : Service := {
+    h.service with
+    fetchWorkerConfig := fun _ request => do
+      fetches.modify (·.push request)
+      pure (.ok { worker_config := some current })
+    updateWorkerConfig := fun _ request => do
+      updates.modify (·.push request)
+      let response := request.worker_config.map (fun config => .worker_config config)
+      pure (.ok { response })
+  }
+  let ids ← generator []
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error => fail s!"Worker config client failed: {repr error}"
+  let cancellation ← Temporal.Cancellation.create
+  match ← client.fetchWorkerConfig cancellation "worker-1" "grouping-1" "inspect" with
+  | .ok observed => do
+      expect (observed.workflow_cache_size == 128)
+        "Worker config Fetch changed configuration"
+  | .error error => fail s!"Worker config Fetch failed: {repr error}"
+  let fetchLog ← fetches.get
+  expect (fetchLog[0]?.any fun request =>
+      request.«namespace» == "payments" && request.identity == "lean-client@test" &&
+        request.reason == "inspect" && request.resource_id == "grouping-1" &&
+        request.selector.any (fun selector => selector.selector.any
+          (fun | .worker_instance_key key => key == "worker-1")))
+    "Worker config Fetch lost SDK ownership or exact selector"
+  let desired : WorkerConfig := { current with workflow_cache_size := 256 }
+  match ← client.updateWorkerConfig cancellation "worker-1" "grouping-1" "resize"
+      desired #["workflow_cache_size"] with
+  | .ok observed => do
+      expect (observed.workflow_cache_size == 256)
+        "Worker config Update changed configuration"
+  | .error error => fail s!"Worker config Update failed: {repr error}"
+  let updateLog ← updates.get
+  expect (updateLog[0]?.any fun request =>
+      request.«namespace» == "payments" && request.identity == "lean-client@test" &&
+        request.reason == "resize" && request.resource_id == "grouping-1" &&
+        request.update_mask.any (·.paths == #["workflow_cache_size"]) &&
+        request.worker_config.any (·.workflow_cache_size == 256))
+    "Worker config Update lost SDK ownership, mask, or configuration"
+  let invalid : WorkerConfig := {
+    poller_behavior := some (.autoscaling_poller_behavior {
+      min_pollers := 4, max_pollers := 2, initial_pollers := 3 })
+  }
+  match ← client.updateWorkerConfig cancellation "worker-1" "grouping-1" "resize"
+      invalid #["poller_behavior"] with
+  | .error (.invalidWorkerConfigOptions _) => pure ()
+  | .error error => fail s!"invalid Worker config returned {repr error}"
+  | .ok _ => fail "invalid Worker config reached transport"
+  expect ((← updates.get).size == 1 && (← ids.calls.get) == 0)
+    "invalid Worker config reached transport or consumed a request ID"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -3091,6 +3153,7 @@ def run : IO Unit := do
   testWorkerVisibilityLifecycle
   testNamespaceManagementLifecycle
   testTaskQueueManagement
+  testWorkerConfigManagement
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

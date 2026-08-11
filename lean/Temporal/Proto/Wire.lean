@@ -173,6 +173,12 @@ abbrev listTaskQueuePartitionsMethod : Grpc.MethodName :=
 abbrev updateTaskQueueConfigMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.UpdateTaskQueueConfigMethod
 
+abbrev fetchWorkerConfigMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.FetchWorkerConfigMethod
+
+abbrev updateWorkerConfigMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.UpdateWorkerConfigMethod
+
 abbrev recordActivityTaskHeartbeatByIdMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.RecordActivityTaskHeartbeatByIdMethod
 

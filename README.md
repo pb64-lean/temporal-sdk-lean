@@ -183,6 +183,12 @@ effective configuration. Partition listing retains server ownership metadata,
 while configuration updates preserve generated queue-wide and fairness-key
 rate-limit mutations and inject the Client's namespace and identity. These
 operations share caller cancellation and Client interception.
+Remote Worker configuration targets one exact generated Worker selector and
+resource grouping. Fetch returns the canonical WorkerConfig; Update applies a
+nonempty generated FieldMask and returns the server-observed configuration.
+The Client owns namespace and operator identity, preserves an explicit audit
+reason, validates fixed/autoscaling poller bounds before transport, and routes
+both calls through cancellation and interception.
 
 `PayloadCodec.Chain` provides the raw envelope layer required by compression,
 encryption, and external codec implementations. Encoding applies named stages

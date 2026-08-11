@@ -126,6 +126,9 @@ copying configuration, replication, archival, or filter schemas.
 Task Queue management exposes generated Describe diagnostics, partition
 ownership, and queue/fairness rate-limit configuration updates with Client
 namespace and identity ownership.
+Remote Worker configuration provides exact-instance Fetch and FieldMask Update
+over generated WorkerConfig records, with validated fixed/autoscaling poller
+bounds and Client-owned namespace and identity.
 The Client also manages modern Worker Deployments and versions with canonical
 conflict-token routing and bounded opaque-token pagination.
 Workflow handles additionally provide idempotent pause and unpause control with

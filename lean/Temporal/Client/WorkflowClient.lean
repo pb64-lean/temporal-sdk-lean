@@ -193,6 +193,14 @@ abbrev UpdateTaskQueueConfigRequest :=
   _root_.temporal.api.workflowservice.v1.UpdateTaskQueueConfigRequest
 abbrev UpdateTaskQueueConfigResponse :=
   _root_.temporal.api.workflowservice.v1.UpdateTaskQueueConfigResponse
+abbrev FetchWorkerConfigRequest :=
+  _root_.temporal.api.workflowservice.v1.FetchWorkerConfigRequest
+abbrev FetchWorkerConfigResponse :=
+  _root_.temporal.api.workflowservice.v1.FetchWorkerConfigResponse
+abbrev UpdateWorkerConfigRequest :=
+  _root_.temporal.api.workflowservice.v1.UpdateWorkerConfigRequest
+abbrev UpdateWorkerConfigResponse :=
+  _root_.temporal.api.workflowservice.v1.UpdateWorkerConfigResponse
 abbrev HeartbeatActivityByIdRequest :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest
 abbrev HeartbeatActivityByIdResponse :=
@@ -361,6 +369,8 @@ inductive Error where
   | invalidWorkerVisibilityRequest
   | invalidWorkerVisibilityResponse
   | invalidTaskQueueRequest
+  | invalidWorkerConfigRequest
+  | invalidWorkerConfigResponse
   | invalidHistoryResponse
   | invalidRawHistory
   | unsupportedHistoryEncoding (encoding : Int32)
@@ -1557,6 +1567,37 @@ def updateTaskQueueConfig
     _root_.temporal.api.workflowservice.v1.UpdateTaskQueueConfigRequest.encode
     _root_.temporal.api.workflowservice.v1.UpdateTaskQueueConfigResponse.decode
     none (some cancellation) request
+
+def fetchWorkerConfig
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : FetchWorkerConfigRequest) : IO (Except Error FetchWorkerConfigResponse) := do
+  if request.«namespace».isEmpty || request.identity.isEmpty || request.reason.isEmpty ||
+      request.resource_id.isEmpty || request.selector.isNone then
+    return .error .invalidWorkerConfigRequest
+  let response ← match ← invoke client Temporal.Proto.fetchWorkerConfigMethod
+      _root_.temporal.api.workflowservice.v1.FetchWorkerConfigRequest.encode
+      _root_.temporal.api.workflowservice.v1.FetchWorkerConfigResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.worker_config.isNone then pure (.error .invalidWorkerConfigResponse)
+  else pure (.ok response)
+
+def updateWorkerConfig
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : UpdateWorkerConfigRequest) : IO (Except Error UpdateWorkerConfigResponse) := do
+  if request.«namespace».isEmpty || request.identity.isEmpty || request.reason.isEmpty ||
+      request.resource_id.isEmpty || request.selector.isNone ||
+      request.worker_config.isNone || request.update_mask.isNone then
+    return .error .invalidWorkerConfigRequest
+  let response ← match ← invoke client Temporal.Proto.updateWorkerConfigMethod
+      _root_.temporal.api.workflowservice.v1.UpdateWorkerConfigRequest.encode
+      _root_.temporal.api.workflowservice.v1.UpdateWorkerConfigResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.response.isNone then pure (.error .invalidWorkerConfigResponse)
+  else pure (.ok response)
 
 def heartbeatActivityById
     (client : Client) (cancellation : Temporal.Cancellation)
@@ -2772,6 +2813,14 @@ structure Service where
     Temporal.Cancellation → UpdateTaskQueueConfigRequest →
       IO (Except Error UpdateTaskQueueConfigResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  fetchWorkerConfig :
+    Temporal.Cancellation → FetchWorkerConfigRequest →
+      IO (Except Error FetchWorkerConfigResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  updateWorkerConfig :
+    Temporal.Cancellation → UpdateWorkerConfigRequest →
+      IO (Except Error UpdateWorkerConfigResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   heartbeatActivityById :
     Temporal.Cancellation → HeartbeatActivityByIdRequest →
       IO (Except Error HeartbeatActivityByIdResponse) :=
@@ -2968,6 +3017,8 @@ def Client.service (client : Client) : Service := {
   describeTaskQueue := WorkflowClient.describeTaskQueue client
   listTaskQueuePartitions := WorkflowClient.listTaskQueuePartitions client
   updateTaskQueueConfig := WorkflowClient.updateTaskQueueConfig client
+  fetchWorkerConfig := WorkflowClient.fetchWorkerConfig client
+  updateWorkerConfig := WorkflowClient.updateWorkerConfig client
   heartbeatActivityById := WorkflowClient.heartbeatActivityById client
   completeActivityById := WorkflowClient.completeActivityById client
   failActivityById := WorkflowClient.failActivityById client

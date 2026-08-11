@@ -294,6 +294,8 @@ private def testStandaloneActivityCoverage : IO Unit := do
     describeTaskQueue := fun _ _ => pure (.ok {})
     listTaskQueuePartitions := fun _ _ => pure (.ok {})
     updateTaskQueueConfig := fun _ _ => pure (.ok {})
+    fetchWorkerConfig := fun _ _ => pure (.ok {})
+    updateWorkerConfig := fun _ _ => pure (.ok {})
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.startActivityExecution cancellation {}).isOk
@@ -378,8 +380,12 @@ private def testStandaloneActivityCoverage : IO Unit := do
     "intercepted Task Queue partitions lost success"
   expect (← service.updateTaskQueueConfig cancellation {}).isOk
     "intercepted Task Queue config update lost success"
+  expect (← service.fetchWorkerConfig cancellation {}).isOk
+    "intercepted Worker config Fetch lost success"
+  expect (← service.updateWorkerConfig cancellation {}).isOk
+    "intercepted Worker config Update lost success"
   let observed ← events.get
-  expect (observed.size == 82)
+  expect (observed.size == 86)
     "standalone execution calls did not all traverse both interceptor phases"
   for operation in #[
       "startActivityExecution", "describeActivityExecution",
@@ -398,7 +404,8 @@ private def testStandaloneActivityCoverage : IO Unit := do
       "recordWorkerHeartbeat", "listWorkers", "describeWorker", "countWorkers",
       "registerNamespace", "describeNamespace", "listNamespaces",
       "updateNamespace", "deprecateNamespace", "describeTaskQueue",
-      "listTaskQueuePartitions", "updateTaskQueueConfig"] do
+      "listTaskQueuePartitions", "updateTaskQueueConfig", "fetchWorkerConfig",
+      "updateWorkerConfig"] do
     expect (observed.contains
       s!"trace:before:Temporal.ClientInterceptor.Operation.{operation}")
       s!"standalone Activity operation {operation} bypassed interception"

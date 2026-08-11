@@ -3512,6 +3512,55 @@ private def testTaskQueueMethodsUseCanonicalTransport : IO Unit := do
   expectEq (← calls.get) #["describe:payments", "partitions:payments", "update:payments"]
     "Task Queue methods did not use canonical RPC bindings"
 
+private def testWorkerConfigMethodsUseCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let config : _root_.temporal.api.sdk.v1.WorkerConfig := {
+    workflow_cache_size := 100
+    poller_behavior := some (.simple_poller_behavior { max_pollers := 4 })
+  }
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect cancellation.isSome "Worker config RPC lost caller cancellation"
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes | .error _ => return .error .requestEncoding
+      let response ←
+        if method == Temporal.Proto.fetchWorkerConfigMethod then
+          match _root_.temporal.api.workflowservice.v1.FetchWorkerConfigRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"fetch:{request.resource_id}")
+              pure (_root_.temporal.api.workflowservice.v1.FetchWorkerConfigResponse.encode {
+                worker_config := some config })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.updateWorkerConfigMethod then
+          match _root_.temporal.api.workflowservice.v1.UpdateWorkerConfigRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"update:{request.resource_id}")
+              pure (_root_.temporal.api.workflowservice.v1.UpdateWorkerConfigResponse.encode {
+                response := some (.worker_config config) })
+          | .error _ => return .error .requestEncoding
+        else return .error .requestEncoding
+      match response with
+      | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+      | .error _ => pure (.error .responseDecoding)
+  }
+  let selector : _root_.temporal.api.common.v1.WorkerSelector := {
+    selector := some (.worker_instance_key "worker-1")
+  }
+  let cancellation ← Temporal.Cancellation.create
+  expectClientOk "Worker config Fetch transport failed" <|
+    WorkflowClient.fetchWorkerConfig client cancellation {
+      «namespace» := "default", identity := "client", reason := "inspect"
+      selector := some selector, resource_id := "grouping-1"
+    }
+  expectClientOk "Worker config Update transport failed" <|
+    WorkflowClient.updateWorkerConfig client cancellation {
+      «namespace» := "default", identity := "client", reason := "scale"
+      worker_config := some config, update_mask := some { paths := #["workflow_cache_size"] }
+      selector := some selector, resource_id := "grouping-1"
+    }
+  expectEq (← calls.get) #["fetch:grouping-1", "update:grouping-1"]
+    "Worker config methods did not use canonical RPC bindings"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3544,6 +3593,7 @@ def run : IO Unit := do
   testWorkerVisibilityMethodsUseCanonicalTransport
   testNamespaceMethodsUseCanonicalTransport
   testTaskQueueMethodsUseCanonicalTransport
+  testWorkerConfigMethodsUseCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

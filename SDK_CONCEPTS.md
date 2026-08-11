@@ -348,6 +348,12 @@ partition ownership without reconstructing the API schema. Configuration
 updates retain generated queue and fairness-key rate-limit mutations while
 pinning namespace and operator identity to the Client; each operation is
 cancellation-aware and intercepted.
+Remote Worker configuration uses the generated exact-instance selector,
+WorkerConfig, and FieldMask messages. Fetch and partial Update retain the
+server's resource-group routing and caller audit reason while pinning namespace
+and operator identity to the Client. Fixed and autoscaling poller bounds are
+validated before effects, and malformed or missing server configurations are
+rejected.
 
 The central architectural conclusion is that **Tier 3 is an engine project, not primarily an SDK API project**. The language-facing `workflow.sleep()`, `execute_activity()`, decorators/annotations and handles are comparatively thin. The difficult artifact underneath them is:
 
