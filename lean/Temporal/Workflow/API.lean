@@ -178,6 +178,8 @@ inductive Program (Shared : Type := Unit) where
       (resume : Activation.SearchAttributes → Program Shared)
   | mergeSearchAttributes
       (updates : Activation.SearchAttributes) (next : Program Shared)
+  | currentMemo (resume : Activation.Memo → Program Shared)
+  | mergeMemo (updates : Activation.Memo) (next : Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -528,6 +530,8 @@ def statefulDriver
     | .currentSearchAttributes resume => .currentSearchAttributes resume
     | .mergeSearchAttributes updates next =>
         .mergeSearchAttributes updates next
+    | .currentMemo resume => .currentMemo resume
+    | .mergeMemo updates next => .mergeMemo updates next
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -729,6 +733,18 @@ def getSearchAttribute
     | .error error => .abort (.malformedData
         s!"current Search Attribute '{key.name}' is invalid: {repr error}")⟩
 
+/-- Canonical merged Memo currently visible to this Workflow. -/
+def currentMemo : StatefulWorkflow Shared Activation.Memo :=
+  ⟨fun next => .currentMemo next⟩
+
+/-- Decode one typed value from the current merged Memo. -/
+def getMemo (key : Temporal.Memo.Key α) : StatefulWorkflow Shared (Option α) :=
+  ⟨fun next => .currentMemo fun memo =>
+    match key.get memo with
+    | .ok value => next value
+    | .error error => .abort (.malformedData
+        s!"current Memo '{key.name}' is invalid: {repr error}")⟩
+
 def yieldNow : StatefulWorkflow Shared Unit :=
   ⟨fun next => .yieldNow (next ())⟩
 
@@ -906,7 +922,10 @@ def modifyProperties
     (attributes : Command.ModifyWorkflowPropertiesAttributes) :
     StatefulWorkflow Shared Unit :=
   ⟨fun next =>
-    .emit (.emitImmediate (.modifyWorkflowProperties attributes)) (next ())⟩
+    .emit (.emitImmediate (.modifyWorkflowProperties attributes)) <|
+      match attributes.upserted_memo with
+      | none => next ()
+      | some updates => .mergeMemo updates (next ())⟩
 
 /-- Set or delete typed Memo fields in deterministic Workflow order. -/
 def upsertMemo

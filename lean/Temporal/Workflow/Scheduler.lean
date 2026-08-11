@@ -336,6 +336,8 @@ inductive StatefulStep (Program Action Result Shared : Type) where
       (resume : Activation.SearchAttributes → Program)
   | mergeSearchAttributes
       (updates : Activation.SearchAttributes) (next : Program)
+  | currentMemo (resume : Activation.Memo → Program)
+  | mergeMemo (updates : Activation.Memo) (next : Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -485,6 +487,8 @@ inductive Step (Program Action Result : Type) where
       (resume : Activation.SearchAttributes → Program)
   | mergeSearchAttributes
       (updates : Activation.SearchAttributes) (next : Program)
+  | currentMemo (resume : Activation.Memo → Program)
+  | mergeMemo (updates : Activation.Memo) (next : Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -609,6 +613,8 @@ def toStateful
   | .unhandledSignalNames resume => .unhandledSignalNames resume
   | .currentSearchAttributes resume => .currentSearchAttributes resume
   | .mergeSearchAttributes updates next => .mergeSearchAttributes updates next
+  | .currentMemo resume => .currentMemo resume
+  | .mergeMemo updates next => .mergeMemo updates next
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -702,6 +708,8 @@ def toStateless :
   | .unhandledSignalNames resume => .unhandledSignalNames resume
   | .currentSearchAttributes resume => .currentSearchAttributes resume
   | .mergeSearchAttributes updates next => .mergeSearchAttributes updates next
+  | .currentMemo resume => .currentMemo resume
+  | .mergeMemo updates next => .mergeMemo updates next
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -1068,6 +1076,7 @@ structure Scheduler (Program Result : Type) where
   lastCompletionResultValue : Option Activation.Payloads
   lastErrorValue : Option Activation.Failure
   currentSearchAttributesValue : Activation.SearchAttributes
+  currentMemoValue : Activation.Memo
   retainedRoots : List FiberId
   retainedRootExits : List (RetainedFiberExit Result)
   retainedExits : List (RetainedFiberExit Result)
@@ -1099,7 +1108,8 @@ def create
     (root : Program) (randomnessSeed : UInt64 := 0)
     (lastCompletionResult : Option Activation.Payloads := none)
     (lastError : Option Activation.Failure := none)
-    (searchAttributes : Activation.SearchAttributes := {}) :
+    (searchAttributes : Activation.SearchAttributes := {})
+    (memo : Activation.Memo := {}) :
     Scheduler Program Result :=
   {
     ready := [{ id := FiberId.root, program := root }]
@@ -1143,6 +1153,7 @@ def create
     lastCompletionResultValue := lastCompletionResult
     lastErrorValue := lastError
     currentSearchAttributesValue := searchAttributes
+    currentMemoValue := memo
     retainedRoots := []
     retainedRootExits := []
     retainedExits := []
@@ -2873,6 +2884,19 @@ private def applyStatefulStep
         scheduler.currentSearchAttributesValue.indexed_fields
       pure (enqueue { scheduler with
         currentSearchAttributesValue := { indexed_fields := fields }
+      } { fiber with program := next }, shared, actions)
+  | .currentMemo resume =>
+      pure (enqueue scheduler {
+        fiber with program := resume scheduler.currentMemoValue
+      }, shared, actions)
+  | .mergeMemo updates next =>
+      let fields := updates.fields.toList.foldl
+        (fun fields (name, payload) =>
+          if payload.metadata.isEmpty && payload.data.isEmpty then fields.erase name
+          else fields.insert name payload)
+        scheduler.currentMemoValue.fields
+      pure (enqueue { scheduler with
+        currentMemoValue := { fields }
       } { fiber with program := next }, shared, actions)
   | .allocateMutex resume =>
       let mutexId : MutexId := { value := scheduler.nextMutexValue }

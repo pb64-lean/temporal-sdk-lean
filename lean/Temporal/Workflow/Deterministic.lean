@@ -297,7 +297,8 @@ private def initializeScheduler
         | .error error => throw (.definition error)
       pure (Scheduler.Scheduler.create initialized.program start.randomnessSeed
           start.lastCompletionResult start.continuedFailure
-          (start.properties.searchAttributes.getD {}),
+          (start.properties.searchAttributes.getD {})
+          (start.properties.memo.getD {}),
         initialized.shared)
   | _, _, _ => throw .inconsistentWorkflowState
 

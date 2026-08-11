@@ -863,6 +863,90 @@ private def testCurrentSearchAttributesReplay : IO Unit := do
       result.matchedCommands.map (·.eventId) == #[5])
     "current Search Attributes diverged across replay and same-turn update"
 
+private def typedMemoWorkflow (_ : Unit) : Workflow Unit := do
+  let note ← match Temporal.Memo.key "Note" stringCodec with
+    | .ok key => pure key
+    | .error error => Workflow.failMessage s!"typed Memo key failed: {repr error}"
+  let removed ← match Temporal.Memo.key "Removed" stringCodec with
+    | .ok key => pure key
+    | .error error => Workflow.failMessage s!"typed Memo key failed: {repr error}"
+  unless (← Workflow.getMemo note) == some "seed" do
+    Workflow.failMessage "started Memo was not visible"
+  let changed ← match note.value "changed" with
+    | .ok value => pure value
+    | .error error => Workflow.failMessage s!"typed Memo value failed: {repr error}"
+  Workflow.upsertMemo #[changed.update, removed.unset]
+  unless (← Workflow.getMemo note) == some "changed" do
+    Workflow.failMessage "same-turn Memo set was not visible"
+  unless (← Workflow.getMemo removed).isNone do
+    Workflow.failMessage "same-turn Memo deletion remained visible"
+  let current ← Workflow.currentMemo
+  unless current.fields.size == 1 && current.fields.contains "Note" do
+    Workflow.failMessage "current Memo did not expose the merged view"
+  Workflow.quiesce
+
+private def typedMemoRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := typedMemoWorkflow
+}
+
+private def memoStartEvent (memo : Activation.Memo) : Event := {
+  event 1 Temporal.Proto.eventWorkflowExecutionStarted with
+  attributes := some (.workflow_execution_started_event_attributes {
+    workflow_type := some { name := "PublicWorkflow" }
+    original_execution_run_id := "run-1"
+    first_execution_run_id := "run-1"
+    attempt := 1
+    memo := some memo
+  })
+}
+
+private def testCurrentMemoWorkflowAPI : IO Unit := do
+  let initial : Activation.Memo := {
+    fields := ({} : Std.HashMap String _root_.temporal.api.common.v1.Payload)
+      |>.insert "Note" (Payloads.stringPayload "seed")
+      |>.insert "Removed" (Payloads.stringPayload "old")
+  }
+  let memoTask := task #[] 3
+  let memoTask := { memoTask with history := some { events := #[
+    memoStartEvent initial,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 7
+  ] } }
+  let result ← getOk "current Memo Workflow failed" <|
+    Engine.run "payments" typedMemoRegistration.frontend memoTask
+  expect (result.completion.intents.map commandKind == #[.properties])
+    "current Memo Workflow emitted an unexpected command"
+
+private def malformedMemoWorkflow (_ : Unit) : Workflow Unit := do
+  let note ← match Temporal.Memo.key "Note" stringCodec with
+    | .ok key => pure key
+    | .error error => Workflow.failMessage s!"typed Memo key failed: {repr error}"
+  let _ ← Workflow.getMemo note
+
+private def malformedMemoRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := malformedMemoWorkflow
+}
+
+private def testMalformedCurrentMemo : IO Unit := do
+  let initial : Activation.Memo := {
+    fields := ({} : Std.HashMap String _root_.temporal.api.common.v1.Payload)
+      |>.insert "Note" (Payloads.jsonPayload "not-a-string-codec-payload")
+  }
+  let memoTask := task #[] 3
+  let memoTask := { memoTask with history := some { events := #[
+    memoStartEvent initial,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 7
+  ] } }
+  match Engine.run "payments" malformedMemoRegistration.frontend memoTask with
+  | .error (.frontendFailure 3 (.scheduler (.driverAbort (.malformedData _)))) => pure ()
+  | .error error => fail s!"malformed current Memo error changed: {repr error}"
+  | .ok _ => fail "malformed current Memo was decoded"
+
 private def invalidMarkerWorkflow (_ : Unit) : Workflow Unit := do
   Workflow.recordMarker {}
 
@@ -8187,6 +8271,8 @@ def runTests : IO Unit := do
   testLocalCancellationScopeAPI
   testTypedSearchAttributeWorkflowAPI
   testCurrentSearchAttributesReplay
+  testCurrentMemoWorkflowAPI
+  testMalformedCurrentMemo
   testImmediateCommandValidation
   testDeterministicRandomLanguageAPI
   testSynchronousWorkflowUpdate
