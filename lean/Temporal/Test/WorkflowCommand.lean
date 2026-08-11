@@ -201,6 +201,26 @@ private def testOrderedBatch : IO Unit := do
     expect (command.command_type == test.commandType)
       "command batch changed deterministic order"
 
+private def testUserMetadataEnvelope : IO Unit := do
+  let metadata : UserMetadata := {
+    summary := some { data := "billing timeout".toUTF8 }
+    details := some { data := "Wait for settlement".toUTF8 }
+  }
+  let command ← match toProto (.withUserMetadata metadata (.startTimer {
+      timer_id := "settlement"
+    })) with
+    | .ok command => pure command
+    | .error error => fail s!"metadata command failed: {repr error}"
+  expect (command.command_type == Temporal.Proto.commandStartTimer)
+    "metadata changed the command kind"
+  expect command.user_metadata.isSome
+    "metadata was not retained on the wire command envelope"
+  match command.attributes with
+  | some (.start_timer_command_attributes attributes) =>
+      expect (attributes.timer_id == "settlement")
+        "metadata changed the command attributes"
+  | _ => fail "metadata changed the command attribute family"
+
 private def testStableIdentityValidation : IO Unit := do
   expectError
     (toProto (.scheduleActivity {
@@ -360,6 +380,7 @@ private def testStableIdentityValidation : IO Unit := do
 def main : IO Unit := do
   testExactCommands
   testOrderedBatch
+  testUserMetadataEnvelope
   testStableIdentityValidation
   IO.println "Temporal Workflow command tests passed"
 

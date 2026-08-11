@@ -57,6 +57,7 @@ abbrev ScheduleNexusOperationAttributes :=
 abbrev RequestCancelNexusOperationAttributes :=
   _root_.temporal.api.command.v1.RequestCancelNexusOperationCommandAttributes
 abbrev ProtocolMessage := _root_.temporal.api.protocol.v1.Message
+abbrev UserMetadata := _root_.temporal.api.sdk.v1.UserMetadata
 
 /-- The durable event expected from one outbound protocol-message command. -/
 inductive ProtocolEvent where
@@ -109,6 +110,7 @@ inductive Error where
   | invalidScheduledEventId (value : Int64)
   | invalidProtocolSequencingEventId (value : Int64)
   | missingFailure
+  | nestedUserMetadata
   | unmaterializedContinueAsNew
   | wireEncoding
 deriving BEq, DecidableEq, Repr
@@ -119,6 +121,9 @@ engine.  Attribute records are retained exactly so replay compares the same
 values which are serialized to the service.
 -/
 inductive Intent where
+  /-- Attach deterministic UI summary/details to the event created by a
+  command without changing that command's semantic kind. -/
+  | withUserMetadata (metadata : UserMetadata) (intent : Intent)
   | scheduleActivity (attributes : ScheduleActivityAttributes)
   | requestCancelActivity (attributes : RequestCancelActivityAttributes)
   | startTimer (attributes : StartTimerAttributes)
@@ -285,6 +290,8 @@ private def validateRequestCancelNexusOperation
 
 /-- Validate the stable identities carried by an intent. -/
 def validate : Intent → Except Error Unit
+  | .withUserMetadata _ (.withUserMetadata _ _) => throw .nestedUserMetadata
+  | .withUserMetadata _ intent => validate intent
   | .scheduleActivity attributes => validateScheduleActivity attributes
   | .requestCancelActivity attributes =>
       validateRequestCancelActivity attributes
@@ -330,9 +337,14 @@ result has the matching `command_type` and exactly one populated attribute.
 -/
 def toProto (intent : Intent) : Except Error WireCommand := do
   validate intent
+  if let .withUserMetadata metadata inner := intent then
+    let command ← toProto inner
+    return { command with user_metadata := some metadata }
   if let .continueAsNewRequest _ := intent then
     throw .unmaterializedContinueAsNew
   pure <| match intent with
+    | .withUserMetadata _ _ =>
+        panic! "metadata intent passed wire annotation guard"
     | .scheduleActivity attributes => {
         command_type := Temporal.Proto.commandScheduleActivityTask
         attributes := some (.schedule_activity_task_command_attributes attributes)

@@ -156,6 +156,36 @@ private def testOrderedMatchingAndCompatibleDrift : IO Unit := do
       { commandIndex := 1, eventId := 7, kind := .startTimer }
     ]) "recorded command order or match IDs changed"
 
+private def testUserMetadataMatching : IO Unit := do
+  let metadata : UserMetadata := {
+    summary := some { data := "charge card".toUTF8 }
+  }
+  let intent := Intent.withUserMetadata metadata
+    (scheduleActivity "charge" "ChargeCard")
+  let recorded := {
+    activityScheduled 5 4 "charge" "ChargeCard" with
+    user_metadata := some metadata
+  }
+  match matchRecordedCommands #[intent] 4 #[recorded] with
+  | .ok #[matched] =>
+      expect (matched.kind == .scheduleActivity)
+        "metadata changed replay command identity"
+  | .ok _ => fail "metadata changed replay match cardinality"
+  | .error error => fail s!"matching metadata was rejected: {repr error}"
+  expectError (matchRecordedCommands #[intent] 4 #[
+      activityScheduled 5 4 "charge" "ChargeCard"
+    ])
+    (fun
+      | .operationIdentityMismatch 5 0 .scheduleActivity "user_metadata" => true
+      | _ => false)
+    "missing recorded command metadata was accepted"
+  expectError (matchRecordedCommands #[scheduleActivity "charge" "ChargeCard"]
+      4 #[recorded])
+    (fun
+      | .operationIdentityMismatch 5 0 .scheduleActivity "user_metadata" => true
+      | _ => false)
+    "removing command metadata during replay was accepted"
+
 private def testDuplicateActivityIdsMatchPositionally : IO Unit := do
   let intents := #[
     scheduleActivity "duplicate" "A",
@@ -694,6 +724,7 @@ private def testUpdateProtocolCorrelationAcrossTasks : IO Unit := do
 
 def run : IO Unit := do
   testOrderedMatchingAndCompatibleDrift
+  testUserMetadataMatching
   testDuplicateActivityIdsMatchPositionally
   testKindAndOrderMismatch
   testMissingUnexpectedAndIdentityMismatch

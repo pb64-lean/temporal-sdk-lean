@@ -40,6 +40,7 @@ inductive CommandKind where
 deriving BEq, DecidableEq, Repr
 
 def kindOfIntent : Intent → CommandKind
+  | .withUserMetadata _ intent => kindOfIntent intent
   | .scheduleActivity _ => .scheduleActivity
   | .requestCancelActivity _ => .requestCancelActivity
   | .startTimer _ => .startTimer
@@ -177,7 +178,25 @@ private def executionMatches
 private def optionalTextMatches (expected actual : String) : Bool :=
   expected.isEmpty || expected == actual
 
+private def userMetadataMatches
+    (expected : Command.UserMetadata)
+    (actual : Option Command.UserMetadata) : Bool :=
+  match actual with
+  | none => false
+  | some actual =>
+      match _root_.temporal.api.sdk.v1.UserMetadata.encode expected,
+          _root_.temporal.api.sdk.v1.UserMetadata.encode actual with
+      | .ok expected, .ok actual => expected == actual
+      | _, _ => false
+
+private def intentMetadataMatches
+    (intent : Intent) (actual : Option Command.UserMetadata) : Bool :=
+  match intent with
+  | .withUserMetadata expected _ => userMetadataMatches expected actual
+  | _ => actual.isNone
+
 private def patchFromIntent? : Intent → Option Patch.Marker
+  | .withUserMetadata _ intent => patchFromIntent? intent
   | .setPatchMarker attributes => some {
       id := attributes.id
       deprecated := attributes.deprecated
@@ -200,6 +219,8 @@ private def identityFieldMismatch?
     (intent : Intent) (event : Event)
     (checkIdAndTypeIdentity : Bool) : Option String :=
   match intent with
+  | .withUserMetadata _ intent =>
+      identityFieldMismatch? intent event checkIdAndTypeIdentity
   | .scheduleActivity expected =>
       match event.attributes with
       | some (.activity_task_scheduled_event_attributes actual) =>
@@ -599,6 +620,9 @@ private partial def consumeEvent
         unless expectedKind == actualKind do
           throw (.commandKindMismatch event.event_id cursor.commandIndex
             expectedKind actualKind)
+        unless intentMetadataMatches expected event.user_metadata do
+          throw (.operationIdentityMismatch event.event_id cursor.commandIndex
+            actualKind "user_metadata")
         if let some field := identityFieldMismatch? expected event
             checkIdAndTypeIdentity then
           if field == "attributes" then
@@ -627,6 +651,8 @@ private partial def consumeEvent
 private partial def firstRequiredCommand?
     (commands : Array Intent) (index : Nat) : Option (Nat × Intent) :=
   match commands[index]? with
+  | some (.withUserMetadata _ (.setPatchMarker _)) =>
+      firstRequiredCommand? commands (index + 1)
   | some (.setPatchMarker _) => firstRequiredCommand? commands (index + 1)
   | some intent => some (index, intent)
   | none => none
