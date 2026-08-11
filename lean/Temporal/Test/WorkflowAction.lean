@@ -65,6 +65,7 @@ private def localActivity : Workflow.LocalActivity.Request := {
 
 private inductive Kind where
   | activity
+  | timer
   | child
   | nexus
   | signal
@@ -75,7 +76,9 @@ private inductive Kind where
 deriving BEq, DecidableEq, Repr
 
 private def kind : Command.Intent → Kind
+  | .withUserMetadata _ intent => kind intent
   | .scheduleActivity _ => .activity
+  | .startTimer _ => .timer
   | .startChildWorkflow _ => .child
   | .scheduleNexusOperation _ => .nexus
   | .signalExternalWorkflow _ => .signal
@@ -234,12 +237,44 @@ private def testNexusActions : IO Unit := do
       | _ => fail "Nexus cancellation produced the wrong resolution family"
   | none => fail "Nexus cancellation omitted its canonical start resolution"
 
+private def testOperationMetadataActions : IO Unit := do
+  let metadata : Command.UserMetadata := {
+    summary := some (Payloads.stringPayload "operation summary")
+  }
+  let store ← getOk "create metadata actions" <| applyAll
+    Machine.Store.empty #[
+      .createActivityWithMetadata (seq 1) .TRY_CANCEL activity metadata,
+      .createTimerWithMetadata (seq 2) timer metadata,
+      .createChildWithMetadata (seq 3) child metadata,
+      .createNexusWithMetadata (seq 4) nexus metadata
+    ]
+  let finalized ← getStoreOk "finalize metadata actions" <|
+    Machine.Store.finalizeCommands store
+  expect (finalized.commands.map kind ==
+      #[.activity, .timer, .child, .nexus])
+    "metadata changed operation command order or kinds"
+  for command in finalized.commands do
+    match command with
+    | .withUserMetadata actual _ =>
+        expect actual.summary.isSome "operation summary was omitted"
+    | _ => fail "operation command omitted its metadata envelope"
+  let canceled ← getOk "cancel metadata timer" <| applyAll
+    Machine.Store.empty #[
+      .createTimerWithMetadata (seq 1) timer metadata,
+      .cancelTimer (seq 1)
+    ]
+  let canceled ← getStoreOk "finalize canceled metadata timer" <|
+    Machine.Store.finalizeCommands canceled
+  expect canceled.commands.isEmpty
+    "metadata prevented cancellation-before-start command elision"
+
 def run : IO Unit := do
   testOrderedInterpretationAndElision
   testSequenceMismatchFailsClosed
   testRootCancellationScopePlumbing
   testLocalActivityCancellationAction
   testNexusActions
+  testOperationMetadataActions
   IO.println "Temporal Workflow scheduler-action tests passed"
 
 end Temporal.Test.WorkflowAction

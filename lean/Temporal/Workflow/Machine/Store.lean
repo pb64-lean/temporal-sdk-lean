@@ -65,6 +65,7 @@ structure ActivityEntry where
   machine : Activity.Machine
   scheduledEventId : Option Activation.EventId := none
   cancellationScope : CancellationScope := .inherit
+  userMetadata : Option Command.UserMetadata := none
 
 structure LocalActivityEntry where
   seq : Activation.OperationSeq
@@ -83,15 +84,18 @@ structure TimerEntry where
   timerId : String
   startedEventId : Option Activation.EventId := none
   cancellationScope : CancellationScope := .inherit
+  userMetadata : Option Command.UserMetadata := none
 
 structure ChildEntry where
   machine : Child.Machine
   workflowId : String
   cancellationScope : CancellationScope := .inherit
+  userMetadata : Option Command.UserMetadata := none
 
 structure NexusEntry where
   machine : Nexus.Machine
   cancellationScope : CancellationScope := .inherit
+  userMetadata : Option Command.UserMetadata := none
 
 structure SignalEntry where
   machine : External.Signal.Machine
@@ -640,7 +644,8 @@ def cancelLocalActivity
 private def createActivityUnbound
     (store : Store) (policy : Activity.CancellationPolicy)
     (attributes : Command.ScheduleActivityAttributes)
-    (cancellationScope : CancellationScope := .inherit) :
+    (cancellationScope : CancellationScope := .inherit)
+    (userMetadata : Option Command.UserMetadata := none) :
     Except Error Allocation := do
   let (store, seq) := allocate store
   let machine ← match Activity.Machine.create seq policy attributes with
@@ -652,6 +657,7 @@ private def createActivityUnbound
       activities := store.activities.push {
         machine := machine
         cancellationScope
+        userMetadata
       }
       commandPlan := store.commandPlan.push (.activityStart seq)
     }
@@ -661,7 +667,8 @@ private def createActivityUnbound
 /-- Allocate a Timer and reserve its start position in API-call order. -/
 private def createTimerUnbound
     (store : Store) (attributes : Command.StartTimerAttributes)
-    (cancellationScope : CancellationScope := .inherit) :
+    (cancellationScope : CancellationScope := .inherit)
+    (userMetadata : Option Command.UserMetadata := none) :
     Except Error Allocation := do
   if store.timers.any (fun entry => entry.timerId == attributes.timer_id) then
     throw (.duplicateStableId .timer attributes.timer_id)
@@ -676,6 +683,7 @@ private def createTimerUnbound
         machine := machine
         timerId := attributes.timer_id
         cancellationScope
+        userMetadata
       }
       commandPlan := store.commandPlan.push (.timerStart seq)
     }
@@ -687,7 +695,8 @@ private def createChildUnbound
     (store : Store) (attributes : Command.StartChildWorkflowAttributes)
     (cancellationScope : CancellationScope := .inherit)
     (cancellationType : Child.CancellationType :=
-      .WAIT_CANCELLATION_COMPLETED) :
+      .WAIT_CANCELLATION_COMPLETED)
+    (userMetadata : Option Command.UserMetadata := none) :
     Except Error Allocation := do
   if store.children.any (fun entry =>
       entry.workflowId == attributes.workflow_id) then
@@ -704,6 +713,7 @@ private def createChildUnbound
         machine := machine
         workflowId := attributes.workflow_id
         cancellationScope
+        userMetadata
       }
       commandPlan := store.commandPlan.push (.childStart seq)
     }
@@ -715,7 +725,8 @@ private def createNexusUnbound
     (store : Store) (attributes : Command.ScheduleNexusOperationAttributes)
     (cancellationScope : CancellationScope := .inherit)
     (cancellationType : Nexus.CancellationType :=
-      .WAIT_CANCELLATION_COMPLETED) :
+      .WAIT_CANCELLATION_COMPLETED)
+    (userMetadata : Option Command.UserMetadata := none) :
     Except Error Allocation := do
   let (store, seq) := allocate store
   let machine ← match Nexus.create seq attributes cancellationType with
@@ -727,6 +738,7 @@ private def createNexusUnbound
       nexusOperations := store.nexusOperations.push {
         machine
         cancellationScope
+        userMetadata
       }
       commandPlan := store.commandPlan.push (.nexusStart seq)
     }
@@ -1083,38 +1095,44 @@ def createLocalActivity
 def createActivity
     (store : Store) (policy : Activity.CancellationPolicy)
     (attributes : Command.ScheduleActivityAttributes)
-    (cancellationScope : CancellationScope := .inherit) :
+    (cancellationScope : CancellationScope := .inherit)
+    (userMetadata : Option Command.UserMetadata := none) :
     Except Error Allocation :=
   bindCancellation cancellationScope <|
-    createActivityUnbound store policy attributes cancellationScope
+    createActivityUnbound store policy attributes cancellationScope userMetadata
 
 /-- Allocate a Timer and bind it to the selected cancellation scope. -/
 def createTimer
     (store : Store) (attributes : Command.StartTimerAttributes)
-    (cancellationScope : CancellationScope := .inherit) :
+    (cancellationScope : CancellationScope := .inherit)
+    (userMetadata : Option Command.UserMetadata := none) :
     Except Error Allocation :=
   bindCancellation cancellationScope <|
-    createTimerUnbound store attributes cancellationScope
+    createTimerUnbound store attributes cancellationScope userMetadata
 
 /-- Allocate a Child Workflow and bind it to the selected cancellation scope. -/
 def createChild
     (store : Store) (attributes : Command.StartChildWorkflowAttributes)
     (cancellationScope : CancellationScope := .inherit)
     (cancellationType : Child.CancellationType :=
-      .WAIT_CANCELLATION_COMPLETED) :
+      .WAIT_CANCELLATION_COMPLETED)
+    (userMetadata : Option Command.UserMetadata := none) :
     Except Error Allocation :=
   bindCancellation cancellationScope <|
     createChildUnbound store attributes cancellationScope cancellationType
+      userMetadata
 
 /-- Allocate a Nexus operation and bind it to the selected cancellation scope. -/
 def createNexus
     (store : Store) (attributes : Command.ScheduleNexusOperationAttributes)
     (cancellationScope : CancellationScope := .inherit)
     (cancellationType : Nexus.CancellationType :=
-      .WAIT_CANCELLATION_COMPLETED) :
+      .WAIT_CANCELLATION_COMPLETED)
+    (userMetadata : Option Command.UserMetadata := none) :
     Except Error Allocation :=
   bindCancellation cancellationScope <|
     createNexusUnbound store attributes cancellationScope cancellationType
+      userMetadata
 
 /-- Allocate an external Signal and bind it to the selected cancellation scope. -/
 def createExternalSignal
@@ -1442,6 +1460,13 @@ def finishLocalActivityActivation
 ## Deferred command-plan materialization
 -/
 
+private def attachUserMetadata
+    (metadata : Option Command.UserMetadata)
+    (commands : Array Command.Intent) : Array Command.Intent :=
+  match metadata with
+  | none => commands
+  | some metadata => commands.map (.withUserMetadata metadata)
+
 private def materializeActivity
     (store : Store) (seq : Activation.OperationSeq) :
     Except Error (Store × Array Command.Intent) := do
@@ -1457,7 +1482,8 @@ private def materializeActivity
       let store := { store with activities := store.activities.set! index {
         entry with machine := step.machine
       } }
-      pure (enqueueJobs store step.jobs, step.commands)
+      pure (enqueueJobs store step.jobs,
+        attachUserMetadata entry.userMetadata step.commands)
   | .terminal none => pure (store, #[])
   | _ => throw (.planStateMismatch .activity seq)
 
@@ -1476,7 +1502,8 @@ private def materializeTimer
       let store := { store with timers := store.timers.set! index {
         entry with machine := step.machine
       } }
-      pure (enqueueJobs store step.jobs, step.commands)
+      pure (enqueueJobs store step.jobs,
+        attachUserMetadata entry.userMetadata step.commands)
   | .canceled => pure (store, #[])
   | _ => throw (.planStateMismatch .timer seq)
 
@@ -1495,7 +1522,8 @@ private def materializeChild
       let store := { store with children := store.children.set! index {
         entry with machine := step.machine
       } }
-      pure (enqueueJobs store step.jobs, step.commands)
+      pure (enqueueJobs store step.jobs,
+        attachUserMetadata entry.userMetadata step.commands)
   | .canceledBeforeStart => pure (store, #[])
   | _ => throw (.planStateMismatch .child seq)
 
@@ -1516,7 +1544,8 @@ private def materializeNexus
           entry with machine := step.machine
         }
       }
-      pure (enqueueJobs store step.jobs, step.commands)
+      pure (enqueueJobs store step.jobs,
+        attachUserMetadata entry.userMetadata step.commands)
   | .canceledBeforeSchedule => pure (store, #[])
   | _ => throw (.planStateMismatch .nexus seq)
 

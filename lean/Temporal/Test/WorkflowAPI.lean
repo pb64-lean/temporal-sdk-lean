@@ -548,6 +548,7 @@ private inductive CommandKind where
 deriving BEq, DecidableEq, Repr
 
 private def commandKind : Command.Intent → CommandKind
+  | .withUserMetadata _ intent => commandKind intent
   | .startTimer _ => .timer
   | .recordMarker _ => .marker
   | .scheduleActivity _ => .activity
@@ -677,6 +678,29 @@ private def testDurationTimerAPI : IO Unit := do
   expectInvalid "non-canonical duration Timer" do
     let _ ← Timer.startFor { seconds := 1, nanos := 1_000_000_000 }
     Workflow.quiesce
+
+private def metadataTimerWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Timer.startForWithOptions { seconds := 4 }
+    { summary := "wait for settlement" } .detached
+  Workflow.quiesce
+
+private def metadataTimerRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := metadataTimerWorkflow
+}
+
+private def testTimerMetadataOptions : IO Unit := do
+  let result ← getOk "Timer metadata option failed" <|
+    Engine.run "payments" metadataTimerRegistration.frontend firstTask
+  match result.completion.intents[0]? with
+  | some (Command.Intent.withUserMetadata metadata
+      (.startTimer attributes)) =>
+      expect (attributes.timer_id == "temporal-lean-timer-1" &&
+          metadata.summary.map (fun payload => payload.data) ==
+            some (Payloads.stringPayload "wait for settlement").data)
+        "Timer metadata option changed its command or summary"
+  | _ => fail "Timer metadata option omitted its annotated start command"
 
 private def localCancellationScopeWorkflow (_ : Unit) : Workflow Unit := do
   let scope ← CancellationScope.create
@@ -3122,6 +3146,7 @@ private def testTypedQueryConversionFailures : IO Unit := do
 private def typedOptionsWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← Activity.startTyped typedActivityDefinition "configured-input" {
     closeTimeouts := .both (duration 10 1) (duration 11 2)
+    summary := "charge customer"
     activityId := "configured-id"
     taskQueue := some "activity-queue"
     header := some typedActivityHeader
@@ -3184,6 +3209,7 @@ private def scheduledActivityAt
   let some intent := intents[index]?
     | fail s!"{detail}: command was omitted"
   match intent with
+  | .withUserMetadata _ (.scheduleActivity attributes) => pure attributes
   | .scheduleActivity attributes => pure attributes
   | _ => fail s!"{detail}: command family changed"
 
@@ -3203,6 +3229,13 @@ private def testTypedActivityOptions : IO Unit := do
 
   let configured ← scheduledActivityAt result.completion.intents 0
     "configured typed Activity"
+  match result.completion.intents[0]? with
+  | some (Command.Intent.withUserMetadata metadata
+      (.scheduleActivity _)) =>
+      expect (metadata.summary.map (fun payload => payload.data) ==
+          some (Payloads.stringPayload "charge customer").data)
+        "typed Activity changed its UI summary"
+  | _ => fail "typed Activity omitted its UI metadata"
   expect (configured.activity_id == "configured-id" &&
       configured.activity_type.map (fun value => value.name) ==
         some "TypedActivity" &&
@@ -4157,6 +4190,20 @@ private def typedNexusRegistration : Registered Unit String := {
   workflow := typedNexusWorkflow
 }
 
+private def metadataNexusWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Nexus.startTyped typedNexusDefinition "request" {
+    endpoint := "billing-endpoint"
+    summary := "charge through billing"
+    scheduleToCloseTimeout := duration 30
+  }
+  Workflow.quiesce
+
+private def metadataNexusRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := metadataNexusWorkflow
+}
+
 private def nexusInitialHistory : Array Event := #[
   workflowStarted,
   workflowTaskScheduled 2,
@@ -4254,6 +4301,16 @@ private def testTypedNexusAPI : IO Unit := do
       | .ok "request" => pure ()
       | _ => fail "typed Nexus start changed converted input"
   | none => fail "typed Nexus start did not retain its operation machine"
+
+  let metadataResult ← getOk "typed Nexus metadata option failed" <|
+    Engine.run "payments" metadataNexusRegistration.frontend firstTask
+  match metadataResult.completion.intents[0]? with
+  | some (Command.Intent.withUserMetadata metadata
+      (.scheduleNexusOperation _)) =>
+      expect (metadata.summary.map (fun payload => payload.data) ==
+          some (Payloads.stringPayload "charge through billing").data)
+        "typed Nexus start changed its UI summary"
+  | _ => fail "typed Nexus start omitted its UI metadata"
   let replayed ← getOk "typed Nexus replay failed" <|
     Engine.run "payments" typedNexusRegistration.frontend nexusResolutionFullTask
   expect ((← terminalString replayed.completion.intents
@@ -4496,6 +4553,8 @@ private def testTypedOutboundSignals : IO Unit := do
 private def typedChildOptionsWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← Child.startTyped typedChildDefinition "configured-input" {
     workflowId := "configured-child"
+    staticSummary := "configured child"
+    staticDetails := "child details"
     taskQueue := some "child-queue"
     workflowExecutionTimeout := some (duration 10 1)
     workflowRunTimeout := some (duration 11 2)
@@ -4530,6 +4589,7 @@ private def startedChildAt
   let some intent := intents[index]?
     | fail s!"{detail}: command was omitted"
   match intent with
+  | .withUserMetadata _ (.startChildWorkflow attributes) => pure attributes
   | .startChildWorkflow attributes => pure attributes
   | _ => fail s!"{detail}: command family changed"
 
@@ -4559,6 +4619,15 @@ private def testTypedChildOptions : IO Unit := do
 
   let configured ← startedChildAt result.completion.intents 0
     "configured typed Child"
+  match result.completion.intents[0]? with
+  | some (Command.Intent.withUserMetadata metadata
+      (.startChildWorkflow _)) =>
+      expect (metadata.summary.map (fun payload => payload.data) ==
+          some (Payloads.stringPayload "configured child").data &&
+          metadata.details.map (fun payload => payload.data) ==
+            some (Payloads.stringPayload "child details").data)
+        "typed Child changed its static summary or details"
+  | _ => fail "typed Child omitted its static UI metadata"
   expect (configured.workflow_id == "configured-child" &&
       configured.workflow_type.map (fun value => value.name) ==
         some "ChildWorkflow" &&
@@ -7744,6 +7813,7 @@ private def testFiberTaskProcessingErrors : IO Unit := do
 def runTests : IO Unit := do
   testOperationOrdering
   testDurationTimerAPI
+  testTimerMetadataOptions
   testLocalCancellationScopeAPI
   testTypedSearchAttributeWorkflowAPI
   testImmediateCommandValidation

@@ -13,6 +13,16 @@ import Temporal.Workflow.SideEffect
 
 namespace Temporal.Workflow
 
+private def operationUserMetadata
+    (summary : String) (details : String := "") : Option Command.UserMetadata :=
+  if summary.isEmpty && details.isEmpty then none
+  else some {
+    summary := if summary.isEmpty then none
+      else some (Payloads.stringPayload summary)
+    details := if details.isEmpty then none
+      else some (Payloads.stringPayload details)
+  }
+
 /-- Outcome of racing a typed Workflow-state predicate against a Timer. -/
 inductive ConditionWaitResult where
   | satisfied
@@ -1464,6 +1474,10 @@ structure Handle where
   seq : Activation.OperationSeq
 deriving BEq, Repr
 
+/-- UI metadata for a durable Timer. -/
+structure Options where
+  summary : String := ""
+
 private def positiveCanonicalDuration (duration : Duration) : Bool :=
   duration.seconds >= 0 && duration.seconds <= 315_576_000_000 &&
     duration.nanos >= 0 && duration.nanos < 1_000_000_000 &&
@@ -1504,6 +1518,28 @@ def startFor
           start_to_fire_timeout := some duration
         }
         .emit (.createTimer seq attributes cancellationScope) (next ⟨seq⟩)⟩
+
+/-- Start a durable Timer with replay-stable UI metadata. -/
+def startForWithOptions
+    (duration : Duration) (options : Options)
+    (cancellationScope : CancellationScope := .inherit) :
+    StatefulWorkflow Shared Handle :=
+  if !positiveCanonicalDuration duration then
+    invalidOptions
+      "Timer duration must be a positive canonical protobuf duration"
+  else
+    ⟨fun next =>
+      .allocateOperation .timer fun seq =>
+        let attributes : Command.StartTimerAttributes := {
+          timer_id := s!"temporal-lean-timer-{seq.value}"
+          start_to_fire_timeout := some duration
+        }
+        match operationUserMetadata options.summary with
+        | none => .emit (.createTimer seq attributes cancellationScope)
+            (next ⟨seq⟩)
+        | some metadata =>
+            .emit (.createTimerWithMetadata seq attributes metadata
+              cancellationScope) (next ⟨seq⟩)⟩
 
 def cancel (handle : Handle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelTimer handle.seq) (next ())⟩
@@ -1691,6 +1727,8 @@ inductive CloseTimeouts where
 /-- Workflow-side policy for one server Activity invocation. -/
 structure Options where
   closeTimeouts : CloseTimeouts
+  /-- Single-line UI summary for the scheduled Activity. -/
+  summary : String := ""
   activityId : String := ""
   taskQueue : Option String := none
   header : Option Activation.Header := none
@@ -1815,9 +1853,15 @@ def startTyped
       ⟨fun next =>
         .allocateOperation .activity fun seq =>
           let attributes := typedAttributes definition encodedInput options seq
-          .emit (.createActivity seq options.cancellationPolicy attributes
-            options.cancellationScope)
-            (next ⟨⟨seq⟩, definition.name, definition.outputConverter⟩)⟩
+          let continuation :=
+            next ⟨⟨seq⟩, definition.name, definition.outputConverter⟩
+          match operationUserMetadata options.summary with
+          | none => .emit (.createActivity seq options.cancellationPolicy
+              attributes options.cancellationScope) continuation
+          | some metadata =>
+              .emit (.createActivityWithMetadata seq
+                options.cancellationPolicy attributes metadata
+                options.cancellationScope) continuation⟩
 
 /-- Request cancellation of a typed Activity future. -/
 def cancelTyped
@@ -2462,6 +2506,10 @@ abbrev VersioningOverride :=
 /-- Typed Child Workflow start and cancellation options. -/
 structure Options where
   workflowId : String
+  /-- Fixed UI summary for the Child Workflow execution. -/
+  staticSummary : String := ""
+  /-- Fixed UI details for the Child Workflow execution. -/
+  staticDetails : String := ""
   taskQueue : Option String := none
   workflowExecutionTimeout : Option Duration := none
   workflowRunTimeout : Option Duration := none
@@ -2600,11 +2648,20 @@ def startTyped
       let attributes := typedAttributes definition encodedInput options
       match validateTypedStart definition attributes options with
       | .error detail => ⟨fun _ => .abort (.handlerFailure detail)⟩
-      | .ok () => do
-          let raw ← start attributes options.cancellationScope
-            options.cancellationType
-          pure ⟨raw, definition.name, options.workflowId,
-            definition.resultConverter⟩
+      | .ok () =>
+          ⟨fun next =>
+            .allocateOperation .child fun seq =>
+              let continuation := next ⟨⟨seq⟩, definition.name,
+                options.workflowId, definition.resultConverter⟩
+              match operationUserMetadata options.staticSummary
+                  options.staticDetails with
+              | none => .emit (.createChild seq attributes
+                  options.cancellationScope options.cancellationType)
+                  continuation
+              | some metadata =>
+                  .emit (.createChildWithMetadata seq attributes metadata
+                    options.cancellationScope options.cancellationType)
+                    continuation⟩
 
 /-- Request cancellation of a typed Child future. -/
 def cancelTyped
@@ -2749,6 +2806,8 @@ structure Started where
 /-- Workflow-side scheduling policy for one typed Nexus operation. -/
 structure Options where
   endpoint : String
+  /-- Single-line UI summary for the Nexus operation. -/
+  summary : String := ""
   /-- Required total operation timeout; must be a positive canonical duration. -/
   scheduleToCloseTimeout : _root_.google.protobuf.Duration
   scheduleToStartTimeout : Option _root_.google.protobuf.Duration := none
@@ -2836,10 +2895,17 @@ def startTyped
         }
         ⟨fun next =>
           .allocateOperation .nexus fun seq =>
-            .emit (.createNexus seq attributes options.cancellationScope
-              options.cancellationType)
-              (next ⟨⟨seq⟩, definition.service, definition.operation,
-                definition.outputConverter⟩)⟩
+            let continuation :=
+              next ⟨⟨seq⟩, definition.service, definition.operation,
+                definition.outputConverter⟩
+            match operationUserMetadata options.summary with
+            | none => .emit (.createNexus seq attributes
+                options.cancellationScope options.cancellationType)
+                continuation
+            | some metadata =>
+                .emit (.createNexusWithMetadata seq attributes metadata
+                  options.cancellationScope options.cancellationType)
+                  continuation⟩
 
 /-- Request cancellation through a typed Nexus handle's retained policy. -/
 def cancelTyped (handle : TypedHandle Output) : StatefulWorkflow Shared Unit :=

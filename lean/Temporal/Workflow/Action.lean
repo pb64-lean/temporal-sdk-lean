@@ -27,6 +27,12 @@ inductive Action where
       (policy : Machine.Activity.CancellationPolicy)
       (attributes : Command.ScheduleActivityAttributes)
       (cancellationScope : CancellationScope := .inherit)
+  | createActivityWithMetadata
+      (seq : OperationSeq)
+      (policy : Machine.Activity.CancellationPolicy)
+      (attributes : Command.ScheduleActivityAttributes)
+      (metadata : Command.UserMetadata)
+      (cancellationScope : CancellationScope := .inherit)
   | createLocalActivity
       (seq : OperationSeq)
       (request : Workflow.LocalActivity.Request)
@@ -37,10 +43,21 @@ inductive Action where
   | createTimer
       (seq : OperationSeq) (attributes : Command.StartTimerAttributes)
       (cancellationScope : CancellationScope := .inherit)
+  | createTimerWithMetadata
+      (seq : OperationSeq) (attributes : Command.StartTimerAttributes)
+      (metadata : Command.UserMetadata)
+      (cancellationScope : CancellationScope := .inherit)
   | cancelTimer (seq : OperationSeq)
   | createChild
       (seq : OperationSeq)
       (attributes : Command.StartChildWorkflowAttributes)
+      (cancellationScope : CancellationScope := .inherit)
+      (cancellationType : Machine.Child.CancellationType :=
+        .WAIT_CANCELLATION_COMPLETED)
+  | createChildWithMetadata
+      (seq : OperationSeq)
+      (attributes : Command.StartChildWorkflowAttributes)
+      (metadata : Command.UserMetadata)
       (cancellationScope : CancellationScope := .inherit)
       (cancellationType : Machine.Child.CancellationType :=
         .WAIT_CANCELLATION_COMPLETED)
@@ -49,6 +66,13 @@ inductive Action where
   | createNexus
       (seq : OperationSeq)
       (attributes : Command.ScheduleNexusOperationAttributes)
+      (cancellationScope : CancellationScope := .inherit)
+      (cancellationType : Machine.Nexus.CancellationType :=
+        .WAIT_CANCELLATION_COMPLETED)
+  | createNexusWithMetadata
+      (seq : OperationSeq)
+      (attributes : Command.ScheduleNexusOperationAttributes)
+      (metadata : Command.UserMetadata)
       (cancellationScope : CancellationScope := .inherit)
       (cancellationType : Machine.Nexus.CancellationType :=
         .WAIT_CANCELLATION_COMPLETED)
@@ -91,6 +115,10 @@ def apply (store : Store) : Action → Except Error Store
   | .createActivity seq policy attributes cancellationScope =>
       acceptAllocation .activity seq
         (Machine.Store.createActivity store policy attributes cancellationScope)
+  | .createActivityWithMetadata seq policy attributes metadata cancellationScope =>
+      acceptAllocation .activity seq
+        (Machine.Store.createActivity store policy attributes cancellationScope
+          (some metadata))
   | .createLocalActivity seq request cancellationScope =>
       acceptAllocation .localActivity seq
         (Machine.Store.createLocalActivity store request cancellationScope)
@@ -101,17 +129,31 @@ def apply (store : Store) : Action → Except Error Store
   | .createTimer seq attributes cancellationScope =>
       acceptAllocation .timer seq
         (Machine.Store.createTimer store attributes cancellationScope)
+  | .createTimerWithMetadata seq attributes metadata cancellationScope =>
+      acceptAllocation .timer seq
+        (Machine.Store.createTimer store attributes cancellationScope
+          (some metadata))
   | .cancelTimer seq => fromStore (Machine.Store.cancelTimer store seq)
   | .createChild seq attributes cancellationScope cancellationType =>
       acceptAllocation .child seq
         (Machine.Store.createChild store attributes cancellationScope
           cancellationType)
+  | .createChildWithMetadata seq attributes metadata cancellationScope
+      cancellationType =>
+      acceptAllocation .child seq
+        (Machine.Store.createChild store attributes cancellationScope
+          cancellationType (some metadata))
   | .cancelChild seq reason =>
       fromStore (Machine.Store.cancelChild store seq reason)
   | .createNexus seq attributes cancellationScope cancellationType =>
       acceptAllocation .nexus seq
         (Machine.Store.createNexus store attributes cancellationScope
           cancellationType)
+  | .createNexusWithMetadata seq attributes metadata cancellationScope
+      cancellationType =>
+      acceptAllocation .nexus seq
+        (Machine.Store.createNexus store attributes cancellationScope
+          cancellationType (some metadata))
   | .cancelNexus seq =>
       fromStore (Machine.Store.cancelNexus store seq)
   | .createExternalSignal seq attributes cancellationScope =>
