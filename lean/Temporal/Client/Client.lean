@@ -727,7 +727,7 @@ private def validateRetryPolicy
       (coefficient.isFinite && coefficient >= 1.0) do
     throw (.invalidWorkflowOptions
       (.invalidRetryBackoffCoefficient coefficient))
-  unless retryPolicy.maximum_attempts > 0 do
+  unless retryPolicy.maximum_attempts >= 0 do
     throw (.invalidWorkflowOptions
       (.invalidRetryMaximumAttempts retryPolicy.maximum_attempts))
   if let some maximum := retryPolicy.maximum_interval then

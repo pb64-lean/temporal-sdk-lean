@@ -1176,6 +1176,14 @@ private def testValidationBeforeEffects : IO Unit := do
     | .error error => fail s!"invalid Workflow options returned {repr error}"
     | .ok _ => fail "invalid Workflow options reached exact Start"
 
+  match (WorkflowOptions.validate {
+      workflowId := "workflow-1"
+      retryPolicy := some { maximum_attempts := 0 }
+    }) with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"unlimited Workflow retry policy was rejected: {repr error}"
+
   let invalidOptions : Array WorkflowOptions := #[
     { workflowId := "workflow-1"
       workflowExecutionTimeout := some (duration (-1)) },
@@ -1197,8 +1205,6 @@ private def testValidationBeforeEffects : IO Unit := do
       workflowTaskTimeout := some (duration 121) },
     { workflowId := "workflow-1"
       retryPolicy := some { backoff_coefficient := 0.5 } },
-    { workflowId := "workflow-1"
-      retryPolicy := some { maximum_attempts := 0 } },
     { workflowId := "workflow-1"
       retryPolicy := some { maximum_attempts := -1 } },
     { workflowId := "workflow-1"
@@ -2564,9 +2570,15 @@ private def testStandaloneActivitySearchAttributeValidation : IO Unit := do
     activityId := "invalid-options"
     scheduleToCloseTimeout := some (duration 10)
   }
+  match ({ baseOptions with retryPolicy := some {} }).validate with
+  | .ok () => pure ()
+  | .error error =>
+      fail s!"unlimited Activity retry policy was rejected: {repr error}"
   let invalidOptions : Array (String × StandaloneActivityOptions) := #[
     ("duration", { baseOptions with scheduleToCloseTimeout := some {} }),
-    ("retry policy", { baseOptions with retryPolicy := some {} }),
+    ("retry policy", {
+      baseOptions with retryPolicy := some { maximum_attempts := -1 }
+    }),
     ("priority", { baseOptions with priority := some { priority_key := -1 } }),
     ("completion callback", {
       baseOptions with completionCallbacks := #[{}]
