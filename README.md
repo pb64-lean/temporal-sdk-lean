@@ -339,6 +339,8 @@ independent Workflow, Activity, Local Activity, and Nexus suppliers. Fixed,
 resource-backed, and custom suppliers share cancellable reservation,
 nonblocking eager reservation, mark-used, and exactly-once release semantics;
 the runtime rejects mixing a tuner with loose per-kind supplier overrides.
+`resourceBasedTuner` applies one CPU/memory probe and the standard distinct
+Workflow-class and Activity-class minimum, maximum, and ramp defaults.
 When the namespace advertises server-assisted Worker poll completion, graceful
 close sends one canonical `ShutdownWorker` notification before joining
 outstanding Workflow, Activity, and Nexus long polls and does not cancel their

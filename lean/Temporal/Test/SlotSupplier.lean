@@ -153,6 +153,38 @@ private def testResourceReservationCancellation : IO Unit := do
   | .ok (some _) => fail "canceled resource reservation acquired a slot"
   | .error _ => fail "canceled resource reservation raised"
 
+private def testResourceBasedTuner : IO Unit := do
+  let cpu ← IO.mkRef 0.9
+  let memory ← IO.mkRef 0.9
+  let effects : ResourceEffects := {
+    cpuUsage := cpu.get
+    memoryUsage := memory.get
+  }
+  let some tuner ← resourceBasedTuner 0.5 0.5 effects
+    | fail "resource tuner rejected valid targets"
+  expect (tuner.workflow.maximumSlots == some 1000 &&
+      tuner.nexus.maximumSlots == some 1000 &&
+      tuner.activity.maximumSlots == some 10000 &&
+      tuner.localActivity.maximumSlots == some 10000)
+    "resource tuner changed its per-kind default maxima"
+  for supplier in #[tuner.workflow, tuner.nexus] do
+    let leases ← IO.mkRef (#[] : Array Lease)
+    for _ in [0:5] do
+      let some lease ← supplier.tryReserve context
+        | fail "resource tuner did not preserve the Workflow minimum"
+      leases.modify (·.push lease)
+    expect ((← supplier.tryReserve context).isNone)
+      "resource tuner ignored pressure above a Workflow-class minimum"
+    for lease in ← leases.get do
+      discard <| lease.release
+  let some activityMinimum ← tuner.activity.tryReserve context
+    | fail "resource tuner did not preserve the Activity minimum"
+  expect ((← tuner.activity.tryReserve context).isNone)
+    "resource tuner ignored pressure above the Activity minimum"
+  discard <| activityMinimum.release
+  expect ((← resourceBasedTuner 1.1 0.5 effects).isNone)
+    "resource tuner accepted an invalid shared target"
+
 def run : IO Unit := do
   testFixedCapacityAndCancellation
   testCustomLifecycleIsExactlyOnce
@@ -160,6 +192,7 @@ def run : IO Unit := do
   testResourceZeroMinimum
   testFixedSizeTuner
   testResourceReservationCancellation
+  testResourceBasedTuner
   IO.println "Temporal Worker slot supplier tests passed"
 
 end Temporal.Test.SlotSupplier

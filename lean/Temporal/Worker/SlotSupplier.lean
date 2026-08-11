@@ -282,4 +282,47 @@ def resourceBased
   pure (some (Supplier.custom "ResourceBased" callbacks
     (some options.maximumSlots)))
 
+/-- Resource tuner defaults for Workflow Tasks and Nexus handlers. -/
+def defaultWorkflowResourceOptions
+    (targetCpuUsage targetMemoryUsage : Float) : ResourceOptions := {
+  minimumSlots := 5
+  maximumSlots := 1000
+  rampThrottleMilliseconds := 0
+  targetCpuUsage
+  targetMemoryUsage
+}
+
+/-- Resource tuner defaults for server and Local Activity execution. -/
+def defaultActivityResourceOptions
+    (targetCpuUsage targetMemoryUsage : Float) : ResourceOptions := {
+  minimumSlots := 1
+  maximumSlots := 10000
+  rampThrottleMilliseconds := 50
+  targetCpuUsage
+  targetMemoryUsage
+}
+
+/--
+Build the standard resource-based Worker tuner. All four suppliers consult the
+same resource effects, while each retains independent issuance and ramp state.
+-/
+def resourceBasedTuner
+    (targetCpuUsage targetMemoryUsage : Float)
+    (effects : ResourceEffects)
+    (workflowRampThrottleMilliseconds : Nat := 0)
+    (activityRampThrottleMilliseconds : Nat := 50) : IO (Option Tuner) := do
+  let workflowOptions := {
+    defaultWorkflowResourceOptions targetCpuUsage targetMemoryUsage with
+    rampThrottleMilliseconds := workflowRampThrottleMilliseconds
+  }
+  let activityOptions := {
+    defaultActivityResourceOptions targetCpuUsage targetMemoryUsage with
+    rampThrottleMilliseconds := activityRampThrottleMilliseconds
+  }
+  let some workflow ← resourceBased workflowOptions effects | return none
+  let some activity ← resourceBased activityOptions effects | return none
+  let some localActivity ← resourceBased activityOptions effects | return none
+  let some nexus ← resourceBased workflowOptions effects | return none
+  pure (some { workflow, activity, localActivity, nexus })
+
 end Temporal.Worker.SlotSupplier
