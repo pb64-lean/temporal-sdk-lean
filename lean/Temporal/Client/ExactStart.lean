@@ -99,6 +99,7 @@ private def alreadyExists : ClientError → Bool
   | _ => false
 
 private def ambiguousStart : ClientError → Bool
+  | .interceptor _ => false
   | .invalidStartResponse => true
   | .invalidSignalWithStartResponse => false
   | .invalidNamespaceResponse

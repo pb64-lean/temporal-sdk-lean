@@ -114,6 +114,7 @@ abbrev WireFailure := _root_.temporal.api.failure.v1.Failure
 
 inductive Error where
   | transport (error : Temporal.Transport.CallError)
+  | interceptor (detail : String)
   | invalidStartResponse
   | invalidSignalWithStartResponse
   | invalidNamespaceResponse

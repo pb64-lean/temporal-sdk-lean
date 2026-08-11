@@ -1,4 +1,5 @@
 import Temporal.Client.ExactStart
+import Temporal.Client.Interceptor
 import Temporal.Client.WorkflowHandle
 import Temporal.Workflow.Definition
 
@@ -763,11 +764,13 @@ private def trustedScope
 
 private def productionScope
     (client : WireClient)
-    (temporalNamespace expectedNamespaceIdentity : String) :
+    (temporalNamespace expectedNamespaceIdentity : String)
+    (interceptors : Array Temporal.ClientInterceptor.Interceptor) :
     Temporal.ExactStart.Scope := {
   temporalNamespace
   run := fun action => do
-    match ← client.withServiceGeneration fun service => do
+    match ← client.withServiceGeneration fun rawService => do
+      let service := Temporal.ClientInterceptor.intercept rawService interceptors
       match ← service.namespaceIdentity temporalNamespace with
       | .error error => pure (.error error)
       | .ok observed =>
@@ -827,9 +830,11 @@ def ofService
     (service : Service)
     (config : Config)
     (requestIds : RequestIdGenerator)
-    (startEffects : Temporal.ExactStart.Effects := defaultStartEffects) :
+    (startEffects : Temporal.ExactStart.Effects := defaultStartEffects)
+    (interceptors : Array Temporal.ClientInterceptor.Interceptor := #[]) :
     Except Error Client := do
   config.validate
+  let service := Temporal.ClientInterceptor.intercept service interceptors
   let scope := trustedScope service config.temporalNamespace
   pure (.mk config service
     (fun request => Temporal.ExactStart.startWithOwnership
@@ -847,7 +852,8 @@ def createWithNamespaceProbe
     (config : Config)
     (requestIds : RequestIdGenerator)
     (probe : String → IO (Except ClientError String))
-    (startEffects : Temporal.ExactStart.Effects := defaultStartEffects) :
+    (startEffects : Temporal.ExactStart.Effects := defaultStartEffects)
+    (interceptors : Array Temporal.ClientInterceptor.Interceptor := #[]) :
     IO (Except Error Client) := do
   match config.validate with
   | .error error => return .error error
@@ -859,8 +865,9 @@ def createWithNamespaceProbe
       256 < namespaceIdentity.toUTF8.size then
     return .error (.exactStart .invalidNamespaceResponse)
   let scope :=
-    productionScope client config.temporalNamespace namespaceIdentity
-  pure (.ok (.mk config client.service
+    productionScope client config.temporalNamespace namespaceIdentity interceptors
+  let service := Temporal.ClientInterceptor.intercept client.service interceptors
+  pure (.ok (.mk config service
     (fun request => Temporal.ExactStart.startWithOwnership
       scope startEffects .plain request)
     requestIds))
@@ -874,10 +881,11 @@ def create
     (client : WireClient)
     (config : Config)
     (requestIds : RequestIdGenerator)
-    (startEffects : Temporal.ExactStart.Effects := defaultStartEffects) :
+    (startEffects : Temporal.ExactStart.Effects := defaultStartEffects)
+    (interceptors : Array Temporal.ClientInterceptor.Interceptor := #[]) :
     IO (Except Error Client) :=
   createWithNamespaceProbe client config requestIds (fun temporalNamespace => do
-    client.service.namespaceIdentity temporalNamespace) startEffects
+    client.service.namespaceIdentity temporalNamespace) startEffects interceptors
 
 private def validateStart
     (client : Client)
@@ -1235,6 +1243,7 @@ private def updateWithStartRequest
   }
 
 private def signalWithStartMayHaveCommitted : ClientError → Bool
+  | .interceptor _ => false
   | .invalidSignalWithStartResponse | .invalidStartResponse => true
   | .invalidNamespaceResponse
   | .invalidDescribeResponse

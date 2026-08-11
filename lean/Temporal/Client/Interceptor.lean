@@ -1,0 +1,179 @@
+import Temporal.Client.WorkflowClient
+
+/-!
+# Client RPC interceptors
+
+This module decorates the complete monomorphic WorkflowService capability used
+by the high-level Client and its durable handles. Interceptors therefore see
+reconciliation, pagination, Schedule, Update, and ordinary Workflow calls
+without changing generated protobuf bindings.
+-/
+
+namespace Temporal.ClientInterceptor
+
+inductive Operation where
+  | startWorkflow
+  | describeNamespace
+  | describeWorkflow
+  | requestCancelWorkflow
+  | getStartEvidence
+  | terminateWorkflow
+  | signalWorkflow
+  | signalWithStartWorkflow
+  | listWorkflowExecutions
+  | countWorkflowExecutions
+  | createSchedule
+  | describeSchedule
+  | updateSchedule
+  | patchSchedule
+  | deleteSchedule
+  | listSchedules
+  | listScheduleMatchingTimes
+  | countSchedules
+  | queryWorkflow
+  | updateWorkflow
+  | updateWithStartWorkflow
+  | pollWorkflowUpdate
+  | getWorkflowClosePage
+deriving BEq, DecidableEq, Repr
+
+inductive Outcome where
+  | succeeded
+  | failed
+deriving BEq, DecidableEq, Repr
+
+/--
+One nested client interceptor. `before` may reject an operation before the
+transport owns it. `after` is observational: exceptions are isolated so
+telemetry cannot replace an SDK result that already exists.
+-/
+structure Interceptor where
+  before : Operation → IO (Except String Unit) := fun _ => pure (.ok ())
+  after : Operation → Outcome → IO Unit := fun _ _ => pure ()
+
+private def safeBefore
+    (interceptor : Interceptor) (operation : Operation) :
+    IO (Except String Unit) :=
+  try interceptor.before operation
+  catch exception => pure (.error (toString exception))
+
+private def safeAfter
+    (interceptor : Interceptor) (operation : Operation) (outcome : Outcome) :
+    IO Unit :=
+  try interceptor.after operation outcome
+  catch _ => pure ()
+
+private partial def invokeFrom
+    (interceptors : Array Interceptor)
+    (index : Nat)
+    (operation : Operation)
+    (reject : String → Error)
+    (action : IO (Except Error Result)) : IO (Except Error Result) := do
+  let some interceptor := interceptors[index]?
+    | action
+  match ← safeBefore interceptor operation with
+  | .error detail => pure (.error (reject detail))
+  | .ok () =>
+      let result ← invokeFrom interceptors (index + 1) operation reject action
+      safeAfter interceptor operation <|
+        match result with | .ok _ => .succeeded | .error _ => .failed
+      pure result
+
+private def invoke
+    (interceptors : Array Interceptor)
+    (operation : Operation)
+    (reject : String → Error)
+    (action : IO (Except Error Result)) : IO (Except Error Result) :=
+  invokeFrom interceptors 0 operation reject action
+
+private def clientReject (detail : String) :
+    Temporal.WorkflowClient.Error :=
+  .interceptor detail
+
+private def updateReject (detail : String) :
+    Temporal.WorkflowClient.UpdateError :=
+  .client (.interceptor detail)
+
+private def updateWithStartReject (detail : String) :
+    Temporal.WorkflowClient.UpdateWithStartError :=
+  .update (.client (.interceptor detail))
+
+/-- Decorate every operation in a WorkflowService capability. -/
+def intercept
+    (service : Temporal.WorkflowClient.Service)
+    (interceptors : Array Interceptor) : Temporal.WorkflowClient.Service := {
+  start := fun request =>
+    invoke interceptors .startWorkflow clientReject (service.start request)
+  startWithCancellation := fun cancellation request =>
+    invoke interceptors .startWorkflow clientReject
+      (service.startWithCancellation cancellation request)
+  namespaceIdentity := fun name =>
+    invoke interceptors .describeNamespace clientReject
+      (service.namespaceIdentity name)
+  describe := fun request =>
+    invoke interceptors .describeWorkflow clientReject (service.describe request)
+  requestCancel := fun request =>
+    invoke interceptors .requestCancelWorkflow clientReject
+      (service.requestCancel request)
+  describeDetailed := fun request =>
+    invoke interceptors .describeWorkflow clientReject
+      (service.describeDetailed request)
+  getStartEvidence := fun request =>
+    invoke interceptors .getStartEvidence clientReject
+      (service.getStartEvidence request)
+  terminate := fun request =>
+    invoke interceptors .terminateWorkflow clientReject
+      (service.terminate request)
+  signal := fun request =>
+    invoke interceptors .signalWorkflow clientReject (service.signal request)
+  signalWithStart := fun request =>
+    invoke interceptors .signalWithStartWorkflow clientReject
+      (service.signalWithStart request)
+  listWorkflowExecutions := fun cancellation request =>
+    invoke interceptors .listWorkflowExecutions clientReject
+      (service.listWorkflowExecutions cancellation request)
+  countWorkflowExecutions := fun cancellation request =>
+    invoke interceptors .countWorkflowExecutions clientReject
+      (service.countWorkflowExecutions cancellation request)
+  createSchedule := fun cancellation request =>
+    invoke interceptors .createSchedule clientReject
+      (service.createSchedule cancellation request)
+  describeSchedule := fun cancellation request =>
+    invoke interceptors .describeSchedule clientReject
+      (service.describeSchedule cancellation request)
+  updateSchedule := fun cancellation request =>
+    invoke interceptors .updateSchedule clientReject
+      (service.updateSchedule cancellation request)
+  patchSchedule := fun cancellation request =>
+    invoke interceptors .patchSchedule clientReject
+      (service.patchSchedule cancellation request)
+  deleteSchedule := fun cancellation request =>
+    invoke interceptors .deleteSchedule clientReject
+      (service.deleteSchedule cancellation request)
+  listSchedules := fun cancellation request =>
+    invoke interceptors .listSchedules clientReject
+      (service.listSchedules cancellation request)
+  listScheduleMatchingTimes := fun cancellation request =>
+    invoke interceptors .listScheduleMatchingTimes clientReject
+      (service.listScheduleMatchingTimes cancellation request)
+  countSchedules := fun cancellation request =>
+    invoke interceptors .countSchedules clientReject
+      (service.countSchedules cancellation request)
+  query := fun cancellation request =>
+    invoke interceptors .queryWorkflow clientReject
+      (service.query cancellation request)
+  updateWorkflowExecution := fun cancellation request =>
+    invoke interceptors .updateWorkflow updateReject
+      (service.updateWorkflowExecution cancellation request)
+  executeUpdateWithStart := fun cancellation request =>
+    invoke interceptors .updateWithStartWorkflow updateWithStartReject
+      (service.executeUpdateWithStart cancellation request)
+  pollWorkflowExecutionUpdate := fun cancellation request =>
+    invoke interceptors .pollWorkflowUpdate updateReject
+      (service.pollWorkflowExecutionUpdate cancellation request)
+  getClosePage := fun cancellation request =>
+    invoke interceptors .getWorkflowClosePage clientReject
+      (service.getClosePage cancellation request)
+}
+
+end Temporal.ClientInterceptor

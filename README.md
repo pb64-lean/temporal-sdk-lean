@@ -75,6 +75,12 @@ RPCs or replaying it across a possible Workflow lifecycle boundary.
 Visibility callers can fetch one canonical page directly or
 use the bounded collector; opaque continuation tokens are preserved exactly,
 and grouped Count responses retain their canonical Payload values.
+Client construction accepts ordered `ClientInterceptor.Interceptor` values.
+They wrap the complete WorkflowService capability used by Workflow and
+Schedule handles, visibility pagination, Update polling, reconciliation, and
+generation-pinned exact Starts. Before-hooks nest in declaration order and may
+reject before transport ownership; after-hooks unwind in reverse order and are
+failure-isolated so an observability sink cannot replace an existing SDK result.
 Schedule clients can create, describe, conflict-token-fenced update, pause,
 unpause, trigger, backfill, delete, and list durable Schedules. Handles retain
 the configured namespace and client identity, every mutation receives one

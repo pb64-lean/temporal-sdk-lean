@@ -19,6 +19,7 @@ import Temporal.Payloads
 import Temporal.Client.WorkflowClient
 import Temporal.Client.WorkflowHandle
 import Temporal.Client.ExactStart
+import Temporal.Client.Interceptor
 import Temporal.Client.Client
 import Temporal.Client.Connection
 import Temporal.Worker.Client
