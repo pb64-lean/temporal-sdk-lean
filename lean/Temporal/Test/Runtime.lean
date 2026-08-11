@@ -335,7 +335,7 @@ private def runtime
       none)
     (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
     (plugins : Array Temporal.Worker.Runtime.Plugin := #[])
-    (storageDriverTypes : Array String := #[]) :
+    (externalStorage : Option Temporal.ExternalStorage.Config := none) :
     WorkerRuntime :=
   Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "queue-1" "worker-1" handlers effects maxConcurrentActivities
@@ -353,7 +353,7 @@ private def runtime
     (workflowSlotSupplier := workflowSlotSupplier)
     (tuner := tuner)
     (plugins := plugins)
-    (storageDriverTypes := storageDriverTypes)
+    (externalStorage := externalStorage)
 
 private partial def waitForActivityOwnership
     (owner : Temporal.Worker.Runtime.Owner)
@@ -717,17 +717,6 @@ private def testWorkerPluginValidationPrecedesPolling : IO Unit := do
         "invalid plugin version changed failure classification"
   expect ((← polls.get) == 0 && (← events.get).isEmpty)
     "invalid plugin version performed Worker effects"
-  let invalidDrivers := runtime (pluginTestService polls) activityOnly
-    (storageDriverTypes := #["MemoryDriver", "MemoryDriver"])
-  match ← invalidDrivers.start with
-  | .ok owner =>
-      discard <| owner.close
-      fail "Worker accepted duplicate storage driver types"
-  | .error error =>
-      expect (error.phase == .configuration)
-        "duplicate storage driver types changed failure classification"
-  expect ((← polls.get) == 0 && (← events.get).isEmpty)
-    "invalid storage driver configuration performed Worker effects"
 
 private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
   let delivered ← IO.mkRef false
@@ -1569,6 +1558,172 @@ private def testAdditionalWorkflowTypeDispatch : IO Unit := do
     "admitted Report workflow was not completed exactly once"
   expect (requests[0]!.task_token == exact.task_token)
     "admitted Report workflow completion changed the opaque task token"
+
+private def testWorkflowExternalStorageBoundaries : IO Unit := do
+  let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityCalls ← IO.mkRef (0 : Nat)
+  let delivered ← IO.mkRef false
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let stored ← IO.mkRef (#[] : Array Temporal.Payloads.Payload)
+  let inputPayload := Temporal.Payloads.stringPayload "external-input"
+  let reference ← match Temporal.ExternalStorage.encodeReference {
+      driver_name := "acme:worker-memory"
+      claim_data := ({} : Std.HashMap String String).insert "key" "input"
+    } 64 with
+    | .ok reference => pure reference
+    | .error error => fail s!"Workflow external reference failed: {repr error}"
+  let externalTask := {
+    workflowTask with
+    history := some { events := #[{
+      event_id := 1
+      event_type := Temporal.Proto.eventWorkflowExecutionStarted
+      attributes := some (.workflow_execution_started_event_attributes {
+        input := some { payloads := #[reference] }
+      })
+    }] }
+  }
+  let pollWorkflow := fun cancellation _ => do
+    if !(← delivered.get) then
+      delivered.set true
+      awaitSignal activityEntered
+      pure (.ok (some externalTask))
+    else
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService pollWorkflow
+    (blockingActivityPoll activityEntered activityExited activityCalls)
+  let completedRequests ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+  let service : Service := {
+    base with
+    completeWorkflowTask := fun request => do
+      completedRequests.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok {})
+  }
+  let driver : Temporal.ExternalStorage.Driver := {
+    name := "acme:worker-memory"
+    type := "MemoryDriver"
+    store := fun _ payloads => do
+      stored.modify (· ++ payloads)
+      pure (.ok <| payloads.mapIdx fun index _ =>
+        ({} : Std.HashMap String String).insert "key" s!"output-{index}")
+    retrieve := fun claims =>
+      if claims.size == 1 && claims[0]!.get? "key" == some "input" then
+        pure (.ok #[inputPayload])
+      else
+        pure (.error "unexpected claim")
+  }
+  let storage ← match Temporal.ExternalStorage.Config.create #[driver]
+      (payloadSizeThreshold := 1) with
+    | .ok storage => pure storage
+    | .error error => fail s!"Workflow external storage config failed: {repr error}"
+  let externalHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    workflow := fun task => do
+      let restored := task.history.bind (·.events[0]?) |>.bind fun event =>
+        match event.attributes with
+        | some (.workflow_execution_started_event_attributes attributes) =>
+            attributes.input.bind (·.payloads[0]?)
+        | _ => none
+      expect (restored.any fun value => value.data == inputPayload.data &&
+          !Temporal.ExternalStorage.isReference value)
+        "Worker handler received an unresolved external payload reference"
+      pure (.ok { commands := #[{
+        command_type := Temporal.Proto.commandCompleteWorkflowExecution
+        attributes := some (.complete_workflow_execution_command_attributes {
+          result := some {
+            payloads := #[Temporal.Payloads.stringPayload "external-output"]
+          }
+        })
+      }] })
+  }
+  let owner ← match ← (runtime service externalHandlers
+      (externalStorage := some storage)).start with
+    | .ok owner => pure owner
+    | .error error => fail s!"external-storage Worker failed to start: {repr error}"
+  awaitSignal settled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"external-storage Worker failed: {repr error}"
+  awaitSignal activityExited
+  let requests ← completedRequests.get
+  expectEq requests.size 1
+    "external-storage Worker did not complete exactly one Workflow Task"
+  let result := requests[0]!.commands[0]?.bind fun command =>
+    match command.attributes with
+    | some (.complete_workflow_execution_command_attributes attributes) =>
+        attributes.result.bind (·.payloads[0]?)
+    | _ => none
+  expect (result.any Temporal.ExternalStorage.isReference)
+    "Worker completion did not replace its result with an external reference"
+  expect ((← stored.get).any fun value =>
+      value.data == (Temporal.Payloads.stringPayload "external-output").data)
+    "Worker storage driver did not receive the encoded Workflow result"
+
+private def testWorkflowExternalStorageFailureClassification : IO Unit := do
+  let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityCalls ← IO.mkRef (0 : Nat)
+  let delivered ← IO.mkRef false
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let failures ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+  let pollWorkflow := fun cancellation _ => do
+    if !(← delivered.get) then
+      delivered.set true
+      awaitSignal activityEntered
+      pure (.ok (some workflowTask))
+    else
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService pollWorkflow
+    (blockingActivityPoll activityEntered activityExited activityCalls)
+  let service : Service := {
+    base with
+    failWorkflowTask := fun request => do
+      failures.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let driver : Temporal.ExternalStorage.Driver := {
+    name := "acme:failing-storage"
+    type := "FailingDriver"
+    store := fun _ _ => pure (.error "storage unavailable")
+    retrieve := fun _ => pure (.ok #[])
+  }
+  let storage ← match Temporal.ExternalStorage.Config.create #[driver]
+      (payloadSizeThreshold := 1) with
+    | .ok storage => pure storage
+    | .error error => fail s!"failing storage config failed: {repr error}"
+  let failingHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    workflow := fun _ => pure (.ok { commands := #[{
+      command_type := Temporal.Proto.commandCompleteWorkflowExecution
+      attributes := some (.complete_workflow_execution_command_attributes {
+        result := some {
+          payloads := #[Temporal.Payloads.stringPayload "cannot-store"]
+        }
+      })
+    }] })
+  }
+  let owner ← match ← (runtime service failingHandlers
+      (externalStorage := some storage)).start with
+    | .ok owner => pure owner
+    | .error error => fail s!"storage-failure Worker failed to start: {repr error}"
+  awaitSignal settled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"storage-failure Worker did not stay healthy: {repr error}"
+  awaitSignal activityExited
+  let requests ← failures.get
+  expect (requests.size == 1 &&
+      requests[0]!.cause == .WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE &&
+      requests[0]!.task_token == workflowTask.task_token)
+    "external storage rejection changed Workflow Task failure classification"
 
 private def testKeyedQueriesReachWorkflowCompletion : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -8850,6 +9005,14 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
         if call == 0 then pure (.ok { commands := #[completeCommand] })
         else pure (.error (.message "expected failure"))
   }
+  let storageConfig ← match Temporal.ExternalStorage.Config.create #[{
+      name := "acme:heartbeat-memory"
+      type := "MemoryDriver"
+      store := fun _ _ => pure (.ok #[])
+      retrieve := fun _ => pure (.ok #[])
+    }] with
+    | .ok config => pure config
+    | .error error => fail s!"heartbeat storage configuration failed: {repr error}"
   let configured := Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "queue-1" "worker-1" workerHandlers
     {
@@ -8892,7 +9055,7 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
     (workerInstanceKey := "instance-1")
     (plugins := #[lifecyclePlugin "heartbeat-plugin" pluginEvents
       (version := "1.2.3")])
-    (storageDriverTypes := #["MemoryDriver"])
+    (externalStorage := some storageConfig)
   let owner ← match ← configured.start with
     | .ok owner => pure owner
     | .error error => fail s!"Worker heartbeat runtime failed to start: {repr error}"
@@ -9604,6 +9767,8 @@ def main : IO Unit := do
   testWorkflowTaskCompletionConfigHasDeterministicDefaults
   testGenerationScopesSdkMetadataCapabilityProbe
   testAdditionalWorkflowTypeDispatch
+  testWorkflowExternalStorageBoundaries
+  testWorkflowExternalStorageFailureClassification
   testKeyedQueriesReachWorkflowCompletion
   testProtocolMessagesReachWorkflowCompletion
   testDurableUpdateProtocolShapesReachWorkflowCompletion

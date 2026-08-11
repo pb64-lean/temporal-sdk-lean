@@ -26,6 +26,7 @@ private def referenceMessageType :=
 
 inductive Error where
   | unsafeDriverName (name : String)
+  | unsafeDriverType (driver type : String)
   | notReference
   | malformedReference (detail : String)
   | invalidStoredSize (size : Nat)
@@ -75,6 +76,8 @@ def create
   for driver in drivers do
     unless Temporal.Identifiers.isSafeNonBlank driver.name do
       throw (.unsafeDriverName driver.name)
+    unless Temporal.Identifiers.isSafeNonBlank driver.type do
+      throw (.unsafeDriverType driver.name driver.type)
     if names.contains driver.name then throw (.duplicateDriverName driver.name)
     names := names.insert driver.name
   let selector ← match selector, drivers with
@@ -85,7 +88,7 @@ def create
   pure { drivers, selector, payloadSizeThreshold }
 
 def driverTypes (config : Config) : Array String :=
-  config.drivers.map (·.type) |>.filter (!·.isEmpty) |>.eraseDups
+  config.drivers.map (·.type) |>.eraseDups
 
 end Config
 

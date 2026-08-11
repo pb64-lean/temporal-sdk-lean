@@ -2,6 +2,8 @@ import Temporal.Activity
 import Temporal.Client.Client
 import Temporal.Identifiers
 import Temporal.Payloads
+import Temporal.ExternalStorage
+import Temporal.ProtoPayloadVisitor
 import Temporal.Worker.Capabilities
 import Temporal.Worker.ActivityRateLimiter
 import Temporal.Worker.Connection
@@ -1237,8 +1239,8 @@ structure Runtime where
   handlers : Handlers
   effects : Effects := {}
   plugins : Array Plugin := #[]
-  /-- Stable type names of external payload-storage drivers used by this Worker. -/
-  storageDriverTypes : Array String := #[]
+  /-- External payload storage applied at Worker task transport boundaries. -/
+  externalStorage : Option Temporal.ExternalStorage.Config := none
   /-- Coherent Worker admission policy; mutually exclusive with loose suppliers. -/
   tuner : Option Temporal.Worker.SlotSupplier.Tuner := none
   maxConcurrentActivities : Nat := 512
@@ -1377,7 +1379,7 @@ def Runtime.ofConnection
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
     (plugins : Array Plugin := #[])
-    (storageDriverTypes : Array String := #[]) :
+    (externalStorage : Option Temporal.ExternalStorage.Config := none) :
     Runtime := {
   service := connection.workerService
   connection := some connection
@@ -1393,7 +1395,7 @@ def Runtime.ofConnection
   handlers
   effects
   plugins
-  storageDriverTypes
+  externalStorage
   tuner
   maxConcurrentActivities
   activitySlotSupplier
@@ -1463,7 +1465,7 @@ def Runtime.createForTest
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
     (plugins : Array Plugin := #[])
-    (storageDriverTypes : Array String := #[]) :
+    (externalStorage : Option Temporal.ExternalStorage.Config := none) :
     Runtime := {
   service
   namespaceIdentity
@@ -1486,7 +1488,7 @@ def Runtime.createForTest
   handlers
   effects
   plugins
-  storageDriverTypes
+  externalStorage
   tuner
   maxConcurrentActivities
   activitySlotSupplier
@@ -3212,6 +3214,81 @@ private def failGenericWorkflowLease
     Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     { «message» := detail }
 
+private def failExternalStorageWorkflowLease
+    (runtime : Runtime) (task : WorkflowTask)
+    (resourceId detail : String) : IO (Except Error Unit) :=
+  failWorkflowLease runtime task resourceId
+    .WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
+    { «message» := Temporal.Payloads.boundedFailureDetail detail }
+
+private def workflowPayloadSchema :
+    Except String Temporal.ProtoPayloadVisitor.Schema :=
+  Temporal.ProtoPayloadVisitor.Schema.create
+    _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«request_response_files»
+  |>.mapError fun error => s!"Temporal API payload schema is invalid: {repr error}"
+
+private def visitWorkflowPayloadBytes
+    (rootMessage : String) (bytes : ByteArray)
+    (visitor : Temporal.ProtoPayloadVisitor.Visitor) :
+    IO (Except String ByteArray) := do
+  let schema ← match workflowPayloadSchema with
+    | .ok schema => pure schema
+    | .error detail => return .error detail
+  match ← Temporal.ProtoPayloadVisitor.visit schema rootMessage bytes visitor with
+  | .ok visited => pure (.ok visited)
+  | .error error => pure (.error s!"Temporal payload traversal failed: {repr error}")
+
+private def retrieveWorkflowTaskPayloads
+    (runtime : Runtime) (task : WorkflowTask) :
+    IO (Except String WorkflowTask) := do
+  let some storage := runtime.externalStorage | return .ok task
+  let encoded ← match
+      _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode task with
+    | .ok encoded => pure encoded
+    | .error error => return .error s!"could not encode Workflow Task for external retrieval: {error}"
+  let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
+    match ← Temporal.ExternalStorage.retrieve storage payloads with
+    | .ok restored => pure (.ok restored)
+    | .error error => pure (.error s!"external payload retrieval failed: {repr error}")
+  let visited ← match ← visitWorkflowPayloadBytes
+      "temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse"
+      encoded visitor with
+    | .ok visited => pure visited
+    | .error detail => return .error detail
+  pure <| _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.decode
+    visited |>.mapError fun error =>
+      s!"could not decode externally restored Workflow Task: {error}"
+
+private def storeWorkflowCompletionPayloads
+    (runtime : Runtime) (task : WorkflowTask)
+    (request : _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) :
+    IO (Except String
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) := do
+  let some storage := runtime.externalStorage | return .ok request
+  let encoded ← match
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode request with
+    | .ok encoded => pure encoded
+    | .error error => return .error s!"could not encode Workflow completion for external storage: {error}"
+  let context : Temporal.ExternalStorage.StoreContext := {
+    temporalNamespace := runtime.temporalNamespace
+    workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
+    runId := task.workflow_execution.map (·.run_id) |>.getD ""
+    operation := "workflow-task-completion"
+  }
+  let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
+    match ← Temporal.ExternalStorage.store storage context payloads with
+    | .ok stored => pure (.ok stored)
+    | .error error => pure (.error s!"external payload storage failed: {repr error}")
+  let visited ← match ← visitWorkflowPayloadBytes
+      "temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest"
+      encoded visitor with
+    | .ok visited => pure visited
+    | .error detail => return .error detail
+  pure <|
+    _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode
+      visited |>.mapError fun error =>
+        s!"could not decode externally stored Workflow completion: {error}"
+
 private def legacyQueryFailureMessage
     (detail : String) (failure : Failure) : String :=
   let detail := Temporal.Payloads.boundedFailureDetail detail
@@ -3481,6 +3558,7 @@ private inductive WorkflowCompletionError where
   | delivery (error : Error)
   /-- Completion preflight or delivery proved the original token safe to settle. -/
   | safeToSettle (error : Error)
+  | externalStorage (detail : String)
   | intermediateResponse
       (response :
         _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse)
@@ -3557,6 +3635,9 @@ private def completeWorkflowLease
     versioning_behavior := effectiveWorkflowVersioningBehavior runtime reply
     deployment_options := runtime.deployment.map (·.options)
   }
+  let request ← match ← storeWorkflowCompletionPayloads runtime task request with
+    | .ok request => pure request
+    | .error detail => return .error (.externalStorage detail)
   let pages ← match Temporal.Worker.WorkflowTaskCompletion.plan
       runtime.workflowTaskCompletionPaginationSupported
       runtime.workflowTaskCompletionMaximumRequestBytes
@@ -4693,6 +4774,12 @@ private def workflowLoopAdmitted
             | .ok () =>
                 return ← continuePoll .clear
             | .error cleanup => return .error cleanup
+      let task ← match ← retrieveWorkflowTaskPayloads runtime task with
+        | .ok task => pure task
+        | .error detail =>
+            match ← failExternalStorageWorkflowLease runtime task resourceId detail with
+            | .ok () => return ← continuePoll .clear
+            | .error cleanup => return .error cleanup
       match validateWorkflowTaskSdkMetadata task with
       | .error failure =>
           match ← failWorkflowHandlerLease runtime task resourceId
@@ -4912,6 +4999,21 @@ private def workflowLoopAdmitted
                     match preparedCleanup with
                     | .error cleanup => pure (.error cleanup)
                     | .ok () => pure (.error error)
+        | .error (.externalStorage detail) =>
+            let reservationCleanup ← releaseEagerActivityReservations
+              activities eagerCompletion.reservations
+            let preparedCleanup ← dropPrepared runtime prepared true
+            let taskSettlement ←
+              failExternalStorageWorkflowLease runtime task resourceId detail
+            match taskSettlement with
+            | .error cleanup => pure (.error cleanup)
+            | .ok () =>
+                match reservationCleanup with
+                | .error cleanup => pure (.error cleanup)
+                | .ok () =>
+                    match preparedCleanup with
+                    | .error cleanup => pure (.error cleanup)
+                    | .ok () => continuePoll .clear
         | .error (.intermediateResponse response) =>
             -- A nonterminal acknowledgement must be empty. If a peer
             -- transfers either token kind anyway, settle every transferred
@@ -5727,7 +5829,7 @@ private def workerHeartbeat
       name := plugin.name
       version := plugin.version
     }
-    drivers := runtime.storageDriverTypes.map fun driverType => {
+    drivers := runtime.externalStorage.map (·.driverTypes) |>.getD #[] |>.map fun driverType => {
       type := driverType
     }
     environment := some {
@@ -7110,11 +7212,6 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
       names.eraseDups.size != names.size then
     return .error (.localFailure .configuration
       "Temporal Worker plugin names or versions are invalid, or names are duplicated")
-  if runtime.storageDriverTypes.any
-        (fun driverType => !Temporal.Identifiers.isSafeNonBlank driverType) ||
-      runtime.storageDriverTypes.eraseDups.size != runtime.storageDriverTypes.size then
-    return .error (.localFailure .configuration
-      "Temporal Worker storage driver types are invalid or duplicated")
   let runtime ← if runtime.workerInstanceKey.isEmpty then
       try
         pure { runtime with

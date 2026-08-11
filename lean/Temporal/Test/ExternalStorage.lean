@@ -122,6 +122,9 @@ def run : IO Unit := do
       name := "acme:memory-2" }] with
   | .error .selectorRequired => pure ()
   | _ => fail "multiple storage drivers were accepted without a selector"
+  match Temporal.ExternalStorage.Config.create #[{ driver with type := "\n" }] with
+  | .error (.unsafeDriverType "acme:memory" "\n") => pure ()
+  | _ => fail "unsafe storage driver type was accepted"
   let unregistered ← match Temporal.ExternalStorage.Config.create #[driver]
       (some fun _ _ => pure (some "missing")) (payloadSizeThreshold := 1) with
     | .ok config => pure config
