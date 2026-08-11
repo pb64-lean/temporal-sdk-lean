@@ -1299,6 +1299,8 @@ structure Runtime where
   private activityTaskMetrics : Option TaskMetrics := none
   /-- Process-lifetime Workflow throughput shared across connection generations. -/
   private workflowTaskMetrics : Option TaskMetrics := none
+  /-- Process-lifetime Nexus throughput shared across connection generations. -/
+  private nexusTaskMetrics : Option TaskMetrics := none
   /-- One admission owner shared by every Workflow poller in this generation. -/
   private localActivityAdmission : Option
     Temporal.Worker.LocalActivityAdmission.Admission := none
@@ -5198,6 +5200,14 @@ private def reportNexusSettlementFailure
   runtime.effects.reportAbandonedNexusSettlement
     s!"Temporal Nexus {kind} settlement was rejected: {repr error}"
 
+private def settleNexusTask
+    (runtime : Runtime) (failed : Bool)
+    (action : IO (Except ClientError Unit)) : IO (Except ClientError Unit) := do
+  match runtime.nexusTaskMetrics with
+  | some metrics => metrics.record failed
+  | none => pure ()
+  action
+
 private def releaseNexusSlot
     (issued : IO.Ref Nat) (lease : Temporal.Worker.SlotSupplier.Lease) :
     IO Unit := do
@@ -5344,7 +5354,7 @@ private partial def nexusLoop
                 .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE)))
             match dispatched with
             | .ok response =>
-                runtime.service.completeNexusTask {
+                settleNexusTask runtime false <| runtime.service.completeNexusTask {
                   «namespace» := runtime.temporalNamespace
                   identity := runtime.identity
                   task_token := task.task_token
@@ -5352,14 +5362,14 @@ private partial def nexusLoop
                   poller_group_id := task.poller_group_id
                 }
             | .error error =>
-                runtime.service.failNexusTask {
+                settleNexusTask runtime true <| runtime.service.failNexusTask {
                   «namespace» := runtime.temporalNamespace
                   identity := runtime.identity
                   task_token := task.task_token
                   failure := some (nexusDispatchFailure error)
                   poller_group_id := task.poller_group_id
                 }
-        | none, _ => runtime.service.failNexusTask {
+        | none, _ => settleNexusTask runtime true <| runtime.service.failNexusTask {
             «namespace» := runtime.temporalNamespace
             identity := runtime.identity
             task_token := task.task_token
@@ -5367,7 +5377,7 @@ private partial def nexusLoop
               "Temporal returned a Nexus task without a request")
             poller_group_id := task.poller_group_id
           }
-        | _, none => runtime.service.failNexusTask {
+        | _, none => settleNexusTask runtime true <| runtime.service.failNexusTask {
             «namespace» := runtime.temporalNamespace
             identity := runtime.identity
             task_token := task.task_token
@@ -5572,6 +5582,9 @@ private def workerHeartbeat
   let workflowTaskMetrics ← match runtime.workflowTaskMetrics with
     | none => pure {}
     | some metrics => metrics.heartbeat
+  let nexusTaskMetrics ← match runtime.nexusTaskMetrics with
+    | none => pure {}
+    | some metrics => metrics.heartbeat
   let workflowPollers ← pollerCount (normalWorkflowPollerCount runtime)
     runtime.workflowPollerScaling
   let workflowUsed ← match runtime.workflowSlotsIssued with
@@ -5667,6 +5680,11 @@ private def workerHeartbeat
       current_used_slots := boundedInt32 nexusUsed
       slot_supplier_kind := runtime.nexusSlotSupplier.map (·.kind) |>.getD
         "Fixed"
+      total_processed_tasks := boundedInt32 nexusTaskMetrics.totalProcessed
+      total_failed_tasks := boundedInt32 nexusTaskMetrics.totalFailed
+      last_interval_processed_tasks :=
+        boundedInt32 nexusTaskMetrics.intervalProcessed
+      last_interval_failure_tasks := boundedInt32 nexusTaskMetrics.intervalFailed
     }
     workflow_poller_info := some {
       current_pollers := boundedInt32 workflowPollers
@@ -7135,6 +7153,16 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
         catch _ =>
           return .error (.localFailure .supervisor
             "could not allocate Temporal Workflow task metrics")
+  let runtime ← match runtime.nexusTaskMetrics with
+    | some _ => pure runtime
+    | none =>
+        try
+          pure { runtime with nexusTaskMetrics := some {
+            state := ← IO.mkRef {}
+          } }
+        catch _ =>
+          return .error (.localFailure .supervisor
+            "could not allocate Temporal Nexus task metrics")
   let owner ← match ← runtime.startBase with
     | .ok owner => pure owner
     | .error error => return .error error

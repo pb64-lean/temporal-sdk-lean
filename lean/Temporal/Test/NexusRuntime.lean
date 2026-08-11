@@ -60,6 +60,10 @@ private def testRuntimeDispatchAndSettlement : IO Unit := do
     (#[] : Array Temporal.WorkerClient.CompleteNexusRequest)
   let failed ← IO.mkRef
     (#[] : Array Temporal.WorkerClient.FailNexusRequest)
+  let heartbeats ← IO.mkRef
+    (#[] : Array Temporal.WorkerClient.RecordWorkerHeartbeatRequest)
+  let shutdownRequest ← IO.mkRef
+    (none : Option Temporal.WorkerClient.ShutdownWorkerRequest)
   let reservations ← IO.mkRef
     (#[] : Array Temporal.Worker.SlotSupplier.ReservationContext)
   let used ← IO.mkRef
@@ -131,11 +135,20 @@ private def testRuntimeDispatchAndSettlement : IO Unit := do
       if (← completed.get).size + (← failed.get).size == 3 then
         settled.resolve (some ())
       pure (.ok ())
+    recordWorkerHeartbeat := fun _ request => do
+      heartbeats.modify (·.push request)
+      pure (.ok ())
+    shutdownWorker := fun request => do
+      shutdownRequest.set (some request)
+      pure (.ok ())
   }
   let runtime := Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "nexus-queue" "worker-1"
     (Temporal.Worker.Runtime.Handlers.ofNexusRegistry registry)
     (nexusSlotSupplier := some supplier)
+    (workerHeartbeatsSupported := true)
+    (workerHeartbeatIntervalMilliseconds := 1)
+    (workerInstanceKey := "worker-1")
   let owner ← match ← runtime.start with
     | .ok owner => pure owner
     | .error error => fail s!"Nexus runtime failed to start: {repr error}"
@@ -156,6 +169,22 @@ private def testRuntimeDispatchAndSettlement : IO Unit := do
   let failedRequests ← failed.get
   expect (completedRequests.size == 2 && failedRequests.size == 1)
     "Nexus runtime chose incorrect terminal RPCs"
+  let some shutdown := ← shutdownRequest.get
+    | fail "Nexus runtime omitted its final Worker heartbeat"
+  let some finalHeartbeat := shutdown.worker_heartbeat
+    | fail "Nexus shutdown omitted Worker heartbeat state"
+  expect (finalHeartbeat.nexus_task_slots_info.any fun slots =>
+      slots.total_processed_tasks == 3 && slots.total_failed_tasks == 1)
+    "Nexus heartbeat omitted cumulative task throughput"
+  let periodicSlots := (← heartbeats.get).flatMap fun request =>
+    request.worker_heartbeat.filterMap (·.nexus_task_slots_info)
+  let intervalSlots := periodicSlots.push
+    (finalHeartbeat.nexus_task_slots_info.getD {})
+  expect (intervalSlots.foldl (init := 0)
+        (fun total slots => total + slots.last_interval_processed_tasks) == 3 &&
+      intervalSlots.foldl (init := 0)
+        (fun total slots => total + slots.last_interval_failure_tasks) == 1)
+    "Nexus heartbeat interval throughput was lost or duplicated"
   for request in completedRequests do
     expect (request.poller_group_id == "nexus-group" &&
         request.«namespace» == "default" && request.identity == "worker-1")
