@@ -150,7 +150,8 @@ private def assertIntermediateShape
       page.identity == original.identity &&
       page.«namespace» == original.«namespace» &&
       page.resource_id == original.resource_id &&
-      page.worker_instance_key == original.worker_instance_key)
+      page.worker_instance_key == original.worker_instance_key &&
+      page.worker_control_task_queue == original.worker_control_task_queue)
     "intermediate page changed its routing envelope"
   let expected : Request := {
     task_token := original.task_token
@@ -164,6 +165,7 @@ private def assertIntermediateShape
     versioning_behavior := original.versioning_behavior
     deployment_options := original.deployment_options
     worker_instance_key := original.worker_instance_key
+    worker_control_task_queue := original.worker_control_task_queue
     page_number := Int32.ofInt (Int.ofNat number)
     intermediate_page := true
   }

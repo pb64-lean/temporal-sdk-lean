@@ -3443,6 +3443,7 @@ private def completeWorkflowLease
     messages := reply.messages
     identity := runtime.identity
     worker_instance_key := runtime.workerInstanceKey
+    worker_control_task_queue := workerControlTaskQueue runtime
     sticky_attributes :=
       if advertiseSticky then
         runtime.sticky.map fun sticky => {

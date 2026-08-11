@@ -9316,6 +9316,9 @@ private def runWorkerCommandCapabilityCase (supported : Bool) : IO Unit := do
   let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let workflowExited : IO.Promise (Option Unit) ← IO.Promise.new
   let workflowCalls ← IO.mkRef (0 : Nat)
+  let workflowCompleted : IO.Promise (Option Unit) ← IO.Promise.new
+  let workflowCompletion ← IO.mkRef
+    (none : Option Temporal.WorkerClient.CompleteWorkflowRequest)
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
   let activityCalls ← IO.mkRef (0 : Nat)
@@ -9331,14 +9334,24 @@ private def runWorkerCommandCapabilityCase (supported : Bool) : IO Unit := do
   let base := baseService
     (fun cancellation request => do
       workflowRequest.set (some request)
-      blockingWorkflowPoll workflowEntered workflowExited workflowCalls
-        cancellation request)
+      let call ← workflowCalls.modifyGet fun count => (count, count + 1)
+      if call == 0 then
+        pure (.ok (some workflowTask))
+      else
+        workflowEntered.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        workflowExited.resolve (some ())
+        pure (.error cancelled))
     (fun cancellation request => do
       activityRequest.set (some request)
       (blockingActivityPoll activityEntered activityExited activityCalls)
         cancellation request)
   let service : Service := {
     base with
+    completeWorkflowTask := fun request => do
+      workflowCompletion.set (some request)
+      workflowCompleted.resolve (some ())
+      pure (.ok {})
     pollNexusTask := fun cancellation request => do
       nexusCalls.modify (· + 1)
       nexusRequest.set (some request)
@@ -9360,6 +9373,7 @@ private def runWorkerCommandCapabilityCase (supported : Bool) : IO Unit := do
       fail s!"Worker Command capability poller failed readiness: {repr error}"
   awaitSignal workflowEntered
   awaitSignal activityEntered
+  awaitSignal workflowCompleted
   let some workflowPoll := ← workflowRequest.get
     | fail "the main Workflow poll request was not captured"
   let some mainPoll := ← activityRequest.get
@@ -9373,6 +9387,10 @@ private def runWorkerCommandCapabilityCase (supported : Bool) : IO Unit := do
     "the Worker Command capability changed Workflow control routing"
   expectEq mainPoll.worker_control_task_queue expectedControlQueue
     "the Worker Command capability changed Activity control routing"
+  let some completion := ← workflowCompletion.get
+    | fail "the Workflow completion request was not captured"
+  expectEq completion.worker_control_task_queue expectedControlQueue
+    "the Worker Command capability changed Workflow completion control routing"
   if supported then
     awaitSignal nexusEntered
     let some request := ← nexusRequest.get

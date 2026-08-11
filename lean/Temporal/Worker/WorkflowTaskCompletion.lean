@@ -101,6 +101,7 @@ private def intermediatePage
   versioning_behavior := request.versioning_behavior
   deployment_options := request.deployment_options
   worker_instance_key := request.worker_instance_key
+  worker_control_task_queue := request.worker_control_task_queue
   page_number := pageNumber number
   intermediate_page := true
 }
