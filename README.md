@@ -42,8 +42,13 @@ exact reconciled run while lifecycle calls use the service's current-run selecto
 cancellation, and termination also carry the immutable first-run fence.
 Explicitly acquired handles remain exact-run capabilities. The service has no
 first-run fence on Signal, Query, or Describe, so their current-run selector has
-the canonical Workflow-ID reuse race. `Temporal.Client.Connection` acquires and
-exactly owns the
+the canonical Workflow-ID reuse race. Callers that know only a Workflow ID can
+use `getCurrentWorkflowHandle` (or its `DataConverter` variant): one validated
+Describe resolves the current execution and first-run fence, result and History
+traversal stay anchored to that exact resolved run, and later lifecycle calls
+use the same current-chain routing as a Start-derived handle. No Start or
+request-ID generation occurs during acquisition.
+`Temporal.Client.Connection` acquires and exactly owns the
 single reconnecting transport beneath an ordinary high-level Client, including
 the initial namespace-identity probe and compensating cleanup if that probe
 fails. Typed Start options carry execution/run/task timeouts, retry

@@ -1524,6 +1524,62 @@ def getWorkflowHandleWithConverter
   pure <| Temporal.WorkflowHandle.Handle.ofServiceWithConverter
     client.service identity resultConverter client.config.identity
 
+private def currentWorkflowDescription
+    (client : Client) (workflowId : String) :
+    IO (Except Error Temporal.WorkflowClient.Description) := do
+  match Config.validateField .workflowId workflowId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match ← client.service.describeDetailed {
+      «namespace» := client.config.temporalNamespace
+      execution := some { workflow_id := workflowId }
+    } with
+  | .ok description => pure (.ok description)
+  | .error error => pure (.error (.handle (.client error)))
+
+/--
+Resolve the server-selected current run for a Workflow ID and acquire a typed
+chain handle. One validated Describe RPC anchors result and History traversal
+to the returned exact run; lifecycle calls retain current-run routing and the
+returned immutable first-run mutation fence.
+-/
+def getCurrentWorkflowHandle
+    (client : Client)
+    (workflowId : String)
+    (resultCodec : Temporal.Payloads.Codec Result) :
+    IO (Except Error (Temporal.WorkflowHandle.Handle Result)) := do
+  let description ← match ← client.currentWorkflowDescription workflowId with
+    | .ok description => pure description
+    | .error error => return .error error
+  let identity ← match Temporal.WorkflowHandle.Identity.ofExecution
+      client.config.temporalNamespace description.execution with
+    | .ok identity => pure identity
+    | .error error => return .error (.handle error)
+  match Temporal.WorkflowHandle.Handle.ofServiceForChain
+      client.service identity description.firstRunId resultCodec
+      client.config.identity with
+  | .ok handle => pure (.ok handle)
+  | .error error => pure (.error (.handle error))
+
+/-- Acquire a current-chain handle using a fallible payload-codec pipeline. -/
+def getCurrentWorkflowHandleWithConverter
+    (client : Client)
+    (workflowId : String)
+    (resultConverter : Temporal.PayloadCodec.DataConverter Result) :
+    IO (Except Error (Temporal.WorkflowHandle.Handle Result)) := do
+  let description ← match ← client.currentWorkflowDescription workflowId with
+    | .ok description => pure description
+    | .error error => return .error error
+  let identity ← match Temporal.WorkflowHandle.Identity.ofExecution
+      client.config.temporalNamespace description.execution with
+    | .ok identity => pure identity
+    | .error error => return .error (.handle error)
+  match Temporal.WorkflowHandle.Handle.ofServiceForChainWithConverter
+      client.service identity description.firstRunId resultConverter
+      client.config.identity with
+  | .ok handle => pure (.ok handle)
+  | .error error => pure (.error (.handle error))
+
 private def visibilityPageSize
     (pageSize : Nat) : Except Error Int32 := do
   if maximumWorkflowListPageSize < pageSize then

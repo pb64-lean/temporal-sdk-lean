@@ -301,6 +301,7 @@ private structure Captured where
   closeCancellations : Array Temporal.Cancellation := #[]
   signals : Array Temporal.WorkflowClient.SignalRequest := #[]
   cancelRequests : Array Temporal.WorkflowClient.CancelRequest := #[]
+  descriptions : Array Temporal.WorkflowClient.DescribeRequest := #[]
 
 private structure Harness where
   captured : IO.Ref Captured
@@ -315,6 +316,8 @@ private structure Harness where
     (List (Except Temporal.WorkflowClient.UpdateError
       Temporal.WorkflowClient.UpdateObservation))
   closePages : IO.Ref (List Temporal.WorkflowClient.ClosePage)
+  descriptionResults : IO.Ref
+    (List (Except ClientError Temporal.WorkflowClient.Description))
 
 private def Harness.service (harness : Harness) : Service := {
   start := fun request => do
@@ -326,6 +329,14 @@ private def Harness.service (harness : Harness) : Service := {
         harness.startResults.set rest
         pure result
   describe := fun _ => fail "unexpected Describe RPC"
+  describeDetailed := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with descriptions := captured.descriptions.push request }
+    match ← harness.descriptionResults.get with
+    | [] => fail "fake service ran out of detailed Describe results"
+    | result :: rest =>
+        harness.descriptionResults.set rest
+        pure result
   requestCancel := fun request => do
     harness.captured.modify fun captured =>
       { captured with
@@ -399,7 +410,10 @@ private def harness
         Temporal.WorkflowClient.UpdateWithStartOutcome) := [])
     (pollUpdateResults :
       List (Except Temporal.WorkflowClient.UpdateError
-        Temporal.WorkflowClient.UpdateObservation) := []) : IO Harness := do
+        Temporal.WorkflowClient.UpdateObservation) := [])
+    (descriptionResults :
+      List (Except ClientError Temporal.WorkflowClient.Description) := []) :
+    IO Harness := do
   pure {
     captured := ← IO.mkRef {}
     startResults := ← IO.mkRef startResults
@@ -407,6 +421,7 @@ private def harness
     updateWithStartResults := ← IO.mkRef updateWithStartResults
     pollUpdateResults := ← IO.mkRef pollUpdateResults
     closePages := ← IO.mkRef closePages
+    descriptionResults := ← IO.mkRef descriptionResults
   }
 
 private structure GeneratorHarness where
@@ -1921,6 +1936,110 @@ private def testExistingHandle : IO Unit := do
       captured.starts.isEmpty)
     "existing handle construction invoked Start effects"
 
+private def testCurrentWorkflowHandle : IO Unit := do
+  let h ← harness [] [{
+    event := some (.completed {
+      result := resultCodec.encode { summary := "current-result" }
+      workflowTaskCompletedEventId := 0
+      newExecutionRunId := ""
+    })
+    nextPageToken := ByteArray.empty
+  }] [] [] [] [
+    .ok {
+      execution := {
+        workflowId := "workflow-current"
+        runId := "run-current"
+      }
+      firstRunId := "run-first"
+      status := Temporal.Proto.workflowExecutionStatusRunning.toInt32
+    },
+    .ok {
+      execution := {
+        workflowId := "workflow-current"
+        runId := "run-current"
+      }
+      firstRunId := "run-first"
+      status := Temporal.Proto.workflowExecutionStatusRunning.toInt32
+    },
+  ]
+  let ids ← generator ["unused"]
+  let sleeps ← IO.mkRef 0
+  let client ← makeClient h ids (effects sleeps)
+  let handle ← match ← client.getCurrentWorkflowHandle
+      "workflow-current" resultCodec with
+    | .ok handle => pure handle
+    | .error error => fail s!"current Workflow handle failed: {repr error}"
+  expect (handle.identity.workflowId == "workflow-current" &&
+      handle.identity.runId == "run-current")
+    "current Workflow handle lost its resolved exact identity"
+  match ← handle.signal "poke" "current-signal"
+      { summary := "payload" } resultCodec with
+  | .ok () => pure ()
+  | .error error => fail s!"current Workflow handle Signal failed: {repr error}"
+  match ← handle.requestCancel "current-cancel" "cancel current" with
+  | .ok () => pure ()
+  | .error error => fail s!"current Workflow handle cancellation failed: {repr error}"
+  match ← handle.result (← Temporal.Cancellation.create) with
+  | .ok (.completed { summary := "current-result" }) => pure ()
+  | .ok _ => fail "current Workflow handle returned the wrong result"
+  | .error error => fail s!"current Workflow handle result failed: {repr error}"
+
+  let converterHandle ← match ← client.getCurrentWorkflowHandleWithConverter
+      "workflow-current" { payloadConverter := resultCodec } with
+    | .ok handle => pure handle
+    | .error error => fail s!"current converter handle failed: {repr error}"
+  expect (converterHandle.identity.runId == "run-current")
+    "current converter handle lost the resolved run"
+
+  let captured ← h.captured.get
+  expect (captured.descriptions.size == 2 &&
+      captured.descriptions.all fun request =>
+        request.«namespace» == "payments" &&
+          request.execution.any fun execution =>
+            execution.workflow_id == "workflow-current" &&
+              execution.run_id.isEmpty)
+    "current handle acquisition changed its Describe selector"
+  let some signal := captured.signals[0]?
+    | fail "current handle Signal was not captured"
+  expect (signal.workflow_execution.any fun execution =>
+      execution.workflow_id == "workflow-current" && execution.run_id.isEmpty)
+    "current handle lifecycle call did not retain current-run routing"
+  let some cancel := captured.cancelRequests[0]?
+    | fail "current handle cancellation was not captured"
+  expect (cancel.workflow_execution.any (·.run_id.isEmpty) &&
+      cancel.first_execution_run_id == "run-first")
+    "current handle mutation lost current routing or first-run fencing"
+  let some history := captured.closeRequests[0]?
+    | fail "current handle result History was not captured"
+  expect (history.execution.any fun execution =>
+      execution.workflow_id == "workflow-current" &&
+        execution.run_id == "run-current")
+    "current handle result was not anchored to the resolved exact run"
+  expect ((← ids.calls.get) == 0 && (← sleeps.get) == 0 &&
+      captured.starts.isEmpty)
+    "current handle acquisition invoked Start effects"
+
+  let invalid ← harness []
+  let invalidClient ← makeClient invalid (← generator ["unused"])
+    (effects (← IO.mkRef 0))
+  match ← invalidClient.getCurrentWorkflowHandle " " resultCodec with
+  | .error (.invalidField .workflowId _) => pure ()
+  | .error error => fail s!"invalid current Workflow ID returned {repr error}"
+  | .ok _ => fail "invalid current Workflow ID produced a handle"
+  expect ((← invalid.captured.get).descriptions.isEmpty)
+    "invalid current Workflow ID issued Describe"
+
+  let rejected ← harness [] [] [] [] [] [
+    .error (.transport .channelClosed)
+  ]
+  let rejectedClient ← makeClient rejected (← generator ["unused"])
+    (effects (← IO.mkRef 0))
+  match ← rejectedClient.getCurrentWorkflowHandle
+      "workflow-current" resultCodec with
+  | .error (.handle (.client (.transport .channelClosed))) => pure ()
+  | .error error => fail s!"current Describe error changed: {repr error}"
+  | .ok _ => fail "failed current Describe produced a handle"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -1933,6 +2052,7 @@ def run : IO Unit := do
   testUncertainStartPropagation
   testSignalWithStartErrorCustody
   testExistingHandle
+  testCurrentWorkflowHandle
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade
