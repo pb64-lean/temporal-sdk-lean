@@ -37,6 +37,9 @@ abbrev Link := _root_.temporal.api.common.v1.Link
 abbrev ResetReapplyExcludeType :=
   _root_.temporal.api.enums.v1.ResetReapplyExcludeType
 abbrev PostResetOperation := _root_.temporal.api.workflow.v1.PostResetOperation
+abbrev WorkflowExecutionOptions :=
+  _root_.temporal.api.workflow.v1.WorkflowExecutionOptions
+abbrev UpdateOptionsResponse := Temporal.WorkflowClient.UpdateOptionsResponse
 
 inductive IdentityField where
   | temporalNamespace
@@ -45,6 +48,30 @@ inductive IdentityField where
   | firstExecutionRunId
   | clientIdentity
 deriving BEq, DecidableEq, Repr
+
+/-- Canonical mutable fields of a running Workflow execution. -/
+inductive ExecutionOptionsField where
+  | versioningOverride
+  | priority
+  | timeSkippingConfig
+deriving BEq, DecidableEq, Repr
+
+namespace ExecutionOptionsField
+
+def wirePath : ExecutionOptionsField → String
+  | .versioningOverride => "versioning_override"
+  | .priority => "priority"
+  | .timeSkippingConfig => "time_skipping_config"
+
+end ExecutionOptionsField
+
+/--
+Canonical option values plus the exact fields to set or unset. A selected field
+whose generated option value is absent is explicitly cleared by Temporal.
+-/
+structure ExecutionOptionsUpdate where
+  options : WorkflowExecutionOptions
+  fields : Array ExecutionOptionsField
 
 inductive RequestField where
   | signalName
@@ -85,6 +112,8 @@ inductive Error where
   | runChainCycle (runId : String)
   | currentRunUpdateRequiresExactReference
   | invalidResetEventId (eventId : Int64)
+  | emptyExecutionOptionsUpdate
+  | duplicateExecutionOptionsField (field : ExecutionOptionsField)
   | invalidHistoryPageSize (pageSize : Nat)
   | invalidHistoryPageLimit (maximumPages : Nat)
   | historyPageLimitExceeded (maximumPages : Nat)
@@ -800,6 +829,35 @@ def unpause
     (handle : Handle Result) (requestId : String) (reason : String := "") :
     IO (Except Error Unit) :=
   handle.setPaused false requestId reason
+
+/--
+Update mutable options on this handle's exact or current-chain addressed run.
+The canonical request has neither a request ID nor a first-run fence.
+-/
+def updateExecutionOptions
+    (handle : Handle Result) (update : ExecutionOptionsUpdate) :
+    IO (Except Error UpdateOptionsResponse) := do
+  match handle.validateClientIdentity with
+  | .error error => return .error error
+  | .ok () => pure ()
+  if update.fields.isEmpty then return .error .emptyExecutionOptionsUpdate
+  let mut seen : Array ExecutionOptionsField := #[]
+  for field in update.fields do
+    if seen.contains field then
+      return .error (.duplicateExecutionOptionsField field)
+    seen := seen.push field
+  match ← handle.service.updateOptions {
+      «namespace» := handle.identity.temporalNamespace
+      workflow_execution := some {
+        workflow_id := handle.identity.workflowId
+        run_id := handle.operationRunId.getD ""
+      }
+      workflow_execution_options := some update.options
+      update_mask := some { paths := update.fields.map (·.wirePath) }
+      identity := handle.clientIdentity
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.client error))
 
 /--
 Describe this handle's exact run or the Workflow ID's server-selected current

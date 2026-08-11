@@ -80,6 +80,7 @@ private structure Captured where
   deletes : Array Temporal.WorkflowClient.DeleteRequest := #[]
   pauses : Array Temporal.WorkflowClient.PauseRequest := #[]
   unpauses : Array Temporal.WorkflowClient.UnpauseRequest := #[]
+  optionUpdates : Array Temporal.WorkflowClient.UpdateOptionsRequest := #[]
   descriptions : Array Temporal.WorkflowClient.DescribeRequest := #[]
   queries : Array Temporal.WorkflowClient.QueryRequest := #[]
   queryCancellations : Array Temporal.Cancellation := #[]
@@ -137,6 +138,13 @@ private def Harness.service (harness : Harness) :
     harness.captured.modify fun captured =>
       { captured with unpauses := captured.unpauses.push request }
     pure (.ok ())
+  updateOptions := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with optionUpdates := captured.optionUpdates.push request }
+    pure (.ok {
+      workflow_execution_options := request.workflow_execution_options
+      update_time := some { seconds := 123 }
+    })
   query := fun cancellation request => do
     harness.captured.modify fun captured => {
       captured with
@@ -781,6 +789,14 @@ private def testLifecycleRequests : IO Unit := do
   match ← handle.unpause "unpause-request" "maintenance complete" with
   | .ok () => pure ()
   | .error error => fail s!"unpause failed: {repr error}"
+  let updatedOptions ← match ← handle.updateExecutionOptions {
+      options := { priority := some { priority_key := 7 } }
+      fields := #[.priority, .versioningOverride]
+    } with
+    | .ok response => pure response
+    | .error error => fail s!"options update failed: {repr error}"
+  expect (updatedOptions.update_time.any (·.seconds == 123))
+    "options update response lost canonical update time"
   let description ← match ← handle.describe with
     | .ok description => pure description
     | .error error => fail s!"exact Describe failed: {repr error}"
@@ -794,6 +810,7 @@ private def testLifecycleRequests : IO Unit := do
       captured.terminations.size == 2 && captured.resets.size == 1 &&
       captured.deletes.size == 1 &&
       captured.pauses.size == 1 && captured.unpauses.size == 1 &&
+      captured.optionUpdates.size == 1 &&
       captured.descriptions.size == 1)
     "lifecycle conveniences issued the wrong RPC counts"
   let signal := captured.signals[0]!
@@ -873,6 +890,17 @@ private def testLifecycleRequests : IO Unit := do
       captured.unpauses[0]!.request_id == "unpause-request" &&
       captured.unpauses[0]!.reason == "maintenance complete")
     "Unpause changed exact routing or idempotency fields"
+  let optionsUpdate := captured.optionUpdates[0]!
+  expect (optionsUpdate.workflow_execution.any fun execution =>
+      execution.workflow_id == "workflow-1" && execution.run_id == "run-1")
+    "options update changed exact handle routing"
+  expect (optionsUpdate.update_mask.any fun mask =>
+      mask.paths == #["priority", "versioning_override"])
+    "typed options fields changed canonical FieldMask paths"
+  expect (optionsUpdate.workflow_execution_options.any fun options =>
+      options.priority.any (·.priority_key == 7) &&
+        options.versioning_override.isNone)
+    "options update changed generated values or explicit unset"
 
 private def testCurrentChainLifecycleRequests : IO Unit := do
   let h ← harness [completedPage "chain-result"] [
@@ -908,6 +936,12 @@ private def testCurrentChainLifecycleRequests : IO Unit := do
   match ← handle.unpause "unpause-current" with
   | .ok () => pure ()
   | .error error => fail s!"current-chain unpause failed: {repr error}"
+  match ← handle.updateExecutionOptions {
+      options := { time_skipping_config := some {} }
+      fields := #[.timeSkippingConfig]
+    } with
+  | .ok _ => pure ()
+  | .error error => fail s!"current-chain options update failed: {repr error}"
   match ← handle.describe with
   | .ok _ => pure ()
   | .error error => fail s!"current-chain Describe failed: {repr error}"
@@ -935,6 +969,9 @@ private def testCurrentChainLifecycleRequests : IO Unit := do
       captured.pauses[0]!.run_id.isEmpty &&
       captured.unpauses[0]!.run_id.isEmpty)
     "chain-aware pause/unpause lost current-run routing"
+  expect (captured.optionUpdates[0]!.workflow_execution.any
+      (·.run_id.isEmpty))
+    "chain-aware options update lost current-run routing"
 
 private def expectInvalidLifecycle
     (actual : IO (Except Error Unit))
@@ -974,6 +1011,17 @@ private def testLifecycleValidationAndErrors : IO Unit := do
   expectInvalidLifecycle
     (handle.unpause "unpause" "bad\u0000reason")
     .unpauseReason "unsafe Unpause reason"
+  match ← handle.updateExecutionOptions { options := {}, fields := #[] } with
+  | .error .emptyExecutionOptionsUpdate => pure ()
+  | .error error => fail s!"empty options update returned {repr error}"
+  | .ok _ => fail "empty options update was accepted"
+  match ← handle.updateExecutionOptions {
+      options := {}
+      fields := #[.priority, .priority]
+    } with
+  | .error (.duplicateExecutionOptionsField .priority) => pure ()
+  | .error error => fail s!"duplicate options field returned {repr error}"
+  | .ok _ => fail "duplicate options field was accepted"
   match ← handle.reset {
       reason := "reset"
       workflowTaskFinishEventId := 0
@@ -1001,7 +1049,7 @@ private def testLifecycleValidationAndErrors : IO Unit := do
   expect (captured.signals.isEmpty && captured.cancelRequests.isEmpty &&
       captured.terminations.isEmpty && captured.resets.isEmpty &&
       captured.deletes.isEmpty && captured.pauses.isEmpty &&
-      captured.unpauses.isEmpty)
+      captured.unpauses.isEmpty && captured.optionUpdates.isEmpty)
     "lifecycle validation issued an RPC"
 
   let rejectingService := {

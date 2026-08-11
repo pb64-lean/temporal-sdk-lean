@@ -45,6 +45,7 @@ private structure Captured where
   deletes : Array DeleteRequest := #[]
   pauses : Array PauseRequest := #[]
   unpauses : Array UnpauseRequest := #[]
+  optionUpdates : Array UpdateOptionsRequest := #[]
   signals : Array SignalRequest := #[]
   signalWithStarts : Array SignalWithStartRequest := #[]
   lists : Array ListRequest := #[]
@@ -203,6 +204,17 @@ private def Harness.client (h : Harness) : Client :=
               h.captured.modify fun state =>
                 { state with unpauses := state.unpauses.push decoded }
               pure <| _root_.temporal.api.workflowservice.v1.UnpauseWorkflowExecutionResponse.encode {}
+                |>.mapError fun _ => .responseDecoding
+        else if method == Temporal.Proto.updateWorkflowExecutionOptionsMethod then
+          match _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsRequest.decode
+              encodedRequest with
+          | .error _ => pure (Except.error .requestEncoding)
+          | .ok decoded => do
+              h.captured.modify fun state =>
+                { state with optionUpdates := state.optionUpdates.push decoded }
+              pure <| _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsResponse.encode {
+                  workflow_execution_options := decoded.workflow_execution_options
+                }
                 |>.mapError fun _ => .responseDecoding
         else if method ==
             Temporal.Proto.signalWorkflowExecutionMethod then
@@ -668,6 +680,19 @@ private def unpauseRequest : UnpauseRequest := {
   identity := "client-instance"
   reason := "maintenance complete"
   request_id := "unpause-request"
+}
+
+private def updateOptionsRequest : UpdateOptionsRequest := {
+  «namespace» := "default"
+  workflow_execution := some {
+    workflow_id := "workflow-7"
+    run_id := "run-7"
+  }
+  workflow_execution_options := some {
+    priority := some { priority_key := 7 }
+  }
+  update_mask := some { paths := #["priority"] }
+  identity := "client-instance"
 }
 
 private def signalRequest : SignalRequest := {
@@ -1814,6 +1839,11 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
 
   expectClientOk "pause failed" <| WorkflowClient.pause client pauseRequest
   expectClientOk "unpause failed" <| WorkflowClient.unpause client unpauseRequest
+  match ← WorkflowClient.updateOptions client updateOptionsRequest with
+  | .ok response =>
+    expect response.workflow_execution_options.isSome
+      "options update response changed"
+  | .error error => fail s!"options update failed: {repr error}"
 
   match ← WorkflowClient.signal client signalRequest with
   | .ok () => pure ()
@@ -1922,6 +1952,12 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     },
     {
       path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkflowExecutionOptions"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
         "/temporal.api.workflowservice.v1.WorkflowService/SignalWorkflowExecution"
       deadlineSeconds := none
       cancellation := false
@@ -1952,6 +1988,8 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   expectEq captured.deletes.size 1 "delete request was not invoked exactly once"
   expectEq captured.pauses.size 1 "pause request was not invoked exactly once"
   expectEq captured.unpauses.size 1 "unpause request was not invoked exactly once"
+  expectEq captured.optionUpdates.size 1
+    "options update was not invoked exactly once"
   expectEq captured.signals.size 1
     "signal request was not invoked exactly once"
   expectEq captured.queries.size 1
@@ -2020,6 +2058,12 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
       captured.unpauses[0]!.reason == unpauseRequest.reason &&
       captured.unpauses[0]!.request_id == unpauseRequest.request_id)
     "unpause request changed across the typed invoker"
+  expect (captured.optionUpdates[0]!.workflow_execution.any fun execution =>
+      execution.workflow_id == "workflow-7" && execution.run_id == "run-7")
+    "options update changed across the typed invoker"
+  expect (captured.optionUpdates[0]!.update_mask.any
+      (·.paths == #["priority"]))
+    "options update FieldMask changed across the typed invoker"
   expect ((← encodeSignal captured.signals[0]!) ==
     (← encodeSignal signalRequest))
     "signal request changed across the typed invoker"

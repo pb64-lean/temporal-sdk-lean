@@ -173,14 +173,19 @@ private def testWorkflowPauseCoverage : IO Unit := do
     baseService starts signals with
     pause := fun _ => pure (.ok ())
     unpause := fun _ => pure (.ok ())
+    updateOptions := fun _ => pure (.ok {})
   } #[recording "trace" events]
   expect (← service.pause {}).isOk "intercepted Pause lost success"
   expect (← service.unpause {}).isOk "intercepted Unpause lost success"
+  expect (← service.updateOptions {}).isOk
+    "intercepted Workflow options update lost success"
   expect ((← events.get) == #[
       "trace:before:Temporal.ClientInterceptor.Operation.pauseWorkflow",
       "trace:after:Temporal.ClientInterceptor.Operation.pauseWorkflow:Temporal.ClientInterceptor.Outcome.succeeded",
       "trace:before:Temporal.ClientInterceptor.Operation.unpauseWorkflow",
       "trace:after:Temporal.ClientInterceptor.Operation.unpauseWorkflow:Temporal.ClientInterceptor.Outcome.succeeded",
+      "trace:before:Temporal.ClientInterceptor.Operation.updateWorkflowOptions",
+      "trace:after:Temporal.ClientInterceptor.Operation.updateWorkflowOptions:Temporal.ClientInterceptor.Outcome.succeeded",
     ]) "Pause/Unpause did not traverse the Client interceptor chain"
 
 private def testAsyncActivityCoverage : IO Unit := do

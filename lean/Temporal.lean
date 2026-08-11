@@ -94,6 +94,8 @@ for out-of-band typed heartbeats and terminal completion, failure, or
 cancellation reporting.
 Workflow handles additionally provide idempotent pause and unpause control with
 exact-run or explicitly current-chain routing.
+They can update mutable running-execution options through typed canonical field
+selection while preserving generated option and response records.
 It also provides durable Schedule handles with optimistic conflict-token
 updates, typed Workflow actions, control patches, matching-time calculation,
 deletion, counting, and bounded canonical visibility listing.

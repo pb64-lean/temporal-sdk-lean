@@ -52,6 +52,12 @@ Workflow handles pause and unpause exact or current-chain addressed runs with
 caller-owned idempotency request IDs. These canonical requests have no
 first-run fence, so chain-aware current-run routing retains the documented
 Workflow-ID reuse race; pin the handle first when exact-run control is required.
+Running Workflow options can be updated through a typed selector for canonical
+versioning override, Priority, and time-skipping fields. The generated options
+and response records remain intact, selected absent values explicitly clear a
+field, and empty or duplicate masks fail before transport. This request also
+has no first-run fence or idempotency key and follows exact/current handle
+routing honestly.
 Client-side asynchronous Activity handles target either one exact Workflow Run
 and Activity ID or the opaque task token transferred from an Activity Worker
 for out-of-band heartbeat, completion, failure, and cancellation reporting.

@@ -59,6 +59,10 @@ abbrev UnpauseRequest :=
   _root_.temporal.api.workflowservice.v1.UnpauseWorkflowExecutionRequest
 abbrev UnpauseResponse :=
   _root_.temporal.api.workflowservice.v1.UnpauseWorkflowExecutionResponse
+abbrev UpdateOptionsRequest :=
+  _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsRequest
+abbrev UpdateOptionsResponse :=
+  _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsResponse
 abbrev HeartbeatActivityByIdRequest :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest
 abbrev HeartbeatActivityByIdResponse :=
@@ -767,6 +771,14 @@ def unpause
       none none request with
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
+
+def updateOptions
+    (client : Client) (request : UpdateOptionsRequest) :
+    IO (Except Error UpdateOptionsResponse) :=
+  invoke client Temporal.Proto.updateWorkflowExecutionOptionsMethod
+    _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsRequest.encode
+    _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsResponse.decode
+    none none request
 
 def heartbeatActivityById
     (client : Client) (cancellation : Temporal.Cancellation)
@@ -1673,6 +1685,9 @@ structure Service where
     fun _ => pure (.error (.transport .channelClosed))
   unpause : UnpauseRequest → IO (Except Error Unit) :=
     fun _ => pure (.error (.transport .channelClosed))
+  updateOptions :
+    UpdateOptionsRequest → IO (Except Error UpdateOptionsResponse) :=
+    fun _ => pure (.error (.transport .channelClosed))
   heartbeatActivityById :
     Temporal.Cancellation → HeartbeatActivityByIdRequest →
       IO (Except Error HeartbeatActivityByIdResponse) :=
@@ -1782,6 +1797,7 @@ def Client.service (client : Client) : Service := {
   delete := WorkflowClient.delete client
   pause := WorkflowClient.pause client
   unpause := WorkflowClient.unpause client
+  updateOptions := WorkflowClient.updateOptions client
   heartbeatActivityById := WorkflowClient.heartbeatActivityById client
   completeActivityById := WorkflowClient.completeActivityById client
   failActivityById := WorkflowClient.failActivityById client
