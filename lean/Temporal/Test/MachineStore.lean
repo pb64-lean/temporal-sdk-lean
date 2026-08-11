@@ -734,7 +734,7 @@ private def testRootCancellationScopesAndOrder : IO Unit := do
   | none => fail "deferred root cancellation omitted its Activity resolution"
 
 private def testLocalCancellationScope : IO Unit := do
-  let scope := CancellationScope.local 7
+  let scope := CancellationScope.local 7 true
   let signal ← getOk "local-scope Signal allocation failed"
     (createExternalSignal empty (signalAttributes "local-signal") scope)
   let detached ← getOk "local-scope detached Activity allocation failed"
@@ -756,7 +756,7 @@ private def testLocalCancellationScope : IO Unit := do
   let lateScoped ← getOk "late local-scope Timer allocation failed"
     (createTimer repeated (timerAttributes "late-local") scope)
   let otherScope ← getOk "other local-scope Timer allocation failed"
-    (createTimer lateScoped.store (timerAttributes "other-local") (.local 8))
+    (createTimer lateScoped.store (timerAttributes "other-local") (.local 8 true))
   let finalized ← getOk "local cancellation finalization failed"
     (finalizeCommands otherScope.store)
   expect (finalized.commands.map commandKind == #[
@@ -773,6 +773,27 @@ private def testLocalCancellationScope : IO Unit := do
       expect (cancellation.reason == "local requested")
         "repeated local cancellation replaced first metadata"
   | _ => fail "local cancellation registry changed shape"
+
+  let inheritedLocal ← getOk "root-inheriting local Timer allocation failed"
+    (createTimer empty (timerAttributes "root-local") (.local 1 true))
+  let detachedLocal ← getOk "detached local Timer allocation failed"
+    (createTimer inheritedLocal.store (timerAttributes "detached-local")
+      (.local 2 false))
+  let rootCanceled ← getOk "root cancellation of local scope failed"
+    (cancelRootOperations detachedLocal.store { reason := "root stop" })
+  let lateInheritedLocal ← getOk "late root-local Timer allocation failed"
+    (createTimer rootCanceled (timerAttributes "late-root-local")
+      (.local 1 true))
+  let lateDetachedLocal ← getOk "late detached-local Timer allocation failed"
+    (createTimer lateInheritedLocal.store (timerAttributes "late-detached-local")
+      (.local 2 false))
+  let rootFinalized ← getOk "root-local cancellation finalization failed"
+    (finalizeCommands lateDetachedLocal.store)
+  expect (rootFinalized.commands.map commandKind == #[.startTimer, .startTimer])
+    "root cancellation did not distinguish inherited and detached local scopes"
+  let rootDrained := drainJobs rootFinalized.store
+  expect (rootDrained.jobs.map (fun job => (jobSeq job).value) == #[1, 3])
+    "root cancellation did not bind current and late local-scope members"
 
 private def testActivityAndTimerRouting : IO Unit := do
   let activity ← getOk "Activity allocation failed"

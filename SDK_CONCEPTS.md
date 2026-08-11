@@ -368,7 +368,8 @@ across resource types before executing the selected branch.
 Reusable local cancellation scopes group Activities, Local Activities, Timers,
 Child Workflows, Nexus operations, and outbound Signals under one deterministic
 capability. Cancellation fans out by global operation order, is level-triggered
-for later members, and remains isolated from root, detached, and sibling scopes.
+for later members, and leaves sibling scopes untouched. Local scopes inherit
+root cancellation unless created as detached scopes.
 Workflow code can also inspect or await complete settlement of retained
 asynchronous handler lineages, allowing root completion to drain accepted
 Update work deliberately rather than abandoning it implicitly.

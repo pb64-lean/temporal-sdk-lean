@@ -948,35 +948,45 @@ private def less (left right : CancellationTarget) : Bool :=
 
 end CancellationTarget
 
+private def cancellationScopeMatches
+    (selected actual : CancellationScope) : Bool :=
+  match selected with
+  | .inherit => actual.followsRoot
+  | .detached => actual == .detached
+  | .local selectedId _ =>
+      match actual with
+      | .local actualId _ => selectedId == actualId
+      | _ => false
+
 private def cancellationTargets
     (store : Store) (scope : CancellationScope) : List CancellationTarget :=
   let activities := store.activities.toList.filterMap fun entry =>
-    if entry.cancellationScope == scope then
+    if cancellationScopeMatches scope entry.cancellationScope then
       some (.activity entry.machine.seq)
     else
       none
   let localActivities := store.localActivities.toList.filterMap fun entry =>
-    if entry.cancellationScope == scope then
+    if cancellationScopeMatches scope entry.cancellationScope then
       some (.localActivity entry.seq)
     else
       none
   let timers := store.timers.toList.filterMap fun entry =>
-    if entry.cancellationScope == scope then
+    if cancellationScopeMatches scope entry.cancellationScope then
       some (.timer entry.machine.seq)
     else
       none
   let children := store.children.toList.filterMap fun entry =>
-    if entry.cancellationScope == scope then
+    if cancellationScopeMatches scope entry.cancellationScope then
       some (.child entry.machine.seq)
     else
       none
   let nexusOperations := store.nexusOperations.toList.filterMap fun entry =>
-    if entry.cancellationScope == scope then
+    if cancellationScopeMatches scope entry.cancellationScope then
       some (.nexus entry.machine.seq)
     else
       none
   let signals := store.externalSignals.toList.filterMap fun entry =>
-    if entry.cancellationScope == scope then
+    if cancellationScopeMatches scope entry.cancellationScope then
       some (.externalSignal entry.machine.seq)
     else
       none
@@ -1023,7 +1033,8 @@ def cancelLocalScopeOperations
   let store := {
     store with localCancellations := store.localCancellations ++ [(id, cancellation)]
   }
-  (cancellationTargets store (.local id)).foldlM (cancelTarget cancellation) store
+  (cancellationTargets store (.local id false)).foldlM
+    (cancelTarget cancellation) store
 
 private def bindCancellation
     (cancellationScope : CancellationScope)
@@ -1037,11 +1048,23 @@ private def bindCancellation
       | some cancellation => do
           let store ← cancelRootOperations allocation.store cancellation
           pure { allocation with store }
-  | .local id =>
+  | .local id inheritsRoot =>
       match allocation.store.localCancellations.find? (·.1 == id) with
-      | none => pure allocation
+      | none =>
+          if inheritsRoot then
+            match allocation.store.rootCancellation with
+            | none => pure allocation
+            | some cancellation => do
+                let some target :=
+                    (cancellationTargets allocation.store .inherit).find?
+                      (fun target => target.seq == allocation.seq)
+                  | throw (.missingCancellationTarget allocation.seq)
+                let store ← cancelTarget cancellation allocation.store target
+                pure { allocation with store }
+          else pure allocation
       | some (_, cancellation) => do
-          let some target := (cancellationTargets allocation.store (.local id)).find?
+          let some target :=
+              (cancellationTargets allocation.store (.local id false)).find?
               (fun target => target.seq == allocation.seq)
             | throw (.missingCancellationTarget allocation.seq)
           let store ← cancelTarget cancellation allocation.store target

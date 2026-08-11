@@ -708,8 +708,8 @@ private def testLocalCancellationScopeAPI : IO Unit := do
   match result.finalStore.timers[0]?, result.finalStore.timers[1]?,
       result.finalStore.timers[2]? with
   | some first, some second, some third =>
-      expect (first.cancellationScope == .local 1 &&
-          second.cancellationScope == .local 1 &&
+      expect (first.cancellationScope == .local 1 true &&
+          second.cancellationScope == .local 1 true &&
           third.cancellationScope == .detached)
         "public Timer starts lost their local cancellation scope"
   | _, _, _ => fail "local cancellation scope omitted Timer machines"

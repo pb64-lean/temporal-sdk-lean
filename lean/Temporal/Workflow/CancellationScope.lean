@@ -12,7 +12,12 @@ namespace Temporal.Workflow
 inductive CancellationScope where
   | inherit
   | detached
-  | local (id : Nat)
+  | local (id : Nat) (inheritsRoot : Bool)
 deriving BEq, DecidableEq, Repr
+
+def CancellationScope.followsRoot : CancellationScope → Bool
+  | .inherit => true
+  | .detached => false
+  | .local _ inheritsRoot => inheritsRoot
 
 end Temporal.Workflow

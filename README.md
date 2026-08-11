@@ -532,8 +532,9 @@ advancement and full replay produce byte-identical cancellation commands.
 `CancellationScope.create` allocates a replay-stable local scope independently
 of the global operation sequence. Canceling it fans out in operation order,
 preserves the first reason across repeated cancellation, and immediately binds
-later operations in that scope to the same cancellation while leaving root,
-detached, and other local scopes untouched.
+later operations in that scope to the same cancellation. Local scopes inherit
+root cancellation by default; explicitly detached local scopes remain isolated,
+and canceling either variant leaves sibling scopes untouched.
 Child Workflow cancellation uses the generated SDK Core policy type.
 `WAIT_CANCELLATION_COMPLETED` is the explicit language default and waits for
 the actual Child terminal event; `WAIT_CANCELLATION_REQUESTED` resolves when

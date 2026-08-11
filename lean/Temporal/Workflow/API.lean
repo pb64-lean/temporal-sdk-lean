@@ -848,15 +848,16 @@ namespace CancellationScope
 structure Handle where
   private mk ::
   id : Nat
+  detached : Bool
 deriving BEq, Repr
 
 /-- Allocate a local scope without consuming the global operation sequence. -/
-def create : StatefulWorkflow Shared Handle :=
-  ⟨fun next => .allocateCancellationScope fun id => next ⟨id⟩⟩
+def create (detached : Bool := false) : StatefulWorkflow Shared Handle :=
+  ⟨fun next => .allocateCancellationScope fun id => next ⟨id, detached⟩⟩
 
 /-- Select this local scope when starting one cancellable Workflow operation. -/
 def operationScope (handle : Handle) : CancellationScope :=
-  .local handle.id
+  .local handle.id (!handle.detached)
 
 /--
 Cancel every current or future operation bound to this local scope. Repeated
