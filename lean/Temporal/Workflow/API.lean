@@ -128,6 +128,17 @@ inductive Program (Shared : Type := Unit) where
   | unlockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | handlersFinished (resume : Bool → Program Shared)
   | waitHandlersFinished (next : Program Shared)
+  | allocateSemaphore
+      (capacity : Nat) (resume : Scheduler.SemaphoreId → Program Shared)
+  | acquireSemaphore
+      (semaphoreId : Scheduler.SemaphoreId) (weight : Nat)
+      (next : Program Shared)
+  | tryAcquireSemaphore
+      (semaphoreId : Scheduler.SemaphoreId) (weight : Nat)
+      (resume : Bool → Program Shared)
+  | releaseSemaphore
+      (semaphoreId : Scheduler.SemaphoreId) (weight : Nat)
+      (next : Program Shared)
   | join
       (fiberId : Scheduler.FiberId)
       (resume : Scheduler.FiberExit ResultEnvelope → Program Shared)
@@ -333,6 +344,13 @@ def statefulDriver
     | .unlockMutex mutexId next => .unlockMutex mutexId next
     | .handlersFinished resume => .handlersFinished resume
     | .waitHandlersFinished next => .waitHandlersFinished next
+    | .allocateSemaphore capacity resume => .allocateSemaphore capacity resume
+    | .acquireSemaphore semaphoreId weight next =>
+        .acquireSemaphore semaphoreId weight next
+    | .tryAcquireSemaphore semaphoreId weight resume =>
+        .tryAcquireSemaphore semaphoreId weight resume
+    | .releaseSemaphore semaphoreId weight next =>
+        .releaseSemaphore semaphoreId weight next
     | .join fiberId resume => .join fiberId resume
     | .joinFirst fiberIds resume => .joinFirst fiberIds resume
     | .waitSignal name resume => .waitSignal name fun signal =>
@@ -887,6 +905,59 @@ def withLock
   pure value
 
 end Mutex
+
+namespace Semaphore
+
+/-- A scheduler-owned deterministic weighted-semaphore capability. -/
+structure Handle where
+  private mk ::
+  id : Scheduler.SemaphoreId
+  capacity : Nat
+deriving BEq, Repr
+
+private def invalid (detail : String) : StatefulWorkflow Shared α :=
+  ⟨fun _ => .abort (.handlerFailure detail)⟩
+
+/-- Allocate a weighted semaphore with positive total capacity. -/
+def create (capacity : Nat) : StatefulWorkflow Shared Handle :=
+  if capacity == 0 then invalid "Semaphore capacity must be positive"
+  else ⟨fun next => .allocateSemaphore capacity fun id =>
+    next ⟨id, capacity⟩⟩
+
+private def validWeight (handle : Handle) (weight : Nat) : Bool :=
+  weight > 0 && weight <= handle.capacity
+
+/-- Acquire `weight` permits in deterministic FIFO order. -/
+def acquire
+    (handle : Handle) (weight : Nat := 1) : StatefulWorkflow Shared Unit :=
+  if !validWeight handle weight then
+    invalid s!"Semaphore weight {weight} must be positive and no greater than {handle.capacity}"
+  else ⟨fun next => .acquireSemaphore handle.id weight (next ())⟩
+
+/-- Attempt to acquire permits without parking or bypassing queued waiters. -/
+def tryAcquire
+    (handle : Handle) (weight : Nat := 1) : StatefulWorkflow Shared Bool :=
+  if !validWeight handle weight then
+    invalid s!"Semaphore weight {weight} must be positive and no greater than {handle.capacity}"
+  else ⟨fun next => .tryAcquireSemaphore handle.id weight next⟩
+
+/-- Release permits held by the current fiber. -/
+def release
+    (handle : Handle) (weight : Nat := 1) : StatefulWorkflow Shared Unit :=
+  if !validWeight handle weight then
+    invalid s!"Semaphore weight {weight} must be positive and no greater than {handle.capacity}"
+  else ⟨fun next => .releaseSemaphore handle.id weight (next ())⟩
+
+/-- Run one deterministic computation while holding `weight` permits. -/
+def withPermit
+    (handle : Handle) (body : StatefulWorkflow Shared α) (weight : Nat := 1) :
+    StatefulWorkflow Shared α := do
+  acquire handle weight
+  let value ← body
+  release handle weight
+  pure value
+
+end Semaphore
 
 namespace Timer
 

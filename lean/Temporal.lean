@@ -102,6 +102,8 @@ first-completion selection with stable tie breaking and independently joinable
 losers.
 Scheduler-owned Workflow mutexes provide FIFO acquisition, nonblocking probes,
 owner validation, and failure-safe handoff without host synchronization.
+Weighted Workflow semaphores provide FIFO non-barging admission, nonblocking
+probes, owner-checked release, and failure-safe permit reclamation.
 Workflow roots can inspect and await settlement of retained asynchronous
 handler lineages before selecting a terminal result.
 It also exposes exact-run and opaque-task-token asynchronous Activity handles

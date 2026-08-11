@@ -432,6 +432,10 @@ Scheduler-owned `Mutex` values provide Workflow-safe mutual exclusion without
 host threads or locks. Acquisitions queue FIFO, `tryLock` never parks, misuse
 fails deterministic task processing, and a terminating owner hands the mutex
 to its oldest waiter so failed child fibers cannot orphan it.
+Weighted `Semaphore` values provide deterministic bounded concurrency. Permit
+requests are positive and capacity-bounded, queued requests cannot be bypassed
+by later smaller requests, `tryAcquire` never parks, releases are owner-checked,
+and fiber termination reclaims every permit owned by that fiber.
 Queries and Update validators receive read-only snapshots; accepted Update
 handlers and ordinary Workflow code can change the live state through
 deterministic instructions.

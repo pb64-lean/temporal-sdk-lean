@@ -331,6 +331,9 @@ unselected child is neither canceled nor consumed.
 Workflow-safe mutexes are scheduler state rather than host synchronization:
 they use deterministic FIFO handoff, support nonblocking acquisition, reject
 reentrant or non-owner misuse, and release ownership when a fiber terminates.
+Weighted Workflow semaphores add deterministic bounded admission with strict
+FIFO non-barging, nonblocking probes, owner-checked release, and automatic
+permit reclamation when an owning fiber terminates.
 Workflow code can also inspect or await complete settlement of retained
 asynchronous handler lineages, allowing root completion to drain accepted
 Update work deliberately rather than abandoning it implicitly.

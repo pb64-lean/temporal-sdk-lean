@@ -6034,6 +6034,73 @@ private def testDeterministicMutex : IO Unit := do
   expectStatefulCompletedString "mutex owner failure handoff"
     "owner failed:waiter acquired" mutexOwnerFailureRegistration.frontend
 
+private def semaphoreOrderWorkflow :
+    StatefulWorkflowStart (List String) String := {
+  state := []
+  workflow := do
+    let semaphore ← Semaphore.create 3
+    Semaphore.acquire semaphore 2
+    let heavy ← Fiber.spawn unitCodec do
+      Semaphore.acquire semaphore 2
+      WorkflowState.modify (· ++ ["heavy"])
+      Semaphore.release semaphore 2
+    let light ← Fiber.spawn unitCodec do
+      Semaphore.acquire semaphore 1
+      WorkflowState.modify (· ++ ["light"])
+      Semaphore.release semaphore 1
+    let busy ← Semaphore.tryAcquire semaphore 1
+    WorkflowState.modify (· ++ ["release"])
+    Semaphore.release semaphore 2
+    let _ ← Fiber.joinOrFail heavy
+    let _ ← Fiber.joinOrFail light
+    let free ← Semaphore.tryAcquire semaphore 3
+    Semaphore.release semaphore 3
+    let order ← WorkflowState.get
+    pure s!"{busy}:{free}:{String.intercalate ":" order}"
+}
+
+private def semaphoreOwnerFailureWorkflow :
+    StatefulWorkflowStart Bool String := {
+  state := false
+  workflow := do
+    let semaphore ← Semaphore.create 2
+    let owner ← Fiber.spawn stringCodec do
+      Semaphore.acquire semaphore 2
+      WorkflowState.await id
+      Workflow.failMessage "permit owner failed"
+    let waiter ← Fiber.spawn stringCodec do
+      Semaphore.acquire semaphore 2
+      Semaphore.release semaphore 2
+      pure "waiter admitted"
+    WorkflowState.set true
+    let failure ← match ← Fiber.join owner with
+      | .failed failure => pure failure.«message»
+      | .completed _ => Workflow.failMessage "permit owner unexpectedly completed"
+    let admitted ← Fiber.joinOrFail waiter
+    pure s!"{failure}:{admitted}"
+}
+
+private def semaphoreOrderRegistration :
+    StatefulRegistered Unit (List String) String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fun _ => semaphoreOrderWorkflow
+}
+
+private def semaphoreOwnerFailureRegistration :
+    StatefulRegistered Unit Bool String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fun _ => semaphoreOwnerFailureWorkflow
+}
+
+private def testDeterministicSemaphore : IO Unit := do
+  expectStatefulCompletedString "weighted semaphore FIFO"
+    "false:true:release:heavy:light" semaphoreOrderRegistration.frontend
+  expectStatefulCompletedString "semaphore owner failure reclamation"
+    "permit owner failed:waiter admitted"
+    semaphoreOwnerFailureRegistration.frontend
+
 private def testTypedFibers : IO Unit := do
   let result ← getOk "typed deterministic fibers failed" <|
     Engine.run "payments" fiberRegistration.frontend firstTask
@@ -6181,6 +6248,35 @@ private def nonOwnerMutexRegistration : Registered Unit Unit := {
   workflow := nonOwnerMutexWorkflow
 }
 
+private def unheldSemaphoreReleaseWorkflow (_ : Unit) : Workflow Unit := do
+  let semaphore ← Semaphore.create 2
+  Semaphore.release semaphore
+
+private def unheldSemaphoreReleaseRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := unheldSemaphoreReleaseWorkflow
+}
+
+private def invalidSemaphoreCapacityWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Semaphore.create 0
+
+private def invalidSemaphoreWeightWorkflow (_ : Unit) : Workflow Unit := do
+  let semaphore ← Semaphore.create 2
+  Semaphore.acquire semaphore 3
+
+private def invalidSemaphoreCapacityRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := invalidSemaphoreCapacityWorkflow
+}
+
+private def invalidSemaphoreWeightRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := invalidSemaphoreWeightWorkflow
+}
+
 private def testFiberTaskProcessingErrors : IO Unit := do
   match Engine.run "payments" malformedFiberRegistration.frontend firstTask with
   | .error (.frontendFailure 3
@@ -6202,6 +6298,21 @@ private def testFiberTaskProcessingErrors : IO Unit := do
       (.scheduler (.mutexUnlockByNonOwner _ _))) => pure ()
   | .error error => fail s!"non-owner mutex error changed: {repr error}"
   | .ok _ => fail "non-owner mutex release did not fail task processing"
+  match Engine.run "payments" unheldSemaphoreReleaseRegistration.frontend
+      firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.semaphoreReleaseByNonOwner _ _ 1 0))) => pure ()
+  | .error error => fail s!"unheld semaphore release error changed: {repr error}"
+  | .ok _ => fail "unheld semaphore release did not fail task processing"
+  for (label, registration) in [
+      ("zero semaphore capacity", invalidSemaphoreCapacityRegistration),
+      ("oversized semaphore weight", invalidSemaphoreWeightRegistration)] do
+    match Engine.run "payments" registration.frontend firstTask with
+    | .error (.frontendFailure 3
+        (.scheduler (.driverAbort (.handlerFailure detail)))) =>
+        expect (detail.contains "Semaphore") s!"{label} diagnostic changed"
+    | .error error => fail s!"{label} error changed: {repr error}"
+    | .ok _ => fail s!"{label} did not fail task processing"
 
 def runTests : IO Unit := do
   testOperationOrdering
@@ -6265,6 +6376,7 @@ def runTests : IO Unit := do
   testTypedFibers
   testFiberJoinFirst
   testDeterministicMutex
+  testDeterministicSemaphore
   testFiberFailureValues
   testFiberTaskProcessingErrors
   IO.println "Temporal public deterministic Workflow API tests passed"

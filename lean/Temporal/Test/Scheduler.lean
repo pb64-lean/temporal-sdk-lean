@@ -189,6 +189,10 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .unlockMutex _ _
   | .handlersFinished _
   | .waitHandlersFinished _
+  | .allocateSemaphore _ _
+  | .acquireSemaphore _ _ _
+  | .tryAcquireSemaphore _ _ _
+  | .releaseSemaphore _ _ _
   | .waitCondition _ _ _
   | .join _ _
   | .joinFirst _ _

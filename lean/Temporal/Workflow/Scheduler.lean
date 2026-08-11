@@ -34,6 +34,11 @@ structure MutexId where
   value : Nat
 deriving BEq, DecidableEq, Repr
 
+/-- A scheduler-owned deterministic weighted-semaphore identifier. -/
+structure SemaphoreId where
+  value : Nat
+deriving BEq, DecidableEq, Repr
+
 /-- The durable result of a root or child fiber. -/
 inductive FiberExit (Result : Type) where
   | completed (result : Result)
@@ -184,6 +189,12 @@ inductive Error where
   | unknownMutex (mutexId : MutexId)
   | reentrantMutexLock (mutexId : MutexId) (fiberId : FiberId)
   | mutexUnlockByNonOwner (mutexId : MutexId) (fiberId : FiberId)
+  | invalidSemaphoreCapacity (capacity : Nat)
+  | unknownSemaphore (semaphoreId : SemaphoreId)
+  | invalidSemaphoreWeight
+      (semaphoreId : SemaphoreId) (weight capacity : Nat)
+  | semaphoreReleaseByNonOwner
+      (semaphoreId : SemaphoreId) (fiberId : FiberId) (weight held : Nat)
   | stepLimitExceeded (limit : Nat)
   | driverAbort (abort : DriverAbort)
 deriving BEq, DecidableEq, Repr
@@ -236,6 +247,14 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | unlockMutex (mutexId : MutexId) (next : Program)
   | handlersFinished (resume : Bool → Program)
   | waitHandlersFinished (next : Program)
+  | allocateSemaphore
+      (capacity : Nat) (resume : SemaphoreId → Program)
+  | acquireSemaphore
+      (semaphoreId : SemaphoreId) (weight : Nat) (next : Program)
+  | tryAcquireSemaphore
+      (semaphoreId : SemaphoreId) (weight : Nat) (resume : Bool → Program)
+  | releaseSemaphore
+      (semaphoreId : SemaphoreId) (weight : Nat) (next : Program)
   | yieldNow (next : Program)
   /-- Atomically transform typed Workflow state and resume with its result. -/
   | modifyState (transition : Shared → Shared × Program)
@@ -322,6 +341,14 @@ inductive Step (Program Action Result : Type) where
   | unlockMutex (mutexId : MutexId) (next : Program)
   | handlersFinished (resume : Bool → Program)
   | waitHandlersFinished (next : Program)
+  | allocateSemaphore
+      (capacity : Nat) (resume : SemaphoreId → Program)
+  | acquireSemaphore
+      (semaphoreId : SemaphoreId) (weight : Nat) (next : Program)
+  | tryAcquireSemaphore
+      (semaphoreId : SemaphoreId) (weight : Nat) (resume : Bool → Program)
+  | releaseSemaphore
+      (semaphoreId : SemaphoreId) (weight : Nat) (next : Program)
   | yieldNow (next : Program)
   | waitCondition
       (predicate : Unit → Bool) (retry next : Program)
@@ -390,6 +417,13 @@ def toStateful
   | .unlockMutex mutexId next => .unlockMutex mutexId next
   | .handlersFinished resume => .handlersFinished resume
   | .waitHandlersFinished next => .waitHandlersFinished next
+  | .allocateSemaphore capacity resume => .allocateSemaphore capacity resume
+  | .acquireSemaphore semaphoreId weight next =>
+      .acquireSemaphore semaphoreId weight next
+  | .tryAcquireSemaphore semaphoreId weight resume =>
+      .tryAcquireSemaphore semaphoreId weight resume
+  | .releaseSemaphore semaphoreId weight next =>
+      .releaseSemaphore semaphoreId weight next
   | .yieldNow next => .yieldNow next
   | .waitCondition predicate retry next =>
       .waitStaticCondition predicate retry next
@@ -435,6 +469,13 @@ def toStateless :
   | .unlockMutex mutexId next => .unlockMutex mutexId next
   | .handlersFinished resume => .handlersFinished resume
   | .waitHandlersFinished next => .waitHandlersFinished next
+  | .allocateSemaphore capacity resume => .allocateSemaphore capacity resume
+  | .acquireSemaphore semaphoreId weight next =>
+      .acquireSemaphore semaphoreId weight next
+  | .tryAcquireSemaphore semaphoreId weight resume =>
+      .tryAcquireSemaphore semaphoreId weight resume
+  | .releaseSemaphore semaphoreId weight next =>
+      .releaseSemaphore semaphoreId weight next
   | .yieldNow next => .yieldNow next
   | .modifyState transition =>
       let (_, next) := transition ()
@@ -636,6 +677,23 @@ structure MutexState (Program : Type) where
   owner : Option FiberId := none
   waiters : List (MutexWaiter Program) := []
 
+structure SemaphoreGrant where
+  fiberId : FiberId
+  weight : Nat
+
+structure SemaphoreWaiter (Program : Type) where
+  fiberId : FiberId
+  weight : Nat
+  resume : Program
+
+/-- One weighted semaphore with FIFO non-barging waiters. -/
+structure SemaphoreState (Program : Type) where
+  id : SemaphoreId
+  capacity : Nat
+  used : Nat := 0
+  grants : List SemaphoreGrant := []
+  waiters : List (SemaphoreWaiter Program) := []
+
 /-- A retained fiber result owned by an activation-level protocol handler. -/
 abbrev RetainedFiberExit := FinishedFiber
 
@@ -676,6 +734,8 @@ structure Scheduler (Program Result : Type) where
   nextMutexValue : Nat
   mutexes : List (MutexState Program)
   handlerWaiters : List (Fiber Program)
+  nextSemaphoreValue : Nat
+  semaphores : List (SemaphoreState Program)
   nextOperationValue : Nat
   nextSideEffectValue : Nat
   mutableSideEffectDecisions : List MutableSideEffectDecision
@@ -733,6 +793,8 @@ def create
     nextMutexValue := 1
     mutexes := []
     handlerWaiters := []
+    nextSemaphoreValue := 1
+    semaphores := []
     nextOperationValue := 1
     nextSideEffectValue := 1
     mutableSideEffectDecisions := []
@@ -1480,6 +1542,139 @@ private def releaseOwnedMutexes
           }) { id := waiter.fiberId, program := waiter.resume }
   ) scheduler
 
+private def semaphoreState?
+    (scheduler : Scheduler Program Result) (semaphoreId : SemaphoreId) :
+    Option (SemaphoreState Program) :=
+  findWhere (fun semaphore : SemaphoreState Program =>
+    semaphore.id == semaphoreId) scheduler.semaphores
+
+private def replaceSemaphore
+    (scheduler : Scheduler Program Result)
+    (replacement : SemaphoreState Program) : Scheduler Program Result := {
+  scheduler with
+  semaphores := scheduler.semaphores.map fun semaphore =>
+    if semaphore.id == replacement.id then replacement else semaphore
+}
+
+private def semaphoreHeldBy
+    (semaphore : SemaphoreState Program) (fiberId : FiberId) : Nat :=
+  (findWhere (fun grant : SemaphoreGrant => grant.fiberId == fiberId)
+    semaphore.grants).map (·.weight) |>.getD 0
+
+private def addSemaphoreGrant
+    (semaphore : SemaphoreState Program) (fiberId : FiberId) (weight : Nat) :
+    SemaphoreState Program :=
+  if semaphore.grants.any fun grant => grant.fiberId == fiberId then {
+    semaphore with
+    used := semaphore.used + weight
+    grants := semaphore.grants.map fun grant =>
+      if grant.fiberId == fiberId then
+        { grant with weight := grant.weight + weight }
+      else grant
+  } else {
+    semaphore with
+    used := semaphore.used + weight
+    grants := semaphore.grants ++ [{ fiberId, weight }]
+  }
+
+private partial def admitSemaphoreWaiters
+    (scheduler : Scheduler Program Result)
+    (semaphore : SemaphoreState Program) : Scheduler Program Result :=
+  match semaphore.waiters with
+  | waiter :: remaining =>
+      if semaphore.used + waiter.weight <= semaphore.capacity then
+        let semaphore := addSemaphoreGrant {
+          semaphore with waiters := remaining
+        } waiter.fiberId waiter.weight
+        admitSemaphoreWaiters
+          (enqueue (replaceSemaphore scheduler semaphore) {
+            id := waiter.fiberId
+            program := waiter.resume
+          }) semaphore
+      else replaceSemaphore scheduler semaphore
+  | [] => replaceSemaphore scheduler semaphore
+
+private def validSemaphoreWeight
+    (semaphore : SemaphoreState Program) (weight : Nat) : Bool :=
+  weight > 0 && weight <= semaphore.capacity
+
+private def acquireSemaphore
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (semaphoreId : SemaphoreId) (weight : Nat) (next : Program) :
+    Except Error (Scheduler Program Result) := do
+  let some semaphore := semaphoreState? scheduler semaphoreId
+    | throw (.unknownSemaphore semaphoreId)
+  unless validSemaphoreWeight semaphore weight do
+    throw (.invalidSemaphoreWeight semaphoreId weight semaphore.capacity)
+  if semaphore.waiters.isEmpty &&
+      semaphore.used + weight <= semaphore.capacity then
+    pure <| enqueue
+      (replaceSemaphore scheduler (addSemaphoreGrant semaphore fiber.id weight))
+      { fiber with program := next }
+  else
+    pure <| replaceSemaphore scheduler { semaphore with
+      waiters := semaphore.waiters ++ [{
+        fiberId := fiber.id
+        weight := weight
+        resume := next
+      }]
+    }
+
+private def tryAcquireSemaphore
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (semaphoreId : SemaphoreId) (weight : Nat) (resume : Bool → Program) :
+    Except Error (Scheduler Program Result) := do
+  let some semaphore := semaphoreState? scheduler semaphoreId
+    | throw (.unknownSemaphore semaphoreId)
+  unless validSemaphoreWeight semaphore weight do
+    throw (.invalidSemaphoreWeight semaphoreId weight semaphore.capacity)
+  if semaphore.waiters.isEmpty &&
+      semaphore.used + weight <= semaphore.capacity then
+    pure <| enqueue
+      (replaceSemaphore scheduler (addSemaphoreGrant semaphore fiber.id weight))
+      { fiber with program := resume true }
+  else
+    pure <| enqueue scheduler { fiber with program := resume false }
+
+private def releaseSemaphore
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (semaphoreId : SemaphoreId) (weight : Nat) (next : Program) :
+    Except Error (Scheduler Program Result) := do
+  let some semaphore := semaphoreState? scheduler semaphoreId
+    | throw (.unknownSemaphore semaphoreId)
+  unless validSemaphoreWeight semaphore weight do
+    throw (.invalidSemaphoreWeight semaphoreId weight semaphore.capacity)
+  let held := semaphoreHeldBy semaphore fiber.id
+  if held < weight then
+    throw (.semaphoreReleaseByNonOwner semaphoreId fiber.id weight held)
+  let grants := if held == weight then
+      semaphore.grants.filter fun grant => grant.fiberId != fiber.id
+    else
+      semaphore.grants.map fun grant =>
+        if grant.fiberId == fiber.id then
+          { grant with weight := grant.weight - weight }
+        else grant
+  let semaphore := { semaphore with
+    used := semaphore.used - weight
+    grants
+  }
+  pure <| enqueue (admitSemaphoreWaiters scheduler semaphore)
+    { fiber with program := next }
+
+private def releaseFiberSemaphores
+    (scheduler : Scheduler Program Result) (fiberId : FiberId) :
+    Scheduler Program Result :=
+  scheduler.semaphores.foldl (fun scheduler original =>
+    let held := semaphoreHeldBy original fiberId
+    if held == 0 then scheduler else
+      let semaphore := {
+        original with
+        used := original.used - held
+        grants := original.grants.filter fun grant => grant.fiberId != fiberId
+      }
+      admitSemaphoreWaiters scheduler semaphore
+  ) scheduler
+
 /--
 Publish a retained root only after every descendant it spawned has exited.
 This gives Update handlers structured-concurrency semantics: an unjoined child
@@ -1532,6 +1727,7 @@ private def finishFiber
     (fiberId : FiberId)
     (exit : FiberExit Result) : Scheduler Program Result :=
   let scheduler := releaseOwnedMutexes scheduler fiberId
+  let scheduler := releaseFiberSemaphores scheduler fiberId
   if fiberId == FiberId.root then
     { scheduler with
       ready := []
@@ -1539,6 +1735,7 @@ private def finishFiber
       conditionWaiters := []
       mutexes := []
       handlerWaiters := []
+      semaphores := []
       signalWaiters := []
       signalBuffer := []
       cancellationWaiters := []
@@ -1725,6 +1922,30 @@ private def applyStatefulStep
           handlerWaiters := scheduler.handlerWaiters ++
             [{ fiber with program := next }]
         }, shared, actions)
+  | .allocateSemaphore capacity resume => do
+      unless capacity > 0 do throw (.invalidSemaphoreCapacity capacity)
+      let semaphoreId : SemaphoreId := {
+        value := scheduler.nextSemaphoreValue
+      }
+      let scheduler := {
+        scheduler with
+        nextSemaphoreValue := scheduler.nextSemaphoreValue + 1
+        semaphores := scheduler.semaphores ++ [{
+          id := semaphoreId
+          capacity
+        }]
+      }
+      pure (enqueue scheduler { fiber with program := resume semaphoreId },
+        shared, actions)
+  | .acquireSemaphore semaphoreId weight next => do
+      let scheduler ← acquireSemaphore scheduler fiber semaphoreId weight next
+      pure (scheduler, shared, actions)
+  | .tryAcquireSemaphore semaphoreId weight resume => do
+      let scheduler ← tryAcquireSemaphore scheduler fiber semaphoreId weight resume
+      pure (scheduler, shared, actions)
+  | .releaseSemaphore semaphoreId weight next => do
+      let scheduler ← releaseSemaphore scheduler fiber semaphoreId weight next
+      pure (scheduler, shared, actions)
   | .yieldNow next =>
       let yieldedFibers := match retainedOwner? scheduler fiber.id with
         | some rootId =>
