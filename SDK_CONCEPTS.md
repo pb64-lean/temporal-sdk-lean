@@ -334,6 +334,9 @@ reentrant or non-owner misuse, and release ownership when a fiber terminates.
 Weighted Workflow semaphores add deterministic bounded admission with strict
 FIFO non-barging, nonblocking probes, owner-checked release, and automatic
 permit reclamation when an owning fiber terminates.
+Typed Workflow channels use scheduler-owned FIFO queues and payload codecs,
+with zero-capacity rendezvous, bounded buffering, backpressure, and nonblocking
+send/receive probes. No host queue or thread synchronization participates.
 Workflow code can also inspect or await complete settlement of retained
 asynchronous handler lineages, allowing root completion to drain accepted
 Update work deliberately rather than abandoning it implicitly.

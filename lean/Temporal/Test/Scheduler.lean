@@ -193,6 +193,11 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .acquireSemaphore _ _ _
   | .tryAcquireSemaphore _ _ _
   | .releaseSemaphore _ _ _
+  | .allocateChannel _ _
+  | .sendChannel _ _ _
+  | .trySendChannel _ _ _
+  | .receiveChannel _ _
+  | .tryReceiveChannel _ _
   | .waitCondition _ _ _
   | .join _ _
   | .joinFirst _ _

@@ -6101,6 +6101,46 @@ private def testDeterministicSemaphore : IO Unit := do
     "permit owner failed:waiter admitted"
     semaphoreOwnerFailureRegistration.frontend
 
+private def rendezvousChannelWorkflow (_ : Unit) : Workflow String := do
+  let channel ← Channel.create stringCodec
+  let empty ← Channel.tryReceive channel
+  let early ← Channel.trySend channel "early"
+  let receiver ← Fiber.spawn stringCodec (Channel.receive channel)
+  let delivered ← Channel.trySend channel "ready"
+  let value ← Fiber.joinOrFail receiver
+  pure s!"{empty.isNone}:{early}:{delivered}:{value}"
+
+private def bufferedChannelWorkflow (_ : Unit) : Workflow String := do
+  let channel ← Channel.create stringCodec 2
+  Channel.send channel "first"
+  Channel.send channel "second"
+  let full ← Channel.trySend channel "barged"
+  let sender ← Fiber.spawn unitCodec (Channel.send channel "third")
+  let first ← Channel.receive channel
+  let _ ← Fiber.joinOrFail sender
+  let second ← Channel.receive channel
+  let third ← Channel.receive channel
+  let empty ← Channel.tryReceive channel
+  pure s!"{full}:{first}:{second}:{third}:{empty.isNone}"
+
+private def rendezvousChannelRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := rendezvousChannelWorkflow
+}
+
+private def bufferedChannelRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := bufferedChannelWorkflow
+}
+
+private def testDeterministicChannels : IO Unit := do
+  expectCompletedString "rendezvous channel" "true:false:true:ready"
+    rendezvousChannelRegistration
+  expectCompletedString "buffered channel" "false:first:second:third:true"
+    bufferedChannelRegistration
+
 private def testTypedFibers : IO Unit := do
   let result ← getOk "typed deterministic fibers failed" <|
     Engine.run "payments" fiberRegistration.frontend firstTask
@@ -6198,6 +6238,17 @@ private def malformedFiberRegistration : Registered Unit String := {
   workflow := malformedFiberWorkflow
 }
 
+private def malformedChannelWorkflow (_ : Unit) : Workflow String := do
+  let channel ← Channel.create rejectingStringCodec 1
+  Channel.send channel "invalid"
+  Channel.receive channel
+
+private def malformedChannelRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := malformedChannelWorkflow
+}
+
 private def childTerminalWorkflow
     (continueAsNew : Bool) (_ : Unit) : Workflow String := do
   let child ← Fiber.spawn stringCodec <|
@@ -6286,6 +6337,13 @@ private def testFiberTaskProcessingErrors : IO Unit := do
   | .error error =>
       fail s!"malformed child result error changed: {repr error}"
   | .ok _ => fail "malformed child result became a Workflow application result"
+  match Engine.run "payments" malformedChannelRegistration.frontend firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.driverAbort (.malformedData detail)))) =>
+      expect (detail.contains "channel 1")
+        "malformed channel value diagnostic omitted its channel"
+  | .error error => fail s!"malformed channel value error changed: {repr error}"
+  | .ok _ => fail "malformed channel value reached Workflow code"
   expectRootOnlyChildAbort false "Workflow.cancel in child"
   expectRootOnlyChildAbort true "Workflow.continueAsNew in child"
   match Engine.run "payments" reentrantMutexRegistration.frontend firstTask with
@@ -6377,6 +6435,7 @@ def runTests : IO Unit := do
   testFiberJoinFirst
   testDeterministicMutex
   testDeterministicSemaphore
+  testDeterministicChannels
   testFiberFailureValues
   testFiberTaskProcessingErrors
   IO.println "Temporal public deterministic Workflow API tests passed"

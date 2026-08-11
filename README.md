@@ -436,6 +436,10 @@ Weighted `Semaphore` values provide deterministic bounded concurrency. Permit
 requests are positive and capacity-bounded, queued requests cannot be bypassed
 by later smaller requests, `tryAcquire` never parks, releases are owner-checked,
 and fiber termination reclaims every permit owned by that fiber.
+Codec-backed `Channel` values carry typed streams between Workflow fibers.
+Capacity zero uses synchronous rendezvous; positive capacities provide bounded
+FIFO buffering and sender backpressure. `trySend` and `tryReceive` expose the
+same ordering without parking, and malformed values fail task processing.
 Queries and Update validators receive read-only snapshots; accepted Update
 handlers and ordinary Workflow code can change the live state through
 deterministic instructions.

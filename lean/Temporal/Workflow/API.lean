@@ -139,6 +139,20 @@ inductive Program (Shared : Type := Unit) where
   | releaseSemaphore
       (semaphoreId : Scheduler.SemaphoreId) (weight : Nat)
       (next : Program Shared)
+  | allocateChannel
+      (capacity : Nat) (resume : Scheduler.ChannelId → Program Shared)
+  | sendChannel
+      (channelId : Scheduler.ChannelId) (value : ResultEnvelope)
+      (next : Program Shared)
+  | trySendChannel
+      (channelId : Scheduler.ChannelId) (value : ResultEnvelope)
+      (resume : Bool → Program Shared)
+  | receiveChannel
+      (channelId : Scheduler.ChannelId)
+      (resume : ResultEnvelope → Program Shared)
+  | tryReceiveChannel
+      (channelId : Scheduler.ChannelId)
+      (resume : Option ResultEnvelope → Program Shared)
   | join
       (fiberId : Scheduler.FiberId)
       (resume : Scheduler.FiberExit ResultEnvelope → Program Shared)
@@ -351,6 +365,13 @@ def statefulDriver
         .tryAcquireSemaphore semaphoreId weight resume
     | .releaseSemaphore semaphoreId weight next =>
         .releaseSemaphore semaphoreId weight next
+    | .allocateChannel capacity resume => .allocateChannel capacity resume
+    | .sendChannel channelId value next => .sendChannel channelId value next
+    | .trySendChannel channelId value resume =>
+        .trySendChannel channelId value resume
+    | .receiveChannel channelId resume => .receiveChannel channelId resume
+    | .tryReceiveChannel channelId resume =>
+        .tryReceiveChannel channelId resume
     | .join fiberId resume => .join fiberId resume
     | .joinFirst fiberIds resume => .joinFirst fiberIds resume
     | .waitSignal name resume => .waitSignal name fun signal =>
@@ -958,6 +979,59 @@ def withPermit
   pure value
 
 end Semaphore
+
+namespace Channel
+
+/-- A codec-backed deterministic FIFO channel capability. -/
+structure Handle (α : Type) where
+  private mk ::
+  id : Scheduler.ChannelId
+  codec : Payloads.Codec α
+  capacity : Nat
+
+/-- Allocate a channel; capacity zero selects rendezvous semantics. -/
+def create
+    (codec : Payloads.Codec α) (capacity : Nat := 0) :
+    StatefulWorkflow Shared (Handle α) :=
+  ⟨fun next => .allocateChannel capacity fun id => next ⟨id, codec, capacity⟩⟩
+
+/-- Send one typed value, parking until accepted when the channel is full. -/
+def send (handle : Handle α) (value : α) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .sendChannel handle.id (.value (handle.codec.encode value))
+    (next ())⟩
+
+/-- Attempt a send without parking. -/
+def trySend
+    (handle : Handle α) (value : α) : StatefulWorkflow Shared Bool :=
+  ⟨fun next => .trySendChannel handle.id (.value (handle.codec.encode value))
+    next⟩
+
+private def decode
+    (handle : Handle α) (result : Internal.ResultEnvelope)
+    (next : α → Internal.StatefulProgram Shared) :
+    Internal.StatefulProgram Shared :=
+  match result with
+  | .value payloads =>
+      match handle.codec.decode payloads with
+      | .ok value => next value
+      | .error error => .abort (.malformedData
+          s!"channel {handle.id.value}: value is invalid: {repr error}")
+  | .terminal _ => .abort (.nondeterminism
+      s!"channel {handle.id.value} received a root-only terminal value")
+
+/-- Receive the oldest available typed value, parking when none is available. -/
+def receive (handle : Handle α) : StatefulWorkflow Shared α :=
+  ⟨fun next => .receiveChannel handle.id fun result =>
+    decode handle result next⟩
+
+/-- Attempt to receive one value without parking. -/
+def tryReceive (handle : Handle α) : StatefulWorkflow Shared (Option α) :=
+  ⟨fun next => .tryReceiveChannel handle.id fun result =>
+    match result with
+    | none => next none
+    | some result => decode handle result fun value => next (some value)⟩
+
+end Channel
 
 namespace Timer
 
