@@ -884,6 +884,71 @@ private def asynchronousUpdateRegistration : Registered Unit Unit := {
   }
 }
 
+private def updateResultStage (failEncoding : Bool := false) :
+    _root_.Temporal.PayloadCodec.Stage := {
+  name :=
+    if failEncoding then "failing-update-result"
+    else "update-result-envelope"
+  encode := fun payloads =>
+    if failEncoding then throw "intentional Update result failure"
+    else pure <| payloads.map fun payload =>
+      { payload with data := "U".toUTF8 ++ payload.data }
+  decode := fun payloads => payloads.mapM fun payload => do
+    unless payload.data.extract 0 1 == "U".toUTF8 do
+      throw "Update result envelope is absent"
+    pure { payload with data := payload.data.extract 1 payload.data.size }
+}
+
+private def updateResultConverter (failEncoding : Bool := false) :
+    _root_.Temporal.PayloadCodec.DataConverter String :=
+  .withPayloadCodecs stringCodec <|
+    match _root_.Temporal.PayloadCodec.Chain.create
+        #[updateResultStage failEncoding] with
+    | .ok chain => chain
+    | .error _ => .empty
+
+private def converterUpdateRegistration (failEncoding : Bool) :
+    Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => Workflow.quiesce
+  asyncUpdate := some {
+    handle := fun _ _ => pure <|
+      AsyncUpdateHandler.resultWithConverter
+        (updateResultConverter failEncoding) (pure "converted")
+  }
+}
+
+private def testAsyncUpdateResultConverter : IO Unit := do
+  let activation ← updateActivation "converted"
+  let registration := converterUpdateRegistration false
+  let completed ← match registration.frontend.activate
+      registration.frontend.initial Machine.Store.empty activation with
+    | .ok turn => pure turn
+    | .error error =>
+        fail s!"converter-aware Update result failed: {repr error}"
+  let some completion := completed.updateResults[1]?
+    | fail "converter-aware Update result omitted completion"
+  match completion.response with
+  | .completeSuccess payloads =>
+      match (updateResultConverter false).decode payloads with
+      | .ok "converted" => pure ()
+      | .ok value => fail s!"converter-aware Update returned {value}"
+      | .error error =>
+          fail s!"converter-aware Update result did not decode: {repr error}"
+  | _ => fail "converter-aware Update did not complete successfully"
+
+  let failing := converterUpdateRegistration true
+  match failing.frontend.activate failing.frontend.initial
+      Machine.Store.empty activation with
+  | .error (.scheduler (.driverAbort (.handlerFailure detail))) =>
+      expect (detail.contains "failing-update-result" &&
+          detail.contains "intentional Update result failure")
+        "Update result codec failure lost stage provenance"
+  | .error error =>
+      fail s!"Update result codec failure changed classification: {repr error}"
+  | .ok _ => fail "Update result codec failure emitted a completion"
+
 private def followupUpdateActivation : IO Activation.WorkflowActivation := do
   let some startedEventId := Activation.EventId.ofInt64? 3
     | fail "valid follow-up Workflow Task Event ID was rejected"
@@ -1647,7 +1712,8 @@ private def asyncCounterRegistration :
     handle := fun _ state _ => do
       unless state.value == 4 do
         throw "asynchronous handler observed the wrong admission snapshot"
-      pure (StatefulAsyncUpdateHandler.resultWith stringCodec do
+      pure (StatefulAsyncUpdateHandler.resultWithConverter
+        (.ofCodec stringCodec) do
         incrementCounter "async-before-timer" 20
         let resolution ← Timer.sleep timerAttributes
         unless resolution == .fired do
@@ -4741,6 +4807,7 @@ def runTests : IO Unit := do
   testDeterministicRandomLanguageAPI
   testSynchronousWorkflowUpdate
   testAsynchronousWorkflowUpdate
+  testAsyncUpdateResultConverter
   testUpdateAdmissionBeforeHandlerCompletions
   testAsyncUpdateDoesNotDeferRootTerminal
   testAsynchronousUpdateEngineReplay

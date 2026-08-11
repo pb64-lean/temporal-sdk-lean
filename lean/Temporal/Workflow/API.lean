@@ -1906,17 +1906,39 @@ structure StatefulAsyncUpdateHandler (Shared : Type) where
 
 namespace AsyncUpdateHandler
 
-/-- Encode the successful result of a typed asynchronous Update Workflow. -/
+/--
+Encode the successful result of a typed asynchronous Update Workflow through
+the complete Data Converter. A fallible payload-codec stage aborts the
+Workflow Task before an invalid protocol completion can be emitted.
+-/
+def resultWithConverter
+    (converter : _root_.Temporal.PayloadCodec.DataConverter α)
+    (workflow : StatefulWorkflow Shared α) :
+    StatefulWorkflow Shared Activation.Payloads := do
+  let value ← workflow
+  match converter.encode value with
+  | .ok payloads => pure payloads
+  | .error error =>
+      ⟨fun _ => .abort (.handlerFailure
+        s!"Workflow Update result payload-codec encoding failed: {repr error}")⟩
+
+/-- Encode with a payload converter and an identity payload-codec chain. -/
 def resultWith
     (codec : Payloads.Codec α) (workflow : StatefulWorkflow Shared α) :
-    StatefulWorkflow Shared Activation.Payloads := do
-  pure (codec.encode (← workflow))
+    StatefulWorkflow Shared Activation.Payloads :=
+  resultWithConverter (.ofCodec codec) workflow
 
 end AsyncUpdateHandler
 
 namespace StatefulAsyncUpdateHandler
 
-/-- Encode the successful result of a typed stateful Update Workflow. -/
+def resultWithConverter
+    (converter : _root_.Temporal.PayloadCodec.DataConverter α)
+    (workflow : StatefulWorkflow Shared α) :
+    StatefulWorkflow Shared Activation.Payloads :=
+  AsyncUpdateHandler.resultWithConverter converter workflow
+
+/-- Encode with a payload converter and an identity payload-codec chain. -/
 def resultWith
     (codec : Payloads.Codec α) (workflow : StatefulWorkflow Shared α) :
     StatefulWorkflow Shared Activation.Payloads :=

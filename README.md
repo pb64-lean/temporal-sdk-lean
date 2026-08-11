@@ -110,7 +110,10 @@ remain typed at Client boundaries, become bounded Activity failures in Workers,
 or fail the deterministic Workflow Task before emitting an invalid command.
 Typed Signal, Query, and Update definitions can select the same chain. Their
 ordinary Client operations and atomic Signal-With-Start or Update-With-Start
-paths apply it to request payloads and successful typed results.
+paths apply it to request payloads and successful typed results. Deterministic
+asynchronous Update handlers can encode retained completions through a full
+`DataConverter`; a stage failure fails the Workflow Task with stage provenance
+before any invalid protocol completion is emitted.
 
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,
