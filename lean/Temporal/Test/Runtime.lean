@@ -593,6 +593,10 @@ private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
       pure (.error "contextual Workflow handling used its legacy fallback")
     handleWithContext? := some fun context => do
       contextCalls.modify (· + 1)
+      expect (context.temporalNamespace == "default" &&
+          context.taskQueue == "queue-1" &&
+          context.workerIdentity == "worker-1")
+        "Workflow context lost its Worker routing identity"
       expect (context.task.task_token == workflowTask.task_token)
         "Workflow context changed the polled task"
       expect (!(← context.shutdown.isCancelled))

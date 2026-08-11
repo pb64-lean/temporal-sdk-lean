@@ -165,6 +165,10 @@ private def runRetainedWaiterShutdownCase
     startRetainedWithContext? := some fun context => do
       startCalls.modify (· + 1)
       if context.task.task_token == active.task_token then
+        expect (context.temporalNamespace == "default" &&
+            context.taskQueue == "normal-queue" &&
+            context.workerIdentity == "worker-1")
+          "sticky retained context lost its normal Worker routing identity"
         observedShutdown.set (some context.shutdown)
         activeEntered.resolve (some ())
         awaitSignal releaseActive

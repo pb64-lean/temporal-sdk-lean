@@ -156,6 +156,12 @@ worker shutdown without taking ownership of the shutdown signal.
 -/
 structure WorkflowTaskContext where
   task : WorkflowTask
+  /-- Namespace authority used by the Worker which owns this task. -/
+  temporalNamespace : String := ""
+  /-- Normal Task Queue configured for this Worker, including sticky polls. -/
+  taskQueue : String := ""
+  /-- Identity sent on Workflow Task settlement RPCs. -/
+  workerIdentity : String := ""
   shutdown : Temporal.Cancellation
   /--
   Worker-monotonic time captured immediately after this Workflow Task was
@@ -3848,6 +3854,9 @@ private def rawWorkflowAttempt
     match runtime.handlers.workflowWithContext? with
     | some workflow => workflow {
         task
+        temporalNamespace := runtime.temporalNamespace
+        taskQueue := runtime.taskQueue
+        workerIdentity := runtime.identity
         shutdown
         ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
@@ -3866,6 +3875,9 @@ private def retainedStart
     match runtime.handlers.startRetainedWithContext? with
     | some start => start {
         task
+        temporalNamespace := runtime.temporalNamespace
+        taskQueue := runtime.taskQueue
+        workerIdentity := runtime.identity
         shutdown
         ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
@@ -3891,6 +3903,9 @@ private def retainedAdvance
     match retained.advanceWithContext? with
     | some advance => advance {
         task
+        temporalNamespace := runtime.temporalNamespace
+        taskQueue := runtime.taskQueue
+        workerIdentity := runtime.identity
         shutdown
         ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
