@@ -39,6 +39,18 @@ lean_library(
 )
 
 lean_library(
+    name = "external_storage",
+    srcs = ["ExternalStorage.lean"],
+    deps = [
+        ":identifiers",
+        ":json",
+        ":payloads",
+        "//lean/Temporal/Proto:sdk_external_storage_v1_lean_proto",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "cancellation",
     srcs = ["Cancellation.lean"],
     strip_module_prefix = "lean",

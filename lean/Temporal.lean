@@ -4,6 +4,7 @@ import Temporal.Nexus
 import Temporal.Activity
 import Temporal.Cancellation
 import Temporal.ContextPropagation
+import Temporal.ExternalStorage
 import Temporal.Failure
 import Temporal.Identifiers
 import Temporal.Net.Native

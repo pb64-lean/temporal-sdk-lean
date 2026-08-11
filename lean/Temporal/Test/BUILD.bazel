@@ -4,6 +4,13 @@ load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
 
 package(default_visibility = ["//visibility:public"])
 
+lean_test(
+    name = "external_storage_test",
+    srcs = ["ExternalStorage.lean"],
+    deps = ["//lean/Temporal:external_storage"],
+    strip_module_prefix = "lean",
+)
+
 lean_library(
     name = "fixtures",
     testonly = True,

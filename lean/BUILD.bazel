@@ -11,6 +11,7 @@ lean_library(
         "//lean/Temporal:activity",
         "//lean/Temporal:cancellation",
         "//lean/Temporal:context_propagation",
+        "//lean/Temporal:external_storage",
         "//lean/Temporal:failure",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:json",
