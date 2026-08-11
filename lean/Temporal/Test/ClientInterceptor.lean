@@ -277,6 +277,11 @@ private def testStandaloneActivityCoverage : IO Unit := do
     stopBatchOperation := fun _ _ => pure (.ok ())
     describeBatchOperation := fun _ _ => pure (.ok {})
     listBatchOperations := fun _ _ => pure (.ok {})
+    createWorkflowRule := fun _ _ => pure (.ok {})
+    describeWorkflowRule := fun _ _ => pure (.ok {})
+    deleteWorkflowRule := fun _ _ => pure (.ok ())
+    listWorkflowRules := fun _ _ => pure (.ok {})
+    triggerWorkflowRule := fun _ _ => pure (.ok {})
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.startActivityExecution cancellation {}).isOk
@@ -327,8 +332,18 @@ private def testStandaloneActivityCoverage : IO Unit := do
     "intercepted Batch Describe lost success"
   expect (← service.listBatchOperations cancellation {}).isOk
     "intercepted Batch List lost success"
+  expect (← service.createWorkflowRule cancellation {}).isOk
+    "intercepted Workflow Rule Create lost success"
+  expect (← service.describeWorkflowRule cancellation {}).isOk
+    "intercepted Workflow Rule Describe lost success"
+  expect (← service.deleteWorkflowRule cancellation {}).isOk
+    "intercepted Workflow Rule Delete lost success"
+  expect (← service.listWorkflowRules cancellation {}).isOk
+    "intercepted Workflow Rule List lost success"
+  expect (← service.triggerWorkflowRule cancellation {}).isOk
+    "intercepted Workflow Rule Trigger lost success"
   let observed ← events.get
-  expect (observed.size == 48)
+  expect (observed.size == 58)
     "standalone execution calls did not all traverse both interceptor phases"
   for operation in #[
       "startActivityExecution", "describeActivityExecution",
@@ -342,7 +357,8 @@ private def testStandaloneActivityCoverage : IO Unit := do
       "countNexusOperationExecutions", "requestCancelNexusOperationExecution",
       "terminateNexusOperationExecution", "deleteNexusOperationExecution",
       "startBatchOperation", "stopBatchOperation", "describeBatchOperation",
-      "listBatchOperations"] do
+      "listBatchOperations", "createWorkflowRule", "describeWorkflowRule",
+      "deleteWorkflowRule", "listWorkflowRules", "triggerWorkflowRule"] do
     expect (observed.contains
       s!"trace:before:Temporal.ClientInterceptor.Operation.{operation}")
       s!"standalone Activity operation {operation} bypassed interception"

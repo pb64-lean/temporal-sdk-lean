@@ -103,6 +103,11 @@ abbrev BatchResetActivities :=
   _root_.temporal.api.batch.v1.BatchOperationResetActivities
 abbrev BatchUpdateActivityOptions :=
   _root_.temporal.api.batch.v1.BatchOperationUpdateActivityOptions
+abbrev WorkflowRuleSpec := _root_.temporal.api.rules.v1.WorkflowRuleSpec
+abbrev WorkflowRule := _root_.temporal.api.rules.v1.WorkflowRule
+abbrev WorkflowExecution := _root_.temporal.api.common.v1.WorkflowExecution
+abbrev TriggerWorkflowRuleResponse :=
+  Temporal.WorkflowClient.TriggerWorkflowRuleResponse
 
 inductive Field where
   | temporalNamespace
@@ -123,6 +128,7 @@ inductive Field where
   | nexusOperation
   | nexusOperationId
   | batchJobId
+  | workflowRuleId
 deriving BEq, DecidableEq, Repr
 
 /-- Duration-bearing fields whose wire values are validated before Start. -/
@@ -197,6 +203,10 @@ inductive Error where
   | batchOperationPageLimitExceeded (maximumPages : Nat)
   | invalidBatchOperationOptions (detail : String)
   | invalidBatchOperationDescription
+  | invalidWorkflowRulePageLimit (maximumPages : Nat)
+  | workflowRulePageLimitExceeded (maximumPages : Nat)
+  | invalidWorkflowRuleOptions (detail : String)
+  | invalidWorkflowRuleDescription
   | invalidActivityOptions (detail : String)
   | invalidActivityOutcome
   | activityFailureDecoding (error : Temporal.Failure.Error)
@@ -207,6 +217,7 @@ inductive Error where
   | activity (error : ClientError)
   | nexusOperation (error : ClientError)
   | batchOperation (error : ClientError)
+  | workflowRule (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
@@ -441,6 +452,28 @@ structure BatchOperationListPageOptions where
 deriving BEq, Repr
 
 structure BatchOperationListOptions extends BatchOperationListPageOptions where
+  maximumPages : Nat := 1024
+deriving BEq, Repr
+
+structure CreateWorkflowRuleOptions where
+  spec : WorkflowRuleSpec
+  description : String := ""
+  forceScan : Bool := false
+
+structure WorkflowRuleHandle where
+  private mk ::
+  temporalNamespace : String
+  ruleId : String
+  private service : Service
+  private clientIdentity : String
+
+structure CreatedWorkflowRule where
+  handle : WorkflowRuleHandle
+  rule : WorkflowRule
+  /-- Batch job created by canonical force-scan, if requested. -/
+  batchJobId : Option String
+
+structure WorkflowRuleListOptions where
   maximumPages : Nat := 1024
 deriving BEq, Repr
 
@@ -1678,6 +1711,8 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .invalidNexusOperationResponse
   | .invalidBatchOperationRequest
   | .invalidBatchOperationResponse
+  | .invalidWorkflowRuleRequest
+  | .invalidWorkflowRuleResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false
@@ -2042,6 +2077,69 @@ def startBatchOperation
   | .ok () => pure (.ok (.mk client.config.temporalNamespace options.jobId
       client.service client.config.identity))
   | .error error => pure (.error (.batchOperation error))
+
+private def validateWorkflowRuleSpec
+    (spec : WorkflowRuleSpec) : Except Error Unit := do
+  Config.validateField .workflowRuleId spec.id
+  unless spec.trigger.isSome do
+    throw (.invalidWorkflowRuleOptions "Workflow Rule has no trigger")
+  if spec.actions.isEmpty then
+    throw (.invalidWorkflowRuleOptions "Workflow Rule has no actions")
+  for action in spec.actions do
+    unless action.variant.isSome do
+      throw (.invalidWorkflowRuleOptions "Workflow Rule contains an empty action")
+  unless spec.visibility_query.isEmpty ||
+      Temporal.Identifiers.isSafeNonBlank spec.visibility_query do
+    throw (.invalidWorkflowRuleOptions "Workflow Rule visibility query is invalid")
+
+/-- Create one durable Workflow Rule with an SDK-generated idempotency key. -/
+def createWorkflowRule
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : CreateWorkflowRuleOptions) : IO (Except Error CreatedWorkflowRule) := do
+  match validateWorkflowRuleSpec options.spec with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let requestId ← match ← client.nextRequestId with
+    | .ok requestId => pure requestId
+    | .error error => return .error error
+  match ← client.service.createWorkflowRule cancellation {
+      «namespace» := client.config.temporalNamespace
+      spec := some options.spec
+      force_scan := options.forceScan
+      request_id := requestId
+      identity := client.config.identity
+      description := options.description
+    } with
+  | .error error => pure (.error (.workflowRule error))
+  | .ok response =>
+      let some rule := response.rule
+        | return .error .invalidWorkflowRuleDescription
+      unless rule.spec.any (·.id == options.spec.id) do
+        return .error .invalidWorkflowRuleDescription
+      pure (.ok {
+        handle := .mk client.config.temporalNamespace options.spec.id
+          client.service client.config.identity
+        rule
+        batchJobId := if response.job_id.isEmpty then none else some response.job_id
+      })
+
+/-- Evaluate an inline Workflow Rule specification against one Workflow execution. -/
+def triggerWorkflowRuleSpec
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (execution : WorkflowExecution) (spec : WorkflowRuleSpec) :
+    IO (Except Error Bool) := do
+  unless Temporal.Identifiers.isSafeNonBlank execution.workflow_id &&
+      spec.trigger.isSome && !spec.actions.isEmpty &&
+      spec.actions.all (·.variant.isSome) do
+    return .error (.invalidWorkflowRuleOptions "inline Workflow Rule is invalid")
+  match ← client.service.triggerWorkflowRule cancellation {
+      «namespace» := client.config.temporalNamespace
+      execution := some execution
+      identity := client.config.identity
+      rule := some (.spec spec)
+    } with
+  | .ok response => pure (.ok response.applied)
+  | .error error => pure (.error (.workflowRule error))
 
 end Client
 
@@ -2453,6 +2551,48 @@ def stop
   | .error error => pure (.error (.batchOperation error))
 
 end BatchOperationHandle
+
+namespace WorkflowRuleHandle
+
+def describe
+    (handle : WorkflowRuleHandle) (cancellation : Temporal.Cancellation) :
+    IO (Except Error WorkflowRule) := do
+  match ← handle.service.describeWorkflowRule cancellation {
+      «namespace» := handle.temporalNamespace
+      rule_id := handle.ruleId
+    } with
+  | .error error => pure (.error (.workflowRule error))
+  | .ok response =>
+      let some rule := response.rule
+        | return .error .invalidWorkflowRuleDescription
+      if rule.spec.any (·.id == handle.ruleId) then pure (.ok rule)
+      else pure (.error .invalidWorkflowRuleDescription)
+
+def delete
+    (handle : WorkflowRuleHandle) (cancellation : Temporal.Cancellation) :
+    IO (Except Error Unit) := do
+  match ← handle.service.deleteWorkflowRule cancellation {
+      «namespace» := handle.temporalNamespace
+      rule_id := handle.ruleId
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.workflowRule error))
+
+def trigger
+    (handle : WorkflowRuleHandle) (cancellation : Temporal.Cancellation)
+    (execution : WorkflowExecution) : IO (Except Error Bool) := do
+  unless Temporal.Identifiers.isSafeNonBlank execution.workflow_id do
+    return .error (.invalidWorkflowRuleOptions "Workflow execution is invalid")
+  match ← handle.service.triggerWorkflowRule cancellation {
+      «namespace» := handle.temporalNamespace
+      execution := some execution
+      identity := handle.clientIdentity
+      rule := some (.id handle.ruleId)
+    } with
+  | .ok response => pure (.ok response.applied)
+  | .error error => pure (.error (.workflowRule error))
+
+end WorkflowRuleHandle
 
 namespace Client
 
@@ -3159,6 +3299,42 @@ def listBatchOperations
   | .ok _ =>
       collectBatchOperationPages client cancellation options
         ByteArray.empty 0 #[]
+
+def listWorkflowRulesPage
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (nextPageToken : ByteArray := ByteArray.empty) :
+    IO (Except Error Temporal.WorkflowClient.ListWorkflowRulesResponse) := do
+  match ← client.service.listWorkflowRules cancellation {
+      «namespace» := client.config.temporalNamespace
+      next_page_token := nextPageToken
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.workflowRule error))
+
+private partial def collectWorkflowRulePages
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (maximumPages : Nat) (nextPageToken : ByteArray) (pagesFetched : Nat)
+    (accumulated : Array WorkflowRule) :
+    IO (Except Error (Array WorkflowRule)) := do
+  let response ← match ← client.listWorkflowRulesPage cancellation nextPageToken with
+    | .ok response => pure response
+    | .error error => return .error error
+  let accumulated := accumulated ++ response.rules
+  if response.next_page_token.isEmpty then pure (.ok accumulated)
+  else if maximumPages <= pagesFetched + 1 then
+    pure (.error (.workflowRulePageLimitExceeded maximumPages))
+  else
+    collectWorkflowRulePages client cancellation maximumPages
+      response.next_page_token (pagesFetched + 1) accumulated
+
+def listWorkflowRules
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : WorkflowRuleListOptions := {}) :
+    IO (Except Error (Array WorkflowRule)) := do
+  if options.maximumPages == 0 then
+    return .error (.invalidWorkflowRulePageLimit options.maximumPages)
+  collectWorkflowRulePages client cancellation options.maximumPages
+    ByteArray.empty 0 #[]
 
 private def schedulePageSize (pageSize : Nat) : Except Error Int32 := do
   if maximumWorkflowListPageSize < pageSize then

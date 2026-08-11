@@ -158,6 +158,12 @@ deletion. A target is either one visibility query or a nonempty array of
 canonical Workflow/Activity executions, making the server's exclusivity rule
 explicit. Successful Start returns a durable job handle for exact Describe and
 Stop; direct pages and bounded collection preserve opaque listing tokens.
+Workflow Rules use the generated canonical specification and rule records.
+Validated Create assigns one SDK request ID and returns a namespace-pinned
+handle plus any force-scan Batch job ID. Handles Describe, Trigger against an
+exact Workflow execution, and Delete the stored rule; callers can also trigger
+an inline specification without creating it. Listing preserves opaque tokens
+and enforces a caller-selected page bound, and every RPC is intercepted.
 
 `PayloadCodec.Chain` provides the raw envelope layer required by compression,
 encryption, and external codec implementations. Encoding applies named stages

@@ -125,6 +125,21 @@ abbrev describeBatchOperationMethod : Grpc.MethodName :=
 abbrev listBatchOperationsMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.ListBatchOperationsMethod
 
+abbrev createWorkflowRuleMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.CreateWorkflowRuleMethod
+
+abbrev describeWorkflowRuleMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.DescribeWorkflowRuleMethod
+
+abbrev deleteWorkflowRuleMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.DeleteWorkflowRuleMethod
+
+abbrev listWorkflowRulesMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ListWorkflowRulesMethod
+
+abbrev triggerWorkflowRuleMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.TriggerWorkflowRuleMethod
+
 abbrev recordActivityTaskHeartbeatByIdMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.RecordActivityTaskHeartbeatByIdMethod
 

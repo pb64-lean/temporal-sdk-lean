@@ -2770,6 +2770,87 @@ private def testBatchOperationLifecycle : IO Unit := do
   expect ((← starts.get).size == 1 && (← ids.calls.get) == 0)
     "invalid Batch Start reached transport or consumed a request ID"
 
+private def testWorkflowRuleLifecycle : IO Unit := do
+  let h ← harness [started "unused"]
+  let creates ← IO.mkRef (#[] : Array Temporal.WorkflowClient.CreateWorkflowRuleRequest)
+  let triggers ← IO.mkRef (#[] : Array Temporal.WorkflowClient.TriggerWorkflowRuleRequest)
+  let deletions ← IO.mkRef (#[] : Array Temporal.WorkflowClient.DeleteWorkflowRuleRequest)
+  let listTokens ← IO.mkRef (#[] : Array ByteArray)
+  let listPage ← IO.mkRef 0
+  let spec : WorkflowRuleSpec := {
+    id := "pause-expensive-activities"
+    trigger := some (.activity_start { predicate := "ActivityAttempt >= 3" })
+    visibility_query := "ExecutionStatus = 'Running'"
+    actions := #[{ variant := some (.activity_pause {}) }]
+  }
+  let service : Service := {
+    h.service with
+    createWorkflowRule := fun _ request => do
+      creates.modify (·.push request)
+      pure (.ok { rule := some {
+        spec := request.spec, created_by_identity := request.identity,
+        description := request.description }, job_id := "force-scan-job" })
+    describeWorkflowRule := fun _ request => pure (.ok {
+      rule := some { spec := some { spec with id := request.rule_id } }
+    })
+    deleteWorkflowRule := fun _ request => do
+      deletions.modify (·.push request)
+      pure (.ok ())
+    triggerWorkflowRule := fun _ request => do
+      triggers.modify (·.push request)
+      pure (.ok { applied := true })
+    listWorkflowRules := fun _ request => do
+      listTokens.modify (·.push request.next_page_token)
+      let page ← listPage.get
+      listPage.set (page + 1)
+      if page == 0 then pure (.ok {
+        rules := #[{ spec := some spec }]
+        next_page_token := "next-rule-page".toUTF8
+      }) else pure (.ok { rules := #[{ spec := some { spec with id := "rule-2" } }] })
+  }
+  let ids ← generator ["rule-create"]
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error => fail s!"Workflow Rule client failed: {repr error}"
+  let cancellation ← Temporal.Cancellation.create
+  let created ← match ← client.createWorkflowRule cancellation {
+      spec, description := "pause repeatedly failing Activities", forceScan := true } with
+    | .ok created => pure created
+    | .error error => fail s!"Workflow Rule Create failed: {repr error}"
+  expect (created.handle.ruleId == spec.id &&
+      created.batchJobId == some "force-scan-job")
+    "Workflow Rule Create lost handle or force-scan job"
+  let createLog ← creates.get
+  expect (createLog[0]?.any fun request =>
+      request.request_id == "rule-create" && request.identity == "lean-client@test" &&
+        request.force_scan && request.spec.any (·.id == spec.id))
+    "Workflow Rule Create lost idempotency, identity, or generated spec"
+  match ← created.handle.describe cancellation with
+  | .ok rule => expect (rule.spec.any (·.id == spec.id)) "Rule Describe changed ID"
+  | .error error => fail s!"Workflow Rule Describe failed: {repr error}"
+  match ← created.handle.trigger cancellation { workflow_id := "workflow-1", run_id := "run-1" } with
+  | .ok applied => expect applied "stored Workflow Rule was not applied"
+  | .error error => fail s!"stored Workflow Rule Trigger failed: {repr error}"
+  match ← client.triggerWorkflowRuleSpec cancellation
+      { workflow_id := "workflow-2" } { spec with id := "" } with
+  | .ok applied => expect applied "inline Workflow Rule was not applied"
+  | .error error => fail s!"inline Workflow Rule Trigger failed: {repr error}"
+  let triggerLog ← triggers.get
+  expect (triggerLog.size == 2 && triggerLog.all (·.identity == "lean-client@test") &&
+      triggerLog[0]!.rule.any (fun | .id id => id == spec.id | _ => false) &&
+      triggerLog[1]!.rule.any (fun | .spec value => value.id.isEmpty | _ => false))
+    "Workflow Rule Trigger lost stored/inline selection or Client identity"
+  match ← created.handle.delete cancellation with
+  | .ok () => pure ()
+  | .error error => fail s!"Workflow Rule Delete failed: {repr error}"
+  expect ((← deletions.get)[0]?.any (·.rule_id == spec.id))
+    "Workflow Rule Delete changed durable identity"
+  match ← client.listWorkflowRules cancellation { maximumPages := 2 } with
+  | .ok rules => expect (rules.size == 2) "Workflow Rule listing lost a page"
+  | .error error => fail s!"Workflow Rule listing failed: {repr error}"
+  expect ((← listTokens.get) == #[ByteArray.empty, "next-rule-page".toUTF8])
+    "Workflow Rule listing changed its opaque cursor"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -2788,6 +2869,7 @@ def run : IO Unit := do
   testStandaloneActivityLifecycle
   testStandaloneNexusOperationLifecycle
   testBatchOperationLifecycle
+  testWorkflowRuleLifecycle
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

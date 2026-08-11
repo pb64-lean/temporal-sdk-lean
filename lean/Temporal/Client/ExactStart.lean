@@ -123,6 +123,8 @@ private def ambiguousStart : ClientError → Bool
   | .invalidNexusOperationResponse
   | .invalidBatchOperationRequest
   | .invalidBatchOperationResponse
+  | .invalidWorkflowRuleRequest
+  | .invalidWorkflowRuleResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false

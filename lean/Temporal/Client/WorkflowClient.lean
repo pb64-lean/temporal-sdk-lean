@@ -137,6 +137,24 @@ abbrev ListBatchOperationsRequest :=
   _root_.temporal.api.workflowservice.v1.ListBatchOperationsRequest
 abbrev ListBatchOperationsResponse :=
   _root_.temporal.api.workflowservice.v1.ListBatchOperationsResponse
+abbrev CreateWorkflowRuleRequest :=
+  _root_.temporal.api.workflowservice.v1.CreateWorkflowRuleRequest
+abbrev CreateWorkflowRuleResponse :=
+  _root_.temporal.api.workflowservice.v1.CreateWorkflowRuleResponse
+abbrev DescribeWorkflowRuleRequest :=
+  _root_.temporal.api.workflowservice.v1.DescribeWorkflowRuleRequest
+abbrev DescribeWorkflowRuleResponse :=
+  _root_.temporal.api.workflowservice.v1.DescribeWorkflowRuleResponse
+abbrev DeleteWorkflowRuleRequest :=
+  _root_.temporal.api.workflowservice.v1.DeleteWorkflowRuleRequest
+abbrev ListWorkflowRulesRequest :=
+  _root_.temporal.api.workflowservice.v1.ListWorkflowRulesRequest
+abbrev ListWorkflowRulesResponse :=
+  _root_.temporal.api.workflowservice.v1.ListWorkflowRulesResponse
+abbrev TriggerWorkflowRuleRequest :=
+  _root_.temporal.api.workflowservice.v1.TriggerWorkflowRuleRequest
+abbrev TriggerWorkflowRuleResponse :=
+  _root_.temporal.api.workflowservice.v1.TriggerWorkflowRuleResponse
 abbrev HeartbeatActivityByIdRequest :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest
 abbrev HeartbeatActivityByIdResponse :=
@@ -299,6 +317,8 @@ inductive Error where
   | invalidNexusOperationResponse
   | invalidBatchOperationRequest
   | invalidBatchOperationResponse
+  | invalidWorkflowRuleRequest
+  | invalidWorkflowRuleResponse
   | invalidHistoryResponse
   | invalidRawHistory
   | unsupportedHistoryEncoding (encoding : Int32)
@@ -1291,6 +1311,76 @@ def listBatchOperations
   invoke client Temporal.Proto.listBatchOperationsMethod
     _root_.temporal.api.workflowservice.v1.ListBatchOperationsRequest.encode
     _root_.temporal.api.workflowservice.v1.ListBatchOperationsResponse.decode
+    none (some cancellation) request
+
+def createWorkflowRule
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : CreateWorkflowRuleRequest) :
+    IO (Except Error CreateWorkflowRuleResponse) := do
+  if request.«namespace».isEmpty || request.identity.isEmpty ||
+      request.request_id.isEmpty || !request.spec.any (fun spec =>
+        !spec.id.isEmpty && spec.trigger.isSome && !spec.actions.isEmpty) then
+    return .error .invalidWorkflowRuleRequest
+  let response ← match ← invoke client Temporal.Proto.createWorkflowRuleMethod
+      _root_.temporal.api.workflowservice.v1.CreateWorkflowRuleRequest.encode
+      _root_.temporal.api.workflowservice.v1.CreateWorkflowRuleResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  let expectedId := request.spec.map (·.id) |>.getD ""
+  if !response.rule.any (fun rule => rule.spec.any (·.id == expectedId)) then
+    pure (.error .invalidWorkflowRuleResponse)
+  else pure (.ok response)
+
+def describeWorkflowRule
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DescribeWorkflowRuleRequest) :
+    IO (Except Error DescribeWorkflowRuleResponse) := do
+  if request.«namespace».isEmpty || request.rule_id.isEmpty then
+    return .error .invalidWorkflowRuleRequest
+  let response ← match ← invoke client Temporal.Proto.describeWorkflowRuleMethod
+      _root_.temporal.api.workflowservice.v1.DescribeWorkflowRuleRequest.encode
+      _root_.temporal.api.workflowservice.v1.DescribeWorkflowRuleResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if !response.rule.any (fun rule => rule.spec.any (·.id == request.rule_id)) then
+    pure (.error .invalidWorkflowRuleResponse)
+  else pure (.ok response)
+
+def deleteWorkflowRule
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DeleteWorkflowRuleRequest) : IO (Except Error Unit) := do
+  if request.«namespace».isEmpty || request.rule_id.isEmpty then
+    return .error .invalidWorkflowRuleRequest
+  match ← invoke client Temporal.Proto.deleteWorkflowRuleMethod
+      _root_.temporal.api.workflowservice.v1.DeleteWorkflowRuleRequest.encode
+      _root_.temporal.api.workflowservice.v1.DeleteWorkflowRuleResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def listWorkflowRules
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ListWorkflowRulesRequest) :
+    IO (Except Error ListWorkflowRulesResponse) := do
+  if request.«namespace».isEmpty then return .error .invalidWorkflowRuleRequest
+  invoke client Temporal.Proto.listWorkflowRulesMethod
+    _root_.temporal.api.workflowservice.v1.ListWorkflowRulesRequest.encode
+    _root_.temporal.api.workflowservice.v1.ListWorkflowRulesResponse.decode
+    none (some cancellation) request
+
+def triggerWorkflowRule
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : TriggerWorkflowRuleRequest) :
+    IO (Except Error TriggerWorkflowRuleResponse) := do
+  if request.«namespace».isEmpty || request.identity.isEmpty ||
+      !request.execution.any (fun execution => !execution.workflow_id.isEmpty) ||
+      request.rule.isNone then
+    return .error .invalidWorkflowRuleRequest
+  invoke client Temporal.Proto.triggerWorkflowRuleMethod
+    _root_.temporal.api.workflowservice.v1.TriggerWorkflowRuleRequest.encode
+    _root_.temporal.api.workflowservice.v1.TriggerWorkflowRuleResponse.decode
     none (some cancellation) request
 
 def heartbeatActivityById
@@ -2443,6 +2533,25 @@ structure Service where
     Temporal.Cancellation → ListBatchOperationsRequest →
       IO (Except Error ListBatchOperationsResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  createWorkflowRule :
+    Temporal.Cancellation → CreateWorkflowRuleRequest →
+      IO (Except Error CreateWorkflowRuleResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  describeWorkflowRule :
+    Temporal.Cancellation → DescribeWorkflowRuleRequest →
+      IO (Except Error DescribeWorkflowRuleResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  deleteWorkflowRule :
+    Temporal.Cancellation → DeleteWorkflowRuleRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  listWorkflowRules :
+    Temporal.Cancellation → ListWorkflowRulesRequest →
+      IO (Except Error ListWorkflowRulesResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  triggerWorkflowRule :
+    Temporal.Cancellation → TriggerWorkflowRuleRequest →
+      IO (Except Error TriggerWorkflowRuleResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   heartbeatActivityById :
     Temporal.Cancellation → HeartbeatActivityByIdRequest →
       IO (Except Error HeartbeatActivityByIdResponse) :=
@@ -2622,6 +2731,11 @@ def Client.service (client : Client) : Service := {
   stopBatchOperation := WorkflowClient.stopBatchOperation client
   describeBatchOperation := WorkflowClient.describeBatchOperation client
   listBatchOperations := WorkflowClient.listBatchOperations client
+  createWorkflowRule := WorkflowClient.createWorkflowRule client
+  describeWorkflowRule := WorkflowClient.describeWorkflowRule client
+  deleteWorkflowRule := WorkflowClient.deleteWorkflowRule client
+  listWorkflowRules := WorkflowClient.listWorkflowRules client
+  triggerWorkflowRule := WorkflowClient.triggerWorkflowRule client
   heartbeatActivityById := WorkflowClient.heartbeatActivityById client
   completeActivityById := WorkflowClient.completeActivityById client
   failActivityById := WorkflowClient.failActivityById client

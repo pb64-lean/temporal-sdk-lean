@@ -328,6 +328,10 @@ Batch Operation support uses the canonical generated operation records behind a
 typed exhaustive union, enforces exclusive query-or-execution targeting, and
 returns a namespace-pinned job handle for progress and Stop. Its four service
 calls are intercepted and bounded listing preserves opaque continuation tokens.
+Workflow Rule management retains generated specifications and records, creates
+rules idempotently, exposes durable Describe/Trigger/Delete handles, supports
+inline one-execution evaluation, and returns force-scan Batch job identity.
+Rule listing is cancellation-aware, bounded, and opaque-token preserving.
 
 The central architectural conclusion is that **Tier 3 is an engine project, not primarily an SDK API project**. The language-facing `workflow.sleep()`, `execute_activity()`, decorators/annotations and handles are comparatively thin. The difficult artifact underneath them is:
 

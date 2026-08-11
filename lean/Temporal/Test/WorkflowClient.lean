@@ -3262,6 +3262,83 @@ private def testBatchOperationMethodsUseCanonicalTransport : IO Unit := do
     #["start:batch-1", "stop:batch-1", "describe:batch-1", "list:13"]
     "Batch Operation methods did not use canonical RPC bindings"
 
+private def testWorkflowRuleMethodsUseCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let ruleSpec : _root_.temporal.api.rules.v1.WorkflowRuleSpec := {
+    id := "rule-1"
+    trigger := some (.activity_start {})
+    actions := #[{ variant := some (.activity_pause {}) }]
+  }
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect cancellation.isSome "Workflow Rule RPC lost caller cancellation"
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes | .error _ => return .error .requestEncoding
+      let response ←
+        if method == Temporal.Proto.createWorkflowRuleMethod then
+          match _root_.temporal.api.workflowservice.v1.CreateWorkflowRuleRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"create:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.CreateWorkflowRuleResponse.encode {
+                rule := some { spec := request.spec } })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.describeWorkflowRuleMethod then
+          match _root_.temporal.api.workflowservice.v1.DescribeWorkflowRuleRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"describe:{request.rule_id}")
+              pure (_root_.temporal.api.workflowservice.v1.DescribeWorkflowRuleResponse.encode {
+                rule := some { spec := some ruleSpec } })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.deleteWorkflowRuleMethod then
+          match _root_.temporal.api.workflowservice.v1.DeleteWorkflowRuleRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"delete:{request.rule_id}")
+              pure (_root_.temporal.api.workflowservice.v1.DeleteWorkflowRuleResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.listWorkflowRulesMethod then
+          match _root_.temporal.api.workflowservice.v1.ListWorkflowRulesRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"list:{request.next_page_token.size}")
+              pure (_root_.temporal.api.workflowservice.v1.ListWorkflowRulesResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.triggerWorkflowRuleMethod then
+          match _root_.temporal.api.workflowservice.v1.TriggerWorkflowRuleRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"trigger:{request.identity}")
+              pure (_root_.temporal.api.workflowservice.v1.TriggerWorkflowRuleResponse.encode {
+                applied := true })
+          | .error _ => return .error .requestEncoding
+        else return .error .requestEncoding
+      match response with
+      | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+      | .error _ => pure (.error .responseDecoding)
+  }
+  let cancellation ← Temporal.Cancellation.create
+  expectClientOk "Workflow Rule Create transport failed" <|
+    WorkflowClient.createWorkflowRule client cancellation {
+      «namespace» := "default", spec := some ruleSpec, request_id := "create-id",
+      identity := "client"
+    }
+  expectClientOk "Workflow Rule Describe transport failed" <|
+    WorkflowClient.describeWorkflowRule client cancellation {
+      «namespace» := "default", rule_id := "rule-1"
+    }
+  expectClientOk "Workflow Rule Delete transport failed" <|
+    WorkflowClient.deleteWorkflowRule client cancellation {
+      «namespace» := "default", rule_id := "rule-1"
+    }
+  expectClientOk "Workflow Rule List transport failed" <|
+    WorkflowClient.listWorkflowRules client cancellation { «namespace» := "default" }
+  expectClientOk "Workflow Rule Trigger transport failed" <|
+    WorkflowClient.triggerWorkflowRule client cancellation {
+      «namespace» := "default"
+      execution := some { workflow_id := "workflow-1" }
+      identity := "client", rule := some (.id "rule-1")
+    }
+  expectEq (← calls.get) #["create:create-id", "describe:rule-1",
+    "delete:rule-1", "list:0", "trigger:client"]
+    "Workflow Rule methods did not use canonical RPC bindings"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3290,6 +3367,7 @@ def run : IO Unit := do
   testStandaloneActivityMethodsUseCanonicalTransport
   testNexusOperationExecutionMethodsUseCanonicalTransport
   testBatchOperationMethodsUseCanonicalTransport
+  testWorkflowRuleMethodsUseCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

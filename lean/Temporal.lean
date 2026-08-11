@@ -113,6 +113,9 @@ visibility supports opaque pages and bounded collection.
 Batch Operations provide every canonical Workflow and Activity bulk-operation
 variant, exclusive typed target selection, durable Describe/Stop job handles,
 and bounded opaque-token listing through the Client interceptor surface.
+Workflow Rules use generated specifications for idempotent Create, durable
+Describe/Trigger/Delete handles, inline evaluation, force-scan Batch custody,
+and bounded opaque-token listing.
 The Client also manages modern Worker Deployments and versions with canonical
 conflict-token routing and bounded opaque-token pagination.
 Workflow handles additionally provide idempotent pause and unpause control with

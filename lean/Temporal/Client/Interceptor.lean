@@ -47,6 +47,11 @@ inductive Operation where
   | stopBatchOperation
   | describeBatchOperation
   | listBatchOperations
+  | createWorkflowRule
+  | describeWorkflowRule
+  | deleteWorkflowRule
+  | listWorkflowRules
+  | triggerWorkflowRule
   | heartbeatActivity
   | completeActivity
   | failActivity
@@ -253,6 +258,21 @@ def intercept
   listBatchOperations := fun cancellation request =>
     invoke interceptors .listBatchOperations clientReject
       (service.listBatchOperations cancellation request)
+  createWorkflowRule := fun cancellation request =>
+    invoke interceptors .createWorkflowRule clientReject
+      (service.createWorkflowRule cancellation request)
+  describeWorkflowRule := fun cancellation request =>
+    invoke interceptors .describeWorkflowRule clientReject
+      (service.describeWorkflowRule cancellation request)
+  deleteWorkflowRule := fun cancellation request =>
+    invoke interceptors .deleteWorkflowRule clientReject
+      (service.deleteWorkflowRule cancellation request)
+  listWorkflowRules := fun cancellation request =>
+    invoke interceptors .listWorkflowRules clientReject
+      (service.listWorkflowRules cancellation request)
+  triggerWorkflowRule := fun cancellation request =>
+    invoke interceptors .triggerWorkflowRule clientReject
+      (service.triggerWorkflowRule cancellation request)
   heartbeatActivityById := fun cancellation request =>
     invoke interceptors .heartbeatActivity clientReject
       (service.heartbeatActivityById cancellation request)
