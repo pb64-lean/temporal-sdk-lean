@@ -3491,6 +3491,125 @@ private def defaultTypedChildOptions : Child.Options := {
   workflowId := "child-1"
 }
 
+private def typedOutboundSignal : SignalDefinition String := {
+  name := "typed-wake"
+  inputCodec := stringCodec
+}
+
+private def typedExternalSignalWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← External.signalTyped typedOutboundSignal "external-input" {
+    execution := {
+      workflow_id := "external-typed"
+      run_id := "external-run"
+    }
+    temporalNamespace := "payments"
+    header := some typedActivityHeader
+    cancellationScope := .detached
+  }
+  Workflow.quiesce
+
+private def typedExternalSignalRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := typedExternalSignalWorkflow
+}
+
+private def typedChildSignalWorkflow (_ : Unit) : Workflow Unit := do
+  let handle ← Child.startTyped typedChildDefinition "request"
+    defaultTypedChildOptions
+  let started ← match ← Child.awaitStartedTyped handle with
+    | .ok started => pure started
+    | .error _ => Workflow.failMessage "typed Child did not start"
+  let _ ← Child.signalTyped started typedOutboundSignal "child-input"
+    (some typedActivityHeader) .detached
+  Workflow.quiesce
+
+private def typedChildSignalRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := typedChildSignalWorkflow
+}
+
+private def typedChildStartedTask : Engine.WorkflowTask :=
+  let current := task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 7,
+    workflowTaskCompleted 4 2 3,
+    childInitiated 5 4 "temporal-lean-child-1",
+    childStarted 6 5,
+    workflowTaskScheduled 7,
+    workflowTaskStarted 8 7 1_700_000_100 8
+  ] 8
+  { current with previous_started_event_id := 3 }
+
+private def expectTypedOutboundSignal
+    (intent : Command.Intent) (workflowId runId input detail : String)
+    (childOnly : Bool) : IO Unit := do
+  let attributes ← match intent with
+    | .signalExternalWorkflow attributes => pure attributes
+    | _ => fail s!"{detail}: command family changed"
+  let some execution := attributes.execution
+    | fail s!"{detail}: execution was omitted"
+  let some payloads := attributes.input
+    | fail s!"{detail}: input was omitted"
+  let decoded ← match stringCodec.decode payloads with
+    | .ok value => pure value
+    | .error error => fail s!"{detail}: input was invalid: {repr error}"
+  let some header := attributes.header
+    | fail s!"{detail}: Header was omitted"
+  expect (attributes.signal_name == "typed-wake" &&
+      execution.workflow_id == workflowId && execution.run_id == runId &&
+      decoded == input && attributes.child_workflow_only == childOnly &&
+      header.fields.contains "trace")
+    s!"{detail}: typed identities, input, Header, or routing changed"
+
+private def testTypedOutboundSignals : IO Unit := do
+  let external ← getOk "typed external Signal failed" <|
+    Engine.run "payments" typedExternalSignalRegistration.frontend firstTask
+  expect (external.completion.intents.size == 1)
+    "typed external Signal changed its command count"
+  let some externalIntent := external.completion.intents[0]?
+    | fail "typed external Signal was omitted"
+  expectTypedOutboundSignal externalIntent "external-typed" "external-run"
+    "external-input" "typed external Signal" false
+  match external.finalStore.externalSignals[0]? with
+  | some entry =>
+      expect (entry.cancellationScope == .detached)
+        "typed external Signal lost its cancellation scope"
+  | none => fail "typed external Signal omitted its operation machine"
+
+  let child ← getOk "typed Child Signal failed" <|
+    Engine.run "payments" typedChildSignalRegistration.frontend
+      typedChildStartedTask
+  expect (child.matchedCommands.map (·.eventId) == #[5] &&
+      child.completion.intents.size == 1)
+    "typed Child Signal did not replay its start before signaling"
+  let some childIntent := child.completion.intents[0]?
+    | fail "typed Child Signal was omitted"
+  expectTypedOutboundSignal childIntent "child-1" "child-run" "child-input"
+    "typed Child Signal" true
+  match child.finalStore.externalSignals[0]? with
+  | some entry =>
+      expect (entry.cancellationScope == .detached)
+        "typed Child Signal lost its cancellation scope"
+  | none => fail "typed Child Signal omitted its operation machine"
+
+  let invalidRegistration : Registered Unit Unit := {
+    inputCodec := unitCodec
+    resultCodec := unitCodec
+    workflow := fun _ => do
+      let _ ← External.signalTyped typedOutboundSignal "invalid" {
+        execution := { workflow_id := " " }
+      }
+      Workflow.quiesce
+  }
+  match Engine.run "payments" invalidRegistration.frontend firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.driverAbort (.handlerFailure _)))) => pure ()
+  | .error error => fail s!"invalid typed Signal error changed: {repr error}"
+  | .ok _ => fail "invalid typed Signal allocated an external operation"
+
 private def typedChildOptionsWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← Child.startTyped typedChildDefinition "configured-input" {
     workflowId := "configured-child"
@@ -5524,6 +5643,7 @@ def runTests : IO Unit := do
   testRawNexusAPI
   testTypedNexusAPI
   testTypedChildOptions
+  testTypedOutboundSignals
   testTypedChildResults
   testMalformedTypedChildResult
   testInvalidTypedChildOptions

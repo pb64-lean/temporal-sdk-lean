@@ -151,6 +151,8 @@ Typed Memo keys provide one-Payload values and deterministic set/delete
 upserts; Continue-As-New inherits the merged current Memo state.
 Mutable Side Effects retain keyed dynamic values, record only changes, and
 replay skipped calls without invoking live capture or equality code.
+Typed Signal contracts span Client calls, inbound waits, external Workflow
+commands, and exact-run signaling of successfully started Child Workflows.
 They can long-poll configured time-skipping fast-forward outcomes against the
 exact result run with caller cancellation and strict response correlation.
 Exact-run History can be paged or boundedly collected in forward or

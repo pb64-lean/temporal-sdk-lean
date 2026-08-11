@@ -2046,6 +2046,9 @@ end Nexus
 
 namespace External
 
+abbrev WorkflowExecution := _root_.temporal.api.common.v1.WorkflowExecution
+abbrev Header := _root_.temporal.api.common.v1.Header
+
 structure SignalHandle where
   private mk ::
   seq : Activation.OperationSeq
@@ -2056,6 +2059,14 @@ structure CancellationHandle where
   seq : Activation.OperationSeq
 deriving BEq, Repr
 
+/-- Typed outbound Signal routing and generated Header options. -/
+structure SignalOptions where
+  execution : WorkflowExecution
+  temporalNamespace : String := ""
+  header : Option Header := none
+  childWorkflowOnly : Bool := false
+  cancellationScope : CancellationScope := .inherit
+
 def signal
     (attributes : Command.SignalExternalWorkflowAttributes)
     (cancellationScope : CancellationScope := .inherit) :
@@ -2064,6 +2075,31 @@ def signal
     .allocateOperation .externalSignal fun seq =>
       .emit (.createExternalSignal seq attributes cancellationScope)
         (next ⟨seq⟩)⟩
+
+/--
+Signal another Workflow using the same typed contract as Client signaling and
+inbound Workflow Signal waits. Conversion occurs before scheduler allocation,
+so invalid identity or payload-codec output cannot consume an operation ID.
+-/
+def signalTyped
+    (definition : SignalDefinition Input) (input : Input)
+    (options : SignalOptions) : StatefulWorkflow Shared SignalHandle :=
+  match definition.inputConverter.encode input with
+  | .error error => ⟨fun _ => .abort (.handlerFailure
+      s!"Signal '{definition.name}' input encoding failed: {repr error}")⟩
+  | .ok encoded =>
+      let attributes : Command.SignalExternalWorkflowAttributes := {
+        «namespace» := options.temporalNamespace
+        execution := some options.execution
+        signal_name := definition.name
+        input := some encoded
+        header := options.header
+        child_workflow_only := options.childWorkflowOnly
+      }
+      match Command.validate (.signalExternalWorkflow attributes) with
+      | .error error => ⟨fun _ => .abort (.handlerFailure
+          s!"Signal '{definition.name}' options are invalid: {repr error}")⟩
+      | .ok () => signal attributes options.cancellationScope
 
 def cancelSignal (handle : SignalHandle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelExternalSignal handle.seq) (next ())⟩
@@ -2085,6 +2121,31 @@ def awaitCancellation
   ⟨fun next => .waitExternalCancellation handle.seq next⟩
 
 end External
+
+namespace Child
+
+/-- Signal a typed Child only after its successful-start capability exists. -/
+def signalTyped
+    (started : TypedStarted Output)
+    (definition : SignalDefinition Input) (input : Input)
+    (header : Option Activation.Header := none)
+    (cancellationScope : CancellationScope := .inherit) :
+    StatefulWorkflow Shared External.SignalHandle :=
+  match started.raw.resolution.status with
+  | some (.succeeded success) =>
+      External.signalTyped definition input {
+        execution := {
+          workflow_id := started.handle.workflowId
+          run_id := success.run_id
+        }
+        header
+        childWorkflowOnly := true
+        cancellationScope
+      }
+  | _ => ⟨fun _ => .abort (.malformedData
+      s!"Child Workflow '{started.handle.workflowName}' lost successful-start evidence")⟩
+
+end Child
 
 inductive RegistrationError where
   | inputDecode (error : Payloads.Error)
