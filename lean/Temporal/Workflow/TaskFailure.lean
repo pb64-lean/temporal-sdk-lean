@@ -41,6 +41,7 @@ instance : FrontendErrorClassification
     | .scheduler (.driverAbort (.malformedData _)) => some .malformedHistory
     | .scheduler (.driverAbort (.handlerFailure _)) => some .handler
     | .scheduler (.stepLimitExceeded _) => some .cooperativeStall
+    | .signalHandlerFailed _ _ => some .handler
     | .scheduler (.invalidChildOperationSequence _)
     | .scheduler (.invalidChildStartSuccess _)
     | .scheduler (.invalidChildStartFailure _)

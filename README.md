@@ -485,6 +485,12 @@ Async Update handlers default to `HandlerUnfinishedPolicy.warnAndAbandon`: if
 the root exits first, the worker emits a non-durable warning naming the Update
 ID and abandons the handler. Set the handler's `unfinishedPolicy` to `.abandon`
 when that interruption is intentional and should be silent.
+`AsyncSignalHandler` and `StatefulAsyncSignalHandler` provide the same retained
+concurrency model for registered Signal handling. Typed adapters decode through
+the Signal definition's complete Data Converter and can retain sender, Header,
+and external-execution metadata. Signal and Update handlers share delivery
+ordering, structured child ownership, handler draining, and unfinished-policy
+reporting; buffered `Workflow.waitSignalTyped` remains available independently.
 Retained asynchronous Update handlers can read their validated canonical ID
 through `Workflow.currentUpdateInfo`; this fiber-local context follows child
 fibers, remains stable on replay, and is absent from ordinary Workflow code.

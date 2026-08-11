@@ -3068,6 +3068,7 @@ inductive RegistrationError where
   | payloadCodec (error : _root_.Temporal.PayloadCodec.Error)
   | resultEncode (payloadCount : Nat)
   | query (detail : String)
+  | signal (detail : String)
   | update (detail : String)
   | interceptor (detail : String)
 deriving Repr
@@ -3248,6 +3249,85 @@ still running. The default reports a worker warning before abandoning; use
 -/
 abbrev HandlerUnfinishedPolicy := Deterministic.HandlerUnfinishedPolicy
 
+/-- Concurrent retained Signal handler over a stateless Workflow snapshot. -/
+structure AsyncSignalHandler where
+  handle :
+    Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      Activation.WorkflowSignal → Except String (Workflow Unit)
+  unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
+
+/-- Concurrent retained Signal handler with typed application state. -/
+structure StatefulAsyncSignalHandler (Shared : Type) where
+  handle :
+    Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → Activation.WorkflowSignal →
+        Except String (StatefulWorkflow Shared Unit)
+  unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
+
+private def decodeTypedSignal
+    (definition : SignalDefinition Input)
+    (signal : Activation.WorkflowSignal) : Except String (ReceivedSignal Input) := do
+  unless signal.name == definition.name do
+    throw s!"unsupported Workflow signal '{signal.name}'"
+  let arguments := signal.arguments.getD { payloads := #[] }
+  let value ← definition.inputConverter.decode arguments
+    |>.mapError fun error =>
+      s!"Workflow signal '{definition.name}' input conversion failed: {repr error}"
+  pure {
+    value
+    headers := signal.headers
+    identity := signal.identity
+    externalExecution := signal.externalExecution
+  }
+
+namespace AsyncSignalHandler
+
+/-- Typed handler retaining canonical Signal delivery metadata. -/
+def typedWithDelivery
+    (definition : SignalDefinition Input)
+    (handler : Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      ReceivedSignal Input → Except String (Workflow Unit)) : AsyncSignalHandler := {
+  handle := fun scheduler signal => do
+    handler scheduler (← decodeTypedSignal definition signal)
+}
+
+/-- Typed handler over only the decoded Signal value. -/
+def typed
+    (definition : SignalDefinition Input)
+    (handler : Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      Input → Except String (Workflow Unit)) : AsyncSignalHandler :=
+  typedWithDelivery definition fun scheduler delivery =>
+    handler scheduler delivery.value
+
+end AsyncSignalHandler
+
+namespace StatefulAsyncSignalHandler
+
+/-- Stateful typed handler retaining canonical Signal delivery metadata. -/
+def typedWithDelivery
+    (definition : SignalDefinition Input)
+    (handler : Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → ReceivedSignal Input →
+        Except String (StatefulWorkflow Shared Unit)) :
+    StatefulAsyncSignalHandler Shared := {
+  handle := fun scheduler shared signal => do
+    handler scheduler shared (← decodeTypedSignal definition signal)
+}
+
+/-- Stateful typed handler over only the decoded Signal value. -/
+def typed
+    (definition : SignalDefinition Input)
+    (handler : Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → Input → Except String (StatefulWorkflow Shared Unit)) :
+    StatefulAsyncSignalHandler Shared :=
+  typedWithDelivery definition fun scheduler shared delivery =>
+    handler scheduler shared delivery.value
+
+end StatefulAsyncSignalHandler
+
 /--
 Validator and handler for an asynchronous Workflow Update. Validation runs
 only for a live admission. The handler is reconstructed on both live execution
@@ -3417,6 +3497,8 @@ structure StatefulRegistered (Input Shared Result : Type) where
   query : Option (StatefulQueryHandler Shared) := none
   update : Option (StatefulUpdateHandler Shared) := none
   asyncUpdate : Option (StatefulAsyncUpdateHandler Shared) := none
+  /-- Concurrent retained Signal handler. -/
+  asyncSignal : Option (StatefulAsyncSignalHandler Shared) := none
   sideEffectProvider : SideEffect.Provider := SideEffect.Provider.pure
   mutableSideEffectProvider : MutableSideEffect.Provider :=
     MutableSideEffect.Provider.pure
@@ -3443,6 +3525,8 @@ structure Registered (Input Result : Type) where
   update : Option UpdateHandler := none
   /-- Retained accept-now/complete-later handler; takes precedence over `update`. -/
   asyncUpdate : Option AsyncUpdateHandler := none
+  /-- Concurrent retained Signal handler. -/
+  asyncSignal : Option AsyncSignalHandler := none
   sideEffectProvider : SideEffect.Provider := SideEffect.Provider.pure
   mutableSideEffectProvider : MutableSideEffect.Provider :=
     MutableSideEffect.Provider.pure
@@ -3544,9 +3628,25 @@ def definition
               "Workflow Update returned a root-only terminal result"
       }
   }
+  asyncSignal := registered.asyncSignal.map fun handler => {
+    unfinishedPolicy := handler.unfinishedPolicy
+    start := fun scheduler signal => do
+      let signal ← Interceptor.interceptSignal registered.interceptors signal
+        |>.mapError RegistrationError.interceptor
+      let workflow ← handler.handle scheduler signal
+        |>.mapError RegistrationError.signal
+      pure {
+        program := workflow.run fun _ => .done (.value {})
+        complete := fun
+          | .value _ => pure ()
+          | .terminal _ => throw <| Payloads.failureOf
+              "Workflow Signal handler returned a root-only terminal result"
+      }
+  }
   queryFailure := fun
     | .interceptor detail => Payloads.failureOf detail
     | .query detail => Payloads.failureOf detail
+    | .signal detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow query failed: {repr error}"
     | .payloadCodec error =>
@@ -3566,6 +3666,7 @@ def definition
         Payloads.failureOf
           s!"Workflow result codec produced {count} payloads; expected at most one"
     | .query detail => Payloads.failureOf detail
+    | .signal detail => Payloads.failureOf detail
   schedulerConfig := registered.schedulerConfig
   maxLocalTurns := registered.maxLocalTurns
 }
@@ -3736,9 +3837,25 @@ def definition
               "Workflow Update returned a root-only terminal result"
       }
   }
+  asyncSignal := registered.asyncSignal.map fun handler => {
+    unfinishedPolicy := handler.unfinishedPolicy
+    start := fun scheduler shared signal => do
+      let signal ← Interceptor.interceptSignal registered.interceptors signal
+        |>.mapError RegistrationError.interceptor
+      let workflow ← handler.handle scheduler shared signal
+        |>.mapError RegistrationError.signal
+      pure {
+        program := workflow.run fun _ => .done (.value {})
+        complete := fun
+          | .value _ => pure ()
+          | .terminal _ => throw <| Payloads.failureOf
+              "Workflow Signal handler returned a root-only terminal result"
+      }
+  }
   queryFailure := fun
     | .interceptor detail => Payloads.failureOf detail
     | .query detail => Payloads.failureOf detail
+    | .signal detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow query failed: {repr error}"
     | .payloadCodec error =>
@@ -3758,6 +3875,7 @@ def definition
         Payloads.failureOf
           s!"Workflow result codec produced {count} payloads; expected at most one"
     | .query detail => Payloads.failureOf detail
+    | .signal detail => Payloads.failureOf detail
   schedulerConfig := registered.schedulerConfig
   maxLocalTurns := registered.maxLocalTurns
 }

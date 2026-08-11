@@ -38,6 +38,11 @@ structure AsyncUpdateProgram (Program Result : Type) where
   program : Program
   complete : Result → Except Activation.Failure Activation.Payloads
 
+/-- Program and terminal-value validation for one asynchronous Signal. -/
+structure AsyncSignalProgram (Program Result : Type) where
+  program : Program
+  complete : Result → Except Activation.Failure Unit
+
 /-- Behavior when a Workflow exits while an accepted handler is still running. -/
 inductive HandlerUnfinishedPolicy where
   | warnAndAbandon
@@ -76,11 +81,34 @@ structure StatefulAsyncUpdateDefinition
       Except DefinitionError (AsyncUpdateProgram Program Result)
   unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
 
+/-- A retained stateless Signal handler constructed from the delivery snapshot. -/
+structure AsyncSignalDefinition
+    (Program Result DefinitionError : Type) where
+  start :
+    Scheduler.Scheduler Program Result → Activation.WorkflowSignal →
+      Except DefinitionError (AsyncSignalProgram Program Result)
+  unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
+
+/-- Stateful retained Signal-handler construction. -/
+structure StatefulAsyncSignalDefinition
+    (Program Result Shared DefinitionError : Type) where
+  start :
+    Scheduler.Scheduler Program Result → Shared → Activation.WorkflowSignal →
+      Except DefinitionError (AsyncSignalProgram Program Result)
+  unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
+
 /-- One accepted Update awaiting its retained scheduler fiber's completion. -/
 structure PendingUpdate (Result : Type) where
   fiberId : Scheduler.FiberId
   update : Activation.WorkflowUpdate
   complete : Result → Except Activation.Failure Activation.Payloads
+  unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
+
+/-- One delivered Signal whose retained handler lineage has not settled. -/
+structure PendingSignal (Result : Type) where
+  fiberId : Scheduler.FiberId
+  signal : Activation.WorkflowSignal
+  complete : Result → Except Activation.Failure Unit
   unfinishedPolicy : HandlerUnfinishedPolicy := .warnAndAbandon
 
 abbrev Store := Machine.Store.Store
@@ -91,6 +119,7 @@ structure StatefulState (Program Result Shared : Type) where
   /-- Present exactly when `scheduler` is present. -/
   shared : Option Shared := none
   pendingUpdates : List (PendingUpdate Result) := []
+  pendingSignals : List (PendingSignal Result) := []
   terminalSelected : Bool := false
   /-- Non-durable warnings produced by the most recent frontend turn. -/
   warnings : Array String := #[]
@@ -99,6 +128,7 @@ structure StatefulState (Program Result Shared : Type) where
 structure State (Program Result : Type) where
   scheduler : Option (Scheduler.Scheduler Program Result) := none
   pendingUpdates : List (PendingUpdate Result) := []
+  pendingSignals : List (PendingSignal Result) := []
   terminalSelected : Bool := false
   /-- Non-durable warnings produced by the most recent frontend turn. -/
   warnings : Array String := #[]
@@ -139,6 +169,9 @@ structure Definition (Program Result DefinitionError : Type) where
   -/
   asyncUpdate : Option
     (AsyncUpdateDefinition Program Result DefinitionError) := none
+  /-- Concurrent retained handler for delivered Signals. -/
+  asyncSignal : Option
+    (AsyncSignalDefinition Program Result DefinitionError) := none
   queryFailure : DefinitionError → Activation.Failure :=
     fun _ => Payloads.failureOf "Workflow query handler failed"
   updateFailure : DefinitionError → Activation.Failure :=
@@ -174,6 +207,8 @@ structure StatefulDefinition
       Except DefinitionError (Shared × UpdateHandlerResult)) := none
   asyncUpdate : Option
     (StatefulAsyncUpdateDefinition Program Result Shared DefinitionError) := none
+  asyncSignal : Option
+    (StatefulAsyncSignalDefinition Program Result Shared DefinitionError) := none
   queryFailure : DefinitionError → Activation.Failure :=
     fun _ => Payloads.failureOf "Workflow query handler failed"
   updateFailure : DefinitionError → Activation.Failure :=
@@ -197,7 +232,8 @@ inductive Error (DefinitionError : Type) where
       (hasWorkflowStart : Bool)
       (nonQueryJobs sideEffects patches mutableSideEffects : Nat)
   | invalidLocalActivityResumeJob
-  | unknownRetainedUpdateExit (fiberId : Scheduler.FiberId)
+  | unknownRetainedHandlerExit (fiberId : Scheduler.FiberId)
+  | signalHandlerFailed (name detail : String)
   | localTurnLimitExceeded (limit : Nat)
 deriving Repr
 
@@ -401,43 +437,72 @@ private def takePendingUpdate
         | none => none
         | some (found, remaining) => some (found, pending :: remaining)
 
+private def takePendingSignal
+    (fiberId : Scheduler.FiberId) :
+    List (PendingSignal Result) →
+      Option (PendingSignal Result × List (PendingSignal Result))
+  | [] => none
+  | pending :: rest =>
+      if pending.fiberId == fiberId then
+        some (pending, rest)
+      else
+        match takePendingSignal fiberId rest with
+        | none => none
+        | some (found, remaining) => some (found, pending :: remaining)
+
 private structure AsyncCompletionState (Result : Type) where
-  pending : List (PendingUpdate Result)
+  updates : List (PendingUpdate Result)
+  signals : List (PendingSignal Result)
   results : Array Activation.UpdateResult := #[]
 
-private def completeAsyncUpdate
+private def completeAsyncHandler
     (state : AsyncCompletionState Result)
     (finished : Scheduler.RetainedFiberExit Result) :
     Except (Error DefinitionError) (AsyncCompletionState Result) := do
-  let some (pending, remaining) :=
-      takePendingUpdate finished.fiberId state.pending
-    | throw (.unknownRetainedUpdateExit finished.fiberId)
-  let response := match finished.exit with
-    | .failed failure => Activation.UpdateResponse.completeFailure failure
-    | .completed result =>
-        match pending.complete result with
-        | .ok payloads => .completeSuccess payloads
-        | .error failure => .completeFailure failure
-  pure {
-    pending := remaining
-    results := state.results.push { update := pending.update, response }
-  }
+  match takePendingUpdate finished.fiberId state.updates with
+  | some (pending, remaining) =>
+      let response := match finished.exit with
+        | .failed failure => Activation.UpdateResponse.completeFailure failure
+        | .completed result =>
+            match pending.complete result with
+            | .ok payloads => .completeSuccess payloads
+            | .error failure => .completeFailure failure
+      pure {
+        state with
+        updates := remaining
+        results := state.results.push { update := pending.update, response }
+      }
+  | none =>
+      let some (pending, remaining) :=
+          takePendingSignal finished.fiberId state.signals
+        | throw (.unknownRetainedHandlerExit finished.fiberId)
+      match finished.exit with
+      | .failed failure =>
+          throw (.signalHandlerFailed pending.signal.name failure.«message»)
+      | .completed result =>
+          match pending.complete result with
+          | .error failure =>
+              throw (.signalHandlerFailed pending.signal.name failure.«message»)
+          | .ok () => pure { state with signals := remaining }
 
-private def drainAsyncCompletions
+private def drainAsyncHandlerCompletions
     (scheduler : Scheduler.Scheduler Program Result)
-    (pending : List (PendingUpdate Result)) :
+    (updates : List (PendingUpdate Result))
+    (signals : List (PendingSignal Result)) :
     Except (Error DefinitionError)
       (Scheduler.Scheduler Program Result ×
-        List (PendingUpdate Result) × Array Activation.UpdateResult) := do
+        List (PendingUpdate Result) × List (PendingSignal Result) ×
+          Array Activation.UpdateResult) := do
   let (scheduler, exits) := scheduler.drainRetainedExits
-  let completed ← exits.foldlM completeAsyncUpdate { pending }
-  pure (scheduler, completed.pending, completed.results)
+  let completed ← exits.foldlM completeAsyncHandler { updates, signals }
+  pure (scheduler, completed.updates, completed.signals, completed.results)
 
 private structure ProcessingState (Program Result Shared : Type) where
   scheduler : Scheduler.Scheduler Program Result
   shared : Shared
   store : Store
   pending : List (PendingUpdate Result)
+  pendingSignals : List (PendingSignal Result)
   results : Array Activation.UpdateResult := #[]
   synchronousCompletions : Array Activation.UpdateResult := #[]
   outcome : Scheduler.Outcome Result := .blocked
@@ -476,8 +541,9 @@ private def settleProcessing
     (state : ProcessingState Program Result Shared) :
     Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
   let settled ← settle definition driver state.scheduler state.shared state.store
-  let (scheduler, pending, completed) ←
-    drainAsyncCompletions settled.scheduler state.pending
+  let (scheduler, pending, pendingSignals, completed) ←
+    drainAsyncHandlerCompletions settled.scheduler state.pending
+      state.pendingSignals
   let store ← reserveUpdateResultCommands settled.store completed
   pure {
     state with
@@ -485,6 +551,7 @@ private def settleProcessing
     shared := settled.shared
     store
     pending
+    pendingSignals
     results := state.results ++ completed
     outcome := settled.outcome
   }
@@ -544,6 +611,27 @@ private def stageAsyncUpdate
             else
               return rejectUpdate state update (definition.updateFailure error)
       stageAcceptedUpdate state update accepted handler.unfinishedPolicy
+
+private def stageAsyncSignal
+    (handler : StatefulAsyncSignalDefinition
+      Program Result Shared DefinitionError)
+    (state : ProcessingState Program Result Shared)
+    (signal : Activation.WorkflowSignal) :
+    Except (Error DefinitionError) (ProcessingState Program Result Shared) := do
+  let accepted ← match handler.start state.scheduler state.shared signal with
+    | .ok accepted => pure accepted
+    | .error error => throw (.definition error)
+  let (scheduler, fiberId) := state.scheduler.enqueueRetained accepted.program
+  pure {
+    state with
+    scheduler
+    pendingSignals := state.pendingSignals ++ [{
+      fiberId
+      signal
+      complete := accepted.complete
+      unfinishedPolicy := handler.unfinishedPolicy
+    }]
+  }
 
 private def addSynchronousUpdate
     (definition : StatefulDefinition Program Result Shared DefinitionError)
@@ -611,6 +699,10 @@ private def processPhasedJobs
         | .startWorkflow _ | .updateRandomSeed _ | .queryWorkflow _ =>
             pure state
         | .updateWorkflow update => addUpdate definition state update
+        | .signalWorkflow signal =>
+            match definition.asyncSignal with
+            | some handler => stageAsyncSignal handler state signal
+            | none => ingestOrderedJob state job
         | _ => ingestOrderedJob state job
       processPhasedJobs definition rest state
 
@@ -638,14 +730,29 @@ private def selectTerminal
 
 private def unfinishedHandlerWarnings
     (terminalWasSelected terminalSelected : Bool)
-    (pending : List (PendingUpdate Result)) : Array String :=
+    (updates : List (PendingUpdate Result))
+    (signals : List (PendingSignal Result)) : Array String :=
   if terminalWasSelected || !terminalSelected then
     #[]
   else
-    (pending.filterMap fun unfinished =>
+    let updateWarning (unfinished : PendingUpdate Result) : List String :=
       if unfinished.unfinishedPolicy == .warnAndAbandon then
-        some s!"Workflow exited while Update handler '{unfinished.update.protocolInstanceId}' was still running; the handler was abandoned"
-      else none).toArray
+        [s!"Workflow exited while Update handler '{unfinished.update.protocolInstanceId}' was still running; the handler was abandoned"]
+      else []
+    let signalWarning (unfinished : PendingSignal Result) : List String :=
+      if unfinished.unfinishedPolicy == .warnAndAbandon then
+        [s!"Workflow exited while Signal handler '{unfinished.signal.name}' was still running; the handler was abandoned"]
+      else []
+    let rec merge : List (PendingUpdate Result) → List (PendingSignal Result) →
+        List String
+      | [], remaining => remaining.flatMap signalWarning
+      | remaining, [] => remaining.flatMap updateWarning
+      | update :: remainingUpdates, signal :: remainingSignals =>
+          if update.fiberId.value < signal.fiberId.value then
+            updateWarning update ++ merge remainingUpdates (signal :: remainingSignals)
+          else
+            signalWarning signal ++ merge (update :: remainingUpdates) remainingSignals
+    (merge updates signals).toArray
 
 private def validateSideEffectSequences :
     Nat → List Activation.SideEffectMarker →
@@ -708,6 +815,7 @@ private def activate
       shared
       store
       pending := state.pendingUpdates
+      pendingSignals := state.pendingSignals
     }
   let processed ← publishSynchronousCompletions processed
   let processed := {
@@ -738,9 +846,10 @@ private def activate
       scheduler := some settled.scheduler
       shared := some settled.shared
       pendingUpdates := if terminalSelected then [] else settled.pending
+      pendingSignals := if terminalSelected then [] else settled.pendingSignals
       terminalSelected
       warnings := unfinishedHandlerWarnings state.terminalSelected
-        terminalSelected settled.pending
+        terminalSelected settled.pending settled.pendingSignals
     }
     store
     queryResults
@@ -777,6 +886,7 @@ private def resumeLocal
     shared
     store
     pending := state.pendingUpdates
+    pendingSignals := state.pendingSignals
   }
   let processed ← publishSynchronousCompletions processed
   let settled ← settleProcessing definition driver processed
@@ -790,9 +900,10 @@ private def resumeLocal
       scheduler := some settled.scheduler
       shared := some settled.shared
       pendingUpdates := if terminalSelected then [] else settled.pending
+      pendingSignals := if terminalSelected then [] else settled.pendingSignals
       terminalSelected
       warnings := unfinishedHandlerWarnings state.terminalSelected
-        terminalSelected settled.pending
+        terminalSelected settled.pending settled.pendingSignals
     }
     store
     updateResults := settled.results
@@ -817,6 +928,13 @@ private def AsyncUpdateDefinition.toStateful
   unfinishedPolicy := definition.unfinishedPolicy
 }
 
+private def AsyncSignalDefinition.toStateful
+    (definition : AsyncSignalDefinition Program Result DefinitionError) :
+    StatefulAsyncSignalDefinition Program Result Unit DefinitionError := {
+  start := fun scheduler _ signal => definition.start scheduler signal
+  unfinishedPolicy := definition.unfinishedPolicy
+}
+
 /-- Lift a legacy stateless definition into the typed-state execution core. -/
 def Definition.toStateful
     (definition : Definition Program Result DefinitionError) :
@@ -832,6 +950,7 @@ def Definition.toStateful
   update := definition.update.map fun handler scheduler _ update => do
     pure ((), ← handler scheduler update)
   asyncUpdate := definition.asyncUpdate.map (·.toStateful)
+  asyncSignal := definition.asyncSignal.map (·.toStateful)
   queryFailure := definition.queryFailure
   updateFailure := definition.updateFailure
   schedulerConfig := definition.schedulerConfig
@@ -848,6 +967,7 @@ def Definition.frontend
       scheduler := state.scheduler
       shared := state.scheduler.map fun _ => ()
       pendingUpdates := state.pendingUpdates
+      pendingSignals := state.pendingSignals
       terminalSelected := state.terminalSelected
       warnings := state.warnings
     }
@@ -856,6 +976,7 @@ def Definition.frontend
       state := {
         scheduler := turn.state.scheduler
         pendingUpdates := turn.state.pendingUpdates
+        pendingSignals := turn.state.pendingSignals
         terminalSelected := turn.state.terminalSelected
         warnings := turn.state.warnings
       }
@@ -869,6 +990,7 @@ def Definition.frontend
       scheduler := state.scheduler
       shared := state.scheduler.map fun _ => ()
       pendingUpdates := state.pendingUpdates
+      pendingSignals := state.pendingSignals
       terminalSelected := state.terminalSelected
       warnings := state.warnings
     }
@@ -877,6 +999,7 @@ def Definition.frontend
       state := {
         scheduler := turn.state.scheduler
         pendingUpdates := turn.state.pendingUpdates
+        pendingSignals := turn.state.pendingSignals
         terminalSelected := turn.state.terminalSelected
         warnings := turn.state.warnings
       }

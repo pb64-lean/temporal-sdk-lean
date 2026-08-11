@@ -163,6 +163,16 @@ private def testEngineClassification : IO Unit := do
     .handler Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     Temporal.Failure.handlerFailureType
 
+  let signalHandlerFailure : Temporal.Workflow.Engine.Error
+      (Temporal.Workflow.Deterministic.Error String) :=
+    .frontendFailure 3 (.signalHandlerFailed "ready" "handler failed")
+  let signalTask ← expectTask (ofEngineError signalHandlerFailure)
+    .handler Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+    Temporal.Failure.handlerFailureType
+  unless signalTask.detail.contains "ready" &&
+      signalTask.detail.contains "handler failed" do
+    fail "Signal-handler task failure lost delivery provenance"
+
   let schedulerStall : Temporal.Workflow.Engine.Error
       (Temporal.Workflow.Deterministic.Error String) :=
     .frontendFailure 3 (.scheduler (.stepLimitExceeded 4))

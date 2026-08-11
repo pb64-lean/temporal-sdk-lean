@@ -1344,6 +1344,56 @@ private def handlerDrainRegistration : Registered Unit Unit := {
       Workflow.failMessage "handler drain resumed before settlement"
 }
 
+private def asyncSignalHandlerRegistration
+    (policy : HandlerUnfinishedPolicy := .warnAndAbandon) :
+    Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  interceptors := #[deterministicInterceptor "-intercepted"]
+  workflow := fun _ => Workflow.waitAllHandlersFinished
+  asyncSignal := some {
+    (AsyncSignalHandler.typedWithDelivery encodedReadySignal fun _ delivery =>
+      pure do
+        let resolution ← Timer.sleep timerAttributes
+        unless resolution == .fired do
+          Workflow.failMessage "Signal-handler Timer did not fire"
+        Workflow.recordMarker {
+          marker_name :=
+            s!"signal:{delivery.value}:{delivery.identity}:{delivery.headers.isSome}"
+        }) with
+    unfinishedPolicy := policy
+  }
+}
+
+private def failingAsyncSignalHandlerRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => Workflow.quiesce
+  asyncSignal := some <| AsyncSignalHandler.typed encodedReadySignal fun _ _ =>
+    pure (Workflow.failMessage "Signal handler failed")
+}
+
+private def statefulAsyncSignalHandlerRegistration :
+    StatefulRegistered Unit String String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fun _ => {
+    state := "root"
+    workflow := do
+      Workflow.waitAllHandlersFinished
+      WorkflowState.get
+  }
+  asyncSignal := some <| StatefulAsyncSignalHandler.typed encodedReadySignal
+    fun _ snapshot value => do
+      unless snapshot == "root" do
+        throw s!"Signal factory observed unexpected state '{snapshot}'"
+      pure do
+        WorkflowState.modify (· ++ s!":signal:{value}")
+        let resolution ← Timer.sleep timerAttributes
+        unless resolution == .fired do
+          Workflow.failMessage "stateful Signal-handler Timer did not fire"
+}
+
 private def replayTypedAsyncUpdate : UpdateDefinition String String := {
   name := "typed-replay"
   inputCodec := stringCodec
@@ -1562,6 +1612,78 @@ private def followupUpdateActivation : IO Activation.WorkflowActivation := do
     | fail "ordered follow-up Update activation was rejected"
   pure activation
 
+private def asyncSignalActivation
+    (arguments : Activation.Payloads)
+    (replaying : Bool := false) : IO Activation.WorkflowActivation := do
+  let some startEventId := Activation.EventId.ofInt64? 1
+    | fail "valid Signal-handler start Event ID was rejected"
+  let some signalEventId := Activation.EventId.ofInt64? 2
+    | fail "valid Signal-handler delivery Event ID was rejected"
+  let some taskEventId := Activation.EventId.ofInt64? 3
+    | fail "valid Signal-handler Workflow Task Event ID was rejected"
+  let some timestamp := Activation.WorkflowTimestamp.ofParts?
+      1_700_000_123 456
+    | fail "valid Signal-handler timestamp was rejected"
+  let jobs : Array Activation.Job := #[
+    {
+      sourceEventId := some startEventId
+      variant := .startWorkflow {
+        originalExecutionRunId := "run-1"
+        firstExecutionRunId := "run-1"
+        attempt := 1
+      }
+    },
+    {
+      sourceEventId := some signalEventId
+      variant := .signalWorkflow {
+        name := encodedReadySignal.name
+        arguments := some arguments
+        headers := some {}
+        identity := "sender"
+      }
+    }
+  ]
+  let metadata : Activation.Metadata := {
+    temporalNamespace := "payments"
+    workflowId := "workflow-1"
+    runId := "run-1"
+    workflowType := "PublicWorkflow"
+    workflowTaskStartedEventId := some taskEventId
+    timestamp
+    replaying
+    historyLength := 3
+  }
+  let some activation := Activation.WorkflowActivation.create? metadata jobs
+    | fail "Signal-handler activation was rejected"
+  pure activation
+
+private def asyncSignalFollowupActivation : IO Activation.WorkflowActivation := do
+  let some taskEventId := Activation.EventId.ofInt64? 4
+    | fail "valid Signal-handler follow-up Event ID was rejected"
+  let some timestamp := Activation.WorkflowTimestamp.ofParts?
+      1_700_000_124 456
+    | fail "valid Signal-handler follow-up timestamp was rejected"
+  let jobs : Array Activation.Job := #[{
+    sourceEventId := none
+    variant := .resolveTimer {
+      seq := Activation.OperationSeq.ofNat 1
+      resolution := .fired
+    }
+  }]
+  let metadata : Activation.Metadata := {
+    temporalNamespace := "payments"
+    workflowId := "workflow-1"
+    runId := "run-1"
+    workflowType := "PublicWorkflow"
+    workflowTaskStartedEventId := some taskEventId
+    timestamp
+    replaying := false
+    historyLength := 4
+  }
+  let some activation := Activation.WorkflowActivation.create? metadata jobs
+    | fail "Signal-handler follow-up activation was rejected"
+  pure activation
+
 private def timerFirstSourceUpdateActivation :
     IO Activation.WorkflowActivation := do
   let template ← updateActivation "phase-check"
@@ -1699,6 +1821,7 @@ private def testAsyncUpdateDoesNotDeferRootTerminal : IO Unit := do
     | .error error => fail s!"silent handler abandonment failed: {repr error}"
   expect (turn.state.terminalSelected && turn.state.warnings.isEmpty)
     "explicit abandon policy emitted an unfinished-handler warning"
+
 
 private def testAsynchronousWorkflowUpdate : IO Unit := do
   let admitted ← activateAsyncUpdate "set-status"
@@ -1868,6 +1991,149 @@ private def testWorkflowHandlerDrain : IO Unit := do
       scheduler.retainedRoots.isEmpty && scheduler.handlerWaiters.isEmpty &&
       completed.state.warnings.isEmpty)
     "settled handler did not wake and complete the parked root"
+
+private def testAsyncSignalHandlers : IO Unit := do
+  let encoded ← match encodedReadySignal.inputConverter.encode "ready" with
+    | .ok payloads => pure payloads
+    | .error error => fail s!"Signal-handler fixture encoding failed: {repr error}"
+  let activation ← asyncSignalActivation encoded
+  let registration := asyncSignalHandlerRegistration
+  let frontend := registration.frontend
+  let admitted ← match frontend.activate frontend.initial Machine.Store.empty
+      activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"Signal-handler admission failed: {repr error}"
+  let some scheduler := admitted.state.scheduler
+    | fail "Signal-handler admission lost scheduler state"
+  expect (!admitted.state.terminalSelected &&
+      admitted.state.pendingSignals.length == 1 &&
+      scheduler.retainedRoots.length == 1 &&
+      scheduler.handlerWaiters.length == 1 &&
+      scheduler.operationWaitCount == 1 && admitted.state.warnings.isEmpty)
+    "suspending Signal handler was not retained beside its draining root"
+  let finalized ← match Machine.Store.finalizeCommands admitted.store with
+    | .ok finalized => pure finalized
+    | .error error => fail s!"Signal-handler Timer finalization failed: {repr error}"
+  expect (finalized.commands.size == 1)
+    "Signal-handler admission emitted the wrong command count"
+  let followup ← asyncSignalFollowupActivation
+  let completed ← match frontend.activate admitted.state finalized.store followup with
+    | .ok turn => pure turn
+    | .error error => fail s!"Signal-handler completion failed: {repr error}"
+  let some scheduler := completed.state.scheduler
+    | fail "Signal-handler completion lost scheduler state"
+  expect (completed.state.terminalSelected &&
+      completed.state.pendingSignals.isEmpty &&
+      scheduler.retainedRoots.isEmpty && scheduler.handlerWaiters.isEmpty &&
+      completed.state.warnings.isEmpty)
+    "settled Signal handler did not wake and complete the draining root"
+  let finalized ← match Machine.Store.finalizeCommands completed.store with
+    | .ok finalized => pure finalized
+    | .error error => fail s!"Signal-handler completion finalization failed: {repr error}"
+  expect (finalized.commands.size == 2)
+    "Signal-handler completion omitted marker or root terminal"
+  let some markerCommand := finalized.commands[0]?
+    | fail "Signal-handler completion omitted its marker"
+  let some terminalCommand := finalized.commands[1]?
+    | fail "Signal-handler completion omitted its terminal"
+  match markerCommand with
+  | .recordMarker marker =>
+      expect (marker.marker_name ==
+          "signal:ready:sender-intercepted:true")
+        "typed Signal handler lost conversion, metadata, or interception"
+  | _ => fail "Signal-handler completion changed marker ordering"
+  match terminalCommand with
+  | .completeWorkflow _ => pure ()
+  | _ => fail "Signal-handler completion changed terminal ordering"
+
+  let statefulFrontend := statefulAsyncSignalHandlerRegistration.frontend
+  let statefulAdmitted ← match statefulFrontend.activate
+      statefulFrontend.initial Machine.Store.empty activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"stateful Signal-handler admission failed: {repr error}"
+  expect (statefulAdmitted.state.shared == some "root:signal:ready" &&
+      statefulAdmitted.state.pendingSignals.length == 1)
+    "stateful Signal handler did not commit its deterministic transition"
+  let statefulFinalized ← match
+      Machine.Store.finalizeCommands statefulAdmitted.store with
+    | .ok finalized => pure finalized
+    | .error error =>
+        fail s!"stateful Signal-handler Timer finalization failed: {repr error}"
+  let statefulCompleted ← match statefulFrontend.activate
+      statefulAdmitted.state statefulFinalized.store followup with
+    | .ok turn => pure turn
+    | .error error => fail s!"stateful Signal-handler completion failed: {repr error}"
+  let statefulCommands ← match
+      Machine.Store.finalizeCommands statefulCompleted.store with
+    | .ok finalized => pure finalized.commands
+    | .error error =>
+        fail s!"stateful Signal-handler terminal finalization failed: {repr error}"
+  let some statefulTerminal := statefulCommands[0]?
+    | fail "stateful Signal handler omitted Workflow completion"
+  match statefulTerminal with
+  | .completeWorkflow attributes =>
+      let some result := attributes.result
+        | fail "stateful Signal handler omitted Workflow result"
+      match stringCodec.decode result with
+      | .ok "root:signal:ready" => pure ()
+      | .ok value => fail s!"stateful Signal handler returned '{value}'"
+      | .error error =>
+          fail s!"stateful Signal-handler result was invalid: {repr error}"
+  | _ => fail "stateful Signal handler changed Workflow terminal kind"
+
+  let replayActivation ← asyncSignalActivation encoded true
+  let replayed ← match frontend.activate frontend.initial Machine.Store.empty
+      replayActivation with
+    | .ok turn => pure turn
+    | .error error => fail s!"Signal-handler replay admission failed: {repr error}"
+  expect (replayed.state.pendingSignals.length == 1 &&
+      replayed.state.scheduler.map (·.retainedRoots.length) == some 1 &&
+      Machine.Store.commandPlanSize replayed.store ==
+        Machine.Store.commandPlanSize admitted.store)
+    "Signal-handler replay changed retained admission"
+
+  let malformed ← asyncSignalActivation (stringCodec.encode "missing envelope")
+  match frontend.activate frontend.initial Machine.Store.empty malformed with
+  | .error (.definition (.signal detail)) =>
+      expect (detail.contains "ready" && detail.contains "query-envelope")
+        "typed Signal-handler decode failure lost converter provenance"
+  | .error error =>
+      fail s!"typed Signal-handler decode failure changed: {repr error}"
+  | .ok _ => fail "malformed typed Signal entered a handler lineage"
+
+  let failingFrontend := failingAsyncSignalHandlerRegistration.frontend
+  match failingFrontend.activate failingFrontend.initial Machine.Store.empty
+      activation with
+  | .error (.signalHandlerFailed "ready" "Signal handler failed") => pure ()
+  | .error error => fail s!"Signal-handler failure changed: {repr error}"
+  | .ok _ => fail "failed Signal handler did not fail Workflow Task processing"
+
+  let rootExitRegistration := {
+    asyncSignalHandlerRegistration with
+    workflow := fun _ => pure ()
+  }
+  let rootExitFrontend := rootExitRegistration.frontend
+  let abandoned ← match rootExitFrontend.activate rootExitFrontend.initial
+      Machine.Store.empty activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"Signal-handler abandonment failed: {repr error}"
+  expect (abandoned.state.terminalSelected &&
+      abandoned.state.pendingSignals.isEmpty &&
+      abandoned.state.warnings.size == 1 &&
+      abandoned.state.warnings[0]!.contains "Signal handler 'ready'")
+    "default Signal-handler abandonment omitted its warning"
+
+  let silentRegistration := {
+    asyncSignalHandlerRegistration .abandon with
+    workflow := fun _ => pure ()
+  }
+  let silentFrontend := silentRegistration.frontend
+  let silent ← match silentFrontend.activate silentFrontend.initial
+      Machine.Store.empty activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"silent Signal-handler abandonment failed: {repr error}"
+  expect (silent.state.terminalSelected && silent.state.warnings.isEmpty)
+    "explicit Signal-handler abandon policy emitted a warning"
 
 private def testUpdateAdmissionBeforeHandlerCompletions : IO Unit := do
   let admitted ← activateAsyncUpdate "set-status"
@@ -2088,6 +2354,29 @@ private def testUpdateSignalEventOrdering : IO Unit := do
       expect (failure.«message» == "earlier Signal observed")
         "Update validator did not observe the earlier Signal"
   | _ => fail "Signal-first activation accepted against the wrong snapshot"
+
+  let mixedRegistration := {
+    rootTerminalUpdateRegistration .complete with
+    asyncSignal := some {
+      handle := fun _ _ => pure do
+        let _ ← Timer.sleep { timerAttributes with timer_id := "signal-timer" }
+        pure ()
+    }
+  }
+  for signalFirst in [true, false] do
+    let activation ← orderedUpdateActivation signalFirst
+    let mixedFrontend := mixedRegistration.frontend
+    let mixed ← match mixedFrontend.activate mixedFrontend.initial
+        Machine.Store.empty activation with
+      | .ok turn => pure turn
+      | .error error => fail s!"mixed handler abandonment failed: {repr error}"
+    expect (mixed.state.warnings.size == 2)
+      "mixed handler abandonment emitted the wrong warning count"
+    let expectedFirst := if signalFirst then "Signal handler" else "Update handler"
+    let expectedSecond := if signalFirst then "Update handler" else "Signal handler"
+    expect (mixed.state.warnings[0]!.contains expectedFirst &&
+        mixed.state.warnings[1]!.contains expectedSecond)
+      "mixed unfinished-handler warnings changed delivery order"
 
 private structure CounterState where
   value : Nat
@@ -7393,6 +7682,7 @@ def runTests : IO Unit := do
   testCurrentUpdateInfo
   testAsynchronousWorkflowUpdate
   testWorkflowHandlerDrain
+  testAsyncSignalHandlers
   testTypedAsyncUpdateReplayValidation
   testAsyncUpdateResultConverter
   testUpdateAdmissionBeforeHandlerCompletions

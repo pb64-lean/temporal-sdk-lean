@@ -378,6 +378,12 @@ configurable unfinished policy. The default warns through the Worker's
 failure-isolated reporting boundary and abandons the work; explicit `abandon`
 suppresses that warning for intentionally interruptible handlers. These
 diagnostics are worker-local and never become replay-visible History state.
+Registered asynchronous Signal handlers use the same retained lineage model.
+They are admitted in exact Signal/Update event order, may suspend and spawn
+owned children, participate in `waitAllHandlersFinished`, and apply the same
+unfinished policies. Typed Signal adapters preserve canonical delivery
+metadata and use the shared Data Converter; Workflows may still consume
+buffered Signals explicitly instead of registering a handler.
 Retained Update fibers carry their canonical Update ID as fiber-local context.
 The ID propagates to descendants, is reconstructed during accepted replay, and
 is unavailable outside the handler lineage. Typed adapter variants pass the
