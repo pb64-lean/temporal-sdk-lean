@@ -3866,12 +3866,25 @@ private def contextTask
 
 private def contextInitialHistory : Array Event := #[
   { workflowStarted with
+    event_time := some { seconds := 1_700_200_300, nanos := 400 }
     attributes := some (.workflow_execution_started_event_attributes {
       workflow_type := some { name := "PublicWorkflow" }
       original_execution_run_id := "run-original"
       first_execution_run_id := "run-first"
       continued_execution_run_id := "run-previous"
       attempt := 4
+      workflow_execution_timeout := some { seconds := 7200 }
+      workflow_run_timeout := some { seconds := 900 }
+      workflow_task_timeout := some { seconds := 15 }
+      cron_schedule := "15 * * * *"
+      parent_workflow_namespace := "parent-space"
+      parent_workflow_execution := some {
+        workflow_id := "parent-id", run_id := "parent-run"
+      }
+      root_workflow_execution := some {
+        workflow_id := "root-id", run_id := "root-run"
+      }
+      retry_policy := some { maximum_attempts := 6 }
     })
   },
   workflowTaskScheduled 2,
@@ -3913,6 +3926,17 @@ private def renderStableContext
     context.firstExecutionRunId,
     context.continuedExecutionRunId,
     toString context.attempt,
+    toString (Option.map
+      (fun timestamp : Activation.WorkflowTimestamp => timestamp.seconds)
+      context.workflowStartTime),
+    toString (context.workflowExecutionTimeout.map fun duration => duration.seconds),
+    toString (context.workflowRunTimeout.map fun duration => duration.seconds),
+    toString (context.workflowTaskTimeout.map fun duration => duration.seconds),
+    context.cronSchedule,
+    context.parentWorkflowNamespace,
+    toString (context.parentWorkflowExecution.map fun execution => execution.workflow_id),
+    toString (context.rootWorkflowExecution.map fun execution => execution.run_id),
+    toString (context.retryPolicy.map fun policy => policy.maximum_attempts),
     toString context.historyLength,
     toString context.historySizeBytes,
     toString context.continueAsNewSuggested,
@@ -3931,6 +3955,19 @@ private def expectedInitialContext
   firstExecutionRunId := "run-first"
   continuedExecutionRunId := "run-previous"
   attempt := 4
+  workflowStartTime := Activation.WorkflowTimestamp.ofParts? 1_700_200_300 400
+  workflowExecutionTimeout := some { seconds := 7200 }
+  workflowRunTimeout := some { seconds := 900 }
+  workflowTaskTimeout := some { seconds := 15 }
+  cronSchedule := "15 * * * *"
+  parentWorkflowNamespace := "parent-space"
+  parentWorkflowExecution := some {
+    workflow_id := "parent-id", run_id := "parent-run"
+  }
+  rootWorkflowExecution := some {
+    workflow_id := "root-id", run_id := "root-run"
+  }
+  retryPolicy := some { maximum_attempts := 6 }
   isReplaying
   historyLength := 3
   historySizeBytes := 0
@@ -3950,6 +3987,19 @@ private def expectedCurrentContext : Temporal.Workflow.Context := {
   firstExecutionRunId := "run-first"
   continuedExecutionRunId := "run-previous"
   attempt := 4
+  workflowStartTime := Activation.WorkflowTimestamp.ofParts? 1_700_200_300 400
+  workflowExecutionTimeout := some { seconds := 7200 }
+  workflowRunTimeout := some { seconds := 900 }
+  workflowTaskTimeout := some { seconds := 15 }
+  cronSchedule := "15 * * * *"
+  parentWorkflowNamespace := "parent-space"
+  parentWorkflowExecution := some {
+    workflow_id := "parent-id", run_id := "parent-run"
+  }
+  rootWorkflowExecution := some {
+    workflow_id := "root-id", run_id := "root-run"
+  }
+  retryPolicy := some { maximum_attempts := 6 }
   isReplaying := false
   historyLength := 8
   historySizeBytes := 8192

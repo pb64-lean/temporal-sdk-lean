@@ -26,8 +26,35 @@ abbrev RetryPolicy := _root_.temporal.api.common.v1.RetryPolicy
 abbrev SearchAttributes := _root_.temporal.api.common.v1.SearchAttributes
 abbrev WorkflowExecution :=
   _root_.temporal.api.common.v1.WorkflowExecution
+abbrev Duration := _root_.google.protobuf.Duration
 abbrev SuggestContinueAsNewReason :=
   _root_.temporal.api.enums.v1.SuggestContinueAsNewReason
+
+private def protobufBEq
+    (encode : α → Except ε ByteArray) (left right : α) : Bool :=
+  match encode left, encode right with
+  | .ok left, .ok right => left == right
+  | _, _ => false
+
+private instance : BEq Duration where
+  beq := protobufBEq _root_.google.protobuf.Duration.encode
+
+private instance : Repr Duration where
+  reprPrec value _ := Std.Format.text
+    s!"Duration({value.seconds}s,{value.nanos}ns)"
+
+private instance : BEq WorkflowExecution where
+  beq := protobufBEq _root_.temporal.api.common.v1.WorkflowExecution.encode
+
+private instance : Repr WorkflowExecution where
+  reprPrec value _ := Std.Format.text
+    s!"WorkflowExecution({value.workflow_id},{value.run_id})"
+
+private instance : BEq RetryPolicy where
+  beq := protobufBEq _root_.temporal.api.common.v1.RetryPolicy.encode
+
+private instance : Repr RetryPolicy where
+  reprPrec _ _ := Std.Format.text "RetryPolicy(...)"
 
 /-- Stable numeric rendering for the canonical open protobuf enum. -/
 private instance : Repr SuggestContinueAsNewReason where
@@ -200,6 +227,14 @@ structure WorkflowStart where
   firstExecutionRunId : String
   continuedExecutionRunId : String := ""
   attempt : Nat
+  workflowStartTime : Option WorkflowTimestamp := none
+  workflowExecutionTimeout : Option Duration := none
+  workflowRunTimeout : Option Duration := none
+  workflowTaskTimeout : Option Duration := none
+  cronSchedule : String := ""
+  parentWorkflowNamespace : String := ""
+  parentWorkflowExecution : Option WorkflowExecution := none
+  rootWorkflowExecution : Option WorkflowExecution := none
   properties : WorkflowStartProperties := {}
 
 structure WorkflowSignal where
@@ -410,6 +445,15 @@ structure WorkflowContext where
   continuedExecutionRunId : String := ""
   /-- One-based Workflow execution attempt recorded by event 1. -/
   attempt : Nat := 1
+  workflowStartTime : Option WorkflowTimestamp := none
+  workflowExecutionTimeout : Option Duration := none
+  workflowRunTimeout : Option Duration := none
+  workflowTaskTimeout : Option Duration := none
+  cronSchedule : String := ""
+  parentWorkflowNamespace : String := ""
+  parentWorkflowExecution : Option WorkflowExecution := none
+  rootWorkflowExecution : Option WorkflowExecution := none
+  retryPolicy : Option RetryPolicy := none
   isReplaying : Bool
   /-- Event ID of the most recently processed History event. -/
   historyLength : Nat
@@ -436,6 +480,15 @@ structure Metadata where
   firstExecutionRunId : String := ""
   continuedExecutionRunId : String := ""
   workflowAttempt : Nat := 1
+  workflowStartTime : Option WorkflowTimestamp := none
+  workflowExecutionTimeout : Option Duration := none
+  workflowRunTimeout : Option Duration := none
+  workflowTaskTimeout : Option Duration := none
+  cronSchedule : String := ""
+  parentWorkflowNamespace : String := ""
+  parentWorkflowExecution : Option WorkflowExecution := none
+  rootWorkflowExecution : Option WorkflowExecution := none
+  retryPolicy : Option RetryPolicy := none
   historyLength : Nat := 0
   historySizeBytes : UInt64 := 0
   continueAsNewSuggested : Bool := false
@@ -453,6 +506,15 @@ def Metadata.workflowContext (metadata : Metadata) : WorkflowContext := {
   firstExecutionRunId := metadata.firstExecutionRunId
   continuedExecutionRunId := metadata.continuedExecutionRunId
   attempt := metadata.workflowAttempt
+  workflowStartTime := metadata.workflowStartTime
+  workflowExecutionTimeout := metadata.workflowExecutionTimeout
+  workflowRunTimeout := metadata.workflowRunTimeout
+  workflowTaskTimeout := metadata.workflowTaskTimeout
+  cronSchedule := metadata.cronSchedule
+  parentWorkflowNamespace := metadata.parentWorkflowNamespace
+  parentWorkflowExecution := metadata.parentWorkflowExecution
+  rootWorkflowExecution := metadata.rootWorkflowExecution
+  retryPolicy := metadata.retryPolicy
   isReplaying := metadata.replaying
   historyLength := metadata.historyLength
   historySizeBytes := metadata.historySizeBytes
@@ -473,6 +535,15 @@ def Metadata.withWorkflowStart
       firstExecutionRunId := start.firstExecutionRunId
       continuedExecutionRunId := start.continuedExecutionRunId
       workflowAttempt := start.attempt
+      workflowStartTime := start.workflowStartTime
+      workflowExecutionTimeout := start.workflowExecutionTimeout
+      workflowRunTimeout := start.workflowRunTimeout
+      workflowTaskTimeout := start.workflowTaskTimeout
+      cronSchedule := start.cronSchedule
+      parentWorkflowNamespace := start.parentWorkflowNamespace
+      parentWorkflowExecution := start.parentWorkflowExecution
+      rootWorkflowExecution := start.rootWorkflowExecution
+      retryPolicy := start.properties.retryPolicy
     }
 
 private def orderedFrom : Option EventId → List Job → Bool

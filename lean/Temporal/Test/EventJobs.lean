@@ -61,10 +61,22 @@ private def richSearchAttributes : SearchAttributes := {
 
 private def richStart : Event := {
   event 7 Temporal.Proto.eventWorkflowExecutionStarted with
+  event_time := some { seconds := 1_700_100_200, nanos := 300 }
   attributes := some (.workflow_execution_started_event_attributes {
     original_execution_run_id := "rich-original-run"
     first_execution_run_id := "rich-first-run"
     attempt := 3
+    workflow_execution_timeout := some { seconds := 3600 }
+    workflow_run_timeout := some { seconds := 600 }
+    workflow_task_timeout := some { seconds := 12 }
+    cron_schedule := "0 * * * *"
+    parent_workflow_namespace := "parent-namespace"
+    parent_workflow_execution := some {
+      workflow_id := "parent-workflow", run_id := "parent-run"
+    }
+    root_workflow_execution := some {
+      workflow_id := "root-workflow", run_id := "root-run"
+    }
     memo := some richMemo
     retry_policy := some richRetryPolicy
     search_attributes := some richSearchAttributes
@@ -214,6 +226,27 @@ private def testRichStartPropertiesProjection : IO Unit := do
         | fail "continued failure was not preserved"
       expectEq failure.«message» "prior failure"
         "projected continued failure changed its message"
+      expectEq (Option.map (fun timestamp : WorkflowTimestamp => timestamp.seconds)
+          value.workflowStartTime)
+        (some 1_700_100_200)
+        "projected start changed the Workflow start time"
+      expectEq (value.workflowExecutionTimeout.map fun duration => duration.seconds)
+        (some 3600)
+        "projected start changed the execution timeout"
+      expectEq (value.workflowRunTimeout.map fun duration => duration.seconds) (some 600)
+        "projected start changed the run timeout"
+      expectEq (value.workflowTaskTimeout.map fun duration => duration.seconds) (some 12)
+        "projected start changed the task timeout"
+      expectEq value.cronSchedule "0 * * * *"
+        "projected start changed the cron schedule"
+      expectEq value.parentWorkflowNamespace "parent-namespace"
+        "projected start changed the parent namespace"
+      expectEq (value.parentWorkflowExecution.map fun execution => execution.workflow_id)
+        (some "parent-workflow")
+        "projected start changed the parent execution"
+      expectEq (value.rootWorkflowExecution.map fun execution => execution.run_id)
+        (some "root-run")
+        "projected start changed the root execution"
   | _ => fail "rich Workflow start became another job family"
 
 private def testMalformedDirectEvents : IO Unit := do
