@@ -829,6 +829,12 @@ def validate (options : WorkflowOptions) : Except Error Unit := do
 
 end WorkflowOptions
 
+private def activityOptionValidation
+    (detail : String) (validation : Except Error Unit) : Except Error Unit :=
+  match validation with
+  | .ok () => pure ()
+  | .error _ => throw (.invalidActivityOptions detail)
+
 namespace StandaloneActivityOptions
 
 def validate (options : StandaloneActivityOptions) : Except Error Unit := do
@@ -841,18 +847,20 @@ def validate (options : StandaloneActivityOptions) : Except Error Unit := do
     (.activityStartDelay, options.startDelay)
   ]
   for (field, duration) in durations do
-    WorkflowOptions.validateDuration field duration
+    activityOptionValidation s!"invalid Activity duration: {repr field}" <|
+      WorkflowOptions.validateDuration field duration
   if options.scheduleToCloseTimeout.isNone &&
       options.startToCloseTimeout.isNone then
     throw (.invalidActivityOptions
       "schedule-to-close or start-to-close timeout is required")
-  WorkflowOptions.validateRetryPolicy options.retryPolicy
-  WorkflowOptions.validatePriority options.priority
-  WorkflowOptions.validateCallbacks options.completionCallbacks
-  match WorkflowOptions.validateSearchAttributes options.searchAttributes with
-  | .ok () => pure ()
-  | .error _ =>
-      throw (.invalidActivityOptions "invalid Activity search attributes")
+  activityOptionValidation "invalid Activity retry policy" <|
+    WorkflowOptions.validateRetryPolicy options.retryPolicy
+  activityOptionValidation "invalid Activity priority" <|
+    WorkflowOptions.validatePriority options.priority
+  activityOptionValidation "invalid Activity completion callback" <|
+    WorkflowOptions.validateCallbacks options.completionCallbacks
+  activityOptionValidation "invalid Activity search attributes" <|
+    WorkflowOptions.validateSearchAttributes options.searchAttributes
   let reuse := options.idReusePolicy
   unless reuse == .ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE ||
       reuse == .ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY ||
@@ -2331,7 +2339,8 @@ private def validateReason (reason : String) : Except Error Unit := do
     throw (.invalidActivityOptions "Activity mutation reason is invalid")
 
 private def validateJitter (jitter : Option Duration) : Except Error Unit :=
-  WorkflowOptions.validateDuration .activityStartDelay jitter
+  activityOptionValidation "invalid Activity jitter" <|
+    WorkflowOptions.validateDuration .activityStartDelay jitter
 
 private def mutationRequestId
     (handle : StandaloneActivityHandle Output) : IO (Except Error String) :=
@@ -2430,23 +2439,35 @@ private def validateOptionsUpdate
     | .taskQueue =>
         let some taskQueue := options.task_queue
           | throw (.invalidActivityOptions "selected Task Queue is absent")
-        Config.validateField .taskQueue taskQueue.name
+        match Config.validateField .taskQueue taskQueue.name with
+        | .ok () => pure ()
+        | .error _ =>
+            throw (.invalidActivityOptions "selected Task Queue is invalid")
     | .scheduleToCloseTimeout =>
-        WorkflowOptions.validateDuration .activityScheduleToCloseTimeout
-          options.schedule_to_close_timeout
+        activityOptionValidation "invalid Activity schedule-to-close timeout" <|
+          WorkflowOptions.validateDuration .activityScheduleToCloseTimeout
+            options.schedule_to_close_timeout
     | .scheduleToStartTimeout =>
-        WorkflowOptions.validateDuration .activityScheduleToStartTimeout
-          options.schedule_to_start_timeout
+        activityOptionValidation "invalid Activity schedule-to-start timeout" <|
+          WorkflowOptions.validateDuration .activityScheduleToStartTimeout
+            options.schedule_to_start_timeout
     | .startToCloseTimeout =>
-        WorkflowOptions.validateDuration .activityStartToCloseTimeout
-          options.start_to_close_timeout
+        activityOptionValidation "invalid Activity start-to-close timeout" <|
+          WorkflowOptions.validateDuration .activityStartToCloseTimeout
+            options.start_to_close_timeout
     | .heartbeatTimeout =>
-        WorkflowOptions.validateDuration .activityHeartbeatTimeout
-          options.heartbeat_timeout
-    | .retryPolicy => WorkflowOptions.validateRetryPolicy options.retry_policy
-    | .priority => WorkflowOptions.validatePriority options.priority
+        activityOptionValidation "invalid Activity heartbeat timeout" <|
+          WorkflowOptions.validateDuration .activityHeartbeatTimeout
+            options.heartbeat_timeout
+    | .retryPolicy =>
+        activityOptionValidation "invalid Activity retry policy" <|
+          WorkflowOptions.validateRetryPolicy options.retry_policy
+    | .priority =>
+        activityOptionValidation "invalid Activity priority" <|
+          WorkflowOptions.validatePriority options.priority
     | .startDelay =>
-        WorkflowOptions.validateDuration .activityStartDelay options.start_delay
+        activityOptionValidation "invalid Activity start delay" <|
+          WorkflowOptions.validateDuration .activityStartDelay options.start_delay
 
 /-- Update or restore mutable options on the exact standalone Activity run. -/
 def updateExecutionOptions

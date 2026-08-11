@@ -2421,6 +2421,16 @@ private def testStandaloneActivityLifecycle : IO Unit := do
   | .ok () => pure () | .error error => fail s!"Activity delete failed: {repr error}"
   match ← handle.pause cancellation "maintenance" with
   | .ok () => pure () | .error error => fail s!"Activity pause failed: {repr error}"
+  match ← handle.unpause cancellation { jitter := some {} } with
+  | .error (.invalidActivityOptions "invalid Activity jitter") => pure ()
+  | .error error =>
+      fail s!"invalid Activity unpause jitter changed error family: {repr error}"
+  | .ok () => fail "invalid Activity unpause jitter reached transport"
+  match ← handle.reset cancellation { jitter := some {} } with
+  | .error (.invalidActivityOptions "invalid Activity jitter") => pure ()
+  | .error error =>
+      fail s!"invalid Activity reset jitter changed error family: {repr error}"
+  | .ok () => fail "invalid Activity reset jitter reached transport"
   match ← handle.unpause cancellation {
       reason := "resume", jitter := some (duration 3) } with
   | .ok () => pure () | .error error => fail s!"Activity unpause failed: {repr error}"
@@ -2449,6 +2459,14 @@ private def testStandaloneActivityLifecycle : IO Unit := do
   | .error (.invalidActivityOptions _) => pure ()
   | .error error => fail s!"duplicate Activity options mask returned {repr error}"
   | .ok _ => fail "duplicate Activity options mask reached transport"
+  match ← handle.updateExecutionOptions cancellation (.set {
+      schedule_to_close_timeout := some {}
+    } #[.scheduleToCloseTimeout]) with
+  | .error (.invalidActivityOptions
+      "invalid Activity schedule-to-close timeout") => pure ()
+  | .error error =>
+      fail s!"invalid Activity options timeout changed error family: {repr error}"
+  | .ok _ => fail "invalid Activity options timeout reached transport"
   expect ((← ids.calls.get) == 8 && (← optionUpdates.get).size == 2)
     "invalid Activity options update consumed an ID or reached transport"
   expect ((← cancels.get)[0]?.any fun request =>
@@ -2542,6 +2560,24 @@ private def testStandaloneActivitySearchAttributeValidation : IO Unit := do
     inputCodec
     outputCodec := resultCodec
   }
+  let baseOptions : StandaloneActivityOptions := {
+    activityId := "invalid-options"
+    scheduleToCloseTimeout := some (duration 10)
+  }
+  let invalidOptions : Array (String × StandaloneActivityOptions) := #[
+    ("duration", { baseOptions with scheduleToCloseTimeout := some {} }),
+    ("retry policy", { baseOptions with retryPolicy := some {} }),
+    ("priority", { baseOptions with priority := some { priority_key := -1 } }),
+    ("completion callback", {
+      baseOptions with completionCallbacks := #[{}]
+    })
+  ]
+  for (detail, options) in invalidOptions do
+    match options.validate with
+    | .error (.invalidActivityOptions _) => pure ()
+    | .error error =>
+        fail s!"invalid Activity {detail} changed error family: {repr error}"
+    | .ok () => fail s!"invalid Activity {detail} was accepted"
   let invalidPayload := {
     configuredSearchAttributePayload with
     metadata := configuredSearchAttributePayload.metadata.erase "type"
@@ -2551,6 +2587,14 @@ private def testStandaloneActivitySearchAttributeValidation : IO Unit := do
       "Tenant" invalidPayload
   }
   let cancellation ← Temporal.Cancellation.create
+  match ← client.startStandaloneActivity cancellation definition
+      { name := "invalid", count := 1 } {
+        baseOptions with scheduleToCloseTimeout := some {}
+      } with
+  | .error (.invalidActivityOptions _) => pure ()
+  | .error error =>
+      fail s!"invalid Activity duration changed error family: {repr error}"
+  | .ok _ => fail "invalid Activity duration was accepted"
   match ← client.startStandaloneActivity cancellation definition
       { name := "invalid", count := 1 } {
         activityId := "invalid-search-attributes"
