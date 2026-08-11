@@ -121,6 +121,9 @@ inductive Program (Shared : Type := Unit) where
   | spawn
       (child : Program Shared)
       (resume : Scheduler.FiberId → Program Shared)
+  | spawnWaitGroup
+      (waitGroupId : Scheduler.WaitGroupId) (child : Program Shared)
+      (resume : Scheduler.FiberId → Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -367,6 +370,8 @@ def statefulDriver
         | .error detail => .abort (.handlerFailure
             s!"Workflow outbound interceptor rejected action: {detail}")
     | .spawn child resume => .spawn child resume
+    | .spawnWaitGroup waitGroupId child resume =>
+        .spawnWaitGroup waitGroupId child resume
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -1030,6 +1035,18 @@ def done
 /-- Park until the registered work count reaches zero. -/
 def wait (handle : Handle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .waitWaitGroup handle.id (next ())⟩
+
+/--
+Register and spawn one typed child atomically. The scheduler removes its count
+on every child exit, including application failure.
+-/
+def spawn
+    (handle : Handle) (codec : Payloads.Codec α)
+    (child : StatefulWorkflow Shared α) :
+    StatefulWorkflow Shared (Fiber.Handle α) :=
+  ⟨fun next => .spawnWaitGroup handle.id
+    (child.run fun value => .done (.value (codec.encode value)))
+    (fun id => next ⟨id, codec⟩)⟩
 
 end WaitGroup
 

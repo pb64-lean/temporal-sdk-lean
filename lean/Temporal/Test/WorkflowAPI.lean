@@ -6135,6 +6135,20 @@ private def reusableWaitGroupWorkflow (_ : Unit) : Workflow String := do
   let finalValue ← Fiber.joinOrFail final
   pure s!"{leftValue}:{rightValue}:{finalValue}"
 
+private def managedWaitGroupWorkflow (_ : Unit) : Workflow String := do
+  let waitGroup ← WaitGroup.create
+  let failed ← WaitGroup.spawn waitGroup stringCodec do
+    Workflow.failMessage "managed failure"
+  let completed ← WaitGroup.spawn waitGroup stringCodec do
+    Workflow.yieldNow
+    pure "completed"
+  WaitGroup.wait waitGroup
+  let failedMessage ← match ← Fiber.join failed with
+    | .failed failure => pure failure.«message»
+    | .completed _ => Workflow.failMessage "managed failing child completed"
+  let completedValue ← Fiber.joinOrFail completed
+  pure s!"{failedMessage}:{completedValue}"
+
 private def waitGroupRegistration : Registered Unit String := {
   inputCodec := unitCodec
   resultCodec := stringCodec
@@ -6147,11 +6161,19 @@ private def reusableWaitGroupRegistration : Registered Unit String := {
   workflow := reusableWaitGroupWorkflow
 }
 
+private def managedWaitGroupRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := managedWaitGroupWorkflow
+}
+
 private def testDeterministicWaitGroup : IO Unit := do
   expectCompletedString "wait group fan-in" "first:second"
     waitGroupRegistration
   expectCompletedString "wait group waiter fan-out and reuse"
     "left:right:reused" reusableWaitGroupRegistration
+  expectCompletedString "managed wait group child settlement"
+    "managed failure:completed" managedWaitGroupRegistration
 
 private def rendezvousChannelWorkflow (_ : Unit) : Workflow String := do
   let channel ← Channel.create stringCodec
@@ -6481,6 +6503,13 @@ private def waitGroupUnderflowWorkflow (_ : Unit) : Workflow Unit := do
   let waitGroup ← WaitGroup.create 1
   WaitGroup.done waitGroup 2
 
+private def managedWaitGroupDoubleDoneWorkflow (_ : Unit) : Workflow Unit := do
+  let waitGroup ← WaitGroup.create
+  let child ← WaitGroup.spawn waitGroup unitCodec do
+    WaitGroup.done waitGroup
+  WaitGroup.wait waitGroup
+  let _ ← Fiber.join child
+
 private def zeroWaitGroupDeltaRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
@@ -6491,6 +6520,12 @@ private def waitGroupUnderflowRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
   workflow := waitGroupUnderflowWorkflow
+}
+
+private def managedWaitGroupDoubleDoneRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := managedWaitGroupDoubleDoneWorkflow
 }
 
 private def duplicateChannelSelectWorkflow (_ : Unit) : Workflow Unit := do
@@ -6579,6 +6614,13 @@ private def testFiberTaskProcessingErrors : IO Unit := do
       (.scheduler (.waitGroupUnderflow _ 2 1))) => pure ()
   | .error error => fail s!"wait-group underflow error changed: {repr error}"
   | .ok _ => fail "wait-group underflow did not fail task processing"
+  match Engine.run "payments" managedWaitGroupDoubleDoneRegistration.frontend
+      firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.waitGroupUnderflow _ 1 0))) => pure ()
+  | .error error =>
+      fail s!"managed wait-group double completion error changed: {repr error}"
+  | .ok _ => fail "managed wait-group double completion did not fail task processing"
 
 def runTests : IO Unit := do
   testOperationOrdering

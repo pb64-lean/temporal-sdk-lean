@@ -275,6 +275,9 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | trackOperation
       (kind : OperationKind) (seq : OperationSeq) (next : Program)
   | spawn (child : Program) (resume : FiberId → Program)
+  | spawnWaitGroup
+      (waitGroupId : WaitGroupId) (child : Program)
+      (resume : FiberId → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -391,6 +394,9 @@ inductive Step (Program Action Result : Type) where
   | trackOperation
       (kind : OperationKind) (seq : OperationSeq) (next : Program)
   | spawn (child : Program) (resume : FiberId → Program)
+  | spawnWaitGroup
+      (waitGroupId : WaitGroupId) (child : Program)
+      (resume : FiberId → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -489,6 +495,8 @@ def toStateful
   | .resolvePatch id candidate resume => .resolvePatch id candidate resume
   | .trackOperation kind seq next => .trackOperation kind seq next
   | .spawn child resume => .spawn child resume
+  | .spawnWaitGroup waitGroupId child resume =>
+      .spawnWaitGroup waitGroupId child resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -557,6 +565,8 @@ def toStateless :
   | .resolvePatch id candidate resume => .resolvePatch id candidate resume
   | .trackOperation kind seq next => .trackOperation kind seq next
   | .spawn child resume => .spawn child resume
+  | .spawnWaitGroup waitGroupId child resume =>
+      .spawnWaitGroup waitGroupId child resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -810,6 +820,11 @@ structure WaitGroupState (Program : Type) where
   remaining : Nat := 0
   waiters : List (Fiber Program) := []
 
+structure WaitGroupMember where
+  fiberId : FiberId
+  waitGroupId : WaitGroupId
+deriving BEq, DecidableEq, Repr
+
 structure ChannelSender (Program Result : Type) where
   fiberId : FiberId
   value : Result
@@ -873,6 +888,7 @@ structure Scheduler (Program Result : Type) where
   semaphores : List (SemaphoreState Program)
   nextWaitGroupValue : Nat
   waitGroups : List (WaitGroupState Program)
+  waitGroupMembers : List WaitGroupMember
   nextChannelValue : Nat
   channels : List (ChannelState Program Result)
   nextOperationValue : Nat
@@ -936,6 +952,7 @@ def create
     semaphores := []
     nextWaitGroupValue := 1
     waitGroups := []
+    waitGroupMembers := []
     nextChannelValue := 1
     channels := []
     nextOperationValue := 1
@@ -1875,6 +1892,29 @@ private def waitWaitGroup
       waiters := waitGroup.waiters ++ [{ fiber with program := next }]
     }
 
+private def finishWaitGroupMember
+    (scheduler : Scheduler Program Result) (fiberId : FiberId) :
+    Except Error (Scheduler Program Result) := do
+  let some member := findWhere (fun member : WaitGroupMember =>
+      member.fiberId == fiberId) scheduler.waitGroupMembers
+    | return scheduler
+  let some waitGroup := waitGroupState? scheduler member.waitGroupId
+    | throw (.unknownWaitGroup member.waitGroupId)
+  if waitGroup.remaining == 0 then
+    throw (.waitGroupUnderflow member.waitGroupId 1 0)
+  let remaining := waitGroup.remaining - 1
+  let scheduler := {
+    replaceWaitGroup scheduler { waitGroup with
+      remaining
+      waiters := if remaining == 0 then [] else waitGroup.waiters
+    } with
+    waitGroupMembers := scheduler.waitGroupMembers.filter fun candidate =>
+      candidate.fiberId != fiberId
+  }
+  if remaining == 0 then
+    pure <| waitGroup.waiters.foldl enqueue scheduler
+  else pure scheduler
+
 private def channelState?
     (scheduler : Scheduler Program Result) (channelId : ChannelId) :
     Option (ChannelState Program Result) :=
@@ -2168,11 +2208,12 @@ private def finishRetainedFiber
 private def finishFiber
     (scheduler : Scheduler Program Result)
     (fiberId : FiberId)
-    (exit : FiberExit Result) : Scheduler Program Result :=
+    (exit : FiberExit Result) : Except Error (Scheduler Program Result) := do
   let scheduler := releaseOwnedMutexes scheduler fiberId
   let scheduler := releaseFiberSemaphores scheduler fiberId
+  let scheduler ← finishWaitGroupMember scheduler fiberId
   if fiberId == FiberId.root then
-    { scheduler with
+    pure { scheduler with
       ready := []
       quiescent := []
       conditionWaiters := []
@@ -2180,6 +2221,7 @@ private def finishFiber
       handlerWaiters := []
       semaphores := []
       waitGroups := []
+      waitGroupMembers := []
       channels := []
       signalWaiters := []
       signalBuffer := []
@@ -2201,8 +2243,8 @@ private def finishFiber
     }
   else
     match retainedOwner? scheduler fiberId with
-    | some rootId => finishRetainedFiber scheduler fiberId rootId exit
-    | none => finishChildFiber scheduler fiberId exit
+    | some rootId => pure <| finishRetainedFiber scheduler fiberId rootId exit
+    | none => pure <| finishChildFiber scheduler fiberId exit
 
 private def applyStatefulStep
     (scheduler : Scheduler Program Result)
@@ -2331,6 +2373,31 @@ private def applyStatefulStep
         scheduler with
         nextFiberValue := scheduler.nextFiberValue + 1
         retainedFibers
+        ready := scheduler.ready ++ [
+          { id := childId, program := child },
+          { id := fiber.id, program := resume childId }
+        ]
+      }
+      pure (scheduler, shared, actions)
+  | .spawnWaitGroup waitGroupId child resume => do
+      let some waitGroup := waitGroupState? scheduler waitGroupId
+        | throw (.unknownWaitGroup waitGroupId)
+      let childId : FiberId := { value := scheduler.nextFiberValue }
+      let retainedFibers := match retainedOwner? scheduler fiber.id with
+        | some rootId =>
+            scheduler.retainedFibers ++ [{ fiberId := childId, rootId }]
+        | none => scheduler.retainedFibers
+      let scheduler := replaceWaitGroup scheduler { waitGroup with
+        remaining := waitGroup.remaining + 1
+      }
+      let scheduler := {
+        scheduler with
+        nextFiberValue := scheduler.nextFiberValue + 1
+        retainedFibers
+        waitGroupMembers := scheduler.waitGroupMembers ++ [{
+          fiberId := childId
+          waitGroupId
+        }]
         ready := scheduler.ready ++ [
           { id := childId, program := child },
           { id := fiber.id, program := resume childId }
@@ -2588,10 +2655,12 @@ private def applyStatefulStep
       pure ({ scheduler with
         quiescent := scheduler.quiescent ++ [{ fiber with program := next }]
       }, shared, actions)
-  | .complete result =>
-      pure (finishFiber scheduler fiber.id (.completed result), shared, actions)
-  | .fail failure =>
-      pure (finishFiber scheduler fiber.id (.failed failure), shared, actions)
+  | .complete result => do
+      let scheduler ← finishFiber scheduler fiber.id (.completed result)
+      pure (scheduler, shared, actions)
+  | .fail failure => do
+      let scheduler ← finishFiber scheduler fiber.id (.failed failure)
+      pure (scheduler, shared, actions)
   | .abort abort => throw (.driverAbort abort)
 
 private def settledStatefulResult

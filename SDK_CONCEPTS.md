@@ -336,7 +336,8 @@ FIFO non-barging, nonblocking probes, owner-checked release, and automatic
 permit reclamation when an owning fiber terminates.
 Scheduler-owned wait groups support dynamically sized fan-out/fan-in without
 host synchronization, wake every deterministic waiter at zero, and reject
-zero-delta or underflow misuse rather than corrupting the counter.
+zero-delta or underflow misuse rather than corrupting the counter. Managed
+spawns register atomically and settle exactly once on success or failure.
 Typed Workflow channels use scheduler-owned FIFO queues and payload codecs,
 with zero-capacity rendezvous, bounded buffering, backpressure, and nonblocking
 send/receive probes. No host queue or thread synchronization participates.
