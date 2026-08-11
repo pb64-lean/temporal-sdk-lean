@@ -71,6 +71,7 @@ structure LocalActivityEntry where
   seq : Activation.OperationSeq
   machine : LocalActivity.Machine
   cancellationScope : CancellationScope := .inherit
+  userMetadata : Option Command.UserMetadata := none
 
 private structure LocalActivityActivation where
   replaying : Bool
@@ -434,7 +435,7 @@ private def projectReplayLocalActivityHead
   let some entry := store.localActivities[index]?
     | throw (.localActivityCompletionMissing recorded.data.seq)
   let transition ← match Temporal.Workflow.Machine.LocalActivity.replay
-      entry.machine recorded activation.checkIdentity with
+      entry.machine recorded activation.checkIdentity entry.userMetadata with
     | .ok transition => pure transition
     | .error error => throw (.localActivity error)
   let jobs ← localActivityJobs entry.seq transition
@@ -554,7 +555,8 @@ execution queues the generated Core request without emitting a server command.
 private def createLocalActivityUnbound
     (store : Store)
     (request : Workflow.LocalActivity.Request)
-    (cancellationScope : CancellationScope := .inherit) :
+    (cancellationScope : CancellationScope := .inherit)
+    (userMetadata : Option Command.UserMetadata := none) :
     Except Error Allocation := do
   let some activation := store.localActivityActivation
     | throw .localActivityActivationNotOpen
@@ -574,6 +576,7 @@ private def createLocalActivityUnbound
         seq
         machine
         cancellationScope
+        userMetadata
       }
       localActivityActivation := some { activation with created := true }
     }
@@ -593,6 +596,7 @@ private def createLocalActivityUnbound
           seq
           machine
           cancellationScope
+          userMetadata
         }
         localActivityActivation := some { activation with created := true }
       }
@@ -1086,10 +1090,11 @@ private def bindCancellation
 def createLocalActivity
     (store : Store)
     (request : Workflow.LocalActivity.Request)
-    (cancellationScope : CancellationScope := .inherit) :
+    (cancellationScope : CancellationScope := .inherit)
+    (userMetadata : Option Command.UserMetadata := none) :
     Except Error Allocation :=
   bindCancellation cancellationScope <|
-    createLocalActivityUnbound store request cancellationScope
+    createLocalActivityUnbound store request cancellationScope userMetadata
 
 /-- Allocate an Activity and bind it to the selected cancellation scope. -/
 def createActivity
@@ -1163,6 +1168,10 @@ Timers, children, external operations, and terminal commands.
 def emitImmediate
     (store : Store) (intent : Command.Intent) : Except Error Store := do
   match intent with
+  | .withUserMetadata _ (.recordMarker _)
+  | .withUserMetadata _ (.setPatchMarker _)
+  | .withUserMetadata _ (.upsertSearchAttributes _)
+  | .withUserMetadata _ (.modifyWorkflowProperties _) => pure ()
   | .recordMarker _ | .setPatchMarker _ | .upsertSearchAttributes _
   | .modifyWorkflowProperties _ => pure ()
   | _ => throw .notImmediateIntent
@@ -1357,7 +1366,10 @@ private def completeOneLocalActivity
   let some marker := transition.markerAttributes
     | throw (.planStateMismatch .localActivity entry.seq)
   let jobs ← localActivityJobs entry.seq transition
-  let planned := PlannedCommand.ready (.recordMarker marker)
+  let markerIntent := match entry.userMetadata with
+    | none => Command.Intent.recordMarker marker
+    | some metadata => .withUserMetadata metadata (.recordMarker marker)
+  let planned := PlannedCommand.ready markerIntent
   let commandPlan ←
     if transition.cancellationMarkerReserved then
       match fillReservedLocalActivityCancellation? entry.seq planned

@@ -72,16 +72,14 @@ structure Completion where
   result : ActivityExecutionResult
 deriving Inhabited
 
-/-- An event id paired with the SDK Core completion projected from its marker. -/
-abbrev Recorded := Int64 × Completion
+/-- One indexed Local Activity marker and its command-envelope metadata. -/
+structure Recorded where
+  eventId : Int64
+  completion : Completion
+  userMetadata : Option _root_.temporal.api.sdk.v1.UserMetadata := none
+deriving Inhabited
 
 namespace Recorded
-
-def eventId (recorded : Recorded) : Int64 :=
-  recorded.1
-
-def completion (recorded : Recorded) : Completion :=
-  recorded.2
 
 def data (recorded : Recorded) : MarkerData :=
   recorded.completion.data
@@ -116,6 +114,7 @@ inductive Error where
   | sequenceMismatch (eventId : Int64) (expected actual : UInt32)
   | activityIdMismatch (eventId : Int64) (expected actual : String)
   | activityTypeMismatch (eventId : Int64) (expected actual : String)
+  | userMetadataMismatch (eventId : Int64)
 deriving BEq, DecidableEq, Repr
 
 private def validTimestamp (value : Timestamp) : Bool :=
@@ -429,7 +428,11 @@ private def indexEvent
       let some data := CompatibilityCodec.decodeMarkerData? dataPayloads
         | throw (.malformedData event.event_id)
       let result := executionResultOf attributes.details attributes.failure
-      pure (recorded.push (event.event_id, { data, result }))
+      pure (recorded.push {
+        eventId := event.event_id
+        completion := { data, result }
+        userMetadata := event.user_metadata
+      })
 
 /-- Index the Core Local Activity markers committed by one Workflow Task. -/
 def index
@@ -471,7 +474,19 @@ def Completion.toResolution
 /-- Validate replay identity and return the generated SDK Core resolution. -/
 def Recorded.completionFor
     (recorded : Recorded) (request : Request)
-    (checkIdentity : Bool := true) : Except Error ActivityResolution := do
+    (checkIdentity : Bool := true)
+    (expectedUserMetadata : Option _root_.temporal.api.sdk.v1.UserMetadata := none) :
+    Except Error ActivityResolution := do
+  let metadataMatches := match expectedUserMetadata, recorded.userMetadata with
+    | none, none => true
+    | some expected, some actual =>
+        match _root_.temporal.api.sdk.v1.UserMetadata.encode expected,
+            _root_.temporal.api.sdk.v1.UserMetadata.encode actual with
+        | .ok expected, .ok actual => expected == actual
+        | _, _ => false
+    | _, _ => false
+  unless metadataMatches do
+    throw (.userMetadataMismatch recorded.eventId)
   unless recorded.data.seq == request.seq do
     throw (.sequenceMismatch recorded.eventId request.seq recorded.data.seq)
   if checkIdentity then

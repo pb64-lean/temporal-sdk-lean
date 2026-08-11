@@ -294,6 +294,8 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | resolveMutableSideEffect
       (id : String) (replaying : Bool)
       (markers : Array Activation.MutableSideEffectMarker)
+      (validateRecorded : Activation.MutableSideEffectMarker →
+        Except DriverAbort Unit)
       (resolveLive : Option Activation.Payloads →
         Except DriverAbort (Activation.Payloads × Bool))
       (resume : Activation.Payloads → Except DriverAbort Program)
@@ -434,6 +436,8 @@ inductive Step (Program Action Result : Type) where
   | resolveMutableSideEffect
       (id : String) (replaying : Bool)
       (markers : Array Activation.MutableSideEffectMarker)
+      (validateRecorded : Activation.MutableSideEffectMarker →
+        Except DriverAbort Unit)
       (resolveLive : Option Activation.Payloads →
         Except DriverAbort (Activation.Payloads × Bool))
       (resume : Activation.Payloads → Except DriverAbort Program)
@@ -559,8 +563,10 @@ def toStateful
   | .emit action next => .emit action next
   | .allocateOperation family resume => .allocateOperation family resume
   | .allocateSideEffect resume => .allocateSideEffect resume
-  | .resolveMutableSideEffect id replaying markers resolveLive resume record onAbort =>
-      .resolveMutableSideEffect id replaying markers resolveLive resume record onAbort
+  | .resolveMutableSideEffect id replaying markers validateRecorded resolveLive
+      resume record onAbort =>
+      .resolveMutableSideEffect id replaying markers validateRecorded resolveLive
+        resume record onAbort
   | .randomUInt64 resume => .randomUInt64 resume
   | .resolvePatch id candidate resume => .resolvePatch id candidate resume
   | .trackOperation kind seq next => .trackOperation kind seq next
@@ -643,8 +649,10 @@ def toStateless :
   | .emit action next => .emit action next
   | .allocateOperation family resume => .allocateOperation family resume
   | .allocateSideEffect resume => .allocateSideEffect resume
-  | .resolveMutableSideEffect id replaying markers resolveLive resume record onAbort =>
-      .resolveMutableSideEffect id replaying markers resolveLive resume record onAbort
+  | .resolveMutableSideEffect id replaying markers validateRecorded resolveLive
+      resume record onAbort =>
+      .resolveMutableSideEffect id replaying markers validateRecorded resolveLive
+        resume record onAbort
   | .randomUInt64 resume => .randomUInt64 resume
   | .resolvePatch id candidate resume => .resolvePatch id candidate resume
   | .trackOperation kind seq next => .trackOperation kind seq next
@@ -2599,8 +2607,8 @@ private def applyStatefulStep
       }
       pure (enqueue scheduler { fiber with program := resume sequence }, shared,
         actions)
-  | .resolveMutableSideEffect id replaying markers resolveLive resume record
-      onAbort =>
+  | .resolveMutableSideEffect id replaying markers validateRecorded resolveLive
+      resume record onAbort =>
       let prior := mutableSideEffectDecision? scheduler id
       let priorValue := prior.map (·.value)
       let priorSkipCount := prior.map (·.skipCount) |>.getD 0
@@ -2612,7 +2620,9 @@ private def applyStatefulStep
           match nextMarker with
           | some marker =>
               if marker.id == id && marker.skipCount == priorSkipCount then
-                pure (marker.value, true, marker.skipCount)
+                do
+                  validateRecorded marker
+                  pure (marker.value, true, marker.skipCount)
               else if marker.id == id && marker.skipCount < priorSkipCount then
                 throw (.nondeterminism
                   s!"mutable side effect '{id}' passed its recorded call")

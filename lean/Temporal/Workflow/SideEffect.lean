@@ -83,6 +83,7 @@ private def indexEvent
         markers := cursor.markers.push {
           sequence := cursor.nextSequence
           value
+          userMetadata := event.user_metadata
         }
       }
 

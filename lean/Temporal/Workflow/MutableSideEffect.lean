@@ -110,6 +110,7 @@ private def indexEvent
         id
         skipCount
         value
+        userMetadata := event.user_metadata
       })
 
 /-- Index SDK-owned Mutable Side Effect markers for one Workflow Task. -/

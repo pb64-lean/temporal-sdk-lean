@@ -155,7 +155,7 @@ private def testReplay : IO Unit := do
   let machine ← getOk "replay machine creation" (createReplay request)
   expect (machine.state == .replayWaiting)
     "replay machine did not wait for a marker"
-  let recorded : Recorded := (41, completion)
+  let recorded : Recorded := { eventId := 41, completion }
   let finished ← getOk "replay marker" (replay machine recorded)
   expect (finished.machine.state == .resolved)
     "replay did not become resolved"
@@ -189,7 +189,7 @@ private def testReplayReachesLive : IO Unit := do
 private def testReplayIdentity : IO Unit := do
   let machine ← getOk "identity replay creation" (createReplay request)
   let mismatched : Recorded :=
-    (51, completion (activityId := "other-activity"))
+    { eventId := 51, completion := completion (activityId := "other-activity") }
   expectError
     (replay machine mismatched)
     (.replayMismatch (.activityIdMismatch 51 request.activity_id
@@ -220,9 +220,10 @@ private def testDuplicateTransitions : IO Unit := do
     "drain after completion"
 
   let replaying ← getOk "duplicate replay creation" (createReplay request)
-  let replayed ← getOk "first replay" (replay replaying (61, completion))
+  let replayed ← getOk "first replay"
+    (replay replaying { eventId := 61, completion })
   expectError
-    (replay replayed.machine (61, completion))
+    (replay replayed.machine { eventId := 61, completion })
     (.illegalTransition .replay .resolved)
     "duplicate replay"
 
@@ -314,7 +315,7 @@ private def testCancellationBeforeStart : IO Unit := do
       !replayDuplicate.replayCancellationRemembered)
     "duplicate replay cancellation was remembered twice"
   let replayed ← getOk "replay after cancellation" <|
-    replay replayDuplicate.machine (62, completion)
+    replay replayDuplicate.machine { eventId := 62, completion }
   let resolvedCanceled ← getOk "resolved cancellation" <|
     cancel replayed.machine
   expect (resolvedCanceled.machine.state == .resolved &&

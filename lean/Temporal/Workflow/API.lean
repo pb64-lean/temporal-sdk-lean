@@ -101,8 +101,25 @@ inductive Program (Shared : Type := Unit) where
       (snapshot : Unit → Activation.Payloads)
       (resume : Activation.Payloads →
         Except Payloads.Error (Program Shared))
+  | sideEffectWithMetadata
+      (metadata : Command.UserMetadata)
+      (snapshot : Unit → Activation.Payloads)
+      (resume : Activation.Payloads →
+        Except Payloads.Error (Program Shared))
+  | sideEffectAtWithMetadata
+      (sequence : Nat) (metadata : Command.UserMetadata)
+      (snapshot : Unit → Activation.Payloads)
+      (resume : Activation.Payloads →
+        Except Payloads.Error (Program Shared))
   | mutableSideEffect
       (id : String)
+      (snapshot : Unit → Activation.Payloads)
+      (changed : Activation.Payloads → Activation.Payloads →
+        Except Payloads.Error Bool)
+      (resume : Activation.Payloads →
+        Except Payloads.Error (Program Shared))
+  | mutableSideEffectWithMetadata
+      (id : String) (metadata : Command.UserMetadata)
       (snapshot : Unit → Activation.Payloads)
       (changed : Activation.Payloads → Activation.Payloads →
         Except Payloads.Error Bool)
@@ -302,6 +319,17 @@ private def recordedMarker?
     (sequence : Nat) : Option Activation.SideEffectMarker :=
   markers.find? fun marker => marker.sequence == sequence
 
+private def sameUserMetadata
+    (expected : Command.UserMetadata)
+    (actual : Option Command.UserMetadata) : Bool :=
+  match actual with
+  | none => false
+  | some actual =>
+      match _root_.temporal.api.sdk.v1.UserMetadata.encode expected,
+          _root_.temporal.api.sdk.v1.UserMetadata.encode actual with
+      | .ok expected, .ok actual => expected == actual
+      | _, _ => false
+
 def statefulDriver
     (context : Context) :
     Scheduler.StatefulDriver
@@ -320,6 +348,9 @@ def statefulDriver
     | .sideEffect snapshot resume =>
         .allocateSideEffect fun sequence =>
           .sideEffectAt sequence snapshot resume
+    | .sideEffectWithMetadata metadata snapshot resume =>
+        .allocateSideEffect fun sequence =>
+          .sideEffectAtWithMetadata sequence metadata snapshot resume
     | .sideEffectAt sequence snapshot resume =>
         if context.replaying then
           match recordedMarker? context.markers sequence with
@@ -348,8 +379,41 @@ def statefulDriver
               | .ok next =>
                   .emit (.emitImmediate (.recordMarker
                     (SideEffect.markerAttributes payloads))) next
+    | .sideEffectAtWithMetadata sequence metadata snapshot resume =>
+        if context.replaying then
+          match recordedMarker? context.markers sequence with
+          | none =>
+              .abort (.nondeterminism
+                s!"side effect {sequence}: recorded marker is missing")
+          | some marker =>
+              if !sameUserMetadata metadata marker.userMetadata then
+                .abort (.nondeterminism
+                  s!"side effect {sequence}: recorded summary changed")
+              else
+                match resume marker.value with
+                | .error error =>
+                    .abort (.malformedData
+                      s!"side effect {sequence}: recorded data is invalid: {repr error}")
+                | .ok next =>
+                    .emit (.emitImmediate (.withUserMetadata metadata
+                      (.recordMarker (SideEffect.markerAttributes marker.value))))
+                      next
+        else
+          match context.provider.capture sequence snapshot with
+          | .error detail =>
+              .abort (.handlerFailure
+                s!"side effect {sequence}: capture provider failed: {detail}")
+          | .ok payloads =>
+              match resume payloads with
+              | .error error =>
+                  .abort (.malformedData
+                    s!"side effect {sequence}: captured data is invalid: {repr error}")
+              | .ok next =>
+                  .emit (.emitImmediate (.withUserMetadata metadata
+                    (.recordMarker (SideEffect.markerAttributes payloads)))) next
     | .mutableSideEffect id snapshot changed resume =>
         .resolveMutableSideEffect id context.replaying context.mutableMarkers
+          (fun _ => pure ())
           (fun prior => do
             let candidate ← match context.mutableProvider.capture id snapshot with
               | .ok value => pure value
@@ -370,6 +434,34 @@ def statefulDriver
                 s!"mutable side effect '{id}': data is invalid: {repr error}"))
           (fun skipCount payloads => .emitImmediate (.recordMarker
             (MutableSideEffect.markerAttributes id skipCount payloads)))
+          .abort
+    | .mutableSideEffectWithMetadata id metadata snapshot changed resume =>
+        .resolveMutableSideEffect id context.replaying context.mutableMarkers
+          (fun marker =>
+            unless sameUserMetadata metadata marker.userMetadata do
+              throw (.nondeterminism
+                s!"mutable side effect '{id}': recorded summary changed"))
+          (fun prior => do
+            let candidate ← match context.mutableProvider.capture id snapshot with
+              | .ok value => pure value
+              | .error detail => throw (.handlerFailure
+                  s!"mutable side effect '{id}': capture provider failed: {detail}")
+            match prior with
+            | none => pure (candidate, true)
+            | some previous =>
+                let differs ← match changed candidate previous with
+                  | .ok value => pure value
+                  | .error error => throw (.malformedData
+                      s!"mutable side effect '{id}': comparison failed: {repr error}")
+                if differs then pure (candidate, true)
+                else pure (previous, false))
+          (fun payloads => match resume payloads with
+            | .ok next => pure next
+            | .error error => throw (.malformedData
+                s!"mutable side effect '{id}': data is invalid: {repr error}"))
+          (fun skipCount payloads => .emitImmediate
+            (.withUserMetadata metadata (.recordMarker
+              (MutableSideEffect.markerAttributes id skipCount payloads))))
           .abort
     | .patch id deprecated resume =>
         .resolvePatch id (!context.replaying) fun resolution =>
@@ -645,6 +737,21 @@ def sideEffect
     (fun _ => codec.encode (snapshot ()))
     (fun payloads => (codec.decode payloads).map next)⟩
 
+/-- UI metadata for a Side Effect marker. -/
+structure SideEffectOptions where
+  summary : String := ""
+
+/-- Capture a Side Effect with a replay-stable marker summary. -/
+def sideEffectWithOptions
+    (codec : Payloads.Codec α) (snapshot : Unit → α)
+    (options : SideEffectOptions) : StatefulWorkflow Shared α :=
+  match operationUserMetadata options.summary with
+  | none => sideEffect codec snapshot
+  | some metadata =>
+      ⟨fun next => .sideEffectWithMetadata metadata
+        (fun _ => codec.encode (snapshot ()))
+        (fun payloads => (codec.decode payloads).map next)⟩
+
 /--
 Read one dynamically captured value under a stable ID. The first value and
 each value for which `equals` returns `false` are recorded; unchanged calls
@@ -665,6 +772,30 @@ def mutableSideEffect
         let previous ← codec.decode previous
         Except.ok (!(equals candidate previous)))
       (fun payloads => (codec.decode payloads).map next)⟩
+
+/-- UI metadata for a Mutable Side Effect marker. -/
+structure MutableSideEffectOptions where
+  summary : String := ""
+
+/-- Read a Mutable Side Effect with a replay-stable marker summary. -/
+def mutableSideEffectWithOptions
+    (id : String) (codec : Payloads.Codec α)
+    (snapshot : Unit → α) (equals : α → α → Bool)
+    (options : MutableSideEffectOptions) : StatefulWorkflow Shared α :=
+  match operationUserMetadata options.summary with
+  | none => mutableSideEffect id codec snapshot equals
+  | some metadata =>
+      if !Temporal.Identifiers.isSafeNonBlank id then
+        ⟨fun _ => .abort (.malformedData
+          s!"invalid mutable side effect ID: '{id}'")⟩
+      else
+        ⟨fun next => .mutableSideEffectWithMetadata id metadata
+          (fun _ => codec.encode (snapshot ()))
+          (fun candidate previous => do
+            let candidate ← codec.decode candidate
+            let previous ← codec.decode previous
+            Except.ok (!(equals candidate previous)))
+          (fun payloads => (codec.decode payloads).map next)⟩
 
 /--
 Return whether this execution uses `id`.  A new execution records the
@@ -1927,6 +2058,8 @@ timeout and RetryPolicy fields deterministically before scheduler allocation.
 -/
 structure Options where
   closeTimeouts : CloseTimeouts
+  /-- Single-line UI summary for the Local Activity marker. -/
+  summary : String := ""
   activityId : String := ""
   header : Option Activation.Header := none
   scheduleToStartTimeout : Option Duration := none
@@ -2270,9 +2403,15 @@ def startTyped
                 if options.activityId.isEmpty then toString seq.value
                 else options.activityId
               let request := typedRequest definition encoded.payloads options activityId
-              .emit (.createLocalActivity seq request options.cancellationScope)
-                (next ⟨⟨seq⟩, definition.name, activityId, request,
-                  options.cancellationScope, definition.outputConverter⟩)⟩
+              let continuation := next ⟨⟨seq⟩, definition.name,
+                activityId, request, options.cancellationScope,
+                definition.outputConverter⟩
+              match operationUserMetadata options.summary with
+              | none => .emit (.createLocalActivity seq request
+                  options.cancellationScope) continuation
+              | some metadata =>
+                  .emit (.createLocalActivityWithMetadata seq request metadata
+                    options.cancellationScope) continuation⟩
 
 /-- Request cancellation of this exact typed Local Activity attempt group. -/
 def cancelTyped (handle : TypedHandle Output) :

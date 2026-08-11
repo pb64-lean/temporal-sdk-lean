@@ -11,6 +11,11 @@ abbrev Recorded := Workflow.LocalActivity.Recorded
 abbrev Payload := Workflow.LocalActivity.Payload
 abbrev ExecutionResult := Workflow.LocalActivity.ActivityExecutionResult
 
+private def recorded (eventId : Int64) (completion : Completion) : Recorded := {
+  eventId
+  completion
+}
+
 private def fail (detail : String) : IO α :=
   throw (IO.userError detail)
 
@@ -280,7 +285,7 @@ private def testHeartbeatActivationRollover : IO Unit := do
     "heartbeat checkpoint discarded its replay waiter"
 
   let recorded : Array Recorded := #[
-    (81, replayCompletion 1 1 "replayed" 1_700_000_081)
+    recorded 81 (replayCompletion 1 1 "replayed" 1_700_000_081)
   ]
   let projected ← getOk "begin replay replacement activation" <|
     beginLocalActivityActivation checkpoint.store true recorded
@@ -314,7 +319,7 @@ private def testHeartbeatActivationRollover : IO Unit := do
 private def testReverseOrderReplay : IO Unit := do
   let second := replayCompletion 2 2 "two" 1_700_000_022
   let first := replayCompletion 1 1 "one" 1_700_000_011
-  let recorded : Array Recorded := #[(22, second), (21, first)]
+  let recorded : Array Recorded := #[recorded 22 second, recorded 21 first]
   let store ← getOk "begin reverse-order replay" <|
     beginLocalActivityActivation empty true recorded
   let firstAllocation ← getOk "recreate first replay Local Activity" <|
@@ -366,7 +371,7 @@ private def testReverseOrderReplay : IO Unit := do
 
 private def testReplayLeftoverAndMismatch : IO Unit := do
   let unavailable : Array Recorded := #[
-    (31, replayCompletion 2 2 "two" 1_700_000_031)
+    recorded 31 (replayCompletion 2 2 "two" 1_700_000_031)
   ]
   let store ← getOk "begin replay with unavailable head" <|
     beginLocalActivityActivation empty true unavailable
@@ -387,7 +392,8 @@ private def testReplayLeftoverAndMismatch : IO Unit := do
     "missing replay marker"
 
   let mismatched : Array Recorded := #[
-    (41, replayCompletion 1 1 "one" 1_700_000_041 "wrong-activity")
+    recorded 41
+      (replayCompletion 1 1 "one" 1_700_000_041 "wrong-activity")
   ]
   let store ← getOk "begin mismatched replay" <|
     beginLocalActivityActivation empty true mismatched
@@ -802,7 +808,7 @@ private def testReplayMarkerWinsRememberedCancellation : IO Unit := do
     finalizeCommands checkpoint.store
 
   let recorded : Array Recorded := #[
-    (91, replayCompletion 1 1 "marker-won" 1_700_000_091)
+    recorded 91 (replayCompletion 1 1 "marker-won" 1_700_000_091)
   ]
   let projected ← getOk "project marker over remembered cancellation" <|
     beginLocalActivityActivation replayed.store true recorded
@@ -827,6 +833,52 @@ private def testReplayMarkerWinsRememberedCancellation : IO Unit := do
   expect drained.work.isEmpty
     "stale replay cancellation escaped after its marker resolved"
 
+private def testLocalActivityUserMetadata : IO Unit := do
+  let metadata : Command.UserMetadata := {
+    summary := some (Payloads.stringPayload "local calculation")
+  }
+  let store ← getOk "begin metadata Local Activity" <|
+    beginLocalActivityActivation empty false
+  let allocation ← getOk "create metadata Local Activity" <|
+    createLocalActivity store (request 1) .inherit (some metadata)
+  let drained ← getOk "drain metadata Local Activity" <|
+    drainLocalActivityWork allocation.store
+  let liveRequest ← executionRequest drained.work[0]!
+    "metadata Local Activity"
+  let completed ← getOk "complete metadata Local Activity" <|
+    completeLocalActivities drained.store #[
+      completion liveRequest "done" 1_700_000_101
+    ]
+  let jobs := drainJobs completed
+  let finished ← getOk "finish metadata Local Activity" <|
+    finishLocalActivityActivation jobs.store
+  let finalized ← getOk "finalize metadata Local Activity" <|
+    finalizeCommands finished.store
+  match finalized.commands with
+  | #[.withUserMetadata actual (.recordMarker _)] =>
+      expect actual.summary.isSome
+        "Local Activity marker omitted its summary"
+  | _ => fail "Local Activity metadata changed its marker command"
+
+  let replayCompletion := replayCompletion 1 1 "done" 1_700_000_101
+  let replayRecorded : Recorded := {
+    eventId := 101
+    completion := replayCompletion
+    userMetadata := some metadata
+  }
+  let replayStore ← getOk "begin matching metadata replay" <|
+    beginLocalActivityActivation empty true #[replayRecorded]
+  let replayed ← getOk "match Local Activity metadata replay" <|
+    createLocalActivity replayStore (request 1) .inherit (some metadata)
+  expect (outstandingLocalActivityCount replayed.store == 0)
+    "matching Local Activity metadata did not replay"
+  let mismatchStore ← getOk "begin mismatched metadata replay" <|
+    beginLocalActivityActivation empty true #[replayRecorded]
+  expectError
+    (createLocalActivity mismatchStore (request 1))
+    (.localActivity (.replayMismatch (.userMetadataMismatch 101)))
+    "removing Local Activity summary during replay was accepted"
+
 def main : IO Unit := do
   testLiveCanonicalCompletionOrder
   testHeartbeatActivationRollover
@@ -840,6 +892,7 @@ def main : IO Unit := do
   testPostHandoffWaitCancellationHeartbeats
   testReplayCancellationOrderSurvivesCrash
   testReplayMarkerWinsRememberedCancellation
+  testLocalActivityUserMetadata
   IO.println "Local Activity Store tests passed"
 
 end Temporal.Test.LocalActivityStore

@@ -118,6 +118,7 @@ private def completedString
 private def projectionWorkflow : Workflow Unit := do
   let _ ← LocalActivity.startTyped definition "configured-input" {
     closeTimeouts := .both (duration 10 1) (duration 12 2)
+    summary := "local projection"
     activityId := "configured-id"
     header := some header
     scheduleToStartTimeout := some (duration 11 3)
@@ -152,9 +153,13 @@ private def testRequestProjectionAndDefaults : IO Unit := do
 
   let configured ← match
       (result.actions[0]? : Option Action.Action) with
-    | some (.createLocalActivity seq request cancellationScope) => do
+    | some (.createLocalActivityWithMetadata seq request metadata
+        cancellationScope) => do
         expect (seq.value == 1 && cancellationScope == .detached)
           "configured Local Activity changed sequence or scope"
+        expect (metadata.summary.map (fun payload => payload.data) ==
+            some (Payloads.stringPayload "local projection").data)
+          "configured Local Activity changed its summary"
         pure request
     | _ => fail "configured typed Local Activity action is missing"
   expect (configured.seq == 0 && configured.attempt == 0 &&

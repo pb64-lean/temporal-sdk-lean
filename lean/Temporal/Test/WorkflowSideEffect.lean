@@ -580,6 +580,70 @@ private def testMutableSideEffectLedgerValidation : IO Unit := do
   | .error error => fail s!"unused Mutable Side Effect error changed: {repr error}"
   | .ok _ => fail "raw marker masked a deleted Mutable Side Effect call"
 
+private def metadataWorkflow
+    (sideSummary mutableSummary : String) (_ : Unit) : Workflow Unit := do
+  let _ ← Workflow.sideEffectWithOptions stringCodec (fun _ => "fixed")
+    { summary := sideSummary }
+  let _ ← Workflow.mutableSideEffectWithOptions "config" stringCodec
+    (fun _ => "value") (fun left right => left == right)
+    { summary := mutableSummary }
+  Workflow.quiesce
+
+private def metadataRegistration
+    (sideSummary mutableSummary : String) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := metadataWorkflow sideSummary mutableSummary
+}
+
+private def testSideEffectUserMetadata : IO Unit := do
+  let summary := "deterministic lookup"
+  let metadata : Command.UserMetadata := {
+    summary := some (Payloads.stringPayload summary)
+  }
+  let captured ← getOk "side-effect metadata capture failed" <|
+    Engine.run "payments" (metadataRegistration summary summary).frontend firstTask
+  expect (captured.completion.intents.size == 2)
+    "side-effect metadata changed marker cardinality"
+  for intent in captured.completion.intents do
+    match intent with
+    | .withUserMetadata actual (.recordMarker _) =>
+        expect actual.summary.isSome "side-effect marker omitted its summary"
+    | _ => fail "side-effect summary changed its marker command"
+
+  let side := {
+    sideEffectMarker 5 (stringCodec.encode "fixed") with
+    user_metadata := some metadata
+  }
+  let mutable := {
+    mutableSideEffectMarker 6 4 "config" 0 (stringCodec.encode "value") with
+    user_metadata := some metadata
+  }
+  let history := replayTask #[side, mutable] 7 8
+  let replayed ← getOk "side-effect metadata replay failed" <|
+    Engine.run "payments" (metadataRegistration summary summary).frontend history
+  expect (replayed.matchedCommands.map (·.eventId) == #[5, 6])
+    "side-effect metadata did not replay its exact markers"
+  match Engine.run "payments"
+      (metadataRegistration "changed summary" summary).frontend history with
+  | .error (.frontendFailure 3 (.scheduler (.driverAbort
+      (.nondeterminism detail)))) =>
+      expect (detail.contains "summary changed")
+        "side-effect metadata mismatch lost provenance"
+  | .error error => fail s!"side-effect metadata mismatch changed: {repr error}"
+  | .ok _ => fail "changing side-effect summary during replay was accepted"
+  match Engine.run "payments"
+      (metadataRegistration summary "changed summary").frontend history with
+  | .error (.frontendFailure 3 (.scheduler (.driverAbort
+      (.nondeterminism detail)))) =>
+      expect (detail.contains "mutable side effect" &&
+          detail.contains "summary changed")
+        "Mutable Side Effect metadata mismatch lost provenance"
+  | .error error =>
+      fail s!"Mutable Side Effect metadata mismatch changed: {repr error}"
+  | .ok _ =>
+      fail "changing Mutable Side Effect summary during replay was accepted"
+
 def runTests : IO Unit := do
   testCurrentCaptureAndReplayBypass
   testMissingAndWrongNameFailTask
@@ -590,6 +654,7 @@ def runTests : IO Unit := do
   testMutableSideEffectStickyAndFullReplay
   testInterleavedMutableSideEffectIds
   testMutableSideEffectLedgerValidation
+  testSideEffectUserMetadata
   IO.println "Temporal deterministic side-effect marker tests passed"
 
 end Temporal.Test.WorkflowSideEffect

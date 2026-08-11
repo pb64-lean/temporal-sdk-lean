@@ -287,14 +287,17 @@ decoder need not satisfy today's stricter emission rules.
 -/
 def replay
     (machine : Machine) (recorded : Recorded)
-    (checkIdentity : Bool := true) : Except Error Transition := do
+    (checkIdentity : Bool := true)
+    (expectedUserMetadata : Option _root_.temporal.api.sdk.v1.UserMetadata := none) :
+    Except Error Transition := do
   unless machine.state == .replayWaiting ||
       machine.state == .replayCancellationWaiting do
     throw (.illegalTransition .replay machine.state)
   unless recorded.eventId > 0 do
     throw (.invalidRecordedEventId recorded.eventId)
   let resolution ←
-    match recorded.completionFor machine.request checkIdentity with
+    match recorded.completionFor machine.request checkIdentity
+        expectedUserMetadata with
     | .ok resolution => pure resolution
     | .error error => throw (.replayMismatch error)
   pure {

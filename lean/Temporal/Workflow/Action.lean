@@ -37,6 +37,11 @@ inductive Action where
       (seq : OperationSeq)
       (request : Workflow.LocalActivity.Request)
       (cancellationScope : CancellationScope := .inherit)
+  | createLocalActivityWithMetadata
+      (seq : OperationSeq)
+      (request : Workflow.LocalActivity.Request)
+      (metadata : Command.UserMetadata)
+      (cancellationScope : CancellationScope := .inherit)
   | cancelLocalActivity (seq : OperationSeq)
   | cancelActivity
       (seq : OperationSeq) (details : Option Activation.Payloads := none)
@@ -122,6 +127,10 @@ def apply (store : Store) : Action → Except Error Store
   | .createLocalActivity seq request cancellationScope =>
       acceptAllocation .localActivity seq
         (Machine.Store.createLocalActivity store request cancellationScope)
+  | .createLocalActivityWithMetadata seq request metadata cancellationScope =>
+      acceptAllocation .localActivity seq
+        (Machine.Store.createLocalActivity store request cancellationScope
+          (some metadata))
   | .cancelLocalActivity seq =>
       fromStore (Machine.Store.cancelLocalActivity store seq)
   | .cancelActivity seq details =>

@@ -83,6 +83,7 @@ end OperationSeq
 structure SideEffectMarker where
   sequence : Nat
   value : Payloads
+  userMetadata : Option _root_.temporal.api.sdk.v1.UserMetadata := none
 
 /-- One keyed mutable value change recorded by the following History chunk. -/
 structure MutableSideEffectMarker where
@@ -90,6 +91,7 @@ structure MutableSideEffectMarker where
   id : String
   skipCount : Nat
   value : Payloads
+  userMetadata : Option _root_.temporal.api.sdk.v1.UserMetadata := none
 
 /-- One `core_patch` decision recorded by the following History chunk. -/
 structure PatchMarker where
