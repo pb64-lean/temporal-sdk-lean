@@ -197,6 +197,12 @@ lean_proto_library(
 )
 
 lean_proto_library(
+    name = "sdk_external_storage_v1_lean_proto",
+    module_prefix = "Temporal.Api.Sdk.V1",
+    proto = "@temporal_api//:sdk_external_storage_v1_proto",
+)
+
+lean_proto_library(
     name = "taskqueue_v1_lean_proto",
     module_prefix = "Temporal.Api.Taskqueue.V1",
     proto = "@temporal_api//:taskqueue_v1_proto",

@@ -145,6 +145,12 @@ proto_library(
 )
 
 proto_library(
+    name = "sdk_external_storage_v1_proto",
+    srcs = ["temporal/api/sdk/v1/external_storage.proto"],
+    strip_import_prefix = "/",
+)
+
+proto_library(
     name = "taskqueue_v1_proto",
     srcs = ["temporal/api/taskqueue/v1/message.proto"],
     deps = [
