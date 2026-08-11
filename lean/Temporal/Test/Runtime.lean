@@ -8774,6 +8774,7 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
   let published : IO.Promise (Option Unit) ← IO.Promise.new
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let activityPolls ← IO.mkRef (0 : Nat)
+  let cpuReads ← IO.mkRef (0 : Nat)
   let reports ← IO.mkRef (#[] : Array String)
   let shutdownRequest ← IO.mkRef
     (none : Option Temporal.WorkerClient.ShutdownWorkerRequest)
@@ -8794,7 +8795,8 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       let count := (← heartbeats.get).size
       if count >= 2 && request.worker_heartbeat.any fun heartbeat =>
           heartbeat.activity_poller_info.any
-            (·.last_successful_poll_time.isSome) then
+            (·.last_successful_poll_time.isSome) &&
+          heartbeat.host_info.any (·.current_host_cpu_usage == 0.7) then
         published.resolve (some ())
       if count == 1 then pure (.error unavailable)
       else pure (.ok ())
@@ -8818,6 +8820,20 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       }
       workerDockerEnvironment := pure true
       workerHostMemoryUsage := pure 0.375
+      workerCPUInfo := do
+        let read ← cpuReads.modifyGet fun count => (count, count + 1)
+        let (user, idle) := if read == 0 then (60, 40) else (130, 70)
+        pure #[{
+          model := "test-cpu"
+          speed := 1000
+          times := {
+            userTime := Std.Time.Millisecond.Offset.ofNat user
+            niceTime := 0
+            systemTime := 0
+            idleTime := Std.Time.Millisecond.Offset.ofNat idle
+            interruptTime := 0
+          }
+        }]
       workerEnvironmentVariable := fun name => pure <| match name with
         | "KUBERNETES_SERVICE_HOST" => some "10.0.0.1"
         | "AWS_LAMBDA_FUNCTION_NAME" => some "worker-function"
@@ -8850,13 +8866,15 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
   let some heartbeat := requests.findSome? fun request =>
       request.worker_heartbeat.find? fun heartbeat =>
         heartbeat.activity_poller_info.any
-          (·.last_successful_poll_time.isSome)
+          (·.last_successful_poll_time.isSome) &&
+        heartbeat.host_info.any (·.current_host_cpu_usage == 0.7)
     | fail "Worker heartbeat never published Activity poll success"
   expect (heartbeat.worker_instance_key == "instance-1" &&
       heartbeat.worker_identity == "worker-1" &&
       heartbeat.host_info.any (fun host =>
-        host.host_name == "host-1" && host.process_id == "42" &&
+          host.host_name == "host-1" && host.process_id == "42" &&
           host.worker_grouping_key == "worker-1" &&
+          host.current_host_cpu_usage == 0.7 &&
           host.current_host_mem_usage == 0.375) &&
       heartbeat.task_queue == "queue-1" &&
       heartbeat.sdk_name == Temporal.Worker.Capabilities.sdkName &&
@@ -8886,6 +8904,9 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
     "Worker heartbeat changed its identity or SDK envelope"
   expect requests[0]!.worker_heartbeat[0]!.elapsed_since_last_heartbeat.isNone
     "initial Worker heartbeat unexpectedly reported a prior interval"
+  expect (requests[0]!.worker_heartbeat[0]!.host_info.any
+      (·.current_host_cpu_usage == 0.0))
+    "initial Worker heartbeat fabricated CPU utilization without a baseline"
   expect (requests[1]!.worker_heartbeat[0]!.elapsed_since_last_heartbeat.isSome)
     "successive Worker heartbeat omitted elapsed time"
   expect (heartbeat.activity_task_slots_info.any fun slots =>

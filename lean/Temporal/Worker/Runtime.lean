@@ -983,6 +983,9 @@ structure Effects where
     System.FilePath.pathExists "/.dockerenv"
   /-- Current host memory utilization normalized to the canonical [0, 1] range. -/
   workerHostMemoryUsage : IO Float32 := systemMemoryUsage
+  /-- Cumulative per-core CPU times used to derive canonical host utilization. -/
+  workerCPUInfo : IO (Array Std.Async.System.CPUInfo) :=
+    Std.Async.System.getCPUInfo
   /--
   Observation before a configured Workflow poller publishes its readiness.
   Production is inert; deterministic ownership tests may gate one indexed
@@ -1143,6 +1146,10 @@ private structure PollSuccessMetrics where
   activity : IO.Ref (Option _root_.google.protobuf.Timestamp)
   nexus : IO.Ref (Option _root_.google.protobuf.Timestamp)
 
+private structure CpuSnapshot where
+  total : Nat
+  idle : Nat
+
 structure Runtime where
   service : Service
   /-- Production owner whose exact connection generation encloses the worker. -/
@@ -1265,6 +1272,8 @@ structure Runtime where
   private workflowCacheMetrics : Option WorkflowCacheMetrics := none
   /-- Process-lifetime successful-poll times shared across connection generations. -/
   private pollSuccessMetrics : Option PollSuccessMetrics := none
+  /-- Process-lifetime CPU baseline shared across connection generations. -/
+  private cpuSample : Option (IO.Ref (Option CpuSnapshot)) := none
   /-- One admission owner shared by every Workflow poller in this generation. -/
   private localActivityAdmission : Option
     Temporal.Worker.LocalActivityAdmission.Admission := none
@@ -5452,6 +5461,30 @@ private def workerHeartbeat
     catch _ => pure 0.0
   let memoryUsage := if !memoryUsage.isFinite || memoryUsage < 0.0 then 0.0
     else if memoryUsage > 1.0 then 1.0 else memoryUsage
+  let cpuUsage ← try
+      let cpus ← runtime.effects.workerCPUInfo
+      let snapshot := cpus.foldl (init := { total := 0, idle := 0 }) fun result cpu =>
+        let times := cpu.times
+        let user := times.userTime.val.toNat
+        let nice := times.niceTime.val.toNat
+        let system := times.systemTime.val.toNat
+        let idle := times.idleTime.val.toNat
+        let interrupt := times.interruptTime.val.toNat
+        { total := result.total + user + nice + system + idle + interrupt
+          idle := result.idle + idle }
+      match runtime.cpuSample with
+      | none => pure (0.0 : Float32)
+      | some sample => sample.modifyGet fun previous =>
+          let usage := match previous with
+            | some previous =>
+                if previous.total < snapshot.total && previous.idle ≤ snapshot.idle then
+                  let total := snapshot.total - previous.total
+                  let idle := min total (snapshot.idle - previous.idle)
+                  (total - idle).toFloat32 / total.toFloat32
+                else (0.0 : Float32)
+            | none => (0.0 : Float32)
+          (usage, some snapshot)
+    catch _ => pure 0.0
   let activity ← activities.snapshot
   let localActivity := match runtime.localActivityAdmission with
     | none => pure none
@@ -5510,6 +5543,7 @@ private def workerHeartbeat
       host_name := hostName
       worker_grouping_key := runtime.identity
       process_id := processId
+      current_host_cpu_usage := cpuUsage
       current_host_mem_usage := memoryUsage
     }
     task_queue := runtime.taskQueue
@@ -6996,6 +7030,14 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
         catch _ =>
           return .error (.localFailure .supervisor
             "could not allocate Temporal Worker poll metrics")
+  let runtime ← match runtime.cpuSample with
+    | some _ => pure runtime
+    | none =>
+        try
+          pure { runtime with cpuSample := some (← IO.mkRef none) }
+        catch _ =>
+          return .error (.localFailure .supervisor
+            "could not allocate Temporal Worker CPU metrics")
   let owner ← match ← runtime.startBase with
     | .ok owner => pure owner
     | .error error => return .error error
