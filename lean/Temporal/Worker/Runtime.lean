@@ -1297,6 +1297,8 @@ structure Runtime where
   private cpuSample : Option (IO.Ref (Option CpuSnapshot)) := none
   /-- Process-lifetime Activity throughput shared across connection generations. -/
   private activityTaskMetrics : Option TaskMetrics := none
+  /-- Process-lifetime Workflow throughput shared across connection generations. -/
+  private workflowTaskMetrics : Option TaskMetrics := none
   /-- One admission owner shared by every Workflow poller in this generation. -/
   private localActivityAdmission : Option
     Temporal.Worker.LocalActivityAdmission.Admission := none
@@ -3177,8 +3179,8 @@ private def failWorkflowLease
     (resourceId : String)
     (cause : _root_.temporal.api.enums.v1.WorkflowTaskFailedCause)
     (failure : Failure) :
-    IO (Except Error Unit) :=
-  replyWithRetry runtime .workflowResponse
+    IO (Except Error Unit) := do
+  let result ← replyWithRetry runtime .workflowResponse
     "could not fail the Temporal workflow task" 2 <|
     runtime.service.failWorkflowTask {
       task_token := task.task_token
@@ -3189,6 +3191,10 @@ private def failWorkflowLease
       resource_id := resourceId
       deployment_options := runtime.deployment.map (·.options)
     }
+  match runtime.workflowTaskMetrics with
+  | some metrics => metrics.record true
+  | none => pure ()
+  pure result
 
 private def failGenericWorkflowLease
     (runtime : Runtime) (task : WorkflowTask)
@@ -3211,8 +3217,8 @@ private def respondLegacyQueryLease
     (runtime : Runtime) (task : WorkflowTask)
     (result : _root_.temporal.api.query.v1.WorkflowQueryResult)
     (cause : _root_.temporal.api.enums.v1.WorkflowTaskFailedCause :=
-      .WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED) : IO (Except Error Unit) :=
-  replyWithRetry runtime .workflowResponse
+      .WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED) : IO (Except Error Unit) := do
+  let response ← replyWithRetry runtime .workflowResponse
     "could not complete the Temporal legacy query task" 2 <|
     runtime.service.respondQueryTaskCompleted {
       task_token := task.task_token
@@ -3224,6 +3230,11 @@ private def respondLegacyQueryLease
       cause
       poller_group_id := task.poller_group_id
     }
+  match runtime.workflowTaskMetrics with
+  | some metrics =>
+      metrics.record (result.result_type == .QUERY_RESULT_TYPE_FAILED)
+  | none => pure ()
+  pure response
 
 private def failLegacyQueryLease
     (runtime : Runtime) (task : WorkflowTask) (detail : String)
@@ -3548,10 +3559,23 @@ private def completeWorkflowLease
     match ← sleepRetry runtime .workflowResponse with
     | .ok () => pure (.ok ())
     | .error _ => pure (.error ())
-  match ← Temporal.Worker.WorkflowTaskCompletion.deliver pages
-      (retryable runtime) backoff runtime.service.completeWorkflowTask with
-  | .ok response => pure (.ok response)
-  | .error error => pure (.error (workflowCompletionDeliveryError error))
+  let delivered ← Temporal.Worker.WorkflowTaskCompletion.deliver pages
+      (retryable runtime) backoff runtime.service.completeWorkflowTask
+  match delivered with
+  | .ok response =>
+      match runtime.workflowTaskMetrics with
+      | some metrics => metrics.record false
+      | none => pure ()
+      pure (.ok response)
+  | .error error =>
+      let mapped := workflowCompletionDeliveryError error
+      match mapped with
+      | .delivery _ =>
+          match runtime.workflowTaskMetrics with
+          | some metrics => metrics.record true
+          | none => pure ()
+      | _ => pure ()
+      pure (.error mapped)
 
 private def heartbeat
     (runtime : Runtime)
@@ -5545,6 +5569,9 @@ private def workerHeartbeat
   let activityTaskMetrics ← match runtime.activityTaskMetrics with
     | none => pure {}
     | some metrics => metrics.heartbeat
+  let workflowTaskMetrics ← match runtime.workflowTaskMetrics with
+    | none => pure {}
+    | some metrics => metrics.heartbeat
   let workflowPollers ← pollerCount (normalWorkflowPollerCount runtime)
     runtime.workflowPollerScaling
   let workflowUsed ← match runtime.workflowSlotsIssued with
@@ -5617,6 +5644,11 @@ private def workerHeartbeat
       current_used_slots := boundedInt32 workflowUsed
       slot_supplier_kind := runtime.workflowSlotSupplier.map (·.kind) |>.getD
         "Fixed"
+      total_processed_tasks := boundedInt32 workflowTaskMetrics.totalProcessed
+      total_failed_tasks := boundedInt32 workflowTaskMetrics.totalFailed
+      last_interval_processed_tasks :=
+        boundedInt32 workflowTaskMetrics.intervalProcessed
+      last_interval_failure_tasks := boundedInt32 workflowTaskMetrics.intervalFailed
     }
     local_activity_slots_info := localActivity.map fun snapshot => {
       current_available_slots := match runtime.localActivitySlotSupplier with
@@ -7093,6 +7125,16 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
         catch _ =>
           return .error (.localFailure .supervisor
             "could not allocate Temporal Activity task metrics")
+  let runtime ← match runtime.workflowTaskMetrics with
+    | some _ => pure runtime
+    | none =>
+        try
+          pure { runtime with workflowTaskMetrics := some {
+            state := ← IO.mkRef {}
+          } }
+        catch _ =>
+          return .error (.localFailure .supervisor
+            "could not allocate Temporal Workflow task metrics")
   let owner ← match ← runtime.startBase with
     | .ok owner => pure owner
     | .error error => return .error error
