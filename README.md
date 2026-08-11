@@ -79,6 +79,16 @@ Typed details/results use the shared payload-converter pipeline; heartbeat
 cancel/pause/reset flags and canonical server validation failures are preserved
 instead of collapsed into success. Token handles accept an optional validated
 resource-routing hint and never fabricate Worker deployment ownership.
+Client and Worker payload boundaries can apply claim-check external storage
+through registered drivers. Oversized payloads are replaced with Temporal's
+canonical upstream `ExternalStorageReference` envelope; no API schema or
+generated binding is duplicated in this repository. Storage calls are batched
+per selected driver, independent driver batches run concurrently, and retrieval
+restores original payload order and cardinality. Placement policy receives the
+available Workflow or standalone-Activity identity. References fail closed when
+their driver is absent, including on Workers configured without storage, and
+settlement maps failures to the corresponding Workflow Task, Activity, or Nexus
+failure boundary.
 `Temporal.Client.Connection` acquires and exactly owns the
 single reconnecting transport beneath an ordinary high-level Client, including
 the initial namespace-identity probe and compensating cleanup if that probe
