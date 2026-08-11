@@ -1102,6 +1102,8 @@ owns successful instances and stops them in reverse declaration order.
 -/
 structure Plugin where
   name : String
+  /-- Version published through canonical Worker heartbeat visibility. -/
+  version : String := ""
   start : PluginContext → IO (Except String PluginInstance)
 
 private inductive WorkflowPollKind where
@@ -5392,6 +5394,10 @@ private def workerHeartbeat
       current_pollers := boundedInt32 nexusPollers
       is_autoscaling := runtime.nexusPollerScaling.isSome
     } else none
+    plugins := runtime.plugins.map fun plugin => {
+      name := plugin.name
+      version := plugin.version
+    }
   }
 
 private def notifyWorkerShutdown
@@ -6759,9 +6765,11 @@ and unwinds acquired instances in reverse order.
 def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
   let names := runtime.plugins.map (fun plugin => plugin.name)
   if names.any (fun name => !Temporal.Identifiers.isSafeNonBlank name) ||
+      runtime.plugins.any (fun plugin => !plugin.version.isEmpty &&
+        !Temporal.Identifiers.isSafeNonBlank plugin.version) ||
       names.eraseDups.size != names.size then
     return .error (.localFailure .configuration
-      "Temporal Worker plugin names are invalid or duplicated")
+      "Temporal Worker plugin names or versions are invalid, or names are duplicated")
   let runtime ← if runtime.workerInstanceKey.isEmpty then
       try
         pure { runtime with

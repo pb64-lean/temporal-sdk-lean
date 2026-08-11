@@ -578,8 +578,10 @@ private def lifecyclePlugin
     (contexts : Option (IO.Ref (Array Temporal.Worker.Runtime.PluginContext)) :=
       none)
     (startFailure : Option String := none)
-    (stopFailure : Option String := none) : Temporal.Worker.Runtime.Plugin := {
+    (stopFailure : Option String := none)
+    (version : String := "") : Temporal.Worker.Runtime.Plugin := {
   name
+  version
   start := fun context => do
     if let some contexts := contexts then contexts.modify (·.push context)
     events.modify (·.push s!"start:{name}")
@@ -702,6 +704,17 @@ private def testWorkerPluginValidationPrecedesPolling : IO Unit := do
         "duplicate plugin names changed failure classification"
   expect ((← polls.get) == 0 && (← events.get).isEmpty)
     "invalid plugin configuration performed Worker effects"
+  let invalidVersion := runtime (pluginTestService polls) activityOnly
+    (plugins := #[lifecyclePlugin "versioned" events (version := "\n")])
+  match ← invalidVersion.start with
+  | .ok owner =>
+      discard <| owner.close
+      fail "Worker accepted an invalid plugin version"
+  | .error error =>
+      expect (error.phase == .configuration)
+        "invalid plugin version changed failure classification"
+  expect ((← polls.get) == 0 && (← events.get).isEmpty)
+    "invalid plugin version performed Worker effects"
 
 private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
   let delivered ← IO.mkRef false
@@ -8763,6 +8776,7 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
   let reports ← IO.mkRef (#[] : Array String)
   let shutdownRequest ← IO.mkRef
     (none : Option Temporal.WorkerClient.ShutdownWorkerRequest)
+  let pluginEvents ← IO.mkRef (#[] : Array String)
   let service : Service := {
     baseService
       (fun _ _ => fail "heartbeat-only test polled Workflow Tasks")
@@ -8788,6 +8802,8 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
     (workerHeartbeatsSupported := true)
     (workerHeartbeatIntervalMilliseconds := 1)
     (workerInstanceKey := "instance-1")
+    (plugins := #[lifecyclePlugin "heartbeat-plugin" pluginEvents
+      (version := "1.2.3")])
   let owner ← match ← configured.start with
     | .ok owner => pure owner
     | .error error => fail s!"Worker heartbeat runtime failed to start: {repr error}"
@@ -8813,7 +8829,10 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       heartbeat.sdk_version == Temporal.Worker.Capabilities.sdkVersion &&
       heartbeat.status == .WORKER_STATUS_RUNNING &&
       heartbeat.start_time.isSome && heartbeat.heartbeat_time.isSome &&
-      heartbeat.elapsed_since_last_heartbeat.isNone)
+      heartbeat.elapsed_since_last_heartbeat.isNone &&
+      heartbeat.plugins.size == 1 &&
+      heartbeat.plugins[0]!.name == "heartbeat-plugin" &&
+      heartbeat.plugins[0]!.version == "1.2.3")
     "Worker heartbeat changed its identity or SDK envelope"
   expect (requests[1]!.worker_heartbeat[0]!.elapsed_since_last_heartbeat.isSome)
     "successive Worker heartbeat omitted elapsed time"
@@ -8840,9 +8859,15 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       shutdown.worker_heartbeat.any fun finalHeartbeat =>
         finalHeartbeat.worker_instance_key == "instance-1" &&
           finalHeartbeat.status == .WORKER_STATUS_SHUTTING_DOWN &&
+          finalHeartbeat.plugins.size == 1 &&
+          finalHeartbeat.plugins[0]!.name == "heartbeat-plugin" &&
+          finalHeartbeat.plugins[0]!.version == "1.2.3" &&
           sameStartTime &&
           finalHeartbeat.heartbeat_time.isSome)
     "Worker shutdown omitted its final canonical heartbeat"
+  expectEq (← pluginEvents.get)
+    #["start:heartbeat-plugin", "stop:heartbeat-plugin"]
+    "heartbeat-visible plugin did not retain lifecycle ownership"
 
 private def testUnsupportedWorkerHeartbeatsStaySilent : IO Unit := do
   let calls ← IO.mkRef (0 : Nat)

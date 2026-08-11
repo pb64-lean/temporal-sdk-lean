@@ -290,6 +290,11 @@ RPC interceptors to the resulting Client. Invalid names, duplicate names, and
 configuration rejection are owner-free; successful owners retain the ordered
 plugin identities for diagnostics.
 
+Worker plugins may also declare a version. Capability-gated periodic and final
+Worker heartbeat snapshots publish every active plugin through Temporal's
+canonical `PluginInfo` records in declaration order, so Worker visibility
+matches the extensions owned by the runtime.
+
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,
 registration and dispatch, graceful shutdown, and reconnect supervision. The

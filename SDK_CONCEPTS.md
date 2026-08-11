@@ -399,6 +399,8 @@ readiness. Partial startup closes the Worker and unwinds acquired instances;
 ordinary shutdown stops every instance exactly once in reverse order, with
 extension failures isolated as Worker supervisor failures. Start callbacks
 share the immutable SDK-owned Worker instance key and routing identity.
+Capability-gated periodic and final heartbeat snapshots publish each plugin's
+name and optional version through the canonical Worker visibility record.
 
 Client connection plugins are validated before access exchange, refine the
 immutable acquired configuration in declaration order before transport
