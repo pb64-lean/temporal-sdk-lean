@@ -10,6 +10,7 @@ lean_library(
     deps = [
         ":identifiers",
         "//lean/Temporal/Proto:wire",
+        "//lean/Temporal/Workflow:workflow_api",
     ],
     strip_module_prefix = "lean",
 )

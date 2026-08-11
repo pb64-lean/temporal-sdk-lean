@@ -1,5 +1,6 @@
 import Temporal.Identifiers
 import Temporal.Proto.Wire
+import Temporal.Workflow.API
 
 /-!
 # Context propagation
@@ -69,5 +70,58 @@ def Propagator.extract
   let fields := header.map (·.fields) |>.getD {}
   validateFields fields
   propagator.decode fields |>.mapError Error.decode
+
+private def injectFields
+    (propagator : Propagator Context) (context : Context)
+    (fields : Fields) (collisionPolicy : CollisionPolicy) :
+    Except String Fields := do
+  let header ← propagator.inject context (some { fields }) collisionPolicy
+    |>.mapError fun error => s!"{repr error}"
+  pure header.fields
+
+/--
+Create a pure deterministic Workflow interceptor which propagates one typed
+context across every outbound operation with a canonical Header field. The
+interceptor is replay-safe because context conversion and collision handling
+are both pure and run in the registered deterministic chain.
+-/
+def Propagator.workflowInterceptor
+    (propagator : Propagator Context)
+    (context : Context)
+    (collisionPolicy : CollisionPolicy := .reject) :
+    Temporal.Workflow.Interceptor := {
+  outbound := fun action => match action with
+    | .createActivity seq policy attributes scope => do
+        let header ← propagator.inject context attributes.header collisionPolicy
+          |>.mapError fun error => s!"{repr error}"
+        pure (.createActivity seq policy { attributes with
+          header := some header
+        } scope)
+    | .createLocalActivity seq request scope => do
+        let headers ← injectFields propagator context request.headers
+          collisionPolicy
+        pure (.createLocalActivity seq { request with headers } scope)
+    | .createChild seq attributes scope cancellationType => do
+        let header ← propagator.inject context attributes.header collisionPolicy
+          |>.mapError fun error => s!"{repr error}"
+        pure (.createChild seq { attributes with header := some header }
+          scope cancellationType)
+    | .createExternalSignal seq attributes scope => do
+        let header ← propagator.inject context attributes.header collisionPolicy
+          |>.mapError fun error => s!"{repr error}"
+        pure (.createExternalSignal seq { attributes with header := some header }
+          scope)
+    | action => pure action
+  terminal := fun intent => match intent with
+    | .continueAsNew attributes => do
+        let header ← propagator.inject context attributes.header collisionPolicy
+          |>.mapError fun error => s!"{repr error}"
+        pure (.continueAsNew { attributes with header := some header })
+    | .continueAsNewRequest request => do
+        let headers ← injectFields propagator context request.headers
+          collisionPolicy
+        pure (.continueAsNewRequest { request with headers })
+    | intent => pure intent
+}
 
 end Temporal.ContextPropagation

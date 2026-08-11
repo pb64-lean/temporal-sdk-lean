@@ -79,10 +79,111 @@ private def testValidationAndDecodeFailure : IO Unit := do
   | .error (.decode "trace-id is absent") => pure ()
   | _ => fail "missing propagated context was not classified"
 
+private def propagatedFields
+    (fields : Fields) (detail : String) : IO Unit := do
+  let header : Header := { fields }
+  expect ((← payloadText header "trace-id") == "trace-automatic") detail
+
+private def testWorkflowInterceptor : IO Unit := do
+  let interceptor := tracePropagator.workflowInterceptor "trace-automatic"
+  let seq := Temporal.Workflow.Activation.OperationSeq.ofNat 1
+  let activity ← match Temporal.Workflow.Interceptor.interceptOutbound
+      #[interceptor] (.createActivity seq .TRY_CANCEL {}) with
+    | .ok action => pure action
+    | .error detail => fail s!"Activity propagation failed: {detail}"
+  match activity with
+  | .createActivity _ _ attributes _ =>
+      let some header := attributes.header
+        | fail "Activity propagation omitted Header"
+      propagatedFields header.fields "Activity propagation changed context"
+  | _ => fail "Activity propagation changed action family"
+
+  let localActivity ← match Temporal.Workflow.Interceptor.interceptOutbound
+      #[interceptor] (.createLocalActivity seq {}) with
+    | .ok action => pure action
+    | .error detail => fail s!"Local Activity propagation failed: {detail}"
+  match localActivity with
+  | .createLocalActivity _ request _ =>
+      propagatedFields request.headers
+        "Local Activity propagation changed context"
+  | _ => fail "Local Activity propagation changed action family"
+
+  let child ← match Temporal.Workflow.Interceptor.interceptOutbound
+      #[interceptor] (.createChild seq {}) with
+    | .ok action => pure action
+    | .error detail => fail s!"Child propagation failed: {detail}"
+  match child with
+  | .createChild _ attributes _ _ =>
+      let some header := attributes.header
+        | fail "Child propagation omitted Header"
+      propagatedFields header.fields "Child propagation changed context"
+  | _ => fail "Child propagation changed action family"
+
+  let external ← match Temporal.Workflow.Interceptor.interceptOutbound
+      #[interceptor] (.createExternalSignal seq {}) with
+    | .ok action => pure action
+    | .error detail => fail s!"external Signal propagation failed: {detail}"
+  match external with
+  | .createExternalSignal _ attributes _ =>
+      let some header := attributes.header
+        | fail "external Signal propagation omitted Header"
+      propagatedFields header.fields "external Signal propagation changed context"
+  | _ => fail "external Signal propagation changed action family"
+
+  let continued ← match Temporal.Workflow.Interceptor.interceptTerminal
+      #[interceptor] (.continueAsNewRequest {}) with
+    | .ok intent => pure intent
+    | .error detail => fail s!"Continue-As-New propagation failed: {detail}"
+  match continued with
+  | .continueAsNewRequest request =>
+      propagatedFields request.headers
+        "Continue-As-New propagation changed context"
+  | _ => fail "Continue-As-New propagation changed terminal family"
+
+  let rawContinued ← match Temporal.Workflow.Interceptor.interceptTerminal
+      #[interceptor] (.continueAsNew {}) with
+    | .ok intent => pure intent
+    | .error detail => fail s!"raw Continue-As-New propagation failed: {detail}"
+  match rawContinued with
+  | .continueAsNew attributes =>
+      let some header := attributes.header
+        | fail "raw Continue-As-New propagation omitted Header"
+      propagatedFields header.fields
+        "raw Continue-As-New propagation changed context"
+  | _ => fail "raw Continue-As-New propagation changed terminal family"
+
+  let repeated ← match Temporal.Workflow.Interceptor.interceptOutbound
+      #[interceptor] (.createActivity seq .TRY_CANCEL {}) with
+    | .ok action => pure action
+    | .error detail => fail s!"replayed Activity propagation failed: {detail}"
+  match activity, repeated with
+  | .createActivity _ _ left _, .createActivity _ _ right _ =>
+      let some leftHeader := left.header
+        | fail "initial replay-stability action omitted Header"
+      let some rightHeader := right.header
+        | fail "repeated replay-stability action omitted Header"
+      expect ((← payloadText leftHeader "trace-id") ==
+          (← payloadText rightHeader "trace-id") &&
+          leftHeader.fields.size == rightHeader.fields.size)
+        "identical replay input changed propagated Header"
+  | _, _ => fail "replayed propagation changed action family"
+
+  let colliding : Header := {
+    fields := (Std.HashMap.emptyWithCapacity 1).insert
+      "trace-id" (Temporal.Payloads.stringPayload "caller")
+  }
+  match Temporal.Workflow.Interceptor.interceptOutbound #[interceptor]
+      (.createActivity seq .TRY_CANCEL { header := some colliding }) with
+  | .error detail =>
+      expect (detail.contains "collision" && detail.contains "trace-id")
+        "propagation collision lost its key"
+  | .ok _ => fail "default Workflow propagation collision was accepted"
+
 def run : IO Unit := do
   testRoundTripAndMerge
   testCollisionPolicies
   testValidationAndDecodeFailure
+  testWorkflowInterceptor
   IO.println "Temporal context propagation tests passed"
 
 end Temporal.Test.ContextPropagation

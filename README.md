@@ -132,6 +132,11 @@ Update validation and handling, outbound machine actions, and terminal
 commands. The same chain
 runs during replay; a rejection becomes an attributed Query/Update failure or
 fails Workflow Task processing before a rejected outbound action is emitted.
+`ContextPropagation.Propagator.workflowInterceptor` turns a typed context into
+that deterministic chain, automatically merging canonical Headers for server
+and Local Activities, Child Workflows, external Signals, and both forms of
+Continue-As-New. The configured preserve, overwrite, or reject collision policy
+is applied identically during live execution and replay.
 
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,
