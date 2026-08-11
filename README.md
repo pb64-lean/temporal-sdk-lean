@@ -171,6 +171,12 @@ exact Worker instance, Count by visibility query, and fetch either one page or
 a bounded sequence of pages. Listing preserves opaque continuation tokens and
 supports the server's system-Worker inclusion option; all four RPCs are
 intercepted.
+Namespace administration preserves Temporal's generated configuration,
+replication, archival, filter, and security-token records. Register, strongly
+or weakly consistent Describe by name, Describe by immutable ID, Update, and
+the server's legacy Deprecate operation are available with caller-owned
+cancellation. Namespace listing supports one-page access and bounded
+collection while preserving opaque continuation tokens.
 
 `PayloadCodec.Chain` provides the raw envelope layer required by compression,
 encryption, and external codec implementations. Encoding applies named stages

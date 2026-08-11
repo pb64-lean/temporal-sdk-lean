@@ -2918,6 +2918,91 @@ private def testWorkerVisibilityLifecycle : IO Unit := do
   expect ((← heartbeats.get).size == 1 && (← ids.calls.get) == 0)
     "invalid Worker heartbeat reached transport or consumed a request ID"
 
+private def testNamespaceManagementLifecycle : IO Unit := do
+  let h ← harness [started "unused"]
+  let registrations ← IO.mkRef (#[] : Array Temporal.WorkflowClient.RegisterNamespaceRequest)
+  let descriptions ← IO.mkRef (#[] : Array Temporal.WorkflowClient.DescribeNamespaceRequest)
+  let listTokens ← IO.mkRef (#[] : Array ByteArray)
+  let listPage ← IO.mkRef 0
+  let updates ← IO.mkRef (#[] : Array Temporal.WorkflowClient.UpdateNamespaceRequest)
+  let deprecations ← IO.mkRef (#[] : Array Temporal.WorkflowClient.DeprecateNamespaceRequest)
+  let service : Service := {
+    h.service with
+    registerNamespace := fun _ request => do
+      registrations.modify (·.push request)
+      pure (.ok ())
+    describeNamespace := fun _ request => do
+      descriptions.modify (·.push request)
+      let name := if request.«namespace».isEmpty then "payments" else request.«namespace»
+      let id := if request.id.isEmpty then "namespace-id" else request.id
+      pure (.ok { namespace_info := some { name, id } })
+    listNamespaces := fun _ request => do
+      listTokens.modify (·.push request.next_page_token)
+      let page ← listPage.get
+      listPage.set (page + 1)
+      let name := if page == 0 then "payments" else "billing"
+      let id := if page == 0 then "namespace-id" else "billing-id"
+      let description : NamespaceDescription := {
+        namespace_info := some { name, id }
+      }
+      if page == 0 then pure (.ok {
+        namespaces := #[description]
+        next_page_token := "next-namespace-page".toUTF8
+      }) else pure (.ok { namespaces := #[description] })
+    updateNamespace := fun _ request => do
+      updates.modify (·.push request)
+      pure (.ok { namespace_info := some { name := request.«namespace» } })
+    deprecateNamespace := fun _ request => do
+      deprecations.modify (·.push request)
+      pure (.ok ())
+  }
+  let ids ← generator []
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error => fail s!"Namespace management client failed: {repr error}"
+  let cancellation ← Temporal.Cancellation.create
+  match ← client.registerNamespace cancellation {
+      «namespace» := "analytics", description := "analytics workflows" } with
+  | .ok () => pure ()
+  | .error error => fail s!"Namespace Register failed: {repr error}"
+  expect ((← registrations.get)[0]?.any fun request =>
+      request.«namespace» == "analytics" && request.description == "analytics workflows")
+    "Namespace Register changed the generated request"
+  match ← client.describeNamespace cancellation "payments" true with
+  | .ok response => do
+      expect (response.namespace_info.any
+        (fun info => info.name == "payments" && info.id == "namespace-id"))
+        "Namespace Describe changed identity"
+  | .error error => fail s!"Namespace Describe failed: {repr error}"
+  match ← client.describeNamespaceById cancellation "namespace-id" with
+  | .ok _ => pure ()
+  | .error error => fail s!"Namespace Describe-by-ID failed: {repr error}"
+  expect ((← descriptions.get).size == 2 &&
+      (← descriptions.get)[0]!.weak_consistency &&
+      (← descriptions.get)[1]!.id == "namespace-id")
+    "Namespace Describe lost selector or consistency mode"
+  match ← client.listNamespaces cancellation { maximumPages := 2 } with
+  | .ok namespaces => expect (namespaces.size == 2) "Namespace listing lost a page"
+  | .error error => fail s!"Namespace listing failed: {repr error}"
+  expect ((← listTokens.get) == #[ByteArray.empty, "next-namespace-page".toUTF8])
+    "Namespace listing changed its opaque cursor"
+  match ← client.updateNamespace cancellation { «namespace» := "payments" } with
+  | .ok response => do
+      expect (response.namespace_info.any (·.name == "payments"))
+        "Namespace Update changed response"
+  | .error error => fail s!"Namespace Update failed: {repr error}"
+  match ← client.deprecateNamespace cancellation "payments" "admin-token" with
+  | .ok () => pure ()
+  | .error error => fail s!"Namespace Deprecate failed: {repr error}"
+  expect ((← updates.get).size == 1 && (← deprecations.get)[0]!.security_token == "admin-token")
+    "Namespace mutation changed the generated request"
+  match ← client.registerNamespace cancellation { «namespace» := " " } with
+  | .error (.invalidNamespaceManagementRequest _) => pure ()
+  | .error error => fail s!"invalid Namespace Register returned {repr error}"
+  | .ok () => fail "invalid Namespace Register reached transport"
+  expect ((← registrations.get).size == 1 && (← ids.calls.get) == 0)
+    "invalid Namespace request reached transport or consumed a request ID"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -2938,6 +3023,7 @@ def run : IO Unit := do
   testBatchOperationLifecycle
   testWorkflowRuleLifecycle
   testWorkerVisibilityLifecycle
+  testNamespaceManagementLifecycle
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

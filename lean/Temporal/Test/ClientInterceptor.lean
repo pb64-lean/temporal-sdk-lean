@@ -286,6 +286,11 @@ private def testStandaloneActivityCoverage : IO Unit := do
     listWorkers := fun _ _ => pure (.ok {})
     describeWorker := fun _ _ => pure (.ok {})
     countWorkers := fun _ _ => pure (.ok {})
+    registerNamespace := fun _ _ => pure (.ok ())
+    describeNamespace := fun _ _ => pure (.ok {})
+    listNamespaces := fun _ _ => pure (.ok {})
+    updateNamespace := fun _ _ => pure (.ok {})
+    deprecateNamespace := fun _ _ => pure (.ok ())
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.startActivityExecution cancellation {}).isOk
@@ -354,8 +359,18 @@ private def testStandaloneActivityCoverage : IO Unit := do
     "intercepted Worker Describe lost success"
   expect (← service.countWorkers cancellation {}).isOk
     "intercepted Worker Count lost success"
+  expect (← service.registerNamespace cancellation {}).isOk
+    "intercepted Namespace Register lost success"
+  expect (← service.describeNamespace cancellation { «namespace» := "default" }).isOk
+    "intercepted Namespace Describe lost success"
+  expect (← service.listNamespaces cancellation {}).isOk
+    "intercepted Namespace List lost success"
+  expect (← service.updateNamespace cancellation {}).isOk
+    "intercepted Namespace Update lost success"
+  expect (← service.deprecateNamespace cancellation {}).isOk
+    "intercepted Namespace Deprecate lost success"
   let observed ← events.get
-  expect (observed.size == 66)
+  expect (observed.size == 76)
     "standalone execution calls did not all traverse both interceptor phases"
   for operation in #[
       "startActivityExecution", "describeActivityExecution",
@@ -371,7 +386,9 @@ private def testStandaloneActivityCoverage : IO Unit := do
       "startBatchOperation", "stopBatchOperation", "describeBatchOperation",
       "listBatchOperations", "createWorkflowRule", "describeWorkflowRule",
       "deleteWorkflowRule", "listWorkflowRules", "triggerWorkflowRule",
-      "recordWorkerHeartbeat", "listWorkers", "describeWorker", "countWorkers"] do
+      "recordWorkerHeartbeat", "listWorkers", "describeWorker", "countWorkers",
+      "registerNamespace", "describeNamespace", "listNamespaces",
+      "updateNamespace", "deprecateNamespace"] do
     expect (observed.contains
       s!"trace:before:Temporal.ClientInterceptor.Operation.{operation}")
       s!"standalone Activity operation {operation} bypassed interception"

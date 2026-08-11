@@ -112,6 +112,11 @@ abbrev WorkerHeartbeat := _root_.temporal.api.worker.v1.WorkerHeartbeat
 abbrev WorkerInfo := _root_.temporal.api.worker.v1.WorkerInfo
 abbrev WorkerListInfo := _root_.temporal.api.worker.v1.WorkerListInfo
 abbrev WorkerCountResponse := Temporal.WorkflowClient.CountWorkersResponse
+abbrev NamespaceDescription := Temporal.WorkflowClient.DescribeNamespaceResponse
+abbrev NamespaceFilter := _root_.temporal.api.namespace.v1.NamespaceFilter
+abbrev RegisterNamespaceRequest := Temporal.WorkflowClient.RegisterNamespaceRequest
+abbrev UpdateNamespaceRequest := Temporal.WorkflowClient.UpdateNamespaceRequest
+abbrev UpdateNamespaceResponse := Temporal.WorkflowClient.UpdateNamespaceResponse
 
 inductive Field where
   | temporalNamespace
@@ -216,6 +221,10 @@ inductive Error where
   | workerPageLimitExceeded (maximumPages : Nat)
   | invalidWorkerHeartbeat (detail : String)
   | invalidWorkerDescription
+  | invalidNamespacePageSize (pageSize : Nat)
+  | invalidNamespacePageLimit (maximumPages : Nat)
+  | namespacePageLimitExceeded (maximumPages : Nat)
+  | invalidNamespaceManagementRequest (detail : String)
   | invalidActivityOptions (detail : String)
   | invalidActivityOutcome
   | activityFailureDecoding (error : Temporal.Failure.Error)
@@ -228,6 +237,7 @@ inductive Error where
   | batchOperation (error : ClientError)
   | workflowRule (error : ClientError)
   | workerVisibility (error : ClientError)
+  | namespaceManagement (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
@@ -496,6 +506,13 @@ deriving BEq, Repr
 structure WorkerListOptions extends WorkerListPageOptions where
   maximumPages : Nat := 1024
 deriving BEq, Repr
+
+structure NamespaceListPageOptions where
+  pageSize : Nat := 0
+  namespaceFilter : Option NamespaceFilter := none
+
+structure NamespaceListOptions extends NamespaceListPageOptions where
+  maximumPages : Nat := 1024
 
 /-- Canonical mutable fields of a running standalone Activity. -/
 inductive ActivityExecutionOptionsField where
@@ -1717,6 +1734,7 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .interceptor _ => false
   | .invalidSignalWithStartResponse | .invalidStartResponse => true
   | .invalidResetResponse => false
+  | .invalidNamespaceRequest
   | .invalidNamespaceResponse
   | .invalidDescribeResponse
   | .invalidQueryRequest
@@ -3357,6 +3375,122 @@ def listWorkflowRules
     return .error (.invalidWorkflowRulePageLimit options.maximumPages)
   collectWorkflowRulePages client cancellation options.maximumPages
     ByteArray.empty 0 #[]
+
+def registerNamespace
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : RegisterNamespaceRequest) : IO (Except Error Unit) := do
+  unless Temporal.Identifiers.isSafeNonBlank request.«namespace» do
+    return .error (.invalidNamespaceManagementRequest "Namespace name is invalid")
+  match ← client.service.registerNamespace cancellation request with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.namespaceManagement error))
+
+private def namespaceDescriptionMatches
+    (request : Temporal.WorkflowClient.DescribeNamespaceRequest)
+    (response : NamespaceDescription) : Bool :=
+  response.namespace_info.any fun info =>
+    if !request.«namespace».isEmpty then info.name == request.«namespace»
+    else info.id == request.id
+
+private def describeNamespaceRequest
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : Temporal.WorkflowClient.DescribeNamespaceRequest) :
+    IO (Except Error NamespaceDescription) := do
+  match ← client.service.describeNamespace cancellation request with
+  | .error error => pure (.error (.namespaceManagement error))
+  | .ok response =>
+      if namespaceDescriptionMatches request response then pure (.ok response)
+      else pure (.error (.invalidNamespaceManagementRequest
+        "Namespace Describe response does not match its selector"))
+
+def describeNamespace
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (name : String) (weakConsistency := false) :
+    IO (Except Error NamespaceDescription) := do
+  unless Temporal.Identifiers.isSafeNonBlank name do
+    return .error (.invalidNamespaceManagementRequest "Namespace name is invalid")
+  describeNamespaceRequest client cancellation {
+    «namespace» := name, weak_consistency := weakConsistency
+  }
+
+def describeNamespaceById
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (id : String) (weakConsistency := false) :
+    IO (Except Error NamespaceDescription) := do
+  unless Temporal.Identifiers.isSafeNonBlank id do
+    return .error (.invalidNamespaceManagementRequest "Namespace ID is invalid")
+  describeNamespaceRequest client cancellation { id, weak_consistency := weakConsistency }
+
+private def namespacePageSize (pageSize : Nat) : Except Error Int32 := do
+  if maximumWorkflowListPageSize < pageSize then
+    throw (.invalidNamespacePageSize pageSize)
+  pure (Int32.ofInt (Int.ofNat pageSize))
+
+def listNamespacesPage
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : NamespaceListPageOptions := {})
+    (nextPageToken : ByteArray := ByteArray.empty) :
+    IO (Except Error Temporal.WorkflowClient.ListNamespacesResponse) := do
+  let pageSize ← match namespacePageSize options.pageSize with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← client.service.listNamespaces cancellation {
+      page_size := pageSize
+      next_page_token := nextPageToken
+      namespace_filter := options.namespaceFilter
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.namespaceManagement error))
+
+private partial def collectNamespacePages
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : NamespaceListOptions) (nextPageToken : ByteArray)
+    (pagesFetched : Nat) (accumulated : Array NamespaceDescription) :
+    IO (Except Error (Array NamespaceDescription)) := do
+  let response ← match ← client.listNamespacesPage cancellation {
+      pageSize := options.pageSize
+      namespaceFilter := options.namespaceFilter
+    } nextPageToken with
+    | .ok response => pure response
+    | .error error => return .error error
+  let accumulated := accumulated ++ response.namespaces
+  if response.next_page_token.isEmpty then pure (.ok accumulated)
+  else if options.maximumPages <= pagesFetched + 1 then
+    pure (.error (.namespacePageLimitExceeded options.maximumPages))
+  else
+    collectNamespacePages client cancellation options response.next_page_token
+      (pagesFetched + 1) accumulated
+
+def listNamespaces
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : NamespaceListOptions := {}) :
+    IO (Except Error (Array NamespaceDescription)) := do
+  if options.maximumPages == 0 then
+    return .error (.invalidNamespacePageLimit options.maximumPages)
+  match namespacePageSize options.pageSize with
+  | .error error => pure (.error error)
+  | .ok _ => collectNamespacePages client cancellation options ByteArray.empty 0 #[]
+
+def updateNamespace
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : UpdateNamespaceRequest) : IO (Except Error UpdateNamespaceResponse) := do
+  unless Temporal.Identifiers.isSafeNonBlank request.«namespace» do
+    return .error (.invalidNamespaceManagementRequest "Namespace name is invalid")
+  match ← client.service.updateNamespace cancellation request with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.namespaceManagement error))
+
+/-- Invoke Temporal's legacy Namespace deprecation operation. -/
+def deprecateNamespace
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (name : String) (securityToken : String := "") : IO (Except Error Unit) := do
+  unless Temporal.Identifiers.isSafeNonBlank name do
+    return .error (.invalidNamespaceManagementRequest "Namespace name is invalid")
+  match ← client.service.deprecateNamespace cancellation {
+      «namespace» := name, security_token := securityToken
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.namespaceManagement error))
 
 /-- Publish one canonical heartbeat snapshot for a Worker grouping. -/
 def recordWorkerHeartbeat

@@ -14,6 +14,10 @@ namespace Temporal.ClientInterceptor
 inductive Operation where
   | startWorkflow
   | describeNamespace
+  | registerNamespace
+  | listNamespaces
+  | updateNamespace
+  | deprecateNamespace
   | describeWorkflow
   | requestCancelWorkflow
   | getStartEvidence
@@ -163,6 +167,21 @@ def intercept
   namespaceIdentity := fun name =>
     invoke interceptors .describeNamespace clientReject
       (service.namespaceIdentity name)
+  registerNamespace := fun cancellation request =>
+    invoke interceptors .registerNamespace clientReject
+      (service.registerNamespace cancellation request)
+  describeNamespace := fun cancellation request =>
+    invoke interceptors .describeNamespace clientReject
+      (service.describeNamespace cancellation request)
+  listNamespaces := fun cancellation request =>
+    invoke interceptors .listNamespaces clientReject
+      (service.listNamespaces cancellation request)
+  updateNamespace := fun cancellation request =>
+    invoke interceptors .updateNamespace clientReject
+      (service.updateNamespace cancellation request)
+  deprecateNamespace := fun cancellation request =>
+    invoke interceptors .deprecateNamespace clientReject
+      (service.deprecateNamespace cancellation request)
   describe := fun request =>
     invoke interceptors .describeWorkflow clientReject (service.describe request)
   requestCancel := fun request =>

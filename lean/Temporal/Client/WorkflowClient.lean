@@ -23,6 +23,18 @@ abbrev DescribeNamespaceRequest :=
   _root_.temporal.api.workflowservice.v1.DescribeNamespaceRequest
 abbrev DescribeNamespaceResponse :=
   _root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse
+abbrev RegisterNamespaceRequest :=
+  _root_.temporal.api.workflowservice.v1.RegisterNamespaceRequest
+abbrev ListNamespacesRequest :=
+  _root_.temporal.api.workflowservice.v1.ListNamespacesRequest
+abbrev ListNamespacesResponse :=
+  _root_.temporal.api.workflowservice.v1.ListNamespacesResponse
+abbrev UpdateNamespaceRequest :=
+  _root_.temporal.api.workflowservice.v1.UpdateNamespaceRequest
+abbrev UpdateNamespaceResponse :=
+  _root_.temporal.api.workflowservice.v1.UpdateNamespaceResponse
+abbrev DeprecateNamespaceRequest :=
+  _root_.temporal.api.workflowservice.v1.DeprecateNamespaceRequest
 abbrev DescribeRequest :=
   _root_.temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest
 abbrev DescribeResponse :=
@@ -317,6 +329,7 @@ inductive Error where
   | invalidStartResponse
   | invalidSignalWithStartResponse
   | invalidResetResponse
+  | invalidNamespaceRequest
   | invalidNamespaceResponse
   | invalidDescribeResponse
   | invalidQueryRequest
@@ -820,6 +833,56 @@ def namespaceIdentity
     pure (.error .invalidNamespaceResponse)
   else
     pure (.ok info.id)
+
+def registerNamespace
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : RegisterNamespaceRequest) : IO (Except Error Unit) := do
+  if request.«namespace».isEmpty then return .error .invalidNamespaceRequest
+  match ← invoke client Temporal.Proto.registerNamespaceMethod
+      _root_.temporal.api.workflowservice.v1.RegisterNamespaceRequest.encode
+      _root_.temporal.api.workflowservice.v1.RegisterNamespaceResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def describeNamespace
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DescribeNamespaceRequest) : IO (Except Error DescribeNamespaceResponse) := do
+  if request.«namespace».isEmpty == request.id.isEmpty then
+    return .error .invalidNamespaceRequest
+  invoke client Temporal.Proto.describeNamespaceMethod
+    _root_.temporal.api.workflowservice.v1.DescribeNamespaceRequest.encode
+    _root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse.decode
+    none (some cancellation) request
+
+def listNamespaces
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ListNamespacesRequest) : IO (Except Error ListNamespacesResponse) := do
+  if request.page_size < 0 then return .error .invalidNamespaceRequest
+  invoke client Temporal.Proto.listNamespacesMethod
+    _root_.temporal.api.workflowservice.v1.ListNamespacesRequest.encode
+    _root_.temporal.api.workflowservice.v1.ListNamespacesResponse.decode
+    none (some cancellation) request
+
+def updateNamespace
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : UpdateNamespaceRequest) : IO (Except Error UpdateNamespaceResponse) := do
+  if request.«namespace».isEmpty then return .error .invalidNamespaceRequest
+  invoke client Temporal.Proto.updateNamespaceMethod
+    _root_.temporal.api.workflowservice.v1.UpdateNamespaceRequest.encode
+    _root_.temporal.api.workflowservice.v1.UpdateNamespaceResponse.decode
+    none (some cancellation) request
+
+def deprecateNamespace
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DeprecateNamespaceRequest) : IO (Except Error Unit) := do
+  if request.«namespace».isEmpty then return .error .invalidNamespaceRequest
+  match ← invoke client Temporal.Proto.deprecateNamespaceMethod
+      _root_.temporal.api.workflowservice.v1.DeprecateNamespaceRequest.encode
+      _root_.temporal.api.workflowservice.v1.DeprecateNamespaceResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
 
 def describe
     (client : Client) (request : DescribeRequest) :
@@ -2484,6 +2547,24 @@ structure Service where
   namespaceIdentity :
     String → IO (Except Error String) :=
       fun _ => pure (.error (.transport .channelClosed))
+  registerNamespace :
+    Temporal.Cancellation → RegisterNamespaceRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  describeNamespace :
+    Temporal.Cancellation → DescribeNamespaceRequest →
+      IO (Except Error DescribeNamespaceResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  listNamespaces :
+    Temporal.Cancellation → ListNamespacesRequest →
+      IO (Except Error ListNamespacesResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  updateNamespace :
+    Temporal.Cancellation → UpdateNamespaceRequest →
+      IO (Except Error UpdateNamespaceResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  deprecateNamespace :
+    Temporal.Cancellation → DeprecateNamespaceRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   describe : DescribeRequest → IO (Except Error Execution)
   requestCancel : CancelRequest → IO (Except Error Unit)
   describeDetailed :
@@ -2773,6 +2854,11 @@ def Client.service (client : Client) : Service := {
   start := WorkflowClient.start client
   startWithCancellation := WorkflowClient.startWithCancellation client
   namespaceIdentity := WorkflowClient.namespaceIdentity client
+  registerNamespace := WorkflowClient.registerNamespace client
+  describeNamespace := WorkflowClient.describeNamespace client
+  listNamespaces := WorkflowClient.listNamespaces client
+  updateNamespace := WorkflowClient.updateNamespace client
+  deprecateNamespace := WorkflowClient.deprecateNamespace client
   describe := WorkflowClient.describe client
   requestCancel := WorkflowClient.requestCancel client
   describeDetailed := WorkflowClient.describeDetailed client

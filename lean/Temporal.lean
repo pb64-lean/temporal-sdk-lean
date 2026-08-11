@@ -120,6 +120,9 @@ Worker observability publishes explicit generated heartbeat snapshots and
 provides exact-instance Describe, query-based Count, and bounded opaque-token
 listing with optional system-Worker inclusion through the intercepted Client
 service surface.
+Namespace administration exposes generated Register, name/ID Describe,
+Update, legacy Deprecate, and bounded opaque-token List operations without
+copying configuration, replication, archival, or filter schemas.
 The Client also manages modern Worker Deployments and versions with canonical
 conflict-token routing and bounded opaque-token pagination.
 Workflow handles additionally provide idempotent pause and unpause control with

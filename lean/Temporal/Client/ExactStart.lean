@@ -109,6 +109,7 @@ private def ambiguousStart : ClientError → Bool
   | .invalidStartResponse => true
   | .invalidSignalWithStartResponse => false
   | .invalidResetResponse => false
+  | .invalidNamespaceRequest
   | .invalidNamespaceResponse
   | .invalidDescribeResponse
   | .invalidQueryRequest

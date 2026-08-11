@@ -23,6 +23,18 @@ abbrev startWorkflowExecutionMethod : Grpc.MethodName :=
 abbrev describeNamespaceMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.DescribeNamespaceMethod
 
+abbrev registerNamespaceMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.RegisterNamespaceMethod
+
+abbrev listNamespacesMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ListNamespacesMethod
+
+abbrev updateNamespaceMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.UpdateNamespaceMethod
+
+abbrev deprecateNamespaceMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.DeprecateNamespaceMethod
+
 abbrev describeWorkflowExecutionMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.DescribeWorkflowExecutionMethod
 

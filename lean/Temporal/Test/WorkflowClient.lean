@@ -3405,6 +3405,66 @@ private def testWorkerVisibilityMethodsUseCanonicalTransport : IO Unit := do
     #["heartbeat:grouping-1", "list:7", "describe:worker-1", "count:Running"]
     "Worker visibility methods did not use canonical RPC bindings"
 
+private def testNamespaceMethodsUseCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect cancellation.isSome "Namespace management RPC lost caller cancellation"
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes | .error _ => return .error .requestEncoding
+      let response ←
+        if method == Temporal.Proto.registerNamespaceMethod then
+          match _root_.temporal.api.workflowservice.v1.RegisterNamespaceRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"register:{request.«namespace»}")
+              pure (_root_.temporal.api.workflowservice.v1.RegisterNamespaceResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.describeNamespaceMethod then
+          match _root_.temporal.api.workflowservice.v1.DescribeNamespaceRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"describe:{request.«namespace»}")
+              pure (_root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode {
+                namespace_info := some { name := request.«namespace», id := "namespace-id" } })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.listNamespacesMethod then
+          match _root_.temporal.api.workflowservice.v1.ListNamespacesRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"list:{request.page_size}")
+              pure (_root_.temporal.api.workflowservice.v1.ListNamespacesResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.updateNamespaceMethod then
+          match _root_.temporal.api.workflowservice.v1.UpdateNamespaceRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"update:{request.«namespace»}")
+              pure (_root_.temporal.api.workflowservice.v1.UpdateNamespaceResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.deprecateNamespaceMethod then
+          match _root_.temporal.api.workflowservice.v1.DeprecateNamespaceRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"deprecate:{request.«namespace»}")
+              pure (_root_.temporal.api.workflowservice.v1.DeprecateNamespaceResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else return .error .requestEncoding
+      match response with
+      | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+      | .error _ => pure (.error .responseDecoding)
+  }
+  let cancellation ← Temporal.Cancellation.create
+  expectClientOk "Namespace Register transport failed" <|
+    WorkflowClient.registerNamespace client cancellation { «namespace» := "payments" }
+  expectClientOk "Namespace Describe transport failed" <|
+    WorkflowClient.describeNamespace client cancellation { «namespace» := "payments" }
+  expectClientOk "Namespace List transport failed" <|
+    WorkflowClient.listNamespaces client cancellation { page_size := 11 }
+  expectClientOk "Namespace Update transport failed" <|
+    WorkflowClient.updateNamespace client cancellation { «namespace» := "payments" }
+  expectClientOk "Namespace Deprecate transport failed" <|
+    WorkflowClient.deprecateNamespace client cancellation { «namespace» := "payments" }
+  expectEq (← calls.get)
+    #["register:payments", "describe:payments", "list:11", "update:payments",
+      "deprecate:payments"]
+    "Namespace methods did not use canonical RPC bindings"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3435,6 +3495,7 @@ def run : IO Unit := do
   testBatchOperationMethodsUseCanonicalTransport
   testWorkflowRuleMethodsUseCanonicalTransport
   testWorkerVisibilityMethodsUseCanonicalTransport
+  testNamespaceMethodsUseCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient
