@@ -138,6 +138,12 @@ and Local Activities, Child Workflows, external Signals, and both forms of
 Continue-As-New. The configured preserve, overwrite, or reject collision policy
 is applied identically during live execution and replay.
 
+`Telemetry.Sink` receives one structured event envelope for Client RPC and
+Worker execution operations, with typed operation scope, start/completion
+phase, and terminal success or failure. Sink exceptions are isolated from SDK
+results. Deterministic Workflow instrumentation stays in the pure interceptor
+chain so replay never performs an external telemetry side effect.
+
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,
 registration and dispatch, graceful shutdown, and reconnect supervision. The

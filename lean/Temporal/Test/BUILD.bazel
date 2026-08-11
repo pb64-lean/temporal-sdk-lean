@@ -43,6 +43,13 @@ lean_test(
 )
 
 lean_test(
+    name = "telemetry_test",
+    srcs = ["Telemetry.lean"],
+    deps = ["//lean/Temporal:telemetry"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "client_interceptor_test",
     srcs = ["ClientInterceptor.lean"],
     deps = ["//lean/Temporal/Client:interceptor"],

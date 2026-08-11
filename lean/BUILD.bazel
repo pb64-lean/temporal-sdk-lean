@@ -16,6 +16,7 @@ lean_library(
         "//lean/Temporal:json",
         "//lean/Temporal:payloads",
         "//lean/Temporal:payload_codec",
+        "//lean/Temporal:telemetry",
         "//lean/Temporal/Net:native",
         "//lean/Temporal/Net:posix",
         "//lean/Temporal/Net:resolver",

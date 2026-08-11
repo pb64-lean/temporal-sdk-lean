@@ -17,6 +17,7 @@ import Temporal.Proto.Wire
 import Temporal.Proto.WorkerWire
 import Temporal.Payloads
 import Temporal.PayloadCodec
+import Temporal.Telemetry
 import Temporal.Client.WorkflowClient
 import Temporal.Client.WorkflowHandle
 import Temporal.Client.ExactStart
