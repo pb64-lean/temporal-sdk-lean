@@ -339,6 +339,9 @@ with zero-capacity rendezvous, bounded buffering, backpressure, and nonblocking
 send/receive probes. No host queue or thread synchronization participates.
 Pairwise typed receive selection parks one fiber on two channels, retires the
 losing registration, and resolves already-readable ties by argument order.
+Deterministic channel closure drains existing buffered values before publishing
+closed status, wakes every parked receiver, and turns blocked or future sends
+into ordinary fiber failures rather than scheduler leaks.
 Workflow code can also inspect or await complete settlement of retained
 asynchronous handler lineages, allowing root completion to drain accepted
 Update work deliberately rather than abandoning it implicitly.

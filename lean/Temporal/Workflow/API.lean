@@ -143,19 +143,21 @@ inductive Program (Shared : Type := Unit) where
       (capacity : Nat) (resume : Scheduler.ChannelId → Program Shared)
   | sendChannel
       (channelId : Scheduler.ChannelId) (value : ResultEnvelope)
-      (next : Program Shared)
+      (next onClosed : Program Shared)
   | trySendChannel
       (channelId : Scheduler.ChannelId) (value : ResultEnvelope)
-      (resume : Bool → Program Shared)
+      (resume : Scheduler.ChannelSendStatus → Program Shared)
   | receiveChannel
       (channelId : Scheduler.ChannelId)
-      (resume : ResultEnvelope → Program Shared)
+      (resume : Scheduler.ChannelReceive ResultEnvelope → Program Shared)
   | tryReceiveChannel
       (channelId : Scheduler.ChannelId)
-      (resume : Option ResultEnvelope → Program Shared)
+      (resume : Scheduler.ChannelPoll ResultEnvelope → Program Shared)
   | receiveFirstChannel
       (channelIds : List Scheduler.ChannelId)
-      (resume : Scheduler.ChannelId → ResultEnvelope → Program Shared)
+      (resume : Scheduler.ChannelId →
+        Scheduler.ChannelReceive ResultEnvelope → Program Shared)
+  | closeChannel (channelId : Scheduler.ChannelId) (next : Program Shared)
   | join
       (fiberId : Scheduler.FiberId)
       (resume : Scheduler.FiberExit ResultEnvelope → Program Shared)
@@ -369,7 +371,8 @@ def statefulDriver
     | .releaseSemaphore semaphoreId weight next =>
         .releaseSemaphore semaphoreId weight next
     | .allocateChannel capacity resume => .allocateChannel capacity resume
-    | .sendChannel channelId value next => .sendChannel channelId value next
+    | .sendChannel channelId value next onClosed =>
+        .sendChannel channelId value next onClosed
     | .trySendChannel channelId value resume =>
         .trySendChannel channelId value resume
     | .receiveChannel channelId resume => .receiveChannel channelId resume
@@ -377,6 +380,7 @@ def statefulDriver
         .tryReceiveChannel channelId resume
     | .receiveFirstChannel channelIds resume =>
         .receiveFirstChannel channelIds resume
+    | .closeChannel channelId next => .closeChannel channelId next
     | .join fiberId resume => .join fiberId resume
     | .joinFirst fiberIds resume => .joinFirst fiberIds resume
     | .waitSignal name resume => .waitSignal name fun signal =>
@@ -999,6 +1003,13 @@ inductive First (left right : Type) where
   | left (value : left)
   | right (value : right)
 
+abbrev SendStatus := Scheduler.ChannelSendStatus
+
+inductive Poll (α : Type) where
+  | value (value : α)
+  | empty
+  | closed
+
 /-- Allocate a channel; capacity zero selects rendezvous semantics. -/
 def create
     (codec : Payloads.Codec α) (capacity : Nat := 0) :
@@ -1008,13 +1019,20 @@ def create
 /-- Send one typed value, parking until accepted when the channel is full. -/
 def send (handle : Handle α) (value : α) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .sendChannel handle.id (.value (handle.codec.encode value))
-    (next ())⟩
+    (next ()) (.fail {
+      «message» := s!"cannot send on closed channel {handle.id.value}"
+    })⟩
+
+/-- Attempt a send and preserve full-versus-closed status. -/
+def trySendStatus
+    (handle : Handle α) (value : α) : StatefulWorkflow Shared SendStatus :=
+  ⟨fun next => .trySendChannel handle.id (.value (handle.codec.encode value))
+    next⟩
 
 /-- Attempt a send without parking. -/
 def trySend
     (handle : Handle α) (value : α) : StatefulWorkflow Shared Bool :=
-  ⟨fun next => .trySendChannel handle.id (.value (handle.codec.encode value))
-    next⟩
+  do pure ((← trySendStatus handle value) == .sent)
 
 private def decode
     (handle : Handle α) (result : Internal.ResultEnvelope)
@@ -1032,14 +1050,34 @@ private def decode
 /-- Receive the oldest available typed value, parking when none is available. -/
 def receive (handle : Handle α) : StatefulWorkflow Shared α :=
   ⟨fun next => .receiveChannel handle.id fun result =>
-    decode handle result next⟩
+    match result with
+    | .value result => decode handle result next
+    | .closed => .fail {
+        «message» :=
+          s!"cannot receive from drained closed channel {handle.id.value}"
+      }⟩
+
+/-- Receive a value or `none` after a closed channel's buffer is drained. -/
+def receiveOrClosed (handle : Handle α) : StatefulWorkflow Shared (Option α) :=
+  ⟨fun next => .receiveChannel handle.id fun result =>
+    match result with
+    | .value result => decode handle result fun value => next (some value)
+    | .closed => next none⟩
+
+/-- Probe a channel while distinguishing empty-open from drained-closed. -/
+def poll (handle : Handle α) : StatefulWorkflow Shared (Poll α) :=
+  ⟨fun next => .tryReceiveChannel handle.id fun result =>
+    match result with
+    | .value result => decode handle result fun value => next (.value value)
+    | .empty => next .empty
+    | .closed => next .closed⟩
 
 /-- Attempt to receive one value without parking. -/
 def tryReceive (handle : Handle α) : StatefulWorkflow Shared (Option α) :=
-  ⟨fun next => .tryReceiveChannel handle.id fun result =>
-    match result with
-    | none => next none
-    | some result => decode handle result fun value => next (some value)⟩
+  do
+    match ← poll handle with
+    | .value value => pure (some value)
+    | .empty | .closed => pure none
 
 /--
 Receive from the first of two readable channels. If both are already readable,
@@ -1049,10 +1087,19 @@ def receiveFirst
     (left : Handle α) (right : Handle β) :
     StatefulWorkflow Shared (First α β) :=
   ⟨fun next => .receiveFirstChannel [left.id, right.id] fun selected result =>
-    if selected == left.id then
-      decode left result fun value => next (.left value)
-    else
-      decode right result fun value => next (.right value)⟩
+    match result with
+    | .closed => .fail {
+        «message» := s!"selected drained closed channel {selected.value}"
+      }
+    | .value result =>
+        if selected == left.id then
+          decode left result fun value => next (.left value)
+        else
+          decode right result fun value => next (.right value)⟩
+
+/-- Close the channel, waking blocked receivers and rejecting blocked senders. -/
+def close (handle : Handle α) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .closeChannel handle.id (next ())⟩
 
 end Channel
 

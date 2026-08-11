@@ -6185,6 +6185,55 @@ private def testChannelReceiveFirst : IO Unit := do
   expectCompletedString "ready channel selection tie" "left:right"
     selectedBufferedChannelRegistration
 
+private def closedBufferedChannelWorkflow (_ : Unit) : Workflow String := do
+  let channel ← Channel.create stringCodec 2
+  Channel.send channel "first"
+  Channel.send channel "second"
+  Channel.close channel
+  let sendStatus ← Channel.trySendStatus channel "late"
+  let first ← Channel.receiveOrClosed channel
+  let second ← Channel.receiveOrClosed channel
+  let terminal ← Channel.receiveOrClosed channel
+  let poll ← Channel.poll channel
+  let sendClosed := sendStatus == .closed
+  let pollClosed := match poll with | .closed => true | _ => false
+  pure s!"{sendClosed}:{first.getD "missing"}:{second.getD "missing"}:{terminal.isNone}:{pollClosed}"
+
+private def closedBlockedChannelWorkflow (_ : Unit) : Workflow String := do
+  let receiveChannel ← Channel.create stringCodec
+  let sendChannel ← Channel.create stringCodec
+  let receiver ← Fiber.spawn stringCodec do
+    match ← Channel.receiveOrClosed receiveChannel with
+    | some value => pure value
+    | none => pure "receiver closed"
+  let sender ← Fiber.spawn unitCodec (Channel.send sendChannel "blocked")
+  Channel.close receiveChannel
+  Channel.close sendChannel
+  let received ← Fiber.joinOrFail receiver
+  let sendFailure ← match ← Fiber.join sender with
+    | .failed failure => pure failure.«message»
+    | .completed _ => Workflow.failMessage "closed blocked sender completed"
+  pure s!"{received}:{sendFailure}"
+
+private def closedBufferedChannelRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := closedBufferedChannelWorkflow
+}
+
+private def closedBlockedChannelRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := closedBlockedChannelWorkflow
+}
+
+private def testChannelClose : IO Unit := do
+  expectCompletedString "closed buffered channel"
+    "true:first:second:true:true" closedBufferedChannelRegistration
+  expectCompletedString "closed blocked channel"
+    "receiver closed:cannot send on closed channel 2"
+    closedBlockedChannelRegistration
+
 private def testTypedFibers : IO Unit := do
   let result ← getOk "typed deterministic fibers failed" <|
     Engine.run "payments" fiberRegistration.frontend firstTask
@@ -6382,6 +6431,17 @@ private def duplicateChannelSelectRegistration : Registered Unit Unit := {
   workflow := duplicateChannelSelectWorkflow
 }
 
+private def duplicateChannelCloseWorkflow (_ : Unit) : Workflow Unit := do
+  let channel ← Channel.create unitCodec
+  Channel.close channel
+  Channel.close channel
+
+private def duplicateChannelCloseRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := duplicateChannelCloseWorkflow
+}
+
 private def testFiberTaskProcessingErrors : IO Unit := do
   match Engine.run "payments" malformedFiberRegistration.frontend firstTask with
   | .error (.frontendFailure 3
@@ -6431,6 +6491,12 @@ private def testFiberTaskProcessingErrors : IO Unit := do
       (.scheduler (.duplicateChannelSelectTarget _))) => pure ()
   | .error error => fail s!"duplicate channel selector error changed: {repr error}"
   | .ok _ => fail "duplicate channel selector did not fail task processing"
+  match Engine.run "payments" duplicateChannelCloseRegistration.frontend
+      firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.duplicateChannelClose _))) => pure ()
+  | .error error => fail s!"duplicate channel close error changed: {repr error}"
+  | .ok _ => fail "duplicate channel close did not fail task processing"
 
 def runTests : IO Unit := do
   testOperationOrdering
@@ -6497,6 +6563,7 @@ def runTests : IO Unit := do
   testDeterministicSemaphore
   testDeterministicChannels
   testChannelReceiveFirst
+  testChannelClose
   testFiberFailureValues
   testFiberTaskProcessingErrors
   IO.println "Temporal public deterministic Workflow API tests passed"
