@@ -1119,6 +1119,12 @@ private structure WorkflowCacheMetrics where
   hits : IO.Ref Nat
   misses : IO.Ref Nat
 
+private structure PollSuccessMetrics where
+  workflow : IO.Ref (Option _root_.google.protobuf.Timestamp)
+  stickyWorkflow : IO.Ref (Option _root_.google.protobuf.Timestamp)
+  activity : IO.Ref (Option _root_.google.protobuf.Timestamp)
+  nexus : IO.Ref (Option _root_.google.protobuf.Timestamp)
+
 structure Runtime where
   service : Service
   /-- Production owner whose exact connection generation encloses the worker. -/
@@ -1239,6 +1245,8 @@ structure Runtime where
     (Temporal.Worker.WorkflowCache.Cache RetainedWorkflow) := none
   /-- Process-lifetime cache accounting shared across connection generations. -/
   private workflowCacheMetrics : Option WorkflowCacheMetrics := none
+  /-- Process-lifetime successful-poll times shared across connection generations. -/
+  private pollSuccessMetrics : Option PollSuccessMetrics := none
   /-- One admission owner shared by every Workflow poller in this generation. -/
   private localActivityAdmission : Option
     Temporal.Worker.LocalActivityAdmission.Admission := none
@@ -4101,6 +4109,26 @@ private def cacheFailure (context : String)
     (error : Temporal.Worker.WorkflowCache.Error) : Error :=
   .localFailure .supervisor s!"{context}: {repr error}"
 
+private def wallClockTimestamp : IO _root_.google.protobuf.Timestamp := do
+  let timestamp ← Std.Time.Timestamp.now
+  let nanoseconds := timestamp.val.toNanoseconds.val
+  pure {
+    seconds := Int64.ofInt (nanoseconds.ediv 1000000000)
+    nanos := Int32.ofInt (nanoseconds.emod 1000000000)
+  }
+
+private def recordPollSuccess
+    (target : Option (IO.Ref (Option _root_.google.protobuf.Timestamp))) :
+    IO Unit := do
+  let some target := target | return
+  try target.set (some (← wallClockTimestamp)) catch _ => pure ()
+
+private def recordWorkflowPollSuccess (runtime : Runtime) : IO Unit :=
+  recordPollSuccess <| runtime.pollSuccessMetrics.map fun metrics =>
+    match runtime.workflowPollKind with
+    | .normal => metrics.workflow
+    | .sticky _ => metrics.stickyWorkflow
+
 private def recordWorkflowCacheAcquisition
     (runtime : Runtime) (hit : Bool) : IO Unit := do
   if let some metrics := runtime.workflowCacheMetrics then
@@ -4491,6 +4519,7 @@ private def workflowLoopAdmitted
               pure (.error (.remote .workflowPoll
                 "Temporal workflow polling failed" error))
   | .ok none =>
+      recordWorkflowPollSuccess runtime
       match ← settlePollerGroup "Temporal workflow poll"
           reservation none with
       | .error error => pure (.error error)
@@ -4500,6 +4529,7 @@ private def workflowLoopAdmitted
               runtime.pollerAutoscalingSupported
           continuePoll .clear
   | .ok (some task) =>
+      recordWorkflowPollSuccess runtime
       if let some scaling := runtime.workflowPollerScaling then
         if let some decision := task.poller_scaling_decision then
           discard <| scaling.apply decision
@@ -4997,6 +5027,7 @@ private partial def activityLoop
               pure (.error (.remote .activityPoll
                 "Temporal activity polling failed" error))
   | .ok none =>
+      recordPollSuccess (runtime.pollSuccessMetrics.map (·.activity))
       let routing ← settlePollerGroup
         "Temporal activity poll" reservation none
       match ← finishActivityPollReservation activities slot routing with
@@ -5007,6 +5038,7 @@ private partial def activityLoop
               runtime.pollerAutoscalingSupported
           activityLoop runtime signals activities readiness .clear
   | .ok (some task) =>
+      recordPollSuccess (runtime.pollSuccessMetrics.map (·.activity))
       if let some scaling := runtime.activityPollerScaling then
         if let some decision := task.poller_scaling_decision then
           discard <| scaling.apply decision
@@ -5169,6 +5201,7 @@ private partial def nexusLoop
             return .error (.remote .nexusPoll
               "Temporal Nexus polling failed" error)
   | .ok none =>
+      recordPollSuccess (runtime.pollSuccessMetrics.map (·.nexus))
       match ← settlePollerGroup "Temporal Nexus poll" reservation none with
       | .error error =>
           releaseNexusSlot issuedCounter slotLease
@@ -5180,6 +5213,7 @@ private partial def nexusLoop
               runtime.pollerAutoscalingSupported
           return ← nexusLoop runtime signals readiness .clear
   | .ok (some task) =>
+      recordPollSuccess (runtime.pollSuccessMetrics.map (·.nexus))
       if let some scaling := runtime.nexusPollerScaling then
         if let some decision := task.poller_scaling_decision then
           discard <| scaling.apply decision
@@ -5291,14 +5325,6 @@ private abbrev PollTask :=
 private def boundedInt32 (value : Nat) : Int32 :=
   Int32.ofNat (min value 2147483647)
 
-private def wallClockTimestamp : IO _root_.google.protobuf.Timestamp := do
-  let timestamp ← Std.Time.Timestamp.now
-  let nanoseconds := timestamp.val.toNanoseconds.val
-  pure {
-    seconds := Int64.ofInt (nanoseconds.ediv 1000000000)
-    nanos := Int32.ofInt (nanoseconds.emod 1000000000)
-  }
-
 private def elapsedDuration
     (earlier later : _root_.google.protobuf.Timestamp) :
     _root_.google.protobuf.Duration :=
@@ -5343,6 +5369,12 @@ private def workerHeartbeat
     match runtime.workflowCacheMetrics with
     | none => pure (0, 0)
     | some metrics => pure (← metrics.hits.get, ← metrics.misses.get)
+  let (workflowPollTime, stickyWorkflowPollTime, activityPollTime,
+      nexusPollTime) ← match runtime.pollSuccessMetrics with
+    | none => pure (none, none, none, none)
+    | some metrics => pure (← metrics.workflow.get,
+        ← metrics.stickyWorkflow.get, ← metrics.activity.get,
+        ← metrics.nexus.get)
   let workflowPollers ← pollerCount (normalWorkflowPollerCount runtime)
     runtime.workflowPollerScaling
   let workflowUsed ← match runtime.workflowSlotsIssued with
@@ -5429,17 +5461,21 @@ private def workerHeartbeat
     }
     workflow_poller_info := some {
       current_pollers := boundedInt32 workflowPollers
+      last_successful_poll_time := workflowPollTime
       is_autoscaling := runtime.workflowPollerScaling.isSome
     }
     workflow_sticky_poller_info := runtime.sticky.map fun sticky => {
       current_pollers := boundedInt32 sticky.pollerCount
+      last_successful_poll_time := stickyWorkflowPollTime
     }
     activity_poller_info := some {
       current_pollers := boundedInt32 activityPollers
+      last_successful_poll_time := activityPollTime
       is_autoscaling := runtime.activityPollerScaling.isSome
     }
     nexus_poller_info := if runtime.handlers.nexus.isSome then some {
       current_pollers := boundedInt32 nexusPollers
+      last_successful_poll_time := nexusPollTime
       is_autoscaling := runtime.nexusPollerScaling.isSome
     } else none
     total_sticky_cache_hit := boundedInt32 workflowCacheHits
@@ -6847,6 +6883,19 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
           return .error (.localFailure .supervisor
             "could not allocate Temporal Workflow cache metrics")
     | _, _ => pure runtime
+  let runtime ← match runtime.pollSuccessMetrics with
+    | some _ => pure runtime
+    | none =>
+        try
+          pure { runtime with pollSuccessMetrics := some {
+            workflow := ← IO.mkRef none
+            stickyWorkflow := ← IO.mkRef none
+            activity := ← IO.mkRef none
+            nexus := ← IO.mkRef none
+          } }
+        catch _ =>
+          return .error (.localFailure .supervisor
+            "could not allocate Temporal Worker poll metrics")
   let owner ← match ← runtime.startBase with
     | .ok owner => pure owner
     | .error error => return .error error

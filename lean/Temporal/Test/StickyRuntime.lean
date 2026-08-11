@@ -1080,7 +1080,11 @@ private def testWorkerHeartbeatPublishesCacheOccupancy : IO Unit := do
           heartbeat.total_sticky_cache_hit, heartbeat.total_sticky_cache_miss))
         if heartbeat.current_sticky_cache_size == 1 &&
             heartbeat.total_sticky_cache_hit == 1 &&
-            heartbeat.total_sticky_cache_miss == 1 then
+            heartbeat.total_sticky_cache_miss == 1 &&
+            heartbeat.workflow_poller_info.any
+              (·.last_successful_poll_time.isSome) &&
+            heartbeat.workflow_sticky_poller_info.any
+              (·.last_successful_poll_time.isSome) then
           occupied.resolve (some ())
       pure (.ok ()))
   let retained : Temporal.Worker.Runtime.RetainedWorkflow := {

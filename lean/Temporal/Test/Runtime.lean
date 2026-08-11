@@ -8773,6 +8773,7 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
     (#[] : Array Temporal.WorkerClient.RecordWorkerHeartbeatRequest)
   let published : IO.Promise (Option Unit) ← IO.Promise.new
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let activityPolls ← IO.mkRef (0 : Nat)
   let reports ← IO.mkRef (#[] : Array String)
   let shutdownRequest ← IO.mkRef
     (none : Option Temporal.WorkerClient.ShutdownWorkerRequest)
@@ -8781,13 +8782,21 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
     baseService
       (fun _ _ => fail "heartbeat-only test polled Workflow Tasks")
       (fun cancellation _ => do
-        activityEntered.resolve (some ())
-        Temporal.Cancellation.wait cancellation
-        pure (.error cancelled)) with
+        let poll ← activityPolls.modifyGet fun count => (count, count + 1)
+        if poll == 0 then
+          pure (.ok none)
+        else
+          activityEntered.resolve (some ())
+          Temporal.Cancellation.wait cancellation
+          pure (.error cancelled)) with
     recordWorkerHeartbeat := fun _ request => do
       heartbeats.modify (·.push request)
-      if (← heartbeats.get).size == 2 then published.resolve (some ())
-      if (← heartbeats.get).size == 1 then pure (.error unavailable)
+      let count := (← heartbeats.get).size
+      if count >= 2 && request.worker_heartbeat.any fun heartbeat =>
+          heartbeat.activity_poller_info.any
+            (·.last_successful_poll_time.isSome) then
+        published.resolve (some ())
+      if count == 1 then pure (.error unavailable)
       else pure (.ok ())
     shutdownWorker := fun request => do
       shutdownRequest.set (some request)
@@ -8859,7 +8868,8 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       slots.current_available_slots == 100 && slots.current_used_slots == 0)
     "Worker heartbeat omitted Local Activity slot ownership"
   expect (heartbeat.activity_poller_info.any fun pollers =>
-      pollers.current_pollers == 1 && !pollers.is_autoscaling)
+      pollers.current_pollers == 1 && !pollers.is_autoscaling &&
+        pollers.last_successful_poll_time.isSome)
     "Worker heartbeat omitted Activity poller ownership"
   let some shutdown := ← shutdownRequest.get
     | fail "Worker heartbeat runtime omitted its shutdown notification"
