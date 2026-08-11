@@ -1804,6 +1804,105 @@ private def testActivityExternalStorageBoundaries : IO Unit := do
         "activity-external-output").data)
     "Activity storage driver did not receive the encoded result"
 
+private def testNexusExternalStorageBoundaries : IO Unit := do
+  let delivered ← IO.mkRef false
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let stored ← IO.mkRef (#[] : Array Temporal.Payloads.Payload)
+  let inputPayload := Temporal.Payloads.stringPayload "nexus-external-input"
+  let reference ← match Temporal.ExternalStorage.encodeReference {
+      driver_name := "acme:nexus-memory"
+      claim_data := ({} : Std.HashMap String String).insert "key" "input"
+    } 64 with
+    | .ok reference => pure reference
+    | .error error => fail s!"Nexus external reference failed: {repr error}"
+  let task : Temporal.WorkerClient.PollNexusResponse := {
+    task_token := ByteArray.mk #[9, 0, 9]
+    request := some {
+      endpoint := "endpoint-a"
+      variant := some (.start_operation {
+        service := "payments"
+        operation := "charge"
+        request_id := "request-a"
+        payload := some reference
+      })
+    }
+  }
+  let completed ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest)
+  let service : Service := {
+    baseService
+      (fun _ _ => fail "Nexus-only external storage test polled Workflow Tasks")
+      (fun _ _ => fail "Nexus-only external storage test polled Activity Tasks") with
+    pollNexusTask := fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some task))
+      else
+        repolled.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled)
+    completeNexusTask := fun request => do
+      completed.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let some registry := Temporal.Worker.Nexus.Registry.empty.register?
+      "payments" "charge" {
+        start := fun context => do
+          expect (context.request.payload.any fun value =>
+              value.data == inputPayload.data &&
+                !Temporal.ExternalStorage.isReference value)
+            "Nexus handler received an unresolved external payload reference"
+          pure (.ok {
+            variant := some (.sync_success {
+              payload := some (Temporal.Payloads.stringPayload
+                "nexus-external-output")
+            })
+          })
+      }
+    | fail "Nexus external-storage handler registration failed"
+  let driver : Temporal.ExternalStorage.Driver := {
+    name := "acme:nexus-memory"
+    type := "MemoryDriver"
+    store := fun _ payloads => do
+      stored.modify (· ++ payloads)
+      pure (.ok <| payloads.map fun _ =>
+        ({} : Std.HashMap String String).insert "key" "output")
+    retrieve := fun claims =>
+      if claims.size == 1 && claims[0]!.get? "key" == some "input" then
+        pure (.ok #[inputPayload])
+      else pure (.error "unexpected claim")
+  }
+  let storage ← match Temporal.ExternalStorage.Config.create #[driver]
+      (payloadSizeThreshold := 1) with
+    | .ok storage => pure storage
+    | .error error => fail s!"Nexus storage config failed: {repr error}"
+  let nexusOnly := Temporal.Worker.Runtime.Handlers.ofNexusRegistry registry
+  let owner ← match ← (runtime service nexusOnly
+      (externalStorage := some storage)).start with
+    | .ok owner => pure owner
+    | .error error => fail s!"external-storage Nexus Worker failed: {repr error}"
+  awaitSignal settled
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"external-storage Nexus close failed: {repr error}"
+  let requests ← completed.get
+  let result := requests[0]?.bind (·.response) |>.bind fun response =>
+    match response.variant with
+    | some (.start_operation start) =>
+        match start.variant with
+        | some (.sync_success success) => success.payload
+        | _ => none
+    | _ => none
+  expect (requests.size == 1 && result.any Temporal.ExternalStorage.isReference)
+    "Nexus result was not replaced by an external storage reference"
+  expect ((← stored.get).any fun value =>
+      value.data == (Temporal.Payloads.stringPayload "nexus-external-output").data)
+    "Nexus storage driver did not receive the encoded result"
+
 private def testKeyedQueriesReachWorkflowCompletion : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
@@ -9849,6 +9948,7 @@ def main : IO Unit := do
   testWorkflowExternalStorageBoundaries
   testWorkflowExternalStorageFailureClassification
   testActivityExternalStorageBoundaries
+  testNexusExternalStorageBoundaries
   testKeyedQueriesReachWorkflowCompletion
   testProtocolMessagesReachWorkflowCompletion
   testDurableUpdateProtocolShapesReachWorkflowCompletion

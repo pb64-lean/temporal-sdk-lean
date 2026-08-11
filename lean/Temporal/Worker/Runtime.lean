@@ -3342,6 +3342,40 @@ private def retrieveActivityTaskPayloads
     visited |>.mapError fun error =>
       s!"could not decode externally restored Activity Task: {error}"
 
+private def nexusStoreContext
+    (runtime : Runtime) (task : NexusTask) :
+    Temporal.ExternalStorage.StoreContext :=
+  let operation := task.request.bind fun request =>
+    match request.variant with
+    | some (.start_operation start) => some start.operation
+    | some (.cancel_operation cancel) => some cancel.operation
+    | none => none
+  {
+    temporalNamespace := runtime.temporalNamespace
+    operation := operation.getD "nexus"
+  }
+
+private def retrieveNexusTaskPayloads
+    (runtime : Runtime) (task : NexusTask) :
+    IO (Except String NexusTask) := do
+  let some storage := runtime.externalStorage | return .ok task
+  let encoded ← match
+      _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode task with
+    | .ok encoded => pure encoded
+    | .error error => return .error s!"could not encode Nexus Task for external retrieval: {error}"
+  let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
+    match ← Temporal.ExternalStorage.retrieve storage payloads with
+    | .ok restored => pure (.ok restored)
+    | .error error => pure (.error s!"external payload retrieval failed: {repr error}")
+  let visited ← match ← visitApiPayloadBytes
+      "temporal.api.workflowservice.v1.PollNexusTaskQueueResponse"
+      encoded visitor with
+    | .ok visited => pure visited
+    | .error detail => return .error detail
+  pure <| _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.decode
+    visited |>.mapError fun error =>
+      s!"could not decode externally restored Nexus Task: {error}"
+
 private def legacyQueryFailureMessage
     (detail : String) (failure : Failure) : String :=
   let detail := Temporal.Payloads.boundedFailureDetail detail
@@ -5435,6 +5469,63 @@ private def settleNexusTask
   | none => pure ()
   action
 
+private def failNexusExternalStorage
+    (runtime : Runtime) (task : NexusTask) (detail : String) :
+    IO (Except ClientError Unit) :=
+  settleNexusTask runtime true <| runtime.service.failNexusTask {
+    «namespace» := runtime.temporalNamespace
+    identity := runtime.identity
+    task_token := task.task_token
+    failure := some (nexusHandlerFailure "internal"
+      (Temporal.Payloads.boundedFailureDetail
+        s!"Nexus task external storage failure: {detail}")
+      .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE)
+    poller_group_id := task.poller_group_id
+  }
+
+private def completeNexusWithStorage
+    (runtime : Runtime) (task : NexusTask)
+    (response : _root_.temporal.api.nexus.v1.Response) :
+    IO (Except ClientError Unit) := do
+  let request :
+      _root_.temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest := {
+    «namespace» := runtime.temporalNamespace
+    identity := runtime.identity
+    task_token := task.task_token
+    response := some response
+    poller_group_id := task.poller_group_id
+  }
+  let request ← match ← visitStoredApiMessage runtime
+      (nexusStoreContext runtime task)
+      "temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest"
+      _root_.temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest.encode
+      _root_.temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest.decode
+      request with
+    | .ok request => pure request
+    | .error detail => return ← failNexusExternalStorage runtime task detail
+  settleNexusTask runtime false <| runtime.service.completeNexusTask request
+
+private def failNexusWithStorage
+    (runtime : Runtime) (task : NexusTask) (failure : Failure) :
+    IO (Except ClientError Unit) := do
+  let request :
+      _root_.temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest := {
+    «namespace» := runtime.temporalNamespace
+    identity := runtime.identity
+    task_token := task.task_token
+    failure := some failure
+    poller_group_id := task.poller_group_id
+  }
+  let request ← match ← visitStoredApiMessage runtime
+      (nexusStoreContext runtime task)
+      "temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest"
+      _root_.temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest.encode
+      _root_.temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest.decode
+      request with
+    | .ok request => pure request
+    | .error detail => return ← failNexusExternalStorage runtime task detail
+  settleNexusTask runtime true <| runtime.service.failNexusTask request
+
 private def releaseNexusSlot
     (issued : IO.Ref Nat) (lease : Temporal.Worker.SlotSupplier.Lease) :
     IO Unit := do
@@ -5553,6 +5644,16 @@ private partial def nexusLoop
         else
           return .error (.localFailure .nexusPoll
             "Temporal returned a Nexus task without a task token")
+      let task ← match ← retrieveNexusTaskPayloads runtime task with
+        | .ok task => pure task
+        | .error detail =>
+            let settlement ← failNexusExternalStorage runtime task detail
+            releaseNexusSlot issuedCounter slotLease
+            match settlement with
+            | .ok () => return ← nexusLoop runtime signals readiness .clear
+            | .error error =>
+                reportNexusSettlementFailure runtime "failure" error
+                return ← nexusLoop runtime signals readiness .clear
       let (serviceName, operationName) := match task.request.bind (fun request =>
           match request.variant with
           | some (.start_operation start) => some (start.service, start.operation)
@@ -5581,37 +5682,17 @@ private partial def nexusLoop
                 .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE)))
             match dispatched with
             | .ok response =>
-                settleNexusTask runtime false <| runtime.service.completeNexusTask {
-                  «namespace» := runtime.temporalNamespace
-                  identity := runtime.identity
-                  task_token := task.task_token
-                  response := some response
-                  poller_group_id := task.poller_group_id
-                }
+                completeNexusWithStorage runtime task response
             | .error error =>
-                settleNexusTask runtime true <| runtime.service.failNexusTask {
-                  «namespace» := runtime.temporalNamespace
-                  identity := runtime.identity
-                  task_token := task.task_token
-                  failure := some (nexusDispatchFailure error)
-                  poller_group_id := task.poller_group_id
-                }
-        | none, _ => settleNexusTask runtime true <| runtime.service.failNexusTask {
-            «namespace» := runtime.temporalNamespace
-            identity := runtime.identity
-            task_token := task.task_token
-            failure := some (nexusHandlerFailure "bad_request"
-              "Temporal returned a Nexus task without a request")
-            poller_group_id := task.poller_group_id
-          }
-        | _, none => settleNexusTask runtime true <| runtime.service.failNexusTask {
-            «namespace» := runtime.temporalNamespace
-            identity := runtime.identity
-            task_token := task.task_token
-            failure := some (nexusHandlerFailure "internal"
-              "Nexus polling has no handler registry")
-            poller_group_id := task.poller_group_id
-          }
+                failNexusWithStorage runtime task (nexusDispatchFailure error)
+        | none, _ =>
+            failNexusWithStorage runtime task
+              (nexusHandlerFailure "bad_request"
+                "Temporal returned a Nexus task without a request")
+        | _, none =>
+            failNexusWithStorage runtime task
+              (nexusHandlerFailure "internal"
+                "Nexus polling has no handler registry")
         pure (Except.ok settlement)
       catch error => pure (Except.error error)
       let settlement ← match settlement? with
