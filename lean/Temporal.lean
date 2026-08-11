@@ -101,6 +101,8 @@ Namespace-scoped standalone Activities use the same typed Activity definition,
 return exact-run lifecycle/result handles, preserve uncertain Start requests,
 and execute through the ordinary Activity Worker without fabricated Workflow
 identity.
+Their exact-run handles also expose pause, unpause, reset, and typed mutable
+execution-option updates with original-option restoration.
 Registered Activity handlers can transfer their opaque task token to such a
 handle without automatic Worker settlement.
 The Client also manages modern Worker Deployments and versions with canonical

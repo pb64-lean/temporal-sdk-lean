@@ -261,6 +261,10 @@ private def testStandaloneActivityCoverage : IO Unit := do
     requestCancelActivityExecution := fun _ _ => pure (.ok ())
     terminateActivityExecution := fun _ _ => pure (.ok ())
     deleteActivityExecution := fun _ _ => pure (.ok ())
+    pauseActivityExecution := fun _ _ => pure (.ok ())
+    unpauseActivityExecution := fun _ _ => pure (.ok ())
+    resetActivityExecution := fun _ _ => pure (.ok ())
+    updateActivityExecutionOptions := fun _ _ => pure (.ok {})
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.startActivityExecution cancellation {}).isOk
@@ -279,14 +283,24 @@ private def testStandaloneActivityCoverage : IO Unit := do
     "intercepted standalone Activity Terminate lost success"
   expect (← service.deleteActivityExecution cancellation {}).isOk
     "intercepted standalone Activity Delete lost success"
+  expect (← service.pauseActivityExecution cancellation {}).isOk
+    "intercepted standalone Activity Pause lost success"
+  expect (← service.unpauseActivityExecution cancellation {}).isOk
+    "intercepted standalone Activity Unpause lost success"
+  expect (← service.resetActivityExecution cancellation {}).isOk
+    "intercepted standalone Activity Reset lost success"
+  expect (← service.updateActivityExecutionOptions cancellation {}).isOk
+    "intercepted standalone Activity options update lost success"
   let observed ← events.get
-  expect (observed.size == 16)
+  expect (observed.size == 24)
     "standalone Activity calls did not all traverse both interceptor phases"
   for operation in #[
       "startActivityExecution", "describeActivityExecution",
       "pollActivityExecution", "listActivityExecutions",
       "countActivityExecutions", "requestCancelActivityExecution",
-      "terminateActivityExecution", "deleteActivityExecution"] do
+      "terminateActivityExecution", "deleteActivityExecution",
+      "pauseActivityExecution", "unpauseActivityExecution",
+      "resetActivityExecution", "updateActivityExecutionOptions"] do
     expect (observed.contains
       s!"trace:before:Temporal.ClientInterceptor.Operation.{operation}")
       s!"standalone Activity operation {operation} bypassed interception"

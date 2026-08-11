@@ -73,6 +73,9 @@ abbrev ListActivityExecutionsResponse :=
   Temporal.WorkflowClient.ListActivityExecutionsResponse
 abbrev CountActivityExecutionsResponse :=
   Temporal.WorkflowClient.CountActivityExecutionsResponse
+abbrev ActivityExecutionOptions := _root_.temporal.api.activity.v1.ActivityOptions
+abbrev UpdateActivityExecutionOptionsResponse :=
+  Temporal.WorkflowClient.UpdateActivityExecutionOptionsResponse
 
 inductive Field where
   | temporalNamespace
@@ -300,6 +303,48 @@ deriving BEq, Repr
 structure ActivityListOptions extends ActivityListPageOptions where
   maximumPages : Nat := 1024
 deriving BEq, Repr
+
+/-- Canonical mutable fields of a running standalone Activity. -/
+inductive ActivityExecutionOptionsField where
+  | taskQueue
+  | scheduleToCloseTimeout
+  | scheduleToStartTimeout
+  | startToCloseTimeout
+  | heartbeatTimeout
+  | retryPolicy
+  | priority
+  | startDelay
+deriving BEq, DecidableEq, Repr
+
+namespace ActivityExecutionOptionsField
+
+def wirePath : ActivityExecutionOptionsField → String
+  | .taskQueue => "task_queue"
+  | .scheduleToCloseTimeout => "schedule_to_close_timeout"
+  | .scheduleToStartTimeout => "schedule_to_start_timeout"
+  | .startToCloseTimeout => "start_to_close_timeout"
+  | .heartbeatTimeout => "heartbeat_timeout"
+  | .retryPolicy => "retry_policy"
+  | .priority => "priority"
+  | .startDelay => "start_delay"
+
+end ActivityExecutionOptionsField
+
+/-- An explicit partial update or restoration of the Activity's start options. -/
+inductive ActivityExecutionOptionsUpdate where
+  | set (options : ActivityExecutionOptions)
+      (fields : Array ActivityExecutionOptionsField)
+  | restoreOriginal
+
+structure StandaloneActivityUnpauseOptions where
+  reason : String := ""
+  jitter : Option Duration := none
+
+structure StandaloneActivityResetOptions where
+  keepPaused : Bool := false
+  jitter : Option Duration := none
+  restoreOriginalOptions : Bool := false
+  resetHeartbeat : Bool := false
 
 /--
 Typed options for an atomic Signal-With-Start. The canonical RPC supports the
@@ -1744,6 +1789,161 @@ def delete
       run_id := handle.identity.runId
     } with
   | .ok () => pure (.ok ())
+  | .error error => pure (.error (.activity error))
+
+private def resourceId (handle : StandaloneActivityHandle Output) : String :=
+  "activity:" ++ handle.identity.activityId
+
+private def validateReason (reason : String) : Except Error Unit := do
+  unless reason.isEmpty || Temporal.Identifiers.isSafeNonBlank reason do
+    throw (.invalidActivityOptions "Activity mutation reason is invalid")
+
+private def validateJitter (jitter : Option Duration) : Except Error Unit :=
+  WorkflowOptions.validateDuration .activityStartDelay jitter
+
+private def mutationRequestId
+    (handle : StandaloneActivityHandle Output) : IO (Except Error String) :=
+  Client.nextRequestIdFrom handle.requestIds
+
+/-- Pause the exact standalone Activity run with one generated idempotency key. -/
+def pause
+    (handle : StandaloneActivityHandle Output)
+    (cancellation : Temporal.Cancellation) (reason : String := "") :
+    IO (Except Error Unit) := do
+  match validateReason reason with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let requestId ← match ← mutationRequestId handle with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← handle.service.pauseActivityExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      activity_id := handle.identity.activityId
+      run_id := handle.identity.runId
+      identity := handle.clientIdentity
+      reason
+      resource_id := resourceId handle
+      request_id := requestId
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.activity error))
+
+/-- Unpause the exact standalone Activity run with optional retry jitter. -/
+def unpause
+    (handle : StandaloneActivityHandle Output)
+    (cancellation : Temporal.Cancellation)
+    (options : StandaloneActivityUnpauseOptions := {}) :
+    IO (Except Error Unit) := do
+  match validateReason options.reason with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateJitter options.jitter with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let requestId ← match ← mutationRequestId handle with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← handle.service.unpauseActivityExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      activity_id := handle.identity.activityId
+      run_id := handle.identity.runId
+      identity := handle.clientIdentity
+      reason := options.reason
+      jitter := options.jitter
+      resource_id := resourceId handle
+      request_id := requestId
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.activity error))
+
+/-- Reset attempts and timeouts for the exact standalone Activity run. -/
+def reset
+    (handle : StandaloneActivityHandle Output)
+    (cancellation : Temporal.Cancellation)
+    (options : StandaloneActivityResetOptions := {}) :
+    IO (Except Error Unit) := do
+  match validateJitter options.jitter with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let requestId ← match ← mutationRequestId handle with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← handle.service.resetActivityExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      activity_id := handle.identity.activityId
+      run_id := handle.identity.runId
+      identity := handle.clientIdentity
+      keep_paused := options.keepPaused
+      jitter := options.jitter
+      restore_original_options := options.restoreOriginalOptions
+      resource_id := resourceId handle
+      request_id := requestId
+      reset_heartbeat := options.resetHeartbeat
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.activity error))
+
+private def validateOptionsUpdate
+    (options : ActivityExecutionOptions)
+    (fields : Array ActivityExecutionOptionsField) : Except Error Unit := do
+  if fields.isEmpty then
+    throw (.invalidActivityOptions "Activity options update has no fields")
+  let mut seen : Array ActivityExecutionOptionsField := #[]
+  for field in fields do
+    if seen.contains field then
+      throw (.invalidActivityOptions
+        s!"duplicate Activity options field: {repr field}")
+    seen := seen.push field
+    match field with
+    | .taskQueue =>
+        let some taskQueue := options.task_queue
+          | throw (.invalidActivityOptions "selected Task Queue is absent")
+        Config.validateField .taskQueue taskQueue.name
+    | .scheduleToCloseTimeout =>
+        WorkflowOptions.validateDuration .activityScheduleToCloseTimeout
+          options.schedule_to_close_timeout
+    | .scheduleToStartTimeout =>
+        WorkflowOptions.validateDuration .activityScheduleToStartTimeout
+          options.schedule_to_start_timeout
+    | .startToCloseTimeout =>
+        WorkflowOptions.validateDuration .activityStartToCloseTimeout
+          options.start_to_close_timeout
+    | .heartbeatTimeout =>
+        WorkflowOptions.validateDuration .activityHeartbeatTimeout
+          options.heartbeat_timeout
+    | .retryPolicy => WorkflowOptions.validateRetryPolicy options.retry_policy
+    | .priority => WorkflowOptions.validatePriority options.priority
+    | .startDelay =>
+        WorkflowOptions.validateDuration .activityStartDelay options.start_delay
+
+/-- Update or restore mutable options on the exact standalone Activity run. -/
+def updateExecutionOptions
+    (handle : StandaloneActivityHandle Output)
+    (cancellation : Temporal.Cancellation)
+    (update : ActivityExecutionOptionsUpdate) :
+    IO (Except Error UpdateActivityExecutionOptionsResponse) := do
+  let (activityOptions, updateMask, restoreOriginal) ← match update with
+    | .restoreOriginal => pure (none, none, true)
+    | .set options fields =>
+        match validateOptionsUpdate options fields with
+        | .error error => return .error error
+        | .ok () => pure ()
+        pure (some options, some { paths := fields.map (·.wirePath) }, false)
+  let requestId ← match ← mutationRequestId handle with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← handle.service.updateActivityExecutionOptions cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      activity_id := handle.identity.activityId
+      run_id := handle.identity.runId
+      identity := handle.clientIdentity
+      activity_options := activityOptions
+      update_mask := updateMask
+      restore_original := restoreOriginal
+      resource_id := resourceId handle
+      request_id := requestId
+    } with
+  | .ok response => pure (.ok response)
   | .error error => pure (.error (.activity error))
 
 end StandaloneActivityHandle

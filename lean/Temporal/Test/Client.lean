@@ -2294,6 +2294,14 @@ private def testStandaloneActivityLifecycle : IO Unit := do
     Temporal.WorkflowClient.TerminateActivityExecutionRequest)
   let deletions ← IO.mkRef (#[] : Array
     Temporal.WorkflowClient.DeleteActivityExecutionRequest)
+  let pauses ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.PauseActivityExecutionRequest)
+  let unpauses ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.UnpauseActivityExecutionRequest)
+  let resets ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.ResetActivityExecutionRequest)
+  let optionUpdates ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.UpdateActivityExecutionOptionsRequest)
   let listTokens ← IO.mkRef (#[] : Array ByteArray)
   let listPage ← IO.mkRef 0
   let service : Service := {
@@ -2329,6 +2337,15 @@ private def testStandaloneActivityLifecycle : IO Unit := do
       terminations.modify (·.push request); pure (.ok ())
     deleteActivityExecution := fun _ request => do
       deletions.modify (·.push request); pure (.ok ())
+    pauseActivityExecution := fun _ request => do
+      pauses.modify (·.push request); pure (.ok ())
+    unpauseActivityExecution := fun _ request => do
+      unpauses.modify (·.push request); pure (.ok ())
+    resetActivityExecution := fun _ request => do
+      resets.modify (·.push request); pure (.ok ())
+    updateActivityExecutionOptions := fun _ request => do
+      optionUpdates.modify (·.push request)
+      pure (.ok { activity_options := some (request.activity_options.getD {}) })
     listActivityExecutions := fun _ request => do
       listTokens.modify (·.push request.next_page_token)
       let page ← listPage.get
@@ -2347,7 +2364,10 @@ private def testStandaloneActivityLifecycle : IO Unit := do
         "standalone Activity count changed its scope or query"
       pure (.ok { count := 2 })
   }
-  let ids ← generator ["activity-start", "activity-cancel", "activity-terminate"]
+  let ids ← generator [
+    "activity-start", "activity-cancel", "activity-terminate",
+    "activity-pause", "activity-unpause", "activity-reset",
+    "activity-update", "activity-restore"]
   let client ← match Client.ofService service config ids.generator with
     | .ok client => pure client
     | .error error => fail s!"standalone Activity client failed: {repr error}"
@@ -2399,6 +2419,38 @@ private def testStandaloneActivityLifecycle : IO Unit := do
   | .ok () => pure () | .error error => fail s!"Activity terminate failed: {repr error}"
   match ← handle.delete cancellation with
   | .ok () => pure () | .error error => fail s!"Activity delete failed: {repr error}"
+  match ← handle.pause cancellation "maintenance" with
+  | .ok () => pure () | .error error => fail s!"Activity pause failed: {repr error}"
+  match ← handle.unpause cancellation {
+      reason := "resume", jitter := some (duration 3) } with
+  | .ok () => pure () | .error error => fail s!"Activity unpause failed: {repr error}"
+  match ← handle.reset cancellation {
+      keepPaused := true
+      jitter := some (duration 4)
+      restoreOriginalOptions := true
+      resetHeartbeat := true
+    } with
+  | .ok () => pure () | .error error => fail s!"Activity reset failed: {repr error}"
+  let changedOptions : ActivityExecutionOptions := {
+    heartbeat_timeout := some (duration 12)
+    priority := some configuredPriority
+  }
+  match ← handle.updateExecutionOptions cancellation
+      (.set changedOptions #[.heartbeatTimeout, .priority]) with
+  | .ok response =>
+      expect response.activity_options.isSome
+        "Activity options update lost canonical response options"
+  | .error error => fail s!"Activity options update failed: {repr error}"
+  match ← handle.updateExecutionOptions cancellation .restoreOriginal with
+  | .ok _ => pure ()
+  | .error error => fail s!"Activity options restoration failed: {repr error}"
+  match ← handle.updateExecutionOptions cancellation
+      (.set changedOptions #[.priority, .priority]) with
+  | .error (.invalidActivityOptions _) => pure ()
+  | .error error => fail s!"duplicate Activity options mask returned {repr error}"
+  | .ok _ => fail "duplicate Activity options mask reached transport"
+  expect ((← ids.calls.get) == 8 && (← optionUpdates.get).size == 2)
+    "invalid Activity options update consumed an ID or reached transport"
   expect ((← cancels.get)[0]?.any fun request =>
       request.run_id == "activity-run-1" && request.request_id == "activity-cancel")
     "standalone Activity cancellation was not exact-run/idempotent"
@@ -2407,6 +2459,36 @@ private def testStandaloneActivityLifecycle : IO Unit := do
     "standalone Activity termination was not exact-run/idempotent"
   expect ((← deletions.get)[0]?.any (·.run_id == "activity-run-1"))
     "standalone Activity deletion was not exact-run"
+  let pauseLog ← pauses.get
+  expect (pauseLog[0]?.any fun request =>
+      request.run_id == "activity-run-1" &&
+      request.request_id == "activity-pause" &&
+      request.resource_id == "activity:activity-1" &&
+      request.workflow_id.isEmpty && request.reason == "maintenance")
+    "standalone Activity pause lost exact routing or idempotency"
+  let unpauseLog ← unpauses.get
+  expect (unpauseLog[0]?.any fun request =>
+      request.run_id == "activity-run-1" &&
+      request.request_id == "activity-unpause" &&
+      request.jitter.any (·.seconds == 3))
+    "standalone Activity unpause lost exact routing or jitter"
+  let resetLog ← resets.get
+  expect (resetLog[0]?.any fun request =>
+      request.request_id == "activity-reset" && request.keep_paused &&
+      request.reset_heartbeat && request.restore_original_options &&
+      request.jitter.any (·.seconds == 4))
+    "standalone Activity reset lost canonical controls"
+  let updateLog ← optionUpdates.get
+  expect (updateLog.size == 2 &&
+      updateLog[0]!.request_id == "activity-update" &&
+      updateLog[0]!.update_mask.any (·.paths ==
+        #["heartbeat_timeout", "priority"]) &&
+      !updateLog[0]!.restore_original &&
+      updateLog[1]!.request_id == "activity-restore" &&
+      updateLog[1]!.restore_original &&
+      updateLog[1]!.activity_options.isNone &&
+      updateLog[1]!.update_mask.isNone)
+    "standalone Activity option mutation changed mask or restore semantics"
   match ← client.listActivityExecutions cancellation {
       query := "ActivityType = 'ExampleActivity'", maximumPages := 2 } with
   | .ok executions =>

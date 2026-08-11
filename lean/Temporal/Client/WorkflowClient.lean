@@ -89,6 +89,16 @@ abbrev TerminateActivityExecutionRequest :=
   _root_.temporal.api.workflowservice.v1.TerminateActivityExecutionRequest
 abbrev DeleteActivityExecutionRequest :=
   _root_.temporal.api.workflowservice.v1.DeleteActivityExecutionRequest
+abbrev PauseActivityExecutionRequest :=
+  _root_.temporal.api.workflowservice.v1.PauseActivityExecutionRequest
+abbrev UnpauseActivityExecutionRequest :=
+  _root_.temporal.api.workflowservice.v1.UnpauseActivityExecutionRequest
+abbrev ResetActivityExecutionRequest :=
+  _root_.temporal.api.workflowservice.v1.ResetActivityExecutionRequest
+abbrev UpdateActivityExecutionOptionsRequest :=
+  _root_.temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsRequest
+abbrev UpdateActivityExecutionOptionsResponse :=
+  _root_.temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponse
 abbrev HeartbeatActivityByIdRequest :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest
 abbrev HeartbeatActivityByIdResponse :=
@@ -996,6 +1006,79 @@ def deleteActivityExecution
       none (some cancellation) request with
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
+
+private def validActivityMutationIdentity
+    (temporalNamespace activityId runId identity requestId : String) : Bool :=
+  !temporalNamespace.isEmpty && !activityId.isEmpty && !runId.isEmpty &&
+    !identity.isEmpty && !requestId.isEmpty
+
+def pauseActivityExecution
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : PauseActivityExecutionRequest) : IO (Except Error Unit) := do
+  unless validActivityMutationIdentity request.«namespace» request.activity_id
+      request.run_id request.identity request.request_id &&
+      request.workflow_id.isEmpty && !request.resource_id.isEmpty do
+    return .error .invalidActivityRequest
+  match ← invoke client Temporal.Proto.pauseActivityExecutionMethod
+      _root_.temporal.api.workflowservice.v1.PauseActivityExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.PauseActivityExecutionResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def unpauseActivityExecution
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : UnpauseActivityExecutionRequest) : IO (Except Error Unit) := do
+  unless validActivityMutationIdentity request.«namespace» request.activity_id
+      request.run_id request.identity request.request_id &&
+      request.workflow_id.isEmpty && !request.resource_id.isEmpty do
+    return .error .invalidActivityRequest
+  match ← invoke client Temporal.Proto.unpauseActivityExecutionMethod
+      _root_.temporal.api.workflowservice.v1.UnpauseActivityExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.UnpauseActivityExecutionResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def resetActivityExecution
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ResetActivityExecutionRequest) : IO (Except Error Unit) := do
+  unless validActivityMutationIdentity request.«namespace» request.activity_id
+      request.run_id request.identity request.request_id &&
+      request.workflow_id.isEmpty && !request.resource_id.isEmpty do
+    return .error .invalidActivityRequest
+  match ← invoke client Temporal.Proto.resetActivityExecutionMethod
+      _root_.temporal.api.workflowservice.v1.ResetActivityExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.ResetActivityExecutionResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def updateActivityExecutionOptions
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : UpdateActivityExecutionOptionsRequest) :
+    IO (Except Error UpdateActivityExecutionOptionsResponse) := do
+  unless validActivityMutationIdentity request.«namespace» request.activity_id
+      request.run_id request.identity request.request_id &&
+      request.workflow_id.isEmpty && !request.resource_id.isEmpty do
+    return .error .invalidActivityRequest
+  if request.restore_original then
+    if request.activity_options.isSome || request.update_mask.isSome then
+      return .error .invalidActivityRequest
+  else if request.activity_options.isNone ||
+      !request.update_mask.any (fun mask => !mask.paths.isEmpty) then
+    return .error .invalidActivityRequest
+  let response ← match ← invoke client
+      Temporal.Proto.updateActivityExecutionOptionsMethod
+      _root_.temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsRequest.encode
+      _root_.temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.activity_options.isNone then
+    pure (.error .invalidActivityResponse)
+  else
+    pure (.ok response)
 
 def heartbeatActivityById
     (client : Client) (cancellation : Temporal.Cancellation)
@@ -2085,6 +2168,22 @@ structure Service where
     Temporal.Cancellation → DeleteActivityExecutionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  pauseActivityExecution :
+    Temporal.Cancellation → PauseActivityExecutionRequest →
+      IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  unpauseActivityExecution :
+    Temporal.Cancellation → UnpauseActivityExecutionRequest →
+      IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  resetActivityExecution :
+    Temporal.Cancellation → ResetActivityExecutionRequest →
+      IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  updateActivityExecutionOptions :
+    Temporal.Cancellation → UpdateActivityExecutionOptionsRequest →
+      IO (Except Error UpdateActivityExecutionOptionsResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   heartbeatActivityById :
     Temporal.Cancellation → HeartbeatActivityByIdRequest →
       IO (Except Error HeartbeatActivityByIdResponse) :=
@@ -2244,6 +2343,11 @@ def Client.service (client : Client) : Service := {
     WorkflowClient.requestCancelActivityExecution client
   terminateActivityExecution := WorkflowClient.terminateActivityExecution client
   deleteActivityExecution := WorkflowClient.deleteActivityExecution client
+  pauseActivityExecution := WorkflowClient.pauseActivityExecution client
+  unpauseActivityExecution := WorkflowClient.unpauseActivityExecution client
+  resetActivityExecution := WorkflowClient.resetActivityExecution client
+  updateActivityExecutionOptions :=
+    WorkflowClient.updateActivityExecutionOptions client
   heartbeatActivityById := WorkflowClient.heartbeatActivityById client
   completeActivityById := WorkflowClient.completeActivityById client
   failActivityById := WorkflowClient.failActivityById client

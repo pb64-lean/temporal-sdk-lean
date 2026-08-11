@@ -2994,6 +2994,32 @@ private def testStandaloneActivityMethodsUseCanonicalTransport : IO Unit := do
               calls.modify (·.push s!"delete:{request.run_id}")
               pure (_root_.temporal.api.workflowservice.v1.DeleteActivityExecutionResponse.encode {})
           | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.pauseActivityExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.PauseActivityExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"pause:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.PauseActivityExecutionResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.unpauseActivityExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.UnpauseActivityExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"unpause:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.UnpauseActivityExecutionResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.resetActivityExecutionMethod then
+          match _root_.temporal.api.workflowservice.v1.ResetActivityExecutionRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"reset:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.ResetActivityExecutionResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.updateActivityExecutionOptionsMethod then
+          match _root_.temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"update:{request.request_id}")
+              pure (_root_.temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponse.encode {
+                activity_options := some {}
+              })
+          | .error _ => return .error .requestEncoding
         else return .error .requestEncoding
       match response with
       | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
@@ -3036,10 +3062,33 @@ private def testStandaloneActivityMethodsUseCanonicalTransport : IO Unit := do
     WorkflowClient.deleteActivityExecution client cancellation {
       «namespace» := "default", activity_id := "activity-1", run_id := "run-1"
     }
+  expectClientOk "standalone Activity Pause transport failed" <|
+    WorkflowClient.pauseActivityExecution client cancellation {
+      «namespace» := "default", activity_id := "activity-1", run_id := "run-1"
+      identity := "client", request_id := "pause-id", resource_id := "activity:activity-1"
+    }
+  expectClientOk "standalone Activity Unpause transport failed" <|
+    WorkflowClient.unpauseActivityExecution client cancellation {
+      «namespace» := "default", activity_id := "activity-1", run_id := "run-1"
+      identity := "client", request_id := "unpause-id", resource_id := "activity:activity-1"
+    }
+  expectClientOk "standalone Activity Reset transport failed" <|
+    WorkflowClient.resetActivityExecution client cancellation {
+      «namespace» := "default", activity_id := "activity-1", run_id := "run-1"
+      identity := "client", request_id := "reset-id", resource_id := "activity:activity-1"
+    }
+  expectClientOk "standalone Activity options update transport failed" <|
+    WorkflowClient.updateActivityExecutionOptions client cancellation {
+      «namespace» := "default", activity_id := "activity-1", run_id := "run-1"
+      identity := "client", request_id := "update-id", resource_id := "activity:activity-1"
+      activity_options := some {}
+      update_mask := some { paths := #["heartbeat_timeout"] }
+    }
   expectEq (← calls.get) #[
     "start:activity-1", "describe:run-1", "poll:run-1", "list:7",
     "count:Running", "cancel:cancel-id", "terminate:terminate-id",
-    "delete:run-1"
+    "delete:run-1", "pause:pause-id", "unpause:unpause-id",
+    "reset:reset-id", "update:update-id"
   ] "standalone Activity methods did not use canonical RPC bindings"
 
 def run : IO Unit := do

@@ -31,6 +31,10 @@ inductive Operation where
   | requestCancelActivityExecution
   | terminateActivityExecution
   | deleteActivityExecution
+  | pauseActivityExecution
+  | unpauseActivityExecution
+  | resetActivityExecution
+  | updateActivityExecutionOptions
   | heartbeatActivity
   | completeActivity
   | failActivity
@@ -189,6 +193,18 @@ def intercept
   deleteActivityExecution := fun cancellation request =>
     invoke interceptors .deleteActivityExecution clientReject
       (service.deleteActivityExecution cancellation request)
+  pauseActivityExecution := fun cancellation request =>
+    invoke interceptors .pauseActivityExecution clientReject
+      (service.pauseActivityExecution cancellation request)
+  unpauseActivityExecution := fun cancellation request =>
+    invoke interceptors .unpauseActivityExecution clientReject
+      (service.unpauseActivityExecution cancellation request)
+  resetActivityExecution := fun cancellation request =>
+    invoke interceptors .resetActivityExecution clientReject
+      (service.resetActivityExecution cancellation request)
+  updateActivityExecutionOptions := fun cancellation request =>
+    invoke interceptors .updateActivityExecutionOptions clientReject
+      (service.updateActivityExecutionOptions cancellation request)
   heartbeatActivityById := fun cancellation request =>
     invoke interceptors .heartbeatActivity clientReject
       (service.heartbeatActivityById cancellation request)

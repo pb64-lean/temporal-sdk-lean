@@ -54,7 +54,9 @@ canonical timeout, Retry Policy, Header, Search Attribute, callback, Link,
 Priority, delay, and ID-policy fields; ambiguous starts retain their exact
 request for explicit idempotent replay. A successful response yields an
 exact-run typed handle for Describe, result polling, cancellation,
-termination, and deletion. Standalone Activity visibility supports direct
+termination, deletion, pause, unpause, and reset. The handle also updates
+mutable execution options through canonical typed field masks or atomically
+restores the original options. Standalone Activity visibility supports direct
 pages, bounded collection, grouped counts, and opaque cursor preservation.
 Workflow handles pause and unpause exact or current-chain addressed runs with
 caller-owned idempotency request IDs. These canonical requests have no

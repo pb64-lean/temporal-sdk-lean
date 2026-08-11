@@ -77,6 +77,18 @@ abbrev terminateActivityExecutionMethod : Grpc.MethodName :=
 abbrev deleteActivityExecutionMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.DeleteActivityExecutionMethod
 
+abbrev pauseActivityExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.PauseActivityExecutionMethod
+
+abbrev unpauseActivityExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.UnpauseActivityExecutionMethod
+
+abbrev resetActivityExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ResetActivityExecutionMethod
+
+abbrev updateActivityExecutionOptionsMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.UpdateActivityExecutionOptionsMethod
+
 abbrev recordActivityTaskHeartbeatByIdMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.RecordActivityTaskHeartbeatByIdMethod
 
