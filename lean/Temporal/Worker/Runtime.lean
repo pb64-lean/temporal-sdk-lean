@@ -958,6 +958,13 @@ def validSuccessor
 
 end ActivitySupervisorSnapshot
 
+private def systemMemoryUsage : IO Float32 := do
+  let total := UInt64.toNat (← Std.Internal.UV.System.totalMemory)
+  let free := UInt64.toNat (← Std.Internal.UV.System.freeMemory)
+  if total == 0 then return 0.0
+  let used := total - min total free
+  pure (used.toFloat32 / total.toFloat32)
+
 structure Effects where
   sleepMs : Nat → IO Unit := fun milliseconds =>
     IO.sleep (UInt32.ofNat milliseconds)
@@ -974,6 +981,8 @@ structure Effects where
   /-- Detect the conventional Docker filesystem marker. -/
   workerDockerEnvironment : IO Bool :=
     System.FilePath.pathExists "/.dockerenv"
+  /-- Current host memory utilization normalized to the canonical [0, 1] range. -/
+  workerHostMemoryUsage : IO Float32 := systemMemoryUsage
   /--
   Observation before a configured Workflow poller publishes its readiness.
   Production is inert; deterministic ownership tests may gate one indexed
@@ -5439,6 +5448,10 @@ private def workerHeartbeat
       workerPlatform? <$> runtime.effects.workerSystemInfo
     catch _ => pure none
   let hostingEnvironments ← workerHostingEnvironments runtime
+  let memoryUsage ← try runtime.effects.workerHostMemoryUsage
+    catch _ => pure 0.0
+  let memoryUsage := if !memoryUsage.isFinite || memoryUsage < 0.0 then 0.0
+    else if memoryUsage > 1.0 then 1.0 else memoryUsage
   let activity ← activities.snapshot
   let localActivity := match runtime.localActivityAdmission with
     | none => pure none
@@ -5497,6 +5510,7 @@ private def workerHeartbeat
       host_name := hostName
       worker_grouping_key := runtime.identity
       process_id := processId
+      current_host_mem_usage := memoryUsage
     }
     task_queue := runtime.taskQueue
     deployment_version := runtime.deployment.bind fun deployment =>

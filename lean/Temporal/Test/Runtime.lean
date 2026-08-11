@@ -8817,6 +8817,7 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
         machine := "x86_64"
       }
       workerDockerEnvironment := pure true
+      workerHostMemoryUsage := pure 0.375
       workerEnvironmentVariable := fun name => pure <| match name with
         | "KUBERNETES_SERVICE_HOST" => some "10.0.0.1"
         | "AWS_LAMBDA_FUNCTION_NAME" => some "worker-function"
@@ -8855,7 +8856,8 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       heartbeat.worker_identity == "worker-1" &&
       heartbeat.host_info.any (fun host =>
         host.host_name == "host-1" && host.process_id == "42" &&
-          host.worker_grouping_key == "worker-1") &&
+          host.worker_grouping_key == "worker-1" &&
+          host.current_host_mem_usage == 0.375) &&
       heartbeat.task_queue == "queue-1" &&
       heartbeat.sdk_name == Temporal.Worker.Capabilities.sdkName &&
       heartbeat.sdk_version == Temporal.Worker.Capabilities.sdkVersion &&
