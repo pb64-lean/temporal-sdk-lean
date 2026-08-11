@@ -2,6 +2,8 @@ import Google.Rpc.status
 import Temporal.Api.Errordetails.V1.message
 import Temporal.Proto.Wire
 import Temporal.Proto.WorkerWire
+import Temporal.ExternalStorage
+import Temporal.ProtoPayloadVisitor
 import Temporal.Transport.Channel
 
 /-!
@@ -728,6 +730,81 @@ structure Client where
   private generationInvoker : TrustedGenerationInvoker
 
 namespace Client
+
+private def externalStorageSchema :
+    Except Temporal.ProtoPayloadVisitor.Error
+      Temporal.ProtoPayloadVisitor.Schema :=
+  Temporal.ProtoPayloadVisitor.Schema.create
+    _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«service_files»
+
+private def visitExternalPayloadBytes
+    (schema : Temporal.ProtoPayloadVisitor.Schema)
+    (storage : Temporal.ExternalStorage.Config)
+    (context : Temporal.ExternalStorage.StoreContext)
+    (store : Bool) (rootMessage : String) (bytes : ByteArray) :
+    IO (Except Temporal.Transport.CallError ByteArray) := do
+  let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
+    if store then
+      match ← Temporal.ExternalStorage.store storage context payloads with
+      | .ok stored => pure (.ok stored)
+      | .error error => pure (.error s!"external payload storage failed: {repr error}")
+    else
+      match ← Temporal.ExternalStorage.retrieve storage payloads with
+      | .ok restored => pure (.ok restored)
+      | .error error => pure (.error s!"external payload retrieval failed: {repr error}")
+  match ← Temporal.ProtoPayloadVisitor.visit schema rootMessage bytes visitor with
+  | .ok visited => pure (.ok visited)
+  | .error _ => pure (.error <| if store then .requestEncoding else .responseDecoding)
+
+private def externalStorageInvoker
+    (inner : TrustedUnaryInvoker)
+    (schema : Temporal.ProtoPayloadVisitor.Schema)
+    (storage : Temporal.ExternalStorage.Config)
+    (context : Temporal.ExternalStorage.StoreContext) : TrustedUnaryInvoker := {
+  invoke := fun method encode decode deadline cancellation request => do
+    let some (inputType, outputType) :=
+        schema.methodTypes? method.service method.method
+      | inner.invoke method encode decode deadline cancellation request
+    let requestBytes ← match encode request with
+      | .ok bytes => pure bytes
+      | .error _ => return .error .requestEncoding
+    let requestBytes ← match ← visitExternalPayloadBytes schema storage context
+        true inputType requestBytes with
+      | .ok bytes => pure bytes
+      | .error error => return .error error
+    let responseBytes ← match ← inner.invoke method
+        (fun bytes => (Except.ok bytes : Except Unit ByteArray))
+        (fun bytes => (Except.ok bytes : Except Unit ByteArray))
+        deadline cancellation requestBytes with
+      | .ok bytes => pure bytes
+      | .error error => return .error error
+    let responseBytes ← match ← visitExternalPayloadBytes schema storage context
+        false outputType responseBytes with
+      | .ok bytes => pure bytes
+      | .error error => return .error error
+    match decode responseBytes with
+    | .ok response => pure (.ok response)
+    | .error _ => pure (.error .responseDecoding)
+}
+
+/--
+Decorate every WorkflowService unary call with schema-guided external payload
+storage and retrieval, including calls issued inside retained generations.
+-/
+def withExternalStorage
+    (client : Client) (storage : Temporal.ExternalStorage.Config)
+    (context : Temporal.ExternalStorage.StoreContext) :
+    Except Temporal.ProtoPayloadVisitor.Error Client :=
+  match externalStorageSchema with
+  | .error error => .error error
+  | .ok payloadSchema =>
+      let decorate : TrustedUnaryInvoker → TrustedUnaryInvoker := fun invoker =>
+        externalStorageInvoker invoker payloadSchema storage context
+      .ok (.mk (decorate client.invoker) {
+        withGeneration := fun action =>
+          client.generationInvoker.withGeneration fun invoker =>
+            action (decorate invoker)
+      })
 
 def ofSharedChannel
     (channel :

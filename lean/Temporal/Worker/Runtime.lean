@@ -3224,7 +3224,7 @@ private def failExternalStorageWorkflowLease
 private def workflowPayloadSchema :
     Except String Temporal.ProtoPayloadVisitor.Schema :=
   Temporal.ProtoPayloadVisitor.Schema.create
-    _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«request_response_files»
+    _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«service_files»
   |>.mapError fun error => s!"Temporal API payload schema is invalid: {repr error}"
 
 private def visitApiPayloadBytes

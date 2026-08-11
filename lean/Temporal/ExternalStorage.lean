@@ -65,6 +65,18 @@ structure Config where
   private selector : Selector
   payloadSizeThreshold : Nat := 256 * 1024
 
+private def Config.driverIdentities (config : Config) : Array (String × String) :=
+  config.drivers.map fun driver => (driver.name, driver.type)
+
+instance : BEq Config where
+  beq left right :=
+    left.payloadSizeThreshold == right.payloadSizeThreshold &&
+      left.driverIdentities == right.driverIdentities
+
+instance : Repr Config where
+  reprPrec config _ :=
+    repr s!"ExternalStorage.Config(drivers := {repr config.driverIdentities}, payloadSizeThreshold := {config.payloadSizeThreshold})"
+
 namespace Config
 
 private def singleSelector (name : String) : Selector := fun _ _ => pure (some name)

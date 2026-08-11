@@ -1,5 +1,5 @@
 import Temporal.ProtoPayloadVisitor
-import Temporal.Api.Workflowservice.V1.request_response
+import Temporal.Api.Workflowservice.V1.service
 
 namespace Temporal.Test.ProtoPayloadVisitor
 
@@ -20,10 +20,15 @@ private def isMarked (value : Temporal.Payloads.Payload) : Bool :=
 
 def run : IO Unit := do
   let schema ← match Temporal.ProtoPayloadVisitor.Schema.create
-      _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«request_response_files» with
+      _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«service_files» with
     | .ok schema => pure schema
     | .error error => fail s!"schema creation failed: {repr error}"
   let calls ← IO.mkRef (#[] : Array Nat)
+  expect (schema.methodTypes? "temporal.api.workflowservice.v1.WorkflowService"
+      "StartWorkflowExecution" == some (
+        "temporal.api.workflowservice.v1.StartWorkflowExecutionRequest",
+        "temporal.api.workflowservice.v1.StartWorkflowExecutionResponse"))
+    "schema omitted the canonical WorkflowService method signature"
   let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
     calls.modify (·.push payloads.payloads.size)
     pure (.ok { payloads := payloads.payloads.map fun value =>

@@ -93,6 +93,8 @@ lean_library(
     name = "workflow_client",
     srcs = ["WorkflowClient.lean"],
     deps = [
+        "//lean/Temporal:external_storage",
+        "//lean/Temporal:proto_payload_visitor",
         "//lean/Temporal/Proto:wire",
         "//lean/Temporal/Proto:worker_wire",
         "//lean/Temporal/Proto:errordetails_v1_lean_proto",

@@ -3733,6 +3733,85 @@ private def testArchivedVisibilityUsesCanonicalTransport : IO Unit := do
     #["default:17:ExecutionStatus = 'Completed':13"]
     "archived visibility List changed its canonical request"
 
+private def testExternalStorageUnaryBoundary : IO Unit := do
+  let stored ← IO.mkRef (#[] : Array Temporal.Payloads.Payload)
+  let original := Temporal.Payloads.stringPayload "client-external-payload"
+  let driver : Temporal.ExternalStorage.Driver := {
+    name := "acme:client-memory"
+    type := "MemoryDriver"
+    store := fun _ payloads => do
+      stored.modify (· ++ payloads)
+      pure (.ok <| payloads.map fun _ =>
+        ({} : Std.HashMap String String).insert "key" "client")
+    retrieve := fun claims =>
+      if claims.size == 1 && claims[0]!.get? "key" == some "client" then
+        pure (.ok #[original])
+      else pure (.error "unexpected claim")
+  }
+  let storage ← match Temporal.ExternalStorage.Config.create #[driver]
+      (payloadSizeThreshold := 1) with
+    | .ok storage => pure storage
+    | .error error => fail s!"Client external storage config failed: {repr error}"
+  let raw := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ _ request => do
+      if method != Temporal.Proto.startWorkflowExecutionMethod then
+        return .error .actionFailed
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes
+        | .error _ => return .error .requestEncoding
+      let start ← match
+          _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode
+            bytes with
+        | .ok start => pure start
+        | .error _ => return .error .requestEncoding
+      let some storedInput := start.input.bind (·.payloads[0]?)
+        | return .error .requestEncoding
+      unless Temporal.ExternalStorage.isReference storedInput do
+        return .error .requestEncoding
+      let response ← match
+          _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode {
+            run_id := "run-client-storage"
+            started := true
+            eager_workflow_task := some {
+              task_token := ByteArray.mk #[1]
+              query := some {
+                query_type := "status"
+                query_args := some { payloads := #[storedInput] }
+              }
+            }
+          } with
+        | .ok response => pure response
+        | .error _ => return .error .responseDecoding
+      pure <| (decode response).mapError fun _ => .responseDecoding
+  }
+  let wrapped := Client.withExternalStorage raw storage {
+      temporalNamespace := "default"
+      workflowId := "workflow-client-storage"
+    }
+  let exercise (client : Temporal.WorkflowClient.Client) : IO Unit := do
+    let outcome ← match ← WorkflowClient.start client {
+        «namespace» := "default"
+        workflow_id := "workflow-client-storage"
+        workflow_type := some { name := "ExampleWorkflow" }
+        task_queue := some { name := "queue-1" }
+        input := some { payloads := #[original] }
+        identity := "client-1"
+        request_id := "request-1"
+        request_eager_execution := true
+      } with
+      | .ok outcome => pure outcome
+      | .error error => fail s!"Client external storage Start failed: {repr error}"
+    let restored := outcome.eagerWorkflowTask.bind (·.query) |>.bind
+      (·.query_args) |>.bind (·.payloads[0]?)
+    expect (restored.any fun payload => payload.data == original.data &&
+        !Temporal.ExternalStorage.isReference payload)
+      "Client did not retrieve an external payload from the Start response"
+    expect ((← stored.get).any fun payload => payload.data == original.data)
+      "Client did not store the outbound Start payload"
+  match wrapped with
+  | .ok client => exercise client
+  | .error error => fail s!"Client external storage wrapper failed: {repr error}"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3770,6 +3849,7 @@ def run : IO Unit := do
   testClusterMetadataMethodsUseCanonicalTransport
   testTimeSkippingPollUsesCanonicalTransport
   testArchivedVisibilityUsesCanonicalTransport
+  testExternalStorageUnaryBoundary
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

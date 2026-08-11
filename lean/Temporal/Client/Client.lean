@@ -274,12 +274,14 @@ inductive Error where
   | updateWithStart (error : UpdateWithStartError)
   | handle (error : Temporal.WorkflowHandle.Error)
   | payloadCodec (error : Temporal.PayloadCodec.Error)
+  | externalStorageConfiguration (detail : String)
 deriving Repr
 
 structure Config where
   temporalNamespace : String
   defaultTaskQueue : String
   identity : String
+  externalStorage : Option Temporal.ExternalStorage.Config := none
 deriving BEq, Repr
 
 namespace Config
@@ -1399,21 +1401,31 @@ def createWithNamespaceProbe
   if namespaceIdentity.isEmpty ||
       256 < namespaceIdentity.toUTF8.size then
     return .error (.exactStart .invalidNamespaceResponse)
-  let scope :=
-    productionScope client config.temporalNamespace namespaceIdentity interceptors
-  let service := Temporal.ClientInterceptor.intercept client.service interceptors
-  pure (.ok (.mk config service
-    (fun request => Temporal.ExactStart.startWithOwnership
-      scope startEffects .plain request)
-    (fun mode decorate request =>
-      let decorated : Temporal.ExactStart.Scope := {
-        temporalNamespace := scope.temporalNamespace
-        run := fun action => scope.run fun scopedService =>
-          action (decorate scopedService)
-      }
-      Temporal.ExactStart.startWithOwnershipMode mode decorated
-        startEffects .plain request)
-    requestIds))
+  let finish (wire : WireClient) : Client :=
+    let scope := productionScope wire config.temporalNamespace
+      namespaceIdentity interceptors
+    let service := Temporal.ClientInterceptor.intercept wire.service interceptors
+    .mk config service
+      (fun request => Temporal.ExactStart.startWithOwnership
+        scope startEffects .plain request)
+      (fun mode decorate request =>
+        let decorated : Temporal.ExactStart.Scope := {
+          temporalNamespace := scope.temporalNamespace
+          run := fun action => scope.run fun scopedService =>
+            action (decorate scopedService)
+        }
+        Temporal.ExactStart.startWithOwnershipMode mode decorated
+          startEffects .plain request)
+      requestIds
+  match config.externalStorage with
+  | none => pure (.ok (finish client))
+  | some storage =>
+      match Temporal.WorkflowClient.Client.withExternalStorage client storage {
+          temporalNamespace := config.temporalNamespace
+        } with
+      | .ok client => pure (.ok (finish client))
+      | .error error =>
+          pure (.error (.externalStorageConfiguration (reprStr error)))
 
 /--
 Create a production façade over an existing low-level client. The namespace

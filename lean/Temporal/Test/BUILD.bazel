@@ -9,7 +9,7 @@ lean_test(
     srcs = ["ProtoPayloadVisitor.lean"],
     deps = [
         "//lean/Temporal:proto_payload_visitor",
-        "//lean/Temporal/Proto:workflowservice_request_response_v1_lean_proto",
+        "//lean/Temporal/Proto:workflowservice_v1_lean_proto",
     ],
     strip_module_prefix = "lean",
 )

@@ -32,6 +32,10 @@ structure Message where
 
 structure Schema where
   messages : Std.HashMap String Message
+  methods : Std.HashMap String (String × String) := {}
+
+private def methodKey (service method : String) : String :=
+  s!"/{service}/{method}"
 
 private def normalizeName (name : String) : String :=
   if name.startsWith "." then (name.drop 1).toString else name
@@ -58,6 +62,7 @@ private partial def collectMessage
 /-- Build a message graph from grpc-lean's canonical embedded descriptors. -/
 def Schema.create (files : Array FileDescriptor) : Except Error Schema := do
   let mut messages : Std.HashMap String Message := {}
+  let mut methods : Std.HashMap String (String × String) := {}
   for file in files do
     let descriptor ← google.protobuf.FileDescriptorProto.decode
         file.fileDescriptorProto
@@ -65,7 +70,20 @@ def Schema.create (files : Array FileDescriptor) : Except Error Schema := do
     let packageName := descriptor.package.getD ""
     for messageDescriptor in descriptor.message_type do
       messages := collectMessage packageName messageDescriptor messages
-  pure { messages }
+    for service in descriptor.service do
+      let serviceName := if packageName.isEmpty then service.name.getD ""
+        else s!"{packageName}.{service.name.getD ""}"
+      for method in service.method do
+        if let some methodName := method.name then
+          if let some inputType := method.input_type then
+            if let some outputType := method.output_type then
+              methods := methods.insert (methodKey serviceName methodName)
+                (normalizeName inputType, normalizeName outputType)
+  pure { messages, methods }
+
+def Schema.methodTypes?
+    (schema : Schema) (service method : String) : Option (String × String) :=
+  schema.methods.get? (methodKey service method)
 
 abbrev Visitor := Payloads → IO (Except String Payloads)
 
