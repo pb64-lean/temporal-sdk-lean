@@ -11,6 +11,7 @@ lean_library(
         ":workflow_client",
         "//lean/Temporal:failure",
         "//lean/Temporal:identifiers",
+        "//lean/Temporal:nexus",
         "//lean/Temporal:payload_codec",
     ],
     strip_module_prefix = "lean",

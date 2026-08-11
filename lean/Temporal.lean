@@ -107,6 +107,9 @@ Registered Activity handlers can transfer their opaque task token to such a
 handle without automatic Worker settlement.
 The generated Client transport exposes the complete namespace-scoped Nexus
 operation execution lifecycle through the interceptor-capable service surface.
+Typed Nexus Starts enforce the protocol's one-Payload boundary, retain
+ambiguous requests, and return exact-run result/lifecycle handles; Client
+visibility supports opaque pages and bounded collection.
 The Client also manages modern Worker Deployments and versions with canonical
 conflict-token routing and bounded opaque-token pagination.
 Workflow handles additionally provide idempotent pause and unpause control with

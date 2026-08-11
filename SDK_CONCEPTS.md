@@ -320,6 +320,10 @@ the canonical generated requests.
 The generated Client transport also covers the complete namespace-scoped Nexus
 operation execution lifecycle (Start, Describe, Poll, visibility, Cancel,
 Terminate, and Delete) with cancellation and interception preserved.
+The high-level typed facade uses the shared Nexus definition and its payload
+codec chain, rejects cardinality other than one Payload before effects, retains
+ambiguous Start requests for exact replay, and returns an exact-run result and
+lifecycle handle; visibility collection is bounded and preserves opaque tokens.
 
 The central architectural conclusion is that **Tier 3 is an engine project, not primarily an SDK API project**. The language-facing `workflow.sleep()`, `execute_activity()`, decorators/annotations and handles are comparatively thin. The difficult artifact underneath them is:
 

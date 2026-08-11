@@ -269,6 +269,12 @@ The Client service surface uses the generated Temporal API messages for
 namespace-scoped Nexus operation Start, Describe, Poll, List, Count, Cancel,
 Terminate, and Delete, preserves caller cancellation on every RPC, and routes
 all eight operations through the client interceptor chain.
+`startStandaloneNexusOperation` pairs that transport with the shared typed
+`Nexus.Definition`, enforces Nexus's one-Payload boundary, and retains an exact
+immutable request after ambiguous Start outcomes. Confirmed Starts return an
+exact-run handle for correlated Describe, typed terminal result polling,
+idempotent cancellation and termination, and deletion. Visibility offers both
+opaque-token pages and bounded collection.
 
 Workflow Task completions are measured against the connection's exact outbound
 message ceiling. When the namespace advertises completion pagination, oversized

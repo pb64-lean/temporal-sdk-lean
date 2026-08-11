@@ -2523,6 +2523,171 @@ private def testStandaloneActivityLifecycle : IO Unit := do
   | .ok (.confirmed _) => fail "ambiguous Activity Start was falsely confirmed"
   | .error error => fail s!"ambiguous Activity Start lost custody: {repr error}"
 
+private def testStandaloneNexusOperationLifecycle : IO Unit := do
+  let h ← harness [started "unused"]
+  let starts ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.StartNexusOperationExecutionRequest)
+  let descriptions ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.DescribeNexusOperationExecutionRequest)
+  let polls ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.PollNexusOperationExecutionRequest)
+  let cancels ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.RequestCancelNexusOperationExecutionRequest)
+  let terminations ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.TerminateNexusOperationExecutionRequest)
+  let deletions ← IO.mkRef (#[] : Array
+    Temporal.WorkflowClient.DeleteNexusOperationExecutionRequest)
+  let listTokens ← IO.mkRef (#[] : Array ByteArray)
+  let listPage ← IO.mkRef 0
+  let service : Service := {
+    h.service with
+    startNexusOperationExecution := fun _ request => do
+      starts.modify (·.push request)
+      pure (.ok { run_id := "nexus-run-1", started := true })
+    describeNexusOperationExecution := fun _ request => do
+      descriptions.modify (·.push request)
+      pure (.ok {
+        run_id := "nexus-run-1"
+        info := some { operation_id := "operation-1", run_id := "nexus-run-1" }
+      })
+    pollNexusOperationExecution := fun _ request => do
+      polls.modify (·.push request)
+      pure (.ok {
+        run_id := "nexus-run-1"
+        wait_stage := .NEXUS_OPERATION_WAIT_STAGE_CLOSED
+        outcome := some (.result (resultCodec.encode { summary := "nexus-done" }).payloads[0]!)
+      })
+    requestCancelNexusOperationExecution := fun _ request => do
+      cancels.modify (·.push request); pure (.ok ())
+    terminateNexusOperationExecution := fun _ request => do
+      terminations.modify (·.push request); pure (.ok ())
+    deleteNexusOperationExecution := fun _ request => do
+      deletions.modify (·.push request); pure (.ok ())
+    listNexusOperationExecutions := fun _ request => do
+      listTokens.modify (·.push request.next_page_token)
+      let page ← listPage.get
+      listPage.set (page + 1)
+      if page == 0 then pure (.ok {
+        operations := #[{ operation_id := "operation-1", run_id := "run-a" }]
+        next_page_token := "next-nexus-page".toUTF8
+      }) else pure (.ok {
+        operations := #[{ operation_id := "operation-2", run_id := "run-b" }]
+      })
+    countNexusOperationExecutions := fun _ request => do
+      expect (request.«namespace» == "payments" && request.query == "Running")
+        "Nexus operation count changed its scope or query"
+      pure (.ok { count := 2 })
+  }
+  let ids ← generator ["nexus-start", "nexus-cancel", "nexus-terminate"]
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error => fail s!"Nexus operation client failed: {repr error}"
+  let nexusInputCodec : Temporal.Payloads.Codec String := {
+    encode := fun value => { payloads := #[Temporal.Payloads.stringPayload value] }
+    decode := fun payloads => Temporal.Payloads.stringAt payloads.payloads 0 "input"
+  }
+  let definition : Temporal.Nexus.Definition String RunResult := {
+    service := "Payments"
+    operation := "Charge"
+    inputCodec := nexusInputCodec
+    outputCodec := resultCodec
+  }
+  let cancellation ← Temporal.Cancellation.create
+  let handle ← match ← client.startStandaloneNexusOperation cancellation definition
+      "charge" {
+        operationId := "operation-1"
+        endpoint := "payments-endpoint"
+        scheduleToCloseTimeout := duration 60
+        scheduleToStartTimeout := some (duration 10)
+        startToCloseTimeout := some (duration 30)
+        nexusHeader := ({} : Std.HashMap String String).insert "traceparent" "trace"
+      } with
+    | .ok (.confirmed start) =>
+        expect start.started "Nexus operation Start lost disposition"
+        pure start.handle
+    | .ok (.uncertain _) => fail "successful Nexus operation Start was uncertain"
+    | .error error => fail s!"Nexus operation Start failed: {repr error}"
+  let startLog ← starts.get
+  expect (startLog.size == 1 && startLog[0]!.request_id == "nexus-start" &&
+      startLog[0]!.operation_id == "operation-1" &&
+      startLog[0]!.service == "Payments" && startLog[0]!.operation == "Charge" &&
+      startLog[0]!.input.isSome && startLog[0]!.nexus_header.contains "traceparent")
+    "typed Nexus operation Start lost canonical configuration"
+  match ← handle.describe cancellation (includeInput := true) with
+  | .ok response => expect response.info.isSome "Nexus Describe lost info"
+  | .error error => fail s!"Nexus Describe failed: {repr error}"
+  match ← handle.result cancellation with
+  | .ok (.completed result) =>
+      expect (result == { summary := "nexus-done" }) "Nexus result decoding changed"
+  | .ok (.failed _) => fail "successful Nexus operation became failure"
+  | .error error => fail s!"Nexus result failed: {repr error}"
+  match ← handle.requestCancel cancellation "stop" with
+  | .ok () => pure () | .error error => fail s!"Nexus cancel failed: {repr error}"
+  match ← handle.terminate cancellation "force" with
+  | .ok () => pure () | .error error => fail s!"Nexus terminate failed: {repr error}"
+  match ← handle.delete cancellation with
+  | .ok () => pure () | .error error => fail s!"Nexus delete failed: {repr error}"
+  expect ((← descriptions.get)[0]?.any (·.run_id == "nexus-run-1") &&
+      (← polls.get)[0]?.any fun request =>
+        request.run_id == "nexus-run-1" &&
+          request.wait_stage == .NEXUS_OPERATION_WAIT_STAGE_CLOSED)
+    "Nexus exact-run Describe/result routing changed"
+  expect ((← cancels.get)[0]?.any fun request =>
+      request.run_id == "nexus-run-1" && request.request_id == "nexus-cancel")
+    "Nexus cancellation was not exact-run/idempotent"
+  expect ((← terminations.get)[0]?.any fun request =>
+      request.run_id == "nexus-run-1" && request.request_id == "nexus-terminate")
+    "Nexus termination was not exact-run/idempotent"
+  expect ((← deletions.get)[0]?.any (·.run_id == "nexus-run-1"))
+    "Nexus deletion was not exact-run"
+  match ← client.listNexusOperationExecutions cancellation {
+      query := "Service = 'Payments'", maximumPages := 2 } with
+  | .ok operations => expect (operations.size == 2) "Nexus listing lost a page"
+  | .error error => fail s!"Nexus listing failed: {repr error}"
+  expect ((← listTokens.get) == #[ByteArray.empty, "next-nexus-page".toUTF8])
+    "Nexus listing changed its opaque cursor"
+  match ← client.countNexusOperationExecutions cancellation "Running" with
+  | .ok response => expect (response.count == 2) "Nexus count changed"
+  | .error error => fail s!"Nexus count failed: {repr error}"
+  let invalidDefinition : Temporal.Nexus.Definition LaunchInput RunResult := {
+    service := "Payments", operation := "Charge", inputCodec
+    outputCodec := resultCodec
+  }
+  match ← client.startStandaloneNexusOperation cancellation invalidDefinition
+      { name := "invalid", count := 1 } {
+        operationId := "invalid-operation"
+        endpoint := "payments-endpoint"
+        scheduleToCloseTimeout := duration 10
+      } with
+  | .error (.invalidNexusOperationOptions _) => pure ()
+  | .error error => fail s!"multi-payload Nexus input returned {repr error}"
+  | .ok _ => fail "multi-payload Nexus input reached transport"
+  expect ((← ids.calls.get) == 3 && (← starts.get).size == 1)
+    "invalid Nexus input consumed a request ID or reached transport"
+
+  let ambiguousService : Service := {
+    h.service with
+    startNexusOperationExecution := fun _ _ =>
+      pure (.error (.transport .localDeadlineExceeded))
+  }
+  let ambiguousClient ← match Client.ofService ambiguousService config
+      (← generator ["nexus-ambiguous"]).generator with
+    | .ok client => pure client
+    | .error error => fail s!"ambiguous Nexus client failed: {repr error}"
+  match ← ambiguousClient.startStandaloneNexusOperation cancellation definition
+      "charge" {
+        operationId := "operation-uncertain"
+        endpoint := "payments-endpoint"
+        scheduleToCloseTimeout := duration 10
+      } with
+  | .ok (.uncertain request) =>
+      expect (request.request_id == "nexus-ambiguous" &&
+          request.operation_id == "operation-uncertain" &&
+          request.service == "Payments" && request.operation == "Charge")
+        "ambiguous Nexus Start did not retain its exact request"
+  | .ok (.confirmed _) => fail "ambiguous Nexus Start was falsely confirmed"
+  | .error error => fail s!"ambiguous Nexus Start lost custody: {repr error}"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -2539,6 +2704,7 @@ def run : IO Unit := do
   testWorkerDeploymentManagement
   testEagerWorkflowStartHandoff
   testStandaloneActivityLifecycle
+  testStandaloneNexusOperationLifecycle
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

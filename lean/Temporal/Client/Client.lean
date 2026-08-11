@@ -3,6 +3,7 @@ import Temporal.Client.ExactStart
 import Temporal.Client.Interceptor
 import Temporal.Client.WorkflowHandle
 import Temporal.Activity
+import Temporal.Nexus
 import Temporal.Workflow.Definition
 
 /-!
@@ -76,6 +77,16 @@ abbrev CountActivityExecutionsResponse :=
 abbrev ActivityExecutionOptions := _root_.temporal.api.activity.v1.ActivityOptions
 abbrev UpdateActivityExecutionOptionsResponse :=
   Temporal.WorkflowClient.UpdateActivityExecutionOptionsResponse
+abbrev NexusOperationIdReusePolicy :=
+  _root_.temporal.api.enums.v1.NexusOperationIdReusePolicy
+abbrev NexusOperationIdConflictPolicy :=
+  _root_.temporal.api.enums.v1.NexusOperationIdConflictPolicy
+abbrev NexusOperationExecutionDescription :=
+  Temporal.WorkflowClient.DescribeNexusOperationExecutionResponse
+abbrev ListNexusOperationExecutionsResponse :=
+  Temporal.WorkflowClient.ListNexusOperationExecutionsResponse
+abbrev CountNexusOperationExecutionsResponse :=
+  Temporal.WorkflowClient.CountNexusOperationExecutionsResponse
 
 inductive Field where
   | temporalNamespace
@@ -91,6 +102,10 @@ inductive Field where
   | workerBuildId
   | activityType
   | activityId
+  | nexusEndpoint
+  | nexusService
+  | nexusOperation
+  | nexusOperationId
 deriving BEq, DecidableEq, Repr
 
 /-- Duration-bearing fields whose wire values are validated before Start. -/
@@ -106,6 +121,9 @@ inductive DurationField where
   | activityStartToCloseTimeout
   | activityHeartbeatTimeout
   | activityStartDelay
+  | nexusScheduleToCloseTimeout
+  | nexusScheduleToStartTimeout
+  | nexusStartToCloseTimeout
 deriving BEq, DecidableEq, Repr
 
 /-- Invalid combinations or scalar values in a typed Workflow Start. -/
@@ -151,6 +169,12 @@ inductive Error where
   | invalidActivityPageSize (pageSize : Nat)
   | invalidActivityPageLimit (maximumPages : Nat)
   | activityPageLimitExceeded (maximumPages : Nat)
+  | invalidNexusOperationPageSize (pageSize : Nat)
+  | invalidNexusOperationPageLimit (maximumPages : Nat)
+  | nexusOperationPageLimitExceeded (maximumPages : Nat)
+  | invalidNexusOperationOptions (detail : String)
+  | invalidNexusOperationOutcome
+  | nexusOperationFailureDecoding (error : Temporal.Failure.Error)
   | invalidActivityOptions (detail : String)
   | invalidActivityOutcome
   | activityFailureDecoding (error : Temporal.Failure.Error)
@@ -159,6 +183,7 @@ inductive Error where
   | schedule (error : ClientError)
   | workerDeployment (error : ClientError)
   | activity (error : ClientError)
+  | nexusOperation (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
@@ -301,6 +326,56 @@ deriving BEq, Repr
 
 /-- Bounded standalone Activity visibility collection. -/
 structure ActivityListOptions extends ActivityListPageOptions where
+  maximumPages : Nat := 1024
+deriving BEq, Repr
+
+/-- Typed configuration for a namespace-scoped Nexus operation execution. -/
+structure StandaloneNexusOperationOptions where
+  operationId : String
+  endpoint : String
+  scheduleToCloseTimeout : Duration
+  scheduleToStartTimeout : Option Duration := none
+  startToCloseTimeout : Option Duration := none
+  idReusePolicy : NexusOperationIdReusePolicy :=
+    .NEXUS_OPERATION_ID_REUSE_POLICY_ALLOW_DUPLICATE
+  idConflictPolicy : NexusOperationIdConflictPolicy :=
+    .NEXUS_OPERATION_ID_CONFLICT_POLICY_FAIL
+  searchAttributes : Option SearchAttributes := none
+  nexusHeader : Std.HashMap String String := {}
+  userMetadata : Option UserMetadata := none
+
+structure StandaloneNexusOperationIdentity where
+  temporalNamespace : String
+  operationId : String
+  runId : String
+deriving BEq, Repr
+
+inductive StandaloneNexusOperationOutcome (Output : Type) where
+  | completed (result : Output)
+  | failed (failure : Temporal.Failure.View)
+
+structure StandaloneNexusOperationHandle (Output : Type) where
+  private mk ::
+  identity : StandaloneNexusOperationIdentity
+  private service : Service
+  private clientIdentity : String
+  private requestIds : RequestIdGenerator
+  private converter : Temporal.PayloadCodec.DataConverter Output
+
+structure StandaloneNexusOperationStart (Output : Type) where
+  handle : StandaloneNexusOperationHandle Output
+  started : Bool
+
+inductive StandaloneNexusOperationStartResult (Output : Type) where
+  | confirmed (start : StandaloneNexusOperationStart Output)
+  | uncertain (request : Temporal.WorkflowClient.StartNexusOperationExecutionRequest)
+
+structure NexusOperationListPageOptions where
+  query : String := ""
+  pageSize : Nat := 0
+deriving BEq, Repr
+
+structure NexusOperationListOptions extends NexusOperationListPageOptions where
   maximumPages : Nat := 1024
 deriving BEq, Repr
 
@@ -611,7 +686,10 @@ def validate (options : StandaloneActivityOptions) : Except Error Unit := do
   WorkflowOptions.validateRetryPolicy options.retryPolicy
   WorkflowOptions.validatePriority options.priority
   WorkflowOptions.validateCallbacks options.completionCallbacks
-  WorkflowOptions.validateSearchAttributes options.searchAttributes
+  match WorkflowOptions.validateSearchAttributes options.searchAttributes with
+  | .ok () => pure ()
+  | .error _ =>
+      throw (.invalidNexusOperationOptions "invalid Nexus search attributes")
   let reuse := options.idReusePolicy
   unless reuse == .ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE ||
       reuse == .ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY ||
@@ -1687,6 +1765,137 @@ def replayStandaloneActivityStart
       if activityStartMayHaveCommitted error then pure (.ok (.uncertain request))
       else pure (.error (.activity error))
 
+private def nexusOperationStartMayHaveCommitted : ClientError → Bool
+  | .invalidNexusOperationResponse => true
+  | .transport (.rpc status _) =>
+      status.code == .cancelled || status.code == .unknown ||
+      status.code == .deadlineExceeded || status.code == .resourceExhausted ||
+      status.code == .aborted || status.code == .internal ||
+      status.code == .unavailable || status.code == .dataLoss
+  | .transport .actionFailed
+  | .transport .localDeadlineExceeded
+  | .transport .ownerCancelled
+  | .transport .supervisorInvariant
+  | .transport .responseDecoding
+  | .transport .callActionFailed
+  | .transport .cleanupUncertain => true
+  | _ => false
+
+private def validateStandaloneNexusOperationOptions
+    (options : StandaloneNexusOperationOptions) : Except Error Unit := do
+  for (field, value) in [
+      (DurationField.nexusScheduleToCloseTimeout,
+        some options.scheduleToCloseTimeout),
+      (.nexusScheduleToStartTimeout, options.scheduleToStartTimeout),
+      (.nexusStartToCloseTimeout, options.startToCloseTimeout)] do
+    match WorkflowOptions.validateDuration field value with
+    | .ok () => pure ()
+    | .error _ =>
+        throw (.invalidNexusOperationOptions s!"invalid duration: {repr field}")
+  WorkflowOptions.validateSearchAttributes options.searchAttributes
+  unless options.idReusePolicy.toInt32 >= 1 && options.idReusePolicy.toInt32 <= 3 do
+    throw (.invalidNexusOperationOptions "unsupported Nexus operation ID reuse policy")
+  unless options.idConflictPolicy.toInt32 == 1 ||
+      options.idConflictPolicy.toInt32 == 2 do
+    throw (.invalidNexusOperationOptions "unsupported Nexus operation ID conflict policy")
+  for (key, _) in options.nexusHeader.toList do
+    unless Temporal.Identifiers.isSafeNonBlank key do
+      throw (.invalidNexusOperationOptions "Nexus header contains an invalid key")
+
+private def standaloneNexusOperationRequest
+    (client : Client) (definition : Temporal.Nexus.Definition Input Output)
+    (input : _root_.temporal.api.common.v1.Payload)
+    (options : StandaloneNexusOperationOptions)
+    (requestId : String) :
+    Temporal.WorkflowClient.StartNexusOperationExecutionRequest := {
+    «namespace» := client.config.temporalNamespace
+    identity := client.config.identity
+    request_id := requestId
+    operation_id := options.operationId
+    endpoint := options.endpoint
+    service := definition.service
+    operation := definition.operation
+    schedule_to_close_timeout := some options.scheduleToCloseTimeout
+    schedule_to_start_timeout := options.scheduleToStartTimeout
+    start_to_close_timeout := options.startToCloseTimeout
+    input := some input
+    id_reuse_policy := options.idReusePolicy
+    id_conflict_policy := options.idConflictPolicy
+    search_attributes := options.searchAttributes
+    nexus_header := options.nexusHeader
+    user_metadata := options.userMetadata
+  }
+
+private def standaloneNexusOperationHandle
+    (client : Client) (operationId runId : String)
+    (converter : Temporal.PayloadCodec.DataConverter Output) :
+    StandaloneNexusOperationHandle Output :=
+  .mk {
+    temporalNamespace := client.config.temporalNamespace
+    operationId
+    runId
+  } client.service client.config.identity client.requestIds converter
+
+/-- Start a typed namespace-scoped Nexus operation and return an exact-run handle. -/
+def startStandaloneNexusOperation
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (definition : Temporal.Nexus.Definition Input Output) (input : Input)
+    (options : StandaloneNexusOperationOptions) :
+    IO (Except Error (StandaloneNexusOperationStartResult Output)) := do
+  for (field, value) in [
+      (Field.nexusOperationId, options.operationId),
+      (.nexusEndpoint, options.endpoint),
+      (.nexusService, definition.service),
+      (.nexusOperation, definition.operation)] do
+    match Config.validateField field value with
+    | .error error => return .error error
+    | .ok () => pure ()
+  match validateStandaloneNexusOperationOptions options with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let encoded ← match definition.inputConverter.encode input with
+    | .ok encoded => pure encoded
+    | .error error => return .error (.payloadCodec error)
+  if encoded.payloads.size != 1 then
+    return .error (.invalidNexusOperationOptions
+      s!"Nexus input converter produced {encoded.payloads.size} payloads; exactly one is required")
+  let requestId ← match ← client.nextRequestId with
+    | .ok requestId => pure requestId
+    | .error error => return .error error
+  let request := standaloneNexusOperationRequest client definition
+    encoded.payloads[0]! options requestId
+  match ← client.service.startNexusOperationExecution cancellation request with
+  | .ok response => pure (.ok (.confirmed {
+      handle := standaloneNexusOperationHandle client options.operationId
+        response.run_id definition.outputConverter
+      started := response.started
+    }))
+  | .error error =>
+      if nexusOperationStartMayHaveCommitted error then
+        pure (.ok (.uncertain request))
+      else pure (.error (.nexusOperation error))
+
+/-- Replay exactly the immutable request retained by an uncertain Nexus Start. -/
+def replayStandaloneNexusOperationStart
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (definition : Temporal.Nexus.Definition Input Output)
+    (request : Temporal.WorkflowClient.StartNexusOperationExecutionRequest) :
+    IO (Except Error (StandaloneNexusOperationStartResult Output)) := do
+  unless request.«namespace» == client.config.temporalNamespace &&
+      request.identity == client.config.identity &&
+      request.service == definition.service &&
+      request.operation == definition.operation do
+    return .error (.invalidNexusOperationOptions "retained Start request mismatch")
+  match ← client.service.startNexusOperationExecution cancellation request with
+  | .ok response => pure (.ok (.confirmed {
+      handle := standaloneNexusOperationHandle client request.operation_id
+        response.run_id definition.outputConverter
+      started := response.started
+    }))
+  | .error error =>
+      if nexusOperationStartMayHaveCommitted error then pure (.ok (.uncertain request))
+      else pure (.error (.nexusOperation error))
+
 end Client
 
 namespace StandaloneActivityHandle
@@ -1949,6 +2158,122 @@ def updateExecutionOptions
   | .error error => pure (.error (.activity error))
 
 end StandaloneActivityHandle
+
+namespace StandaloneNexusOperationHandle
+
+def describe
+    (handle : StandaloneNexusOperationHandle Output)
+    (cancellation : Temporal.Cancellation)
+    (includeInput := false) (includeOutcome := false)
+    (longPollToken : ByteArray := ByteArray.empty) :
+    IO (Except Error NexusOperationExecutionDescription) := do
+  match ← handle.service.describeNexusOperationExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      operation_id := handle.identity.operationId
+      run_id := handle.identity.runId
+      include_input := includeInput
+      include_outcome := includeOutcome
+      long_poll_token := longPollToken
+    } with
+  | .error error => pure (.error (.nexusOperation error))
+  | .ok response =>
+      if response.run_id != handle.identity.runId ||
+          !response.info.any (fun info =>
+            info.operation_id == handle.identity.operationId &&
+              info.run_id == handle.identity.runId) then
+        pure (.error .invalidNexusOperationOutcome)
+      else pure (.ok response)
+
+/-- Poll the exact operation run through terminal closure and decode its outcome. -/
+def result
+    (handle : StandaloneNexusOperationHandle Output)
+    (cancellation : Temporal.Cancellation)
+    (failureLimits : Temporal.Failure.Limits := Temporal.Failure.defaultLimits) :
+    IO (Except Error (StandaloneNexusOperationOutcome Output)) := do
+  match ← handle.service.pollNexusOperationExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      operation_id := handle.identity.operationId
+      run_id := handle.identity.runId
+      wait_stage := .NEXUS_OPERATION_WAIT_STAGE_CLOSED
+    } with
+  | .error error => pure (.error (.nexusOperation error))
+  | .ok response =>
+      if response.run_id != handle.identity.runId ||
+          response.wait_stage != .NEXUS_OPERATION_WAIT_STAGE_CLOSED then
+        return .error .invalidNexusOperationOutcome
+      match response.outcome with
+      | some (.result payload) =>
+          match handle.converter.decode { payloads := #[payload] } with
+          | .ok output => pure (.ok (.completed output))
+          | .error error => pure (.error (.payloadCodec error))
+      | some (.failure wire) =>
+          match Temporal.Failure.fromWire wire failureLimits with
+          | .ok failure => pure (.ok (.failed failure))
+          | .error error => pure (.error (.nexusOperationFailureDecoding error))
+      | none => pure (.error .invalidNexusOperationOutcome)
+
+private def validateReason (reason : String) : Except Error Unit := do
+  unless reason.isEmpty || Temporal.Identifiers.isSafeNonBlank reason do
+    throw (.invalidNexusOperationOptions "Nexus operation control reason is invalid")
+
+private def controlRequestId
+    (handle : StandaloneNexusOperationHandle Output) : IO (Except Error String) :=
+  Client.nextRequestIdFrom handle.requestIds
+
+def requestCancel
+    (handle : StandaloneNexusOperationHandle Output)
+    (cancellation : Temporal.Cancellation) (reason : String := "") :
+    IO (Except Error Unit) := do
+  match validateReason reason with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let requestId ← match ← controlRequestId handle with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← handle.service.requestCancelNexusOperationExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      operation_id := handle.identity.operationId
+      run_id := handle.identity.runId
+      identity := handle.clientIdentity
+      request_id := requestId
+      reason
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.nexusOperation error))
+
+def terminate
+    (handle : StandaloneNexusOperationHandle Output)
+    (cancellation : Temporal.Cancellation) (reason : String := "") :
+    IO (Except Error Unit) := do
+  match validateReason reason with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let requestId ← match ← controlRequestId handle with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← handle.service.terminateNexusOperationExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      operation_id := handle.identity.operationId
+      run_id := handle.identity.runId
+      identity := handle.clientIdentity
+      request_id := requestId
+      reason
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.nexusOperation error))
+
+def delete
+    (handle : StandaloneNexusOperationHandle Output)
+    (cancellation : Temporal.Cancellation) : IO (Except Error Unit) := do
+  match ← handle.service.deleteNexusOperationExecution cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      operation_id := handle.identity.operationId
+      run_id := handle.identity.runId
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.nexusOperation error))
+
+end StandaloneNexusOperationHandle
 
 namespace Client
 
@@ -2535,6 +2860,75 @@ def countActivityExecutions
     } with
   | .ok response => pure (.ok response)
   | .error error => pure (.error (.activity error))
+
+private def nexusOperationPageSize (pageSize : Nat) : Except Error Int32 := do
+  if maximumWorkflowListPageSize < pageSize then
+    throw (.invalidNexusOperationPageSize pageSize)
+  pure (Int32.ofInt (Int.ofNat pageSize))
+
+/-- Fetch one canonical Nexus operation visibility page. -/
+def listNexusOperationExecutionsPage
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : NexusOperationListPageOptions := {})
+    (nextPageToken : ByteArray := ByteArray.empty) :
+    IO (Except Error ListNexusOperationExecutionsResponse) := do
+  let pageSize ← match nexusOperationPageSize options.pageSize with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← client.service.listNexusOperationExecutions cancellation {
+      «namespace» := client.config.temporalNamespace
+      page_size := pageSize
+      next_page_token := nextPageToken
+      query := options.query
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.nexusOperation error))
+
+private partial def collectNexusOperationExecutionPages
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : NexusOperationListOptions) (nextPageToken : ByteArray)
+    (pagesFetched : Nat)
+    (accumulated : Array
+      _root_.temporal.api.nexus.v1.NexusOperationExecutionListInfo) :
+    IO (Except Error (Array
+      _root_.temporal.api.nexus.v1.NexusOperationExecutionListInfo)) := do
+  let response ← match ← client.listNexusOperationExecutionsPage cancellation
+      { query := options.query, pageSize := options.pageSize } nextPageToken with
+    | .ok response => pure response
+    | .error error => return .error error
+  let accumulated := accumulated ++ response.operations
+  if response.next_page_token.isEmpty then pure (.ok accumulated)
+  else if options.maximumPages <= pagesFetched + 1 then
+    pure (.error (.nexusOperationPageLimitExceeded options.maximumPages))
+  else
+    collectNexusOperationExecutionPages client cancellation options
+      response.next_page_token (pagesFetched + 1) accumulated
+
+/-- Collect a bounded Nexus operation visibility listing. -/
+def listNexusOperationExecutions
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : NexusOperationListOptions := {}) :
+    IO (Except Error (Array
+      _root_.temporal.api.nexus.v1.NexusOperationExecutionListInfo)) := do
+  if options.maximumPages == 0 then
+    return .error (.invalidNexusOperationPageLimit options.maximumPages)
+  match nexusOperationPageSize options.pageSize with
+  | .error error => pure (.error error)
+  | .ok _ =>
+      collectNexusOperationExecutionPages client cancellation options
+        ByteArray.empty 0 #[]
+
+/-- Count Nexus operations matching one visibility query. -/
+def countNexusOperationExecutions
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (query : String := "") :
+    IO (Except Error CountNexusOperationExecutionsResponse) := do
+  match ← client.service.countNexusOperationExecutions cancellation {
+      «namespace» := client.config.temporalNamespace
+      query
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.nexusOperation error))
 
 private def schedulePageSize (pageSize : Nat) : Except Error Int32 := do
   if maximumWorkflowListPageSize < pageSize then
