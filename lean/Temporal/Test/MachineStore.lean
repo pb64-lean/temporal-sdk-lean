@@ -1451,6 +1451,35 @@ private def testMergedHistoryJobOrder : IO Unit := do
     (.eventJobs (.missingResetRunId 1))
     "Workflow reset without its new run ID"
 
+private def testServerOwnedInformationalHistory : IO Unit := do
+  let routed ← getOk "server-owned informational History was rejected" <|
+    applyEvents empty #[
+      { event 1 .EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED_EXTERNALLY with
+        attributes := some
+          (.workflow_properties_modified_externally_event_attributes {}) },
+      { event 2 .EVENT_TYPE_ACTIVITY_PROPERTIES_MODIFIED_EXTERNALLY with
+        attributes := some
+          (.activity_properties_modified_externally_event_attributes {}) },
+      { event 3 .EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED with
+        attributes := some
+          (.workflow_execution_options_updated_event_attributes {}) },
+      { event 4 .EVENT_TYPE_WORKFLOW_EXECUTION_PAUSED with
+        attributes := some (.workflow_execution_paused_event_attributes {}) },
+      { event 5 .EVENT_TYPE_WORKFLOW_EXECUTION_UNPAUSED with
+        attributes := some (.workflow_execution_unpaused_event_attributes {}) },
+      { event 6 .EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED with
+        attributes := some
+          (.workflow_execution_time_skipping_transitioned_event_attributes {}) }
+    ]
+  expect (routed.lastHistoryEventId.map (·.toInt64) == some 6 &&
+      (drainJobs routed).jobs.isEmpty)
+    "server-owned informational History changed deterministic execution"
+  expectError
+    (applyEvents empty #[event 1 .EVENT_TYPE_WORKFLOW_EXECUTION_PAUSED])
+    (.unroutableKnownMachineEvent 1
+      (_root_.temporal.api.enums.v1.EventType.EVENT_TYPE_WORKFLOW_EXECUTION_PAUSED).toInt32)
+    "malformed server-owned informational History was ignored"
+
 def run : IO Unit := do
   testGlobalSequenceAndCommandOrder
   testUpdateAcceptanceReservations
@@ -1465,6 +1494,7 @@ def run : IO Unit := do
   testTerminalOrderAndCorrelation
   testDuplicateIdsAndMissingRoutes
   testMergedHistoryJobOrder
+  testServerOwnedInformationalHistory
   IO.println "Temporal deterministic machine-store tests passed"
 
 end Temporal.Test.MachineStore

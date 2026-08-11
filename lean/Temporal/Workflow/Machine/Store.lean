@@ -2144,6 +2144,34 @@ private def routeImmediateCommand
       some (.workflow_properties_modified_event_attributes _) => pure store
   | _, _ => unroutable event
 
+private def isServerOwnedInformationalEvent (eventType : EventType) : Bool :=
+  eventType == .EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED_EXTERNALLY ||
+    eventType == .EVENT_TYPE_ACTIVITY_PROPERTIES_MODIFIED_EXTERNALLY ||
+    eventType == .EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED ||
+    eventType == .EVENT_TYPE_WORKFLOW_EXECUTION_PAUSED ||
+    eventType == .EVENT_TYPE_WORKFLOW_EXECUTION_UNPAUSED ||
+    eventType == .EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED
+
+private def routeServerOwnedInformationalEvent
+    (store : Store) (event : Event) : Except Error Store :=
+  match event.event_type, event.attributes with
+  | .EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED_EXTERNALLY,
+      some (.workflow_properties_modified_externally_event_attributes _) =>
+      pure store
+  | .EVENT_TYPE_ACTIVITY_PROPERTIES_MODIFIED_EXTERNALLY,
+      some (.activity_properties_modified_externally_event_attributes _) =>
+      pure store
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+      some (.workflow_execution_options_updated_event_attributes _) => pure store
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_PAUSED,
+      some (.workflow_execution_paused_event_attributes _) => pure store
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_UNPAUSED,
+      some (.workflow_execution_unpaused_event_attributes _) => pure store
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED,
+      some (.workflow_execution_time_skipping_transitioned_event_attributes _) =>
+      pure store
+  | _, _ => unroutable event
+
 private def applyOneEvent
     (store : Store) (event : Event)
     (checkIdAndTypeIdentity : Bool) : Except Error Store := do
@@ -2177,6 +2205,8 @@ private def applyOneEvent
     routeImmediateCommand store event
   else if isUpdateProtocolEvent event.event_type then
     pure store
+  else if isServerOwnedInformationalEvent event.event_type then
+    routeServerOwnedInformationalEvent store event
   else if event.worker_may_ignore then
     pure store
   else
