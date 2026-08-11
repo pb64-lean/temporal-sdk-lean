@@ -1725,6 +1725,85 @@ private def testWorkflowExternalStorageFailureClassification : IO Unit := do
       requests[0]!.task_token == workflowTask.task_token)
     "external storage rejection changed Workflow Task failure classification"
 
+private def testActivityExternalStorageBoundaries : IO Unit := do
+  let delivered ← IO.mkRef false
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let stored ← IO.mkRef (#[] : Array Temporal.Payloads.Payload)
+  let inputPayload := Temporal.Payloads.stringPayload "activity-external-input"
+  let reference ← match Temporal.ExternalStorage.encodeReference {
+      driver_name := "acme:activity-memory"
+      claim_data := ({} : Std.HashMap String String).insert "key" "input"
+    } 64 with
+    | .ok reference => pure reference
+    | .error error => fail s!"Activity external reference failed: {repr error}"
+  let task := { activityTask with input := some { payloads := #[reference] } }
+  let completed ← IO.mkRef
+    (#[] : Array
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
+  let service : Service := {
+    baseService
+      (fun _ _ => fail "Activity-only external storage test polled Workflow Tasks")
+      (fun cancellation _ => do
+        if !(← delivered.get) then
+          delivered.set true
+          pure (.ok (some task))
+        else
+          repolled.resolve (some ())
+          Temporal.Cancellation.wait cancellation
+          pure (.error cancelled)) with
+    completeActivityTask := fun request => do
+      completed.modify (·.push request)
+      settled.resolve (some ())
+      pure (.ok ())
+  }
+  let driver : Temporal.ExternalStorage.Driver := {
+    name := "acme:activity-memory"
+    type := "MemoryDriver"
+    store := fun _ payloads => do
+      stored.modify (· ++ payloads)
+      pure (.ok <| payloads.map fun _ =>
+        ({} : Std.HashMap String String).insert "key" "output")
+    retrieve := fun claims =>
+      if claims.size == 1 && claims[0]!.get? "key" == some "input" then
+        pure (.ok #[inputPayload])
+      else pure (.error "unexpected claim")
+  }
+  let storage ← match Temporal.ExternalStorage.Config.create #[driver]
+      (payloadSizeThreshold := 1) with
+    | .ok storage => pure storage
+    | .error error => fail s!"Activity storage config failed: {repr error}"
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with
+    pollerMode := .activityOnly
+    activity := fun context => do
+      expect (context.task.input.bind (·.payloads[0]?) |>.any fun value =>
+          value.data == inputPayload.data &&
+            !Temporal.ExternalStorage.isReference value)
+        "Activity handler received an unresolved external payload reference"
+      pure (.ok (.completed (some {
+        payloads := #[Temporal.Payloads.stringPayload "activity-external-output"]
+      })))
+  }
+  let owner ← match ← (runtime service activityOnly
+      (externalStorage := some storage)).start with
+    | .ok owner => pure owner
+    | .error error => fail s!"external-storage Activity Worker failed: {repr error}"
+  awaitSignal settled
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"external-storage Activity close failed: {repr error}"
+  let requests ← completed.get
+  expect (requests.size == 1 &&
+      (requests[0]!.result.bind (·.payloads[0]?)).any
+        Temporal.ExternalStorage.isReference)
+    "Activity result was not replaced by an external storage reference"
+  expect ((← stored.get).any fun value =>
+      value.data == (Temporal.Payloads.stringPayload
+        "activity-external-output").data)
+    "Activity storage driver did not receive the encoded result"
+
 private def testKeyedQueriesReachWorkflowCompletion : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let activityExited : IO.Promise (Option Unit) ← IO.Promise.new
@@ -9769,6 +9848,7 @@ def main : IO Unit := do
   testAdditionalWorkflowTypeDispatch
   testWorkflowExternalStorageBoundaries
   testWorkflowExternalStorageFailureClassification
+  testActivityExternalStorageBoundaries
   testKeyedQueriesReachWorkflowCompletion
   testProtocolMessagesReachWorkflowCompletion
   testDurableUpdateProtocolShapesReachWorkflowCompletion

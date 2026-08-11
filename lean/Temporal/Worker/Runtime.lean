@@ -3227,7 +3227,7 @@ private def workflowPayloadSchema :
     _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«request_response_files»
   |>.mapError fun error => s!"Temporal API payload schema is invalid: {repr error}"
 
-private def visitWorkflowPayloadBytes
+private def visitApiPayloadBytes
     (rootMessage : String) (bytes : ByteArray)
     (visitor : Temporal.ProtoPayloadVisitor.Visitor) :
     IO (Except String ByteArray) := do
@@ -3250,7 +3250,7 @@ private def retrieveWorkflowTaskPayloads
     match ← Temporal.ExternalStorage.retrieve storage payloads with
     | .ok restored => pure (.ok restored)
     | .error error => pure (.error s!"external payload retrieval failed: {repr error}")
-  let visited ← match ← visitWorkflowPayloadBytes
+  let visited ← match ← visitApiPayloadBytes
       "temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse"
       encoded visitor with
     | .ok visited => pure visited
@@ -3279,7 +3279,7 @@ private def storeWorkflowCompletionPayloads
     match ← Temporal.ExternalStorage.store storage context payloads with
     | .ok stored => pure (.ok stored)
     | .error error => pure (.error s!"external payload storage failed: {repr error}")
-  let visited ← match ← visitWorkflowPayloadBytes
+  let visited ← match ← visitApiPayloadBytes
       "temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest"
       encoded visitor with
     | .ok visited => pure visited
@@ -3288,6 +3288,59 @@ private def storeWorkflowCompletionPayloads
     _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode
       visited |>.mapError fun error =>
         s!"could not decode externally stored Workflow completion: {error}"
+
+private def activityStoreContext
+    (runtime : Runtime) (task : ActivityTask) :
+    Temporal.ExternalStorage.StoreContext := {
+  temporalNamespace := runtime.temporalNamespace
+  workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
+  runId := if task.activity_run_id.isEmpty then
+      task.workflow_execution.map (·.run_id) |>.getD ""
+    else task.activity_run_id
+  activityId := task.activity_id
+  operation := task.activity_type.map (·.name) |>.getD "activity"
+}
+
+private def visitStoredApiMessage
+    (runtime : Runtime) (context : Temporal.ExternalStorage.StoreContext)
+    (rootMessage : String)
+    (encode : α → Except Protobuf.Encoding.ProtoError ByteArray)
+    (decode : ByteArray → Except Protobuf.Encoding.ProtoError α)
+    (value : α) : IO (Except String α) := do
+  let some storage := runtime.externalStorage | return .ok value
+  let encoded ← match encode value with
+    | .ok encoded => pure encoded
+    | .error error => return .error s!"could not encode {rootMessage}: {error}"
+  let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
+    match ← Temporal.ExternalStorage.store storage context payloads with
+    | .ok stored => pure (.ok stored)
+    | .error error => pure (.error s!"external payload storage failed: {repr error}")
+  let visited ← match ← visitApiPayloadBytes rootMessage encoded visitor with
+    | .ok visited => pure visited
+    | .error detail => return .error detail
+  pure <| decode visited |>.mapError fun error =>
+    s!"could not decode externally stored {rootMessage}: {error}"
+
+private def retrieveActivityTaskPayloads
+    (runtime : Runtime) (task : ActivityTask) :
+    IO (Except String ActivityTask) := do
+  let some storage := runtime.externalStorage | return .ok task
+  let encoded ← match
+      _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode task with
+    | .ok encoded => pure encoded
+    | .error error => return .error s!"could not encode Activity Task for external retrieval: {error}"
+  let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
+    match ← Temporal.ExternalStorage.retrieve storage payloads with
+    | .ok restored => pure (.ok restored)
+    | .error error => pure (.error s!"external payload retrieval failed: {repr error}")
+  let visited ← match ← visitApiPayloadBytes
+      "temporal.api.workflowservice.v1.PollActivityTaskQueueResponse"
+      encoded visitor with
+    | .ok visited => pure visited
+    | .error detail => return .error detail
+  pure <| _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.decode
+    visited |>.mapError fun error =>
+      s!"could not decode externally restored Activity Task: {error}"
 
 private def legacyQueryFailureMessage
     (detail : String) (failure : Failure) : String :=
@@ -3672,58 +3725,118 @@ private def heartbeat
     (resourceId : String)
     (details : Option Payloads) :
     IO (Except Error
-      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse) :=
+      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse) := do
+  let request :
+      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest := {
+    task_token := task.task_token
+    details
+    identity := runtime.identity
+    «namespace» := runtime.temporalNamespace
+    resource_id := resourceId
+  }
+  let request ← match ← visitStoredApiMessage runtime
+      (activityStoreContext runtime task)
+      "temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest"
+      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.encode
+      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.decode
+      request with
+    | .ok request => pure request
+    | .error detail => return .error (.localFailure .activityResponse detail)
   replyWithRetry runtime .activityResponse
     "could not heartbeat the Temporal activity task" 2 <|
-    runtime.service.heartbeatActivityTask {
+    runtime.service.heartbeatActivityTask request
+
+private def settleActivityExternalStorageFailure
+    (runtime : Runtime) (task : ActivityTask) (resourceId detail : String) :
+    IO (Except Error Unit) :=
+  replyWithRetry runtime .activityResponse
+    "could not fail the Temporal activity after external storage failure" 2 <|
+    runtime.service.failActivityTask {
       task_token := task.task_token
-      details
+      failure := some {
+        «message» := Temporal.Payloads.boundedFailureDetail
+          s!"Activity task external storage failure: {detail}"
+      }
       identity := runtime.identity
       «namespace» := runtime.temporalNamespace
       resource_id := resourceId
+      deployment_options := runtime.deployment.map (·.options)
     }
 
 private def settleActivity
     (runtime : Runtime) (task : ActivityTask) (resourceId : String)
     (reply : ActivityReply)
     (lastHeartbeatDetails : Option Payloads := none) :
-    IO (Except Error Unit) :=
+    IO (Except Error Unit) := do
   match reply with
   | .willCompleteAsync => pure (.ok ())
   | .completed result =>
+      let request :
+          _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest := {
+        task_token := task.task_token
+        result
+        identity := runtime.identity
+        «namespace» := runtime.temporalNamespace
+        resource_id := resourceId
+        deployment_options := runtime.deployment.map (·.options)
+      }
+      let request ← match ← visitStoredApiMessage runtime
+          (activityStoreContext runtime task)
+          "temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest"
+          _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.encode
+          _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.decode
+          request with
+        | .ok request => pure request
+        | .error detail =>
+            return ← settleActivityExternalStorageFailure runtime task resourceId detail
       replyWithRetry runtime .activityResponse
         "could not complete the Temporal activity task" 2 <|
-        runtime.service.completeActivityTask {
-          task_token := task.task_token
-          result
-          identity := runtime.identity
-          «namespace» := runtime.temporalNamespace
-          resource_id := resourceId
-          deployment_options := runtime.deployment.map (·.options)
-        }
+        runtime.service.completeActivityTask request
   | .failed failure =>
+      let request :
+          _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest := {
+        task_token := task.task_token
+        failure := some failure
+        last_heartbeat_details := lastHeartbeatDetails
+        identity := runtime.identity
+        «namespace» := runtime.temporalNamespace
+        resource_id := resourceId
+        deployment_options := runtime.deployment.map (·.options)
+      }
+      let request ← match ← visitStoredApiMessage runtime
+          (activityStoreContext runtime task)
+          "temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest"
+          _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.encode
+          _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode
+          request with
+        | .ok request => pure request
+        | .error detail =>
+            return ← settleActivityExternalStorageFailure runtime task resourceId detail
       replyWithRetry runtime .activityResponse
         "could not fail the Temporal activity task" 2 <|
-        runtime.service.failActivityTask {
-          task_token := task.task_token
-          failure := some failure
-          last_heartbeat_details := lastHeartbeatDetails
-          identity := runtime.identity
-          «namespace» := runtime.temporalNamespace
-          resource_id := resourceId
-          deployment_options := runtime.deployment.map (·.options)
-        }
+        runtime.service.failActivityTask request
   | .canceled details =>
+      let request :
+          _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest := {
+        task_token := task.task_token
+        details
+        identity := runtime.identity
+        «namespace» := runtime.temporalNamespace
+        resource_id := resourceId
+        deployment_options := runtime.deployment.map (·.options)
+      }
+      let request ← match ← visitStoredApiMessage runtime
+          (activityStoreContext runtime task)
+          "temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest"
+          _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.encode
+          _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.decode
+          request with
+        | .ok request => pure request
+        | .error detail =>
+            return ← settleActivityExternalStorageFailure runtime task resourceId detail
       replyWithRetry runtime .activityResponse
         "could not cancel the Temporal activity task" 2 <|
-        runtime.service.cancelActivityTask {
-          task_token := task.task_token
-          details
-          identity := runtime.identity
-          «namespace» := runtime.temporalNamespace
-          resource_id := resourceId
-          deployment_options := runtime.deployment.map (·.options)
-        }
+        runtime.service.cancelActivityTask request
 
 /--
 Send one terminal activity respond, abandoning the task when the respond
@@ -3773,6 +3886,12 @@ private def handleActivityTask
       (.failed { «message» := primary.detail })
     return .error primary
   let resourceId := resourceId?.getD ""
+  let task ← match ← retrieveActivityTaskPayloads runtime task with
+    | .ok task => pure task
+    | .error detail =>
+        match ← settleActivityExternalStorageFailure runtime task resourceId detail with
+        | .ok () => return .ok true
+        | .error error => return .error error
   let malformedScope := if standalone then
     task.workflow_execution.isSome || task.workflow_type.isSome ||
       task.activity_id.isEmpty
