@@ -8798,7 +8798,11 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
   }
   let configured := Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "queue-1" "worker-1" activityOnly
-    { reportWorkerHeartbeatFailure := fun detail => reports.modify (·.push detail) }
+    {
+      workerHostName := pure "host-1"
+      workerProcessId := pure 42
+      reportWorkerHeartbeatFailure := fun detail => reports.modify (·.push detail)
+    }
     (workerHeartbeatsSupported := true)
     (workerHeartbeatIntervalMilliseconds := 1)
     (workerInstanceKey := "instance-1")
@@ -8824,6 +8828,9 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
   let heartbeat := request.worker_heartbeat[0]!
   expect (heartbeat.worker_instance_key == "instance-1" &&
       heartbeat.worker_identity == "worker-1" &&
+      heartbeat.host_info.any (fun host =>
+        host.host_name == "host-1" && host.process_id == "42" &&
+          host.worker_grouping_key == "worker-1") &&
       heartbeat.task_queue == "queue-1" &&
       heartbeat.sdk_name == Temporal.Worker.Capabilities.sdkName &&
       heartbeat.sdk_version == Temporal.Worker.Capabilities.sdkVersion &&

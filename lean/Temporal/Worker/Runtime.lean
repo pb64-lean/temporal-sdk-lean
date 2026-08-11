@@ -19,6 +19,7 @@ import Temporal.Workflow.QueryBoundary
 import Temporal.Workflow.SdkMetadata
 import Temporal.Workflow.TaskFailure
 import Std.Sync.Mutex
+import Std.Async.System
 import Std.Time
 
 /-!
@@ -960,6 +961,10 @@ end ActivitySupervisorSnapshot
 structure Effects where
   sleepMs : Nat → IO Unit := fun milliseconds =>
     IO.sleep (UInt32.ofNat milliseconds)
+  /-- Host identity sampled for canonical Worker heartbeat visibility. -/
+  workerHostName : IO String := Std.Async.System.getHostName
+  /-- Process identity sampled for canonical Worker heartbeat visibility. -/
+  workerProcessId : IO UInt32 := do pure (← IO.Process.getPID)
   /--
   Observation before a configured Workflow poller publishes its readiness.
   Production is inert; deterministic ownership tests may gate one indexed
@@ -5304,6 +5309,10 @@ private def workerHeartbeat
     (status : _root_.temporal.api.enums.v1.WorkerStatus :=
       .WORKER_STATUS_RUNNING) :
     IO _root_.temporal.api.worker.v1.WorkerHeartbeat := do
+  let hostName ← try runtime.effects.workerHostName catch _ => pure ""
+  let processId ← try
+      toString <$> runtime.effects.workerProcessId
+    catch _ => pure ""
   let activity ← activities.snapshot
   let localActivity := match runtime.localActivityAdmission with
     | none => pure none
@@ -5343,7 +5352,11 @@ private def workerHeartbeat
   pure {
     worker_instance_key := runtime.workerInstanceKey
     worker_identity := runtime.identity
-    host_info := some { worker_grouping_key := runtime.identity }
+    host_info := some {
+      host_name := hostName
+      worker_grouping_key := runtime.identity
+      process_id := processId
+    }
     task_queue := runtime.taskQueue
     deployment_version := runtime.deployment.bind fun deployment =>
       let options := deployment.options
