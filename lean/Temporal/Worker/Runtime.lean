@@ -1153,6 +1153,8 @@ structure Runtime where
   deployment : Option WorkerDeploymentConfig := none
   handlers : Handlers
   effects : Effects := {}
+  /-- Coherent Worker admission policy; mutually exclusive with loose suppliers. -/
+  tuner : Option Temporal.Worker.SlotSupplier.Tuner := none
   maxConcurrentActivities : Nat := 512
   /-- Activity admission supplier; absent selects the fixed configured maximum. -/
   activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none
@@ -1274,7 +1276,8 @@ def Runtime.ofConnection
     (nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (localActivitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
       none)
-    (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
+    (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
+    (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none) :
     Runtime := {
   service := connection.workerService
   connection := some connection
@@ -1289,6 +1292,7 @@ def Runtime.ofConnection
   deployment
   handlers
   effects
+  tuner
   maxConcurrentActivities
   activitySlotSupplier
   maxEagerActivityReservationsPerWorkflowTask
@@ -1354,7 +1358,8 @@ def Runtime.createForTest
     (nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (localActivitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
       none)
-    (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
+    (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
+    (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none) :
     Runtime := {
   service
   namespaceIdentity
@@ -1376,6 +1381,7 @@ def Runtime.createForTest
   deployment
   handlers
   effects
+  tuner
   maxConcurrentActivities
   activitySlotSupplier
   maxEagerActivityReservationsPerWorkflowTask
@@ -5866,7 +5872,27 @@ private def Runtime.ensureLocalActivitySlotSupplier
   | .ok none | .error _ => pure (.error (.localFailure .configuration
       "could not allocate the Temporal Local Activity slot supplier"))
 
+private def Runtime.applyTuner
+    (runtime : Runtime) : Except Error Runtime := do
+  let some tuner := runtime.tuner | pure runtime
+  if runtime.activitySlotSupplier.isSome ||
+      runtime.workflowSlotSupplier.isSome ||
+      runtime.localActivitySlotSupplier.isSome ||
+      runtime.nexusSlotSupplier.isSome then
+    throw (.localFailure .configuration
+      "Temporal Worker tuner cannot be combined with individual slot suppliers")
+  pure {
+    runtime with
+    activitySlotSupplier := some tuner.activity
+    workflowSlotSupplier := some tuner.workflow
+    localActivitySlotSupplier := some tuner.localActivity
+    nexusSlotSupplier := some tuner.nexus
+  }
+
 private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
+  let runtime ← match runtime.applyTuner with
+    | .ok runtime => pure runtime
+    | .error error => return .error error
   let runtime ← match ← runtime.ensureWorkerCommands with
     | .ok runtime => pure runtime
     | .error error => return .error error

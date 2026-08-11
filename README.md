@@ -334,6 +334,11 @@ Workflow Task polling
 and execution support a configurable bounded set of task owners.  With multiple
 slots, one slow Workflow Task does not monopolize the worker; all accepted tasks
 are still joined before shutdown completes.
+Worker admission can also be configured as one `SlotSupplier.Tuner` containing
+independent Workflow, Activity, Local Activity, and Nexus suppliers. Fixed,
+resource-backed, and custom suppliers share cancellable reservation,
+nonblocking eager reservation, mark-used, and exactly-once release semantics;
+the runtime rejects mixing a tuner with loose per-kind supplier overrides.
 When the namespace advertises server-assisted Worker poll completion, graceful
 close sends one canonical `ShutdownWorker` notification before joining
 outstanding Workflow, Activity, and Nexus long polls and does not cancel their

@@ -117,11 +117,23 @@ private def testResourceZeroMinimum : IO Unit := do
     | fail "zero-minimum resource supplier rejected healthy utilization"
   discard <| admitted.release
 
+private def testFixedSizeTuner : IO Unit := do
+  let some tuner ← fixedSizeTuner 2 3 4 5
+    | fail "fixed-size tuner rejected positive capacities"
+  expect (tuner.workflow.maximumSlots == some 2 &&
+      tuner.activity.maximumSlots == some 3 &&
+      tuner.localActivity.maximumSlots == some 4 &&
+      tuner.nexus.maximumSlots == some 5)
+    "fixed-size tuner changed its per-kind capacities"
+  expect ((← fixedSizeTuner 1 0 1 1).isNone)
+    "fixed-size tuner accepted an unusable work-kind capacity"
+
 def run : IO Unit := do
   testFixedCapacityAndCancellation
   testCustomLifecycleIsExactlyOnce
   testResourceThresholdsAndMinimum
   testResourceZeroMinimum
+  testFixedSizeTuner
   IO.println "Temporal Worker slot supplier tests passed"
 
 end Temporal.Test.SlotSupplier

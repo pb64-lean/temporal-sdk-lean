@@ -332,7 +332,8 @@ private def runtime
     (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
       none)
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
-      none) :
+      none)
+    (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none) :
     WorkerRuntime :=
   Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "queue-1" "worker-1" handlers effects maxConcurrentActivities
@@ -348,6 +349,7 @@ private def runtime
       workflowTaskCompletionMaximumRequestBytes)
     (activitySlotSupplier := activitySlotSupplier)
     (workflowSlotSupplier := workflowSlotSupplier)
+    (tuner := tuner)
 
 private partial def waitForActivityOwnership
     (owner : Temporal.Worker.Runtime.Owner)
@@ -5472,6 +5474,9 @@ private def testOrdinaryAbsentActivityInputIsCanonicalized : IO Unit := do
     markUsed := fun _ info => used.modify (·.push info)
     release := fun _ info => releases.modify (·.push info)
   }
+  let some tuner ← Temporal.Worker.SlotSupplier.fixedSizeTuner 1 1 1 1
+    | fail "could not allocate the Activity test tuner"
+  let tuner := { tuner with activity := supplier }
   let exact := {
     activityTask with
     task_token := ByteArray.mk #[0x91, 0x00, 0xfe, 0x92]
@@ -5517,8 +5522,14 @@ private def testOrdinaryAbsentActivityInputIsCanonicalized : IO Unit := do
         "ordinary low-level handler observed nonempty zero arguments"
       pure (.ok (.completed (some {})))
   }
+  match ← (runtime service lowLevelHandlers {} 1
+      (activitySlotSupplier := some supplier) (tuner := some tuner)).start with
+  | .ok owner =>
+      discard <| owner.close
+      fail "Worker accepted a tuner together with an individual supplier"
+  | .error _ => pure ()
   let owner ← match ← (runtime service lowLevelHandlers {} 1
-      (activitySlotSupplier := some supplier)).start with
+      (tuner := some tuner)).start with
     | .ok owner => pure owner
     | .error error =>
         fail s!"ordinary zero-argument Activity worker failed to start: {repr error}"

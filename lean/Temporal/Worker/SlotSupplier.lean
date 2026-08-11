@@ -60,6 +60,17 @@ structure Supplier where
   maximumSlots : Option Nat := none
   private callbacks : Callbacks
 
+/--
+One coherent admission policy for every kind of work owned by a Worker.
+Each supplier retains independent permit ownership while the tuner makes the
+four required policies impossible to omit accidentally.
+-/
+structure Tuner where
+  workflow : Supplier
+  activity : Supplier
+  localActivity : Supplier
+  nexus : Supplier
+
 namespace Lease
 
 private def create (callbacks : Callbacks) (permit : Permit) : IO Lease := do
@@ -167,6 +178,16 @@ def fixed (capacity : Nat) : IO (Option Supplier) := do
       oldWake.cancel
   }
   pure (some (Supplier.custom "Fixed" callbacks (some capacity)))
+
+/-- Build a tuner whose four work kinds use independently bounded suppliers. -/
+def fixedSizeTuner
+    (workflowSlots activitySlots localActivitySlots nexusSlots : Nat) :
+    IO (Option Tuner) := do
+  let some workflow ← fixed workflowSlots | return none
+  let some activity ← fixed activitySlots | return none
+  let some localActivity ← fixed localActivitySlots | return none
+  let some nexus ← fixed nexusSlots | return none
+  pure (some { workflow, activity, localActivity, nexus })
 
 structure ResourceOptions where
   minimumSlots : Nat
