@@ -1739,7 +1739,6 @@ structure Options where
 private def positiveCanonicalDuration (duration : Duration) : Bool :=
   duration.seconds >= 0 && duration.seconds <= 315_576_000_000 &&
     duration.nanos >= 0 && duration.nanos < 1_000_000_000 &&
-    (duration.seconds < 315_576_000_000 || duration.nanos == 0) &&
     (duration.seconds > 0 || duration.nanos > 0)
 
 private def invalidOptions (detail : String) : StatefulWorkflow Shared α :=

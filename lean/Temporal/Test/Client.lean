@@ -793,9 +793,11 @@ private def testWorkflowPayloadCodecs : IO Unit := do
 private def testConfiguredWorkflowOptions : IO Unit := do
   let h ← harness [started "run-configured" "workflow-configured",
     started "run-delayed" "workflow-delayed",
-    started "run-retry-defaults" "workflow-retry-defaults"]
+    started "run-retry-defaults" "workflow-retry-defaults",
+    started "run-long-retry-default" "workflow-long-retry-default"]
   let ids ← generator
-    ["configured-request", "delayed-request", "retry-defaults-request"]
+    ["configured-request", "delayed-request", "retry-defaults-request",
+      "long-retry-default-request"]
   let sleeps ← IO.mkRef 0
   let client ← makeClient h ids (effects sleeps)
   let input : LaunchInput := { name := "configured", count := 8 }
@@ -818,9 +820,19 @@ private def testConfiguredWorkflowOptions : IO Unit := do
   | .ok (.confirmed _) => pure ()
   | .ok (.uncertain _) => fail "normalized RetryPolicy Start became uncertain"
   | .error error => fail s!"normalized RetryPolicy Start failed: {repr error}"
+  match ← client.startWorkflow workflow input {
+      workflowId := "workflow-long-retry-default"
+      retryPolicy := some {
+        initial_interval := some (duration 6_311_520_000)
+        maximum_attempts := 1
+      }
+    } with
+  | .ok (.confirmed _) => pure ()
+  | .ok (.uncertain _) => fail "long RetryPolicy Start became uncertain"
+  | .error error => fail s!"long RetryPolicy Start failed: {repr error}"
 
   let requests := (← h.captured.get).starts
-  expect (requests.size == 3)
+  expect (requests.size == 4)
     "configured Workflow options issued the wrong Start count"
   let request := requests[0]!
   expect (durationValue request.workflow_execution_timeout == some (60, 1) &&
@@ -923,7 +935,14 @@ private def testConfiguredWorkflowOptions : IO Unit := do
       normalizedRetry.backoff_coefficient == 2.0 &&
       normalizedRetry.maximum_attempts == 1)
     "RetryPolicy defaults were not frozen before exact Start"
-  expect ((← ids.calls.get) == 3 && (← sleeps.get) == 0)
+  let some longRetry := requests[3]!.retry_policy
+    | fail "long RetryPolicy default normalization omitted the policy"
+  expect (durationValue longRetry.initial_interval ==
+        some (6_311_520_000, 0) &&
+      durationValue longRetry.maximum_interval ==
+        some (315_576_000_000, 0))
+    "long RetryPolicy default maximum used a noncanonical duration cap"
+  expect ((← ids.calls.get) == 4 && (← sleeps.get) == 0)
     "configured Starts changed request-ID or retry effects"
 
 private def testSignalWithStartConstructionAndConfirmation : IO Unit := do
@@ -1183,6 +1202,17 @@ private def testValidationBeforeEffects : IO Unit := do
   | .ok () => pure ()
   | .error error =>
       fail s!"unlimited Workflow retry policy was rejected: {repr error}"
+  for timeout in #[
+      duration 3_153_600_001,
+      duration 3_153_600_000 1,
+      duration 315_576_000_000 999_999_999] do
+    match (WorkflowOptions.validate {
+        workflowId := "workflow-1"
+        workflowExecutionTimeout := some timeout
+      }) with
+    | .ok () => pure ()
+    | .error error =>
+        fail s!"canonical long Workflow duration was rejected: {repr error}"
 
   let invalidOptions : Array WorkflowOptions := #[
     { workflowId := "workflow-1"
@@ -1190,9 +1220,7 @@ private def testValidationBeforeEffects : IO Unit := do
     { workflowId := "workflow-1"
       workflowExecutionTimeout := some (duration 0) },
     { workflowId := "workflow-1"
-      workflowExecutionTimeout := some (duration 3_153_600_001) },
-    { workflowId := "workflow-1"
-      workflowExecutionTimeout := some (duration 3_153_600_000 1) },
+      workflowExecutionTimeout := some (duration 315_576_000_001) },
     { workflowId := "workflow-1"
       workflowExecutionTimeout := some (duration 10)
       workflowRunTimeout := some (duration 11) },

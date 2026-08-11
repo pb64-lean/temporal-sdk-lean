@@ -679,6 +679,27 @@ private def testDurationTimerAPI : IO Unit := do
     let _ ← Timer.startFor { seconds := 1, nanos := 1_000_000_000 }
     Workflow.quiesce
 
+  let maximumRegistration : Registered Unit Unit := {
+    inputCodec := unitCodec
+    resultCodec := unitCodec
+    workflow := fun _ => do
+      let _ ← Timer.startFor {
+        seconds := 315_576_000_000, nanos := 999_999_999
+      }
+      Workflow.quiesce
+  }
+  let maximum ← getOk "canonical maximum Timer duration failed" <|
+    Engine.run "payments" maximumRegistration.frontend firstTask
+  let some maximumIntent := maximum.completion.intents[0]?
+    | fail "canonical maximum Timer duration omitted its command"
+  match maximumIntent with
+  | .startTimer attributes =>
+      expect (attributes.start_to_fire_timeout.map
+          (fun timeout => (timeout.seconds, timeout.nanos)) ==
+        some (315_576_000_000, 999_999_999))
+        "canonical maximum Timer duration changed"
+  | _ => fail "canonical maximum Timer duration omitted its command"
+
 private def metadataTimerWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← Timer.startForWithOptions { seconds := 4 }
     { summary := "wait for settlement" } .detached

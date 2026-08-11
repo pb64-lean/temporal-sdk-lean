@@ -681,12 +681,11 @@ private def retainedStartMapPayload
 namespace WorkflowOptions
 
 private def maximumDurationSeconds : Int64 :=
-  3_153_600_000
+  315_576_000_000
 
 private def canonicalDuration (duration : Duration) : Bool :=
   duration.seconds >= 0 && duration.seconds <= maximumDurationSeconds &&
-    duration.nanos >= 0 && duration.nanos < 1_000_000_000 &&
-    (duration.seconds < maximumDurationSeconds || duration.nanos == 0)
+    duration.nanos >= 0 && duration.nanos < 1_000_000_000
 
 private def positiveDuration (duration : Duration) : Bool :=
   canonicalDuration duration &&
@@ -1478,7 +1477,7 @@ private def requestTaskTimeout (options : WorkflowOptions) : Duration :=
 
 private def hundredfoldCapped (duration : Duration) : Duration :=
   let nanosPerSecond : Nat := 1_000_000_000
-  let maximumSeconds : Nat := 3_153_600_000
+  let maximumSeconds : Nat := 315_576_000_000
   let totalNanos :=
     duration.seconds.toInt.toNat * nanosPerSecond +
       duration.nanos.toInt.toNat
