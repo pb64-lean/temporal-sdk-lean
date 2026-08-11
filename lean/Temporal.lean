@@ -20,6 +20,7 @@ import Temporal.Proto.Wire
 import Temporal.Proto.WorkerWire
 import Temporal.Payloads
 import Temporal.PayloadCodec
+import Temporal.ProtoPayloadVisitor
 import Temporal.SearchAttributes
 import Temporal.Telemetry
 import Temporal.Telemetry.Prometheus

@@ -96,6 +96,17 @@ lean_library(
 )
 
 lean_library(
+    name = "proto_payload_visitor",
+    srcs = ["ProtoPayloadVisitor.lean"],
+    deps = [
+        ":payloads",
+        "@grpc_lean_protobuf//:protobuf",
+        "@rules_lean_grpc//:grpc_lean",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "memo",
     srcs = ["Memo.lean"],
     deps = [
