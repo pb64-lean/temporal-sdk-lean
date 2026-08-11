@@ -27,12 +27,18 @@ abbrev Payloads := _root_.temporal.api.common.v1.Payloads
 structure StartContext where
   envelope : Request
   request : StartRequest
+  temporalNamespace : String := ""
+  taskQueue : String := ""
+  workerIdentity : String := ""
   /-- Worker shutdown signal when dispatched by the owned runtime. -/
   shutdown : Option Temporal.Cancellation := none
 
 structure CancelContext where
   envelope : Request
   request : CancelRequest
+  temporalNamespace : String := ""
+  taskQueue : String := ""
+  workerIdentity : String := ""
   /-- Worker shutdown signal when dispatched by the owned runtime. -/
   shutdown : Option Temporal.Cancellation := none
 
@@ -177,14 +183,23 @@ inductive DispatchError where
 /-- Route one canonical request and construct its correlated response variant. -/
 def dispatch
     (registry : Registry) (request : Request)
-    (shutdown : Option Temporal.Cancellation := none) :
+    (shutdown : Option Temporal.Cancellation := none)
+    (temporalNamespace : String := "") (taskQueue : String := "")
+    (workerIdentity : String := "") :
     IO (Except DispatchError Response) := do
   match request.variant with
   | none => pure (.error .missingVariant)
   | some (.start_operation start) =>
       let some handler := registry.find? start.service start.operation
         | return .error (.unregistered start.service start.operation)
-      match ← handler.start { envelope := request, request := start, shutdown } with
+      match ← handler.start {
+          envelope := request
+          request := start
+          temporalNamespace
+          taskQueue
+          workerIdentity
+          shutdown
+        } with
       | .ok response => pure (.ok {
           variant := some (.start_operation response)
         })
@@ -194,7 +209,14 @@ def dispatch
         | return .error (.unregistered cancel.service cancel.operation)
       let some cancelHandler := handler.cancel?
         | return .error (.cancellationUnsupported cancel.service cancel.operation)
-      match ← cancelHandler { envelope := request, request := cancel, shutdown } with
+      match ← cancelHandler {
+          envelope := request
+          request := cancel
+          temporalNamespace
+          taskQueue
+          workerIdentity
+          shutdown
+        } with
       | .ok response => pure (.ok {
           variant := some (.cancel_operation response)
         })

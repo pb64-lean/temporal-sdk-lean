@@ -29,7 +29,10 @@ private def handler (starts cancels : IO.Ref Nat) : Handler := {
   start := fun context => do
     starts.modify (· + 1)
     if context.envelope.endpoint != "endpoint-a" ||
-        context.request.request_id != "request-a" then
+        context.request.request_id != "request-a" ||
+        context.temporalNamespace != "default" ||
+        context.taskQueue != "nexus-queue" ||
+        context.workerIdentity != "worker-a" then
       return .error { «message» := "lost start envelope" }
     pure (.ok {
       variant := some (.async_success {
@@ -38,7 +41,10 @@ private def handler (starts cancels : IO.Ref Nat) : Handler := {
     })
   cancel? := some fun context => do
     cancels.modify (· + 1)
-    if context.request.operation_token != "operation-token" then
+    if context.request.operation_token != "operation-token" ||
+        context.temporalNamespace != "default" ||
+        context.taskQueue != "nexus-queue" ||
+        context.workerIdentity != "worker-a" then
       return .error { «message» := "lost cancellation token" }
     pure (.ok {})
 }
@@ -61,7 +67,8 @@ private def testDispatch : IO Unit := do
       operation := "charge"
       request_id := "request-a"
     })
-  }
+  } (temporalNamespace := "default") (taskQueue := "nexus-queue")
+    (workerIdentity := "worker-a")
   match startResult with
   | .ok response => match response.variant with
     | some (.start_operation start) => match start.variant with
@@ -78,7 +85,8 @@ private def testDispatch : IO Unit := do
       operation := "charge"
       operation_token := "operation-token"
     })
-  }
+  } (temporalNamespace := "default") (taskQueue := "nexus-queue")
+    (workerIdentity := "worker-a")
   match cancelResult with
   | .ok response => match response.variant with
     | some (.cancel_operation _) => pure ()

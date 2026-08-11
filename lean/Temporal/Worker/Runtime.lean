@@ -4696,6 +4696,7 @@ private partial def nexusLoop
             let dispatched ← try
               Temporal.Worker.Nexus.dispatch registry request
                 (some signals.shutdown)
+                runtime.temporalNamespace runtime.taskQueue runtime.identity
             catch _ =>
               pure (.error (.handlerFailure (nexusHandlerFailure "internal"
                 "Nexus handler threw unexpectedly"
