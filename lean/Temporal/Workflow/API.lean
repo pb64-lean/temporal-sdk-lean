@@ -168,6 +168,8 @@ inductive Program (Shared : Type := Unit) where
         Scheduler.FiberExit ResultEnvelope → Program Shared)
   | allocateCancellationScope (resume : Nat → Program Shared)
   | currentUpdateInfo (resume : Option Scheduler.UpdateInfo → Program Shared)
+  | currentDetails (resume : String → Program Shared)
+  | setCurrentDetails (details : String) (next : Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -510,6 +512,8 @@ def statefulDriver
         .waitFirstPromise promiseIds resume
     | .allocateCancellationScope resume => .allocateCancellationScope resume
     | .currentUpdateInfo resume => .currentUpdateInfo resume
+    | .currentDetails resume => .currentDetails resume
+    | .setCurrentDetails details next => .setCurrentDetails details next
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -661,6 +665,14 @@ handler or any child fiber it spawns. Ordinary Workflow code returns `none`.
 -/
 def currentUpdateInfo : StatefulWorkflow Shared (Option UpdateInfo) :=
   ⟨fun next => .currentUpdateInfo next⟩
+
+/-- Return the latest UI details set by this Workflow, or the empty string. -/
+def currentDetails : StatefulWorkflow Shared String :=
+  ⟨fun next => .currentDetails next⟩
+
+/-- Replace the long-form UI details exposed by Workflow metadata queries. -/
+def setCurrentDetails (details : String) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .setCurrentDetails details (next ())⟩
 
 def yieldNow : StatefulWorkflow Shared Unit :=
   ⟨fun next => .yieldNow (next ())⟩
@@ -3714,6 +3726,8 @@ structure StatefulRegistered (Input Shared Result : Type) where
   payloadCodecs : _root_.Temporal.PayloadCodec.Chain := .empty
   interceptors : Array Interceptor := #[]
   workflow : Input → StatefulWorkflowStart Shared Result
+  /-- Named handler descriptions exposed by the reserved metadata Query. -/
+  metadata : Deterministic.WorkflowMetadataDefinition := {}
   /-- Optional start-aware entry point for replay-safe Header extraction. -/
   workflowWithStart? : Option
     (Activation.WorkflowStart → Input → StatefulWorkflowStart Shared Result) := none
@@ -3741,6 +3755,8 @@ structure Registered (Input Result : Type) where
   payloadCodecs : _root_.Temporal.PayloadCodec.Chain := .empty
   interceptors : Array Interceptor := #[]
   workflow : Input → Workflow Result
+  /-- Named handler descriptions exposed by the reserved metadata Query. -/
+  metadata : Deterministic.WorkflowMetadataDefinition := {}
   /-- Optional start-aware entry point for replay-safe Header extraction. -/
   workflowWithStart? : Option
     (Activation.WorkflowStart → Input → Workflow Result) := none
@@ -3777,6 +3793,7 @@ def definition
     (registered : Registered Input Result) :
     Deterministic.Definition
       Internal.Program Internal.ResultEnvelope RegistrationError := {
+  metadata := registered.metadata
   start := fun start => do
     let start ← Interceptor.interceptStart registered.interceptors start
       |>.mapError RegistrationError.interceptor
@@ -3984,6 +4001,7 @@ def definition
     Deterministic.StatefulDefinition
       (Internal.StatefulProgram Shared) Internal.ResultEnvelope Shared
       RegistrationError := {
+  metadata := registered.metadata
   start := fun start => do
     let start ← Interceptor.interceptStart registered.interceptors start
       |>.mapError RegistrationError.interceptor

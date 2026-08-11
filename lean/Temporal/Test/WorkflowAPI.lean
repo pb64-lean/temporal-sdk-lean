@@ -2840,6 +2840,102 @@ private def decodedQuery
       | .error error => fail s!"{detail}: query result was invalid: {repr error}"
   | .failed failure => fail s!"{detail}: query failed: {failure.«message»}"
 
+private def workflowMetadataRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    Workflow.setCurrentDetails "Waiting for settlement approval"
+    let details ← Workflow.currentDetails
+    unless details == "Waiting for settlement approval" do
+      Workflow.failMessage "current Workflow details were not retained"
+    Workflow.quiesce
+  metadata := {
+    query_definitions := #[
+      { name := "status", description := "Current settlement status" }
+    ]
+    signal_definitions := #[
+      { name := "approve", description := "Approve settlement" }
+    ]
+    update_definitions := #[
+      { name := "revise", description := "Revise settlement" }
+    ]
+  }
+}
+
+private def workflowMetadataActivation : IO Activation.WorkflowActivation := do
+  let some startEventId := Activation.EventId.ofInt64? 1
+    | fail "valid Workflow metadata start Event ID was rejected"
+  let some taskEventId := Activation.EventId.ofInt64? 3
+    | fail "valid Workflow metadata task Event ID was rejected"
+  let some timestamp := Activation.WorkflowTimestamp.ofParts?
+      1_700_000_125 456
+    | fail "valid Workflow metadata timestamp was rejected"
+  let jobs : Array Activation.Job := #[
+    {
+      sourceEventId := some startEventId
+      variant := .startWorkflow {
+        arguments := some (unitCodec.encode ())
+        originalExecutionRunId := "run-1"
+        firstExecutionRunId := "run-1"
+        attempt := 1
+      }
+    },
+    {
+      sourceEventId := none
+      variant := .queryWorkflow {
+        id := .request "metadata-query"
+        name := "__temporal_workflow_metadata"
+      }
+    }
+  ]
+  let metadata : Activation.Metadata := {
+    temporalNamespace := "payments"
+    workflowId := "workflow-1"
+    runId := "run-1"
+    workflowType := "SettlementWorkflow"
+    workflowTaskStartedEventId := some taskEventId
+    timestamp
+    replaying := false
+    historyLength := 3
+  }
+  let some activation := Activation.WorkflowActivation.create? metadata jobs
+    | fail "Workflow metadata activation was rejected"
+  pure activation
+
+private def testWorkflowMetadataQuery : IO Unit := do
+  let activation ← workflowMetadataActivation
+  let frontend := workflowMetadataRegistration.frontend
+  let turn ← match frontend.activate frontend.initial Machine.Store.empty
+      activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"Workflow metadata query failed: {repr error}"
+  let some result := turn.queryResults[0]?
+    | fail "Workflow metadata query result was missing"
+  let payloads ← match result.outcome with
+    | .answered payloads => pure payloads
+    | .failed failure =>
+        fail s!"Workflow metadata query failed: {failure.«message»}"
+  let some payload := payloads.payloads[0]?
+    | fail "Workflow metadata query payload was missing"
+  expect (payload.metadata.get? "encoding" ==
+      some "binary/protobuf".toUTF8)
+    "Workflow metadata query used the wrong payload encoding"
+  let decoded ← match _root_.temporal.api.sdk.v1.WorkflowMetadata.decode
+      payload.data with
+    | .ok decoded => pure decoded
+    | .error error => fail s!"Workflow metadata payload was invalid: {repr error}"
+  let some definition := decoded.definition
+    | fail "Workflow metadata omitted its definition"
+  expect (definition.type == "SettlementWorkflow" &&
+      decoded.current_details == "Waiting for settlement approval" &&
+      definition.query_definitions.map (·.name) ==
+        #["__temporal_workflow_metadata", "status"] &&
+      definition.query_definitions[1]!.description ==
+        "Current settlement status" &&
+      definition.signal_definitions.map (·.name) == #["approve"] &&
+      definition.update_definitions.map (·.name) == #["revise"])
+    s!"Workflow metadata changed its type, details, descriptions, or ordering: type={definition.type}, details={decoded.current_details}, queries={repr (definition.query_definitions.map (·.name))}, signals={repr (definition.signal_definitions.map (·.name))}, updates={repr (definition.update_definitions.map (·.name))}"
+
 private def completedUpdateValue
     (turn : Engine.FrontendTurn CounterFrontendState)
     (detail : String) : IO String := do
@@ -7859,6 +7955,7 @@ def runTests : IO Unit := do
   testUpdateSignalEventOrdering
   testWorkflowStateAwait
   testWorkflowStateAwaitFor
+  testWorkflowMetadataQuery
   testStatefulSignalUpdateAndQuery
   testStatefulNonStickyReplay
   testStatefulAsyncUpdateAcrossSuspension

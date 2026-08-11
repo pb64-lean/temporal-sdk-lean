@@ -138,6 +138,7 @@ proto_library(
         "temporal/api/sdk/v1/task_complete_metadata.proto",
         "temporal/api/sdk/v1/user_metadata.proto",
         "temporal/api/sdk/v1/worker_config.proto",
+        "temporal/api/sdk/v1/workflow_metadata.proto",
     ],
     deps = [":common_v1_proto"],
     strip_import_prefix = "/",

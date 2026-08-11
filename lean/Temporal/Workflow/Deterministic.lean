@@ -2,6 +2,7 @@ import Temporal.Workflow.Action
 import Temporal.Workflow.Engine
 import Temporal.Workflow.Scheduler
 import Temporal.Payloads
+import Temporal.Api.Sdk.V1.workflow_metadata
 
 /-!
 # Deterministic Workflow frontend adapter
@@ -21,6 +22,10 @@ bound prevents an action/resolution cycle from monopolizing a Workflow Task.
 namespace Temporal.Workflow.Deterministic
 
 open Temporal.Workflow
+
+/-- Canonical generated handler metadata exposed by the reserved metadata Query. -/
+abbrev WorkflowMetadataDefinition :=
+  _root_.temporal.api.sdk.v1.WorkflowDefinition
 
 /-- Terminal result of a synchronous Workflow Update handler. -/
 inductive UpdateHandlerResult where
@@ -150,6 +155,7 @@ structure Definition (Program Result DefinitionError : Type) where
     (Activation.WorkflowActivation →
       Scheduler.Driver Program Action.Action Result) := none
   terminal : Result → Except DefinitionError Command.Intent
+  metadata : WorkflowMetadataDefinition := {}
   query : Option
     (Scheduler.Scheduler Program Result → Activation.WorkflowQuery →
       Except DefinitionError Activation.QueryOutcome) := none
@@ -194,6 +200,7 @@ structure StatefulDefinition
     (Activation.WorkflowActivation →
       Scheduler.StatefulDriver Program Action.Action Result Shared) := none
   terminal : Result → Except DefinitionError Command.Intent
+  metadata : WorkflowMetadataDefinition := {}
   query : Option
     (Scheduler.Scheduler Program Result → Shared → Activation.WorkflowQuery →
       Except DefinitionError Activation.QueryOutcome) := none
@@ -351,28 +358,70 @@ private def settle
   settleLoop definition driver definition.maxLocalTurns
     definition.maxLocalTurns scheduler shared store
 
+private def sortedInteractionDefinitions
+    (definitions : Array
+      _root_.temporal.api.sdk.v1.WorkflowInteractionDefinition) :
+    Array _root_.temporal.api.sdk.v1.WorkflowInteractionDefinition :=
+  (definitions.toList.mergeSort fun left right => left.name < right.name).toArray
+
+private def metadataQueryOutcome
+    (definition : WorkflowMetadataDefinition)
+    (scheduler : Scheduler.Scheduler Program Result)
+    (workflowType : String) : Activation.QueryOutcome :=
+  let reserved : _root_.temporal.api.sdk.v1.WorkflowInteractionDefinition := {
+    name := "__temporal_workflow_metadata"
+    description := "Metadata about the workflow"
+  }
+  let metadata : _root_.temporal.api.sdk.v1.WorkflowMetadata := {
+    definition := some {
+      type := workflowType
+      query_definitions := sortedInteractionDefinitions
+        ((definition.query_definitions.filter
+          (·.name != "__temporal_workflow_metadata")).push reserved)
+      signal_definitions := sortedInteractionDefinitions
+        definition.signal_definitions
+      update_definitions := sortedInteractionDefinitions
+        definition.update_definitions
+    }
+    current_details := scheduler.currentDetails
+  }
+  match _root_.temporal.api.sdk.v1.WorkflowMetadata.encode metadata with
+  | .ok data => .answered {
+      payloads := #[{
+        metadata := ({} : Std.HashMap String ByteArray).insert
+          "encoding" "binary/protobuf".toUTF8
+        data
+      }]
+    }
+  | .error _ => .failed <| Payloads.failureOf
+      "Workflow metadata protobuf encoding failed"
+
 private def answerQuery
     (definition : StatefulDefinition Program Result Shared DefinitionError)
     (scheduler : Scheduler.Scheduler Program Result)
     (shared : Shared)
+    (workflowType : String)
     (query : Activation.WorkflowQuery) :
     Except (Error DefinitionError) Activation.QueryResult := do
-  let outcome := match definition.query with
-    | none => Activation.QueryOutcome.failed <|
-        Payloads.failureOf s!"No Workflow query handler is registered for '{query.name}'"
-    | some handler =>
-        match handler scheduler shared query with
-        | .ok outcome => outcome
-        | .error error => .failed (definition.queryFailure error)
+  let outcome := if query.name == "__temporal_workflow_metadata" then
+      metadataQueryOutcome definition.metadata scheduler workflowType
+    else match definition.query with
+      | none => Activation.QueryOutcome.failed <|
+          Payloads.failureOf s!"No Workflow query handler is registered for '{query.name}'"
+      | some handler =>
+          match handler scheduler shared query with
+          | .ok outcome => outcome
+          | .error error => .failed (definition.queryFailure error)
   pure { id := query.id, outcome }
 
 private def answerQueries
     (definition : StatefulDefinition Program Result Shared DefinitionError)
     (scheduler : Scheduler.Scheduler Program Result)
     (shared : Shared)
+    (workflowType : String)
     (queries : Array Activation.WorkflowQuery) :
     Except (Error DefinitionError) (Array Activation.QueryResult) :=
-  queries.mapM (answerQuery definition scheduler shared)
+  queries.mapM (answerQuery definition scheduler shared workflowType)
 
 private structure SynchronousUpdateAnswer (Shared : Type) where
   shared : Shared
@@ -787,6 +836,7 @@ private def activate
     let some shared := state.shared
       | throw .inconsistentWorkflowState
     let queryResults ← answerQueries definition scheduler shared
+      activation.metadata.workflowType
       classified.queries
     return {
       state
@@ -838,6 +888,7 @@ private def activate
         expectedMutableSideEffectEnd
         settled.scheduler.nextMutableSideEffectMarkerSequence)
   let queryResults ← answerQueries definition settled.scheduler settled.shared
+    activation.metadata.workflowType
     classified.queries
   let (store, terminalSelected) ← selectTerminal definition
     state.terminalSelected settled.store settled.outcome
@@ -942,6 +993,7 @@ private def AsyncSignalDefinition.toStateful
 def Definition.toStateful
     (definition : Definition Program Result DefinitionError) :
     StatefulDefinition Program Result Unit DefinitionError := {
+  metadata := definition.metadata
   start := fun start => do
     pure { program := ← definition.start start, shared := () }
   driver := definition.driver.toStateful

@@ -326,6 +326,8 @@ inductive StatefulStep (Program Action Result Shared : Type) where
       (resume : PromiseId → FiberExit Result → Program)
   | allocateCancellationScope (resume : Nat → Program)
   | currentUpdateInfo (resume : Option UpdateInfo → Program)
+  | currentDetails (resume : String → Program)
+  | setCurrentDetails (details : String) (next : Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -465,6 +467,8 @@ inductive Step (Program Action Result : Type) where
       (resume : PromiseId → FiberExit Result → Program)
   | allocateCancellationScope (resume : Nat → Program)
   | currentUpdateInfo (resume : Option UpdateInfo → Program)
+  | currentDetails (resume : String → Program)
+  | setCurrentDetails (details : String) (next : Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -582,6 +586,8 @@ def toStateful
   | .waitFirstPromise promiseIds resume => .waitFirstPromise promiseIds resume
   | .allocateCancellationScope resume => .allocateCancellationScope resume
   | .currentUpdateInfo resume => .currentUpdateInfo resume
+  | .currentDetails resume => .currentDetails resume
+  | .setCurrentDetails details next => .setCurrentDetails details next
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -668,6 +674,8 @@ def toStateless :
   | .waitFirstPromise promiseIds resume => .waitFirstPromise promiseIds resume
   | .allocateCancellationScope resume => .allocateCancellationScope resume
   | .currentUpdateInfo resume => .currentUpdateInfo resume
+  | .currentDetails resume => .currentDetails resume
+  | .setCurrentDetails details next => .setCurrentDetails details next
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -1030,6 +1038,7 @@ structure Scheduler (Program Result : Type) where
   joinedFibers : List FiberId
   retainedFibers : List RetainedFiber
   updateContexts : List (FiberId × UpdateInfo)
+  currentDetailsValue : String
   retainedRoots : List FiberId
   retainedRootExits : List (RetainedFiberExit Result)
   retainedExits : List (RetainedFiberExit Result)
@@ -1098,6 +1107,7 @@ def create
     joinedFibers := []
     retainedFibers := []
     updateContexts := []
+    currentDetailsValue := ""
     retainedRoots := []
     retainedRootExits := []
     retainedExits := []
@@ -1122,6 +1132,10 @@ def signalBufferCount (scheduler : Scheduler Program Result) : Nat :=
 
 def operationWaitCount (scheduler : Scheduler Program Result) : Nat :=
   scheduler.operationWaiters.length
+
+/-- Current non-durable UI details retained in deterministic Workflow state. -/
+def currentDetails (scheduler : Scheduler Program Result) : String :=
+  scheduler.currentDetailsValue
 
 /-- Number of fibers parked on deterministic typed-state predicates. -/
 def conditionWaitCount (scheduler : Scheduler Program Result) : Nat :=
@@ -2794,6 +2808,14 @@ private def applyStatefulStep
         (fun context => context.1 == fiber.id)).map (·.2)
       pure (enqueue scheduler { fiber with program := resume updateInfo? },
         shared, actions)
+  | .currentDetails resume =>
+      pure (enqueue scheduler {
+        fiber with program := resume scheduler.currentDetailsValue
+      }, shared, actions)
+  | .setCurrentDetails details next =>
+      pure (enqueue { scheduler with currentDetailsValue := details } {
+        fiber with program := next
+      }, shared, actions)
   | .allocateMutex resume =>
       let mutexId : MutexId := { value := scheduler.nextMutexValue }
       let scheduler := {

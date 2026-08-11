@@ -363,6 +363,7 @@ lean_library(
         ":workflow_action",
         ":workflow_engine",
         "//lean/Temporal:payloads",
+        "//lean/Temporal/Proto:sdk_v1_lean_proto",
     ],
     strip_module_prefix = "lean",
 )
