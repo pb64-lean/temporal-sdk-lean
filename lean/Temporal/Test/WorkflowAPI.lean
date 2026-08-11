@@ -3034,6 +3034,73 @@ private def testPreviousRunAccessors : IO Unit := do
       fail s!"malformed previous-run data changed classification: {repr error}"
   | .ok _ => fail "malformed previous-run data was accepted"
 
+private def unhandledSignalsRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    unless (← Workflow.unhandledSignalNames) == #["alpha", "beta"] do
+      Workflow.failMessage "initial unhandled Signal names changed"
+    let _ ← Workflow.waitSignal "alpha"
+    unless (← Workflow.unhandledSignalNames) == #["alpha", "beta"] do
+      Workflow.failMessage "Signal inspection consumed or reordered a Signal"
+    let _ ← Workflow.waitSignal "alpha"
+    unless (← Workflow.unhandledSignalNames) == #["beta"] do
+      Workflow.failMessage "consumed Signal name remained unhandled"
+    let _ ← Workflow.waitSignal "beta"
+    unless (← Workflow.unhandledSignalNames).isEmpty do
+      Workflow.failMessage "drained Signals remained unhandled"
+}
+
+private def testUnhandledSignalNames : IO Unit := do
+  let some startEventId := Activation.EventId.ofInt64? 1
+    | fail "valid unhandled-Signal start Event ID was rejected"
+  let some alphaOneEventId := Activation.EventId.ofInt64? 2
+    | fail "valid first Signal Event ID was rejected"
+  let some alphaTwoEventId := Activation.EventId.ofInt64? 3
+    | fail "valid second Signal Event ID was rejected"
+  let some betaEventId := Activation.EventId.ofInt64? 4
+    | fail "valid third Signal Event ID was rejected"
+  let some taskEventId := Activation.EventId.ofInt64? 5
+    | fail "valid unhandled-Signal task Event ID was rejected"
+  let some timestamp := Activation.WorkflowTimestamp.ofParts?
+      1_700_000_126 123
+    | fail "valid unhandled-Signal timestamp was rejected"
+  let jobs : Array Activation.Job := #[
+    {
+      sourceEventId := some startEventId
+      variant := .startWorkflow {
+        arguments := some (unitCodec.encode ())
+        originalExecutionRunId := "run-1"
+        firstExecutionRunId := "run-1"
+        attempt := 1
+      }
+    },
+    { sourceEventId := some alphaOneEventId
+      variant := .signalWorkflow { name := "alpha", identity := "one" } },
+    { sourceEventId := some alphaTwoEventId
+      variant := .signalWorkflow { name := "alpha", identity := "two" } },
+    { sourceEventId := some betaEventId
+      variant := .signalWorkflow { name := "beta", identity := "three" } }
+  ]
+  let metadata : Activation.Metadata := {
+    temporalNamespace := "payments"
+    workflowId := "workflow-1"
+    runId := "run-1"
+    workflowType := "UnhandledSignalsWorkflow"
+    workflowTaskStartedEventId := some taskEventId
+    timestamp
+    replaying := false
+    historyLength := 5
+  }
+  let some activation := Activation.WorkflowActivation.create? metadata jobs
+    | fail "unhandled-Signal activation was rejected"
+  let frontend := unhandledSignalsRegistration.frontend
+  match frontend.activate frontend.initial Machine.Store.empty activation with
+  | .ok turn =>
+      expect turn.state.terminalSelected
+        "unhandled Signal inspection changed Workflow completion"
+  | .error error => fail s!"unhandled Signal inspection failed: {repr error}"
+
 private def completedUpdateValue
     (turn : Engine.FrontendTurn CounterFrontendState)
     (detail : String) : IO String := do
@@ -8055,6 +8122,7 @@ def runTests : IO Unit := do
   testWorkflowStateAwaitFor
   testWorkflowMetadataQuery
   testPreviousRunAccessors
+  testUnhandledSignalNames
   testStatefulSignalUpdateAndQuery
   testStatefulNonStickyReplay
   testStatefulAsyncUpdateAcrossSuspension

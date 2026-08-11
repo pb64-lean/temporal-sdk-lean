@@ -173,6 +173,7 @@ inductive Program (Shared : Type := Unit) where
   | lastCompletionResult
       (resume : Option Activation.Payloads → Program Shared)
   | lastError (resume : Option Activation.Failure → Program Shared)
+  | unhandledSignalNames (resume : Array String → Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -519,6 +520,7 @@ def statefulDriver
     | .setCurrentDetails details next => .setCurrentDetails details next
     | .lastCompletionResult resume => .lastCompletionResult resume
     | .lastError resume => .lastError resume
+    | .unhandledSignalNames resume => .unhandledSignalNames resume
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -700,6 +702,10 @@ def getLastCompletionResult
 /-- Failure of the immediately preceding cron or scheduled run, if any. -/
 def getLastError : StatefulWorkflow Shared (Option Activation.Failure) :=
   ⟨fun next => .lastError next⟩
+
+/-- Unique names of currently buffered, unconsumed Workflow Signals. -/
+def unhandledSignalNames : StatefulWorkflow Shared (Array String) :=
+  ⟨fun next => .unhandledSignalNames next⟩
 
 def yieldNow : StatefulWorkflow Shared Unit :=
   ⟨fun next => .yieldNow (next ())⟩

@@ -331,6 +331,7 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | lastCompletionResult
       (resume : Option Activation.Payloads → Program)
   | lastError (resume : Option Activation.Failure → Program)
+  | unhandledSignalNames (resume : Array String → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -475,6 +476,7 @@ inductive Step (Program Action Result : Type) where
   | lastCompletionResult
       (resume : Option Activation.Payloads → Program)
   | lastError (resume : Option Activation.Failure → Program)
+  | unhandledSignalNames (resume : Array String → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -596,6 +598,7 @@ def toStateful
   | .setCurrentDetails details next => .setCurrentDetails details next
   | .lastCompletionResult resume => .lastCompletionResult resume
   | .lastError resume => .lastError resume
+  | .unhandledSignalNames resume => .unhandledSignalNames resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -686,6 +689,7 @@ def toStateless :
   | .setCurrentDetails details next => .setCurrentDetails details next
   | .lastCompletionResult resume => .lastCompletionResult resume
   | .lastError resume => .lastError resume
+  | .unhandledSignalNames resume => .unhandledSignalNames resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -2840,6 +2844,10 @@ private def applyStatefulStep
       pure (enqueue scheduler {
         fiber with program := resume scheduler.lastErrorValue
       }, shared, actions)
+  | .unhandledSignalNames resume =>
+      let names := scheduler.signalBuffer.map (·.name) |>.eraseDups |>.toArray
+      pure (enqueue scheduler { fiber with program := resume names }, shared,
+        actions)
   | .allocateMutex resume =>
       let mutexId : MutexId := { value := scheduler.nextMutexValue }
       let scheduler := {
