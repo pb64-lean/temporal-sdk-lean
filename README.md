@@ -68,6 +68,10 @@ and response records remain intact, selected absent values explicitly clear a
 field, and empty or duplicate masks fail before transport. This request also
 has no first-run fence or idempotency key and follows exact/current handle
 routing honestly.
+Workflow handles can also long-poll a configured time-skipping fast-forward on
+the exact result run. The caller owns cancellation; unset results, mismatched
+fast-forward identity, and malformed failure reasons are rejected before the
+outcome is published.
 Client-side asynchronous Activity handles target either one exact Workflow Run
 and Activity ID or the opaque task token transferred from an Activity Worker
 for out-of-band heartbeat, completion, failure, and cancellation reporting.

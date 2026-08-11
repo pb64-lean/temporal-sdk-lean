@@ -3660,6 +3660,40 @@ private def testClusterMetadataMethodsUseCanonicalTransport : IO Unit := do
   expectEq (← calls.get) #["cluster", "system", "search-attributes"]
     "cluster metadata methods did not use canonical RPC bindings"
 
+private def testTimeSkippingPollUsesCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect (method == Temporal.Proto.pollWorkflowExecutionTimeSkippingMethod)
+        "time-skipping Poll used the wrong RPC"
+      expect cancellation.isSome "time-skipping Poll lost caller cancellation"
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes | .error _ => return .error .requestEncoding
+      match _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionTimeSkippingRequest.decode bytes with
+      | .error _ => pure (.error .requestEncoding)
+      | .ok request =>
+          calls.modify (·.push request.fast_forward_id)
+          let response :=
+            _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionTimeSkippingResponse.encode {
+              fast_forward_polling_result :=
+                .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED
+              fast_forward_info := some {
+                fast_forward_id := request.fast_forward_id, has_completed := true }
+            }
+          match response with
+          | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+          | .error _ => pure (.error .responseDecoding)
+  }
+  let cancellation ← Temporal.Cancellation.create
+  expectClientOk "time-skipping Poll transport failed" <|
+    WorkflowClient.pollWorkflowExecutionTimeSkipping client cancellation {
+      «namespace» := "default"
+      workflow_execution := some { workflow_id := "workflow-1", run_id := "run-1" }
+      fast_forward_id := "fast-forward-1"
+    }
+  expectEq (← calls.get) #["fast-forward-1"]
+    "time-skipping Poll changed the canonical request"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3695,6 +3729,7 @@ def run : IO Unit := do
   testWorkerConfigMethodsUseCanonicalTransport
   testWorkerDeploymentManagementMethodsUseCanonicalTransport
   testClusterMetadataMethodsUseCanonicalTransport
+  testTimeSkippingPollUsesCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

@@ -40,6 +40,8 @@ abbrev PostResetOperation := _root_.temporal.api.workflow.v1.PostResetOperation
 abbrev WorkflowExecutionOptions :=
   _root_.temporal.api.workflow.v1.WorkflowExecutionOptions
 abbrev UpdateOptionsResponse := Temporal.WorkflowClient.UpdateOptionsResponse
+abbrev TimeSkippingPollResponse :=
+  Temporal.WorkflowClient.PollWorkflowExecutionTimeSkippingResponse
 
 inductive IdentityField where
   | temporalNamespace
@@ -84,6 +86,7 @@ inductive RequestField where
   | resetReason
   | pauseReason
   | unpauseReason
+  | fastForwardId
 deriving BEq, DecidableEq, Repr
 
 /-- One exact run, refined before it can enter a handle or RPC request. -/
@@ -791,6 +794,24 @@ def delete (handle : Handle Result) : IO (Except Error Unit) := do
       }
     } with
   | .ok () => pure (.ok ())
+  | .error error => pure (.error (.client error))
+
+/-- Long-poll one fast-forward outcome on this handle's exact result run. -/
+def pollTimeSkipping
+    (handle : Handle Result) (cancellation : Temporal.Cancellation)
+    (fastForwardId : String) : IO (Except Error TimeSkippingPollResponse) := do
+  match validateRequestText .fastForwardId fastForwardId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match ← handle.service.pollWorkflowExecutionTimeSkipping cancellation {
+      «namespace» := handle.identity.temporalNamespace
+      workflow_execution := some {
+        workflow_id := handle.identity.workflowId
+        run_id := handle.identity.runId
+      }
+      fast_forward_id := fastForwardId
+    } with
+  | .ok response => pure (.ok response)
   | .error error => pure (.error (.client error))
 
 private def setPaused

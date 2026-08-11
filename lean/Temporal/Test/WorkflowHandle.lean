@@ -1165,6 +1165,42 @@ private def testLifecycleValidationAndErrors : IO Unit := do
   | .error error => fail s!"Pause client error changed: {repr error}"
   | .ok () => fail "Pause client error was accepted"
 
+private def testTimeSkippingPoll : IO Unit := do
+  let h ← harness []
+  let requests ← IO.mkRef
+    (#[] : Array Temporal.WorkflowClient.PollWorkflowExecutionTimeSkippingRequest)
+  let service : Temporal.WorkflowClient.Service := {
+    h.service with
+    pollWorkflowExecutionTimeSkipping := fun _ request => do
+      requests.modify (·.push request)
+      pure (.ok {
+        fast_forward_polling_result :=
+          .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED
+        fast_forward_info := some {
+          fast_forward_id := request.fast_forward_id, has_completed := true }
+      })
+  }
+  let handle : Handle String :=
+    Handle.ofService service (← identity) stringCodec
+  let cancellation ← Temporal.Cancellation.create
+  match ← handle.pollTimeSkipping cancellation "fast-forward-1" with
+  | .ok response => do
+      expect (response.fast_forward_info.any (fun info =>
+        info.fast_forward_id == "fast-forward-1" && info.has_completed))
+        "time-skipping Poll changed its outcome"
+  | .error error => fail s!"time-skipping Poll failed: {repr error}"
+  expect ((← requests.get)[0]?.any fun request =>
+      request.«namespace» == "default" && request.fast_forward_id == "fast-forward-1" &&
+        request.workflow_execution.any (fun execution =>
+          execution.workflow_id == "workflow-1" && execution.run_id == "run-1"))
+    "time-skipping Poll did not target the handle's exact result run"
+  match ← handle.pollTimeSkipping cancellation " " with
+  | .error (.invalidRequest .fastForwardId _) => pure ()
+  | .error error => fail s!"invalid fast-forward ID returned {repr error}"
+  | .ok _ => fail "invalid fast-forward ID reached transport"
+  expect ((← requests.get).size == 1)
+    "invalid time-skipping Poll reached transport"
+
 def run : IO Unit := do
   testIdentityRefinement
   testPaginationAndCancellation
@@ -1181,6 +1217,7 @@ def run : IO Unit := do
   testLifecycleRequests
   testCurrentChainLifecycleRequests
   testLifecycleValidationAndErrors
+  testTimeSkippingPoll
   IO.println "Temporal Workflow handle tests passed"
 
 end Temporal.Test.WorkflowHandle

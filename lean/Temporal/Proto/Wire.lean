@@ -41,6 +41,9 @@ abbrev getClusterInfoMethod : Grpc.MethodName :=
 abbrev getSearchAttributesMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.GetSearchAttributesMethod
 
+abbrev pollWorkflowExecutionTimeSkippingMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.PollWorkflowExecutionTimeSkippingMethod
+
 abbrev describeWorkflowExecutionMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.DescribeWorkflowExecutionMethod
 

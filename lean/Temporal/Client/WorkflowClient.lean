@@ -41,6 +41,10 @@ abbrev GetSystemInfoResponse :=
   _root_.temporal.api.workflowservice.v1.GetSystemInfoResponse
 abbrev GetSearchAttributesResponse :=
   _root_.temporal.api.workflowservice.v1.GetSearchAttributesResponse
+abbrev PollWorkflowExecutionTimeSkippingRequest :=
+  _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionTimeSkippingRequest
+abbrev PollWorkflowExecutionTimeSkippingResponse :=
+  _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionTimeSkippingResponse
 abbrev DescribeRequest :=
   _root_.temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest
 abbrev DescribeResponse :=
@@ -389,6 +393,8 @@ inductive Error where
   | invalidTaskQueueRequest
   | invalidWorkerConfigRequest
   | invalidWorkerConfigResponse
+  | invalidTimeSkippingPollRequest
+  | invalidTimeSkippingPollResponse
   | invalidHistoryResponse
   | invalidRawHistory
   | unsupportedHistoryEncoding (encoding : Int32)
@@ -948,6 +954,30 @@ def getSearchAttributes
     _root_.temporal.api.workflowservice.v1.GetSearchAttributesRequest.encode
     _root_.temporal.api.workflowservice.v1.GetSearchAttributesResponse.decode
     none (some cancellation) {}
+
+def pollWorkflowExecutionTimeSkipping
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : PollWorkflowExecutionTimeSkippingRequest) :
+    IO (Except Error PollWorkflowExecutionTimeSkippingResponse) := do
+  let some execution := request.workflow_execution
+    | return .error .invalidTimeSkippingPollRequest
+  if request.«namespace».isEmpty || execution.workflow_id.isEmpty ||
+      execution.run_id.isEmpty || request.fast_forward_id.isEmpty then
+    return .error .invalidTimeSkippingPollRequest
+  let response ← match ← invoke client Temporal.Proto.pollWorkflowExecutionTimeSkippingMethod
+      _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionTimeSkippingRequest.encode
+      _root_.temporal.api.workflowservice.v1.PollWorkflowExecutionTimeSkippingResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  let result := response.fast_forward_polling_result.toInt32
+  if result == 0 ||
+      response.fast_forward_info.any (fun info =>
+        info.fast_forward_id != request.fast_forward_id) ||
+      (result == 3 && response.failed_reason.isEmpty) ||
+      (result != 3 && !response.failed_reason.isEmpty) then
+    pure (.error .invalidTimeSkippingPollResponse)
+  else pure (.ok response)
 
 def describe
     (client : Client) (request : DescribeRequest) :
@@ -2753,6 +2783,10 @@ structure Service where
   getSearchAttributes :
     Temporal.Cancellation → IO (Except Error GetSearchAttributesResponse) :=
       fun _ => pure (.error (.transport .channelClosed))
+  pollWorkflowExecutionTimeSkipping :
+    Temporal.Cancellation → PollWorkflowExecutionTimeSkippingRequest →
+      IO (Except Error PollWorkflowExecutionTimeSkippingResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   describe : DescribeRequest → IO (Except Error Execution)
   requestCancel : CancelRequest → IO (Except Error Unit)
   describeDetailed :
@@ -3086,6 +3120,8 @@ def Client.service (client : Client) : Service := {
   getClusterInfo := WorkflowClient.getClusterInfo client
   getSystemInfo := WorkflowClient.getSystemInfo client
   getSearchAttributes := WorkflowClient.getSearchAttributes client
+  pollWorkflowExecutionTimeSkipping :=
+    WorkflowClient.pollWorkflowExecutionTimeSkipping client
   describe := WorkflowClient.describe client
   requestCancel := WorkflowClient.requestCancel client
   describeDetailed := WorkflowClient.describeDetailed client

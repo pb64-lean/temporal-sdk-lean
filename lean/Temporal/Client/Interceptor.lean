@@ -21,6 +21,7 @@ inductive Operation where
   | getClusterInfo
   | getSystemInfo
   | getSearchAttributes
+  | pollWorkflowExecutionTimeSkipping
   | describeWorkflow
   | requestCancelWorkflow
   | getStartEvidence
@@ -203,6 +204,9 @@ def intercept
   getSearchAttributes := fun cancellation =>
     invoke interceptors .getSearchAttributes clientReject
       (service.getSearchAttributes cancellation)
+  pollWorkflowExecutionTimeSkipping := fun cancellation request =>
+    invoke interceptors .pollWorkflowExecutionTimeSkipping clientReject
+      (service.pollWorkflowExecutionTimeSkipping cancellation request)
   describe := fun request =>
     invoke interceptors .describeWorkflow clientReject (service.describe request)
   requestCancel := fun request =>

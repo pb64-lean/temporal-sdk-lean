@@ -1782,6 +1782,8 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .invalidTaskQueueRequest
   | .invalidWorkerConfigRequest
   | .invalidWorkerConfigResponse
+  | .invalidTimeSkippingPollRequest
+  | .invalidTimeSkippingPollResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false

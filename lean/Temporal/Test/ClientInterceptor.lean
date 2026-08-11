@@ -303,6 +303,7 @@ private def testStandaloneActivityCoverage : IO Unit := do
     getClusterInfo := fun _ => pure (.ok {})
     getSystemInfo := fun _ => pure (.ok {})
     getSearchAttributes := fun _ => pure (.ok {})
+    pollWorkflowExecutionTimeSkipping := fun _ _ => pure (.ok {})
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.startActivityExecution cancellation {}).isOk
@@ -405,8 +406,10 @@ private def testStandaloneActivityCoverage : IO Unit := do
     "intercepted System Info lost success"
   expect (← service.getSearchAttributes cancellation).isOk
     "intercepted Search Attribute catalog lost success"
+  expect (← service.pollWorkflowExecutionTimeSkipping cancellation {}).isOk
+    "intercepted time-skipping Poll lost success"
   let observed ← events.get
-  expect (observed.size == 100)
+  expect (observed.size == 102)
     "standalone execution calls did not all traverse both interceptor phases"
   for operation in #[
       "startActivityExecution", "describeActivityExecution",
@@ -430,7 +433,7 @@ private def testStandaloneActivityCoverage : IO Unit := do
       "updateWorkerDeploymentVersionMetadata",
       "updateWorkerDeploymentVersionComputeConfig",
       "validateWorkerDeploymentVersionComputeConfig", "getClusterInfo",
-      "getSystemInfo", "getSearchAttributes"] do
+      "getSystemInfo", "getSearchAttributes", "pollWorkflowExecutionTimeSkipping"] do
     expect (observed.contains
       s!"trace:before:Temporal.ClientInterceptor.Operation.{operation}")
       s!"standalone Activity operation {operation} bypassed interception"

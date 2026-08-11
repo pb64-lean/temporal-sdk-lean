@@ -131,6 +131,8 @@ private def ambiguousStart : ClientError → Bool
   | .invalidTaskQueueRequest
   | .invalidWorkerConfigRequest
   | .invalidWorkerConfigResponse
+  | .invalidTimeSkippingPollRequest
+  | .invalidTimeSkippingPollResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false

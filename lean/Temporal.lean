@@ -140,6 +140,8 @@ Workflow handles additionally provide idempotent pause and unpause control with
 exact-run or explicitly current-chain routing.
 They can update mutable running-execution options through typed canonical field
 selection while preserving generated option and response records.
+They can long-poll configured time-skipping fast-forward outcomes against the
+exact result run with caller cancellation and strict response correlation.
 Exact-run History can be paged or boundedly collected in forward or
 newest-to-oldest canonical order with caller-owned cancellation.
 It also provides durable Schedule handles with optimistic conflict-token
