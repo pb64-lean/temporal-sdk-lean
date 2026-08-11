@@ -10,6 +10,7 @@ import Temporal.Worker.LocalActivityAdmission
 import Temporal.Worker.Nexus
 import Temporal.Worker.PollerGroups
 import Temporal.Worker.PollerScaling
+import Temporal.Worker.SlotSupplier
 import Temporal.Worker.WorkflowCache
 import Temporal.Worker.WorkflowTaskCompletion
 import Temporal.Worker.WorkerCommands
@@ -1153,6 +1154,8 @@ structure Runtime where
   handlers : Handlers
   effects : Effects := {}
   maxConcurrentActivities : Nat := 512
+  /-- Activity admission supplier; absent selects the fixed configured maximum. -/
+  activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none
   /--
   Maximum Activity slots reserved eagerly by one Workflow Task completion;
   zero disables eager Activity requests.
@@ -1258,7 +1261,9 @@ def Runtime.ofConnection
     (workerActivitiesPerSecond : Option Float := none)
     (nexusPollerScalingMinimum : Option Nat := none)
     (workerLocalActivitiesPerSecond : Option Float := none)
-    (workerHeartbeatIntervalMilliseconds : Nat := 30000) : Runtime := {
+    (workerHeartbeatIntervalMilliseconds : Nat := 30000)
+    (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
+    Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -1273,6 +1278,7 @@ def Runtime.ofConnection
   handlers
   effects
   maxConcurrentActivities
+  activitySlotSupplier
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
   workerLocalActivitiesPerSecond
@@ -1328,7 +1334,9 @@ def Runtime.createForTest
     (pollerAutoscalingAutoEnrollSupported : Bool := false)
     (pollerAutoscalingSupported : Bool := false)
     (workerHeartbeatIntervalMilliseconds : Nat := 30000)
-    (workerInstanceKey : String := identity) : Runtime := {
+    (workerInstanceKey : String := identity)
+    (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
+    Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -1350,6 +1358,7 @@ def Runtime.createForTest
   handlers
   effects
   maxConcurrentActivities
+  activitySlotSupplier
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
   workerLocalActivitiesPerSecond
@@ -1651,6 +1660,7 @@ deriving Nonempty
 private structure ActivitySlot where
   sequence : Nat
   publication : IO.Promise PublishedActivity
+  supplierLease : Temporal.Worker.SlotSupplier.Lease
 
 private structure ActivitySupervisorDraft where
   closing : Bool := false
@@ -1858,7 +1868,9 @@ private def ActivitySupervisor.create
       })
 
 private def ActivitySupervisor.tryReserve
-    (supervisor : ActivitySupervisor) : IO ActivityAdmissionAttempt := do
+    (supervisor : ActivitySupervisor)
+    (supplierLease : Temporal.Worker.SlotSupplier.Lease) :
+    IO ActivityAdmissionAttempt := do
   let admission : ActivityAdmissionAttempt ← supervisor.state.atomically do
     let state ← get
     if state.closing then
@@ -1870,6 +1882,7 @@ private def ActivitySupervisor.tryReserve
       let slot : ActivitySlot := {
         sequence := state.nextSequence
         publication
+        supplierLease
       }
       let nextWake ← IO.Promise.new
       let candidate : ActivitySupervisorDraft := {
@@ -1995,14 +2008,90 @@ private def ActivitySupervisor.awaitReservationWake
 /-- Wait until capacity is available or supervisor shutdown closes admission. -/
 private partial def ActivitySupervisor.reserve
     (supervisor : ActivitySupervisor) : IO ActivityAdmission := do
-  match ← supervisor.tryReserve with
+  let some supplier := supervisor.runtime.activitySlotSupplier
+    | return .failed (.localFailure .supervisor
+        "Temporal Activity slot supplier was not initialized")
+  let issued ← supervisor.state.atomically do pure (← get).owned
+  if issued >= supervisor.runtime.maxConcurrentActivities then
+    try
+      supervisor.runtime.effects.beforeActivityCapacityWait
+    catch _ =>
+      let error := Error.localFailure .supervisor
+        "Temporal activity capacity-wait observation failed"
+      supervisor.recordFailure error
+      return .failed error
+  let lease? : Except IO.Error
+      (Option Temporal.Worker.SlotSupplier.Lease) ← try
+    pure (Except.ok (← supplier.reserve {
+      kind := .activity
+      taskQueue := supervisor.runtime.taskQueue
+      workerIdentity := supervisor.runtime.identity
+      issuedSlots := issued
+    } supervisor.signals.shutdown))
+  catch error => pure (Except.error error)
+  let supplierLease ← match lease? with
+    | .ok (some lease) => pure lease
+    | .ok none =>
+        if ← supervisor.signals.shutdown.isCancelled then return .closing
+        let error := Error.localFailure .supervisor
+          "Temporal Activity slot reservation ended without shutdown"
+        supervisor.recordFailure error
+        return .failed error
+    | .error _ =>
+        let error := Error.localFailure .supervisor
+          "Temporal Activity slot reservation threw unexpectedly"
+        supervisor.recordFailure error
+        return .failed error
+  match ← supervisor.tryReserve supplierLease with
   | .admitted slot => pure (.admitted slot)
-  | .closing => pure .closing
-  | .failed error => pure (.failed error)
+  | .closing =>
+      discard <| supplierLease.release
+      pure .closing
+  | .failed error =>
+      discard <| supplierLease.release
+      pure (.failed error)
   | .wait wake =>
+      discard <| supplierLease.release
       match ← supervisor.awaitReservationWake wake with
       | .ok () => supervisor.reserve
       | .error error => pure (.failed error)
+
+/-- Attempt eager Activity admission without waiting for supplier or worker capacity. -/
+private def ActivitySupervisor.tryReserveEager
+    (supervisor : ActivitySupervisor) : IO ActivityAdmissionAttempt := do
+  let some supplier := supervisor.runtime.activitySlotSupplier
+    | return .failed (.localFailure .supervisor
+        "Temporal Activity slot supplier was not initialized")
+  let issued ← supervisor.state.atomically do pure (← get).owned
+  let lease? : Except IO.Error
+      (Option Temporal.Worker.SlotSupplier.Lease) ← try
+    pure (Except.ok (← supplier.tryReserve {
+      kind := .activity
+      taskQueue := supervisor.runtime.taskQueue
+      workerIdentity := supervisor.runtime.identity
+      issuedSlots := issued
+    }))
+  catch error => pure (Except.error error)
+  let supplierLease ← match lease? with
+    | .ok (some lease) => pure lease
+    | .ok none => return .wait (← supervisor.state.atomically do
+        pure (← get).wake)
+    | .error _ =>
+        let error := Error.localFailure .supervisor
+          "Temporal eager Activity slot reservation threw unexpectedly"
+        supervisor.recordFailure error
+        return .failed error
+  match ← supervisor.tryReserve supplierLease with
+  | .admitted slot => pure (.admitted slot)
+  | .closing =>
+      discard <| supplierLease.release
+      pure .closing
+  | .failed error =>
+      discard <| supplierLease.release
+      pure (.failed error)
+  | .wait wake =>
+      discard <| supplierLease.release
+      pure (.wait wake)
 
 private def reservedOwnershipFailure?
     (state : ActivitySupervisorState)
@@ -2059,8 +2148,11 @@ private def ActivitySupervisor.releaseReserved
             pure (state.wake, some error)
   wake.resolve ()
   match failure with
-  | none => pure (.ok ())
+  | none =>
+      discard <| slot.supplierLease.release
+      pure (.ok ())
   | some error =>
+      discard <| slot.supplierLease.release
       supervisor.signals.stop
       pure (.error error)
 
@@ -2117,7 +2209,8 @@ private def ActivitySupervisor.promoteReserved
   wake.resolve ()
   match promotion with
   | .failed _ => supervisor.signals.stop
-  | .promoted | .closing => pure ()
+  | .closing => discard <| slot.supplierLease.release
+  | .promoted => pure ()
   pure promotion
 
 private def ActivitySupervisor.finishRunning
@@ -2204,8 +2297,11 @@ private def ActivitySupervisor.finishJoined
             pure (state.wake, some error)
   wake.resolve ()
   match publicationFailure with
-  | none => pure (.ok ())
+  | none =>
+      discard <| slot.supplierLease.release
+      pure (.ok ())
   | some error =>
+      discard <| slot.supplierLease.release
       supervisor.signals.stop
       pure (.error error)
 
@@ -3523,6 +3619,24 @@ private def ActivitySupervisor.submitReserved
       settleUnstartedActivity supervisor.runtime task
         "Temporal activity worker stopped before execution"
   | .admitted slot =>
+      let marked ← slot.supplierLease.markUsed {
+        typeName := task.activity_type.map (·.name) |>.getD ""
+        taskQueue := supervisor.runtime.taskQueue
+        workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
+        runId := task.workflow_execution.map (·.run_id) |>.getD ""
+        activityId := task.activity_id
+      }
+      unless marked do
+        let error := Error.localFailure .supervisor
+          "Temporal Activity slot was already used or released"
+        let settled ← settleUnstartedActivity supervisor.runtime task error.detail
+        let released ← supervisor.releaseReserved slot
+        match settled, released with
+        | .error cleanup, _ =>
+            supervisor.recordFailure cleanup
+            return .error cleanup
+        | .ok (), .error cleanup => return .error cleanup
+        | .ok (), .ok () => return .error error
       match ← supervisor.promoteReserved slot with
       | .closing =>
           return ← settleUnstartedActivity supervisor.runtime task
@@ -3694,7 +3808,7 @@ private def prepareEagerWorkflowCompletion
             commands := commands.push
               (setEagerActivityRequest command attributes false)
           else
-            match ← supervisor.tryReserve with
+            match ← supervisor.tryReserveEager with
             | .admitted slot =>
                 commands := commands.push command
                 reservations := reservations.push {
@@ -5005,6 +5119,12 @@ private def workerHeartbeat
   let nexusPollers ← pollerCount runtime.maxConcurrentNexusPollers
     runtime.nexusPollerScaling
   let heartbeatTime ← wallClockTimestamp
+  let activityAvailable := match runtime.activitySlotSupplier with
+    | some supplier => match supplier.maximumSlots with
+      | some maximum => boundedInt32
+          ((min maximum activity.configuredCapacity) - activity.owned)
+      | none => Int32.ofInt (-1)
+    | none => boundedInt32 (activity.configuredCapacity - activity.owned)
   pure {
     worker_instance_key := runtime.workerInstanceKey
     worker_identity := runtime.identity
@@ -5025,10 +5145,10 @@ private def workerHeartbeat
     elapsed_since_last_heartbeat := previousHeartbeatTime.map fun previous =>
       elapsedDuration previous heartbeatTime
     activity_task_slots_info := some {
-      current_available_slots := boundedInt32
-        (activity.configuredCapacity - activity.owned)
+      current_available_slots := activityAvailable
       current_used_slots := boundedInt32 activity.owned
-      slot_supplier_kind := "Fixed"
+      slot_supplier_kind := runtime.activitySlotSupplier.map (·.kind) |>.getD
+        "Fixed"
     }
     local_activity_slots_info := localActivity.map fun snapshot => {
       current_available_slots := boundedInt32
@@ -5480,11 +5600,29 @@ private def Runtime.ensureWorkerCommandPoller
   | .error _ => pure (.error (.localFailure .supervisor
       "could not allocate the Temporal Worker Command poller"))
 
+private def Runtime.ensureActivitySlotSupplier
+    (runtime : Runtime) : IO (Except Error Runtime) := do
+  if runtime.activitySlotSupplier.isSome then return .ok runtime
+  let supplier? : Except IO.Error
+      (Option Temporal.Worker.SlotSupplier.Supplier) ← try
+    pure (Except.ok (← Temporal.Worker.SlotSupplier.fixed
+      runtime.maxConcurrentActivities))
+  catch error => pure (Except.error error)
+  match supplier? with
+  | .ok (some supplier) => pure (.ok {
+      runtime with activitySlotSupplier := some supplier
+    })
+  | .ok none | .error _ => pure (.error (.localFailure .supervisor
+      "could not allocate the Temporal Activity slot supplier"))
+
 private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
   let runtime ← match ← runtime.ensureWorkerCommands with
     | .ok runtime => pure runtime
     | .error error => return .error error
   let runtime ← match ← runtime.ensureWorkerCommandPoller with
+    | .ok runtime => pure runtime
+    | .error error => return .error error
+  let runtime ← match ← runtime.ensureActivitySlotSupplier with
     | .ok runtime => pure runtime
     | .error error => return .error error
   let runtime ← match ← runtime.ensureAutoEnrolledPollerScaling with

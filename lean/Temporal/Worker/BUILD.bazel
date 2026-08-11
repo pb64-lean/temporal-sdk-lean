@@ -194,6 +194,7 @@ lean_library(
         ":nexus",
         ":poller_groups",
         ":poller_scaling",
+        ":slot_supplier",
         ":workflow_task_completion",
         ":worker_command_poller",
         ":worker_commands",

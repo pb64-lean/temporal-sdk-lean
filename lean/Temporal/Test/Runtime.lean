@@ -328,7 +328,9 @@ private def runtime
     (workflowTaskCompletionPaginationSupported : Bool := false)
     (workflowTaskCompletionSizeLimitError : Nat := 0)
     (workflowTaskCompletionMaximumRequestBytes : Nat :=
-      Temporal.Transport.defaultMaxMessageBytes) :
+      Temporal.Transport.defaultMaxMessageBytes)
+    (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
+      none) :
     WorkerRuntime :=
   Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "queue-1" "worker-1" handlers effects maxConcurrentActivities
@@ -342,6 +344,7 @@ private def runtime
       workflowTaskCompletionSizeLimitError)
     (workflowTaskCompletionMaximumRequestBytes :=
       workflowTaskCompletionMaximumRequestBytes)
+    (activitySlotSupplier := activitySlotSupplier)
 
 private partial def waitForActivityOwnership
     (owner : Temporal.Worker.Runtime.Owner)
@@ -5449,6 +5452,23 @@ private def testOrdinaryAbsentActivityInputIsCanonicalized : IO Unit := do
   let failures ← IO.mkRef
     (#[] : Array
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
+  let reservations ← IO.mkRef
+    (#[] : Array Temporal.Worker.SlotSupplier.ReservationContext)
+  let used ← IO.mkRef
+    (#[] : Array Temporal.Worker.SlotSupplier.SlotInfo)
+  let releases ← IO.mkRef
+    (#[] : Array (Option Temporal.Worker.SlotSupplier.SlotInfo))
+  let nextPermit ← IO.mkRef (0 : Nat)
+  let supplier := Temporal.Worker.SlotSupplier.Supplier.custom "TestCustom" {
+    reserve := fun context _ => do
+      reservations.modify (·.push context)
+      let permit ← nextPermit.modifyGet fun value =>
+        ({ token := (toString value).toUTF8 }, value + 1)
+      pure (some permit)
+    tryReserve := fun _ => pure none
+    markUsed := fun _ info => used.modify (·.push info)
+    release := fun _ info => releases.modify (·.push info)
+  }
   let exact := {
     activityTask with
     task_token := ByteArray.mk #[0x91, 0x00, 0xfe, 0x92]
@@ -5494,7 +5514,8 @@ private def testOrdinaryAbsentActivityInputIsCanonicalized : IO Unit := do
         "ordinary low-level handler observed nonempty zero arguments"
       pure (.ok (.completed (some {})))
   }
-  let owner ← match ← (runtime service lowLevelHandlers {} 1).start with
+  let owner ← match ← (runtime service lowLevelHandlers {} 1
+      (activitySlotSupplier := some supplier)).start with
     | .ok owner => pure owner
     | .error error =>
         fail s!"ordinary zero-argument Activity worker failed to start: {repr error}"
@@ -5538,6 +5559,28 @@ private def testOrdinaryAbsentActivityInputIsCanonicalized : IO Unit := do
     "ordinary zero-argument completion fabricated a result payload"
   expectEq (← failures.get).size 0
     "ordinary zero-argument Activity was failed instead of completed"
+  let reservationContexts ← reservations.get
+  expect (decide (reservationContexts.size >= 2))
+    "custom Activity supplier did not own task and repoll reservations"
+  expect (reservationContexts.all fun context =>
+      context.kind == .activity && context.taskQueue == "queue-1" &&
+        context.workerIdentity == "worker-1")
+    "custom Activity supplier observed incorrect reservation context"
+  let usedSlots ← used.get
+  expectEq usedSlots.size 1
+    "custom Activity supplier did not mark the transferred task exactly once"
+  let some usedSlot := usedSlots[0]?
+    | fail "custom Activity supplier omitted transferred task metadata"
+  expect (usedSlot.typeName == exampleActivityType &&
+      usedSlot.activityId == exact.activity_id &&
+      usedSlot.workflowId == "workflow-1" &&
+      usedSlot.runId == "run-1")
+    "custom Activity supplier observed incorrect task metadata"
+  let releasedSlots ← releases.get
+  expectEq releasedSlots.size reservationContexts.size
+    "custom Activity supplier did not release every permit exactly once"
+  expectEq (releasedSlots.filter Option.isSome).size 1
+    "custom Activity supplier changed used-versus-unused release provenance"
 
 private def testOrdinaryActivityRepollsWhileBodyBlocksAndCloseJoins :
     IO Unit := do

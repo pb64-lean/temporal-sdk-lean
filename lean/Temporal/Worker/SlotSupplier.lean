@@ -57,6 +57,7 @@ structure Lease where
 
 structure Supplier where
   kind : String
+  maximumSlots : Option Nat := none
   private callbacks : Callbacks
 
 namespace Lease
@@ -73,7 +74,8 @@ def markUsed (lease : Lease) (info : SlotInfo) : IO Bool := do
     else
       set { state with used := some info }
       pure true
-  if publish then lease.callbacks.markUsed lease.permit info
+  if publish then
+    try lease.callbacks.markUsed lease.permit info catch _ => pure ()
   pure publish
 
 /-- Release this permit exactly once, retaining the published task metadata. -/
@@ -88,15 +90,17 @@ def release (lease : Lease) : IO Bool := do
   match release? with
   | none => pure false
   | some used =>
-      lease.callbacks.release lease.permit used
+      try lease.callbacks.release lease.permit used catch _ => pure ()
       pure true
 
 end Lease
 
 namespace Supplier
 
-def custom (kind : String) (callbacks : Callbacks) : Supplier :=
-  { kind, callbacks }
+def custom
+    (kind : String) (callbacks : Callbacks)
+    (maximumSlots : Option Nat := none) : Supplier :=
+  { kind, maximumSlots, callbacks }
 
 def reserve
     (supplier : Supplier) (context : ReservationContext)
@@ -162,7 +166,7 @@ def fixed (capacity : Nat) : IO (Option Supplier) := do
         pure current.wake
       oldWake.cancel
   }
-  pure (some (Supplier.custom "Fixed" callbacks))
+  pure (some (Supplier.custom "Fixed" callbacks (some capacity)))
 
 structure ResourceOptions where
   minimumSlots : Nat
@@ -245,6 +249,7 @@ def resourceBased
       let current ← get
       set { current with issued := current.issued - 1 }
   }
-  pure (some (Supplier.custom "ResourceBased" callbacks))
+  pure (some (Supplier.custom "ResourceBased" callbacks
+    (some options.maximumSlots)))
 
 end Temporal.Worker.SlotSupplier
