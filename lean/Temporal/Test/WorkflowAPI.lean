@@ -2022,6 +2022,111 @@ private def testWorkflowStateAwait : IO Unit := do
       later.completion.intents.map commandKind == #[.terminal])
     "WorkflowState.await did not re-arm across a replay activation boundary"
 
+private def conditionTimeoutWorkflow
+    (mode : String) : StatefulWorkflowStart CounterState Unit := {
+  state := { value := 0 }
+  workflow := do
+    let modifier ← if mode == "condition" then
+      Fiber.spawn unitCodec do
+        Workflow.yieldNow
+        incrementCounter "condition-signal"
+    else
+      Fiber.spawn unitCodec (pure ())
+    let result ← WorkflowState.awaitFor { seconds := 10 }
+      (fun state => state.value > 0)
+    let _ ← Fiber.joinOrFail modifier
+    let expected := if mode == "condition" then .satisfied
+      else if mode == "canceled" then .canceled else .timedOut
+    unless result == expected do
+      Workflow.failMessage
+        s!"condition timeout returned {repr result}, expected {repr expected}"
+}
+
+private def conditionTimeoutRegistration
+    (mode : String) : StatefulRegistered Unit CounterState Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => conditionTimeoutWorkflow mode
+}
+
+private def immediateConditionTimeoutRegistration :
+    StatefulRegistered Unit CounterState Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => {
+    state := { value := 1 }
+    workflow := do
+      let result ← WorkflowState.awaitFor { seconds := 10 }
+        (fun state => state.value > 0)
+      unless result == .satisfied do
+        Workflow.failMessage "already-satisfied condition started a Timer"
+  }
+}
+
+private def testWorkflowStateAwaitFor : IO Unit := do
+  let immediate ← getOk "immediate WorkflowState.awaitFor failed" <|
+    Engine.run "payments" immediateConditionTimeoutRegistration.frontend
+      firstTask
+  expect (immediate.completion.intents.map commandKind == #[.terminal] &&
+      immediate.finalStore.timers.isEmpty)
+    "already-satisfied WorkflowState.awaitFor allocated a Timer"
+
+  let condition ← getOk "condition-winning WorkflowState.awaitFor failed" <|
+    Engine.run "payments" (conditionTimeoutRegistration "condition").frontend
+      firstTask
+  let some conditionScheduler := condition.finalState.scheduler
+    | fail "condition-winning WorkflowState.awaitFor lost its scheduler"
+  expect (condition.completion.intents.map commandKind == #[.terminal] &&
+      conditionScheduler.conditionWaitCount == 0 &&
+      conditionScheduler.operationWaitCount == 0)
+    "condition-winning WorkflowState.awaitFor leaked its Timer race"
+
+  let timeoutInitial ← getOk "timeout WorkflowState.awaitFor start failed" <|
+    Engine.run "payments" (conditionTimeoutRegistration "timeout").frontend
+      firstTask
+  match timeoutInitial.completion.intents[0]? with
+  | some (Command.Intent.startTimer attributes) =>
+      expect (attributes.timer_id == "temporal-lean-timer-1")
+        "WorkflowState.awaitFor changed its durable Timer identity"
+  | _ => fail "WorkflowState.awaitFor omitted its timeout Timer"
+  let timeoutTask := {
+    task #[
+      workflowStarted,
+      workflowTaskScheduled 2,
+      workflowTaskStarted 3 2 1_700_000_000 7,
+      workflowTaskCompleted 4 2 3,
+      timerStarted 5 4 "temporal-lean-timer-1",
+      timerFired 6 5 "temporal-lean-timer-1",
+      workflowTaskScheduled 7,
+      workflowTaskStarted 8 7 1_700_000_100 8
+    ] 8 with previous_started_event_id := 3
+  }
+  let timeout ← getOk "timeout WorkflowState.awaitFor replay failed" <|
+    Engine.run "payments" (conditionTimeoutRegistration "timeout").frontend
+      timeoutTask
+  let some timeoutScheduler := timeout.finalState.scheduler
+    | fail "timeout WorkflowState.awaitFor lost its scheduler"
+  expect (timeout.completion.intents.map commandKind == #[.terminal] &&
+      timeoutScheduler.conditionWaitCount == 0 &&
+      timeoutScheduler.operationWaitCount == 0)
+    "Timer-winning WorkflowState.awaitFor retained its condition waiter"
+
+  let canceledTask := task #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    cancellationRequestedAt 3 "condition timeout cancellation",
+    workflowTaskStarted 4 2 1_700_000_000 7
+  ] 4
+  let canceled ← getOk "canceled WorkflowState.awaitFor failed" <|
+    Engine.run "payments" (conditionTimeoutRegistration "canceled").frontend
+      canceledTask
+  let some canceledScheduler := canceled.finalState.scheduler
+    | fail "canceled WorkflowState.awaitFor lost its scheduler"
+  expect (canceled.completion.intents.map commandKind == #[.terminal] &&
+      canceledScheduler.conditionWaitCount == 0 &&
+      canceledScheduler.operationWaitCount == 0)
+    "canceled WorkflowState.awaitFor leaked one side of its race"
+
 private def counterWorkflow
     (input : String) : StatefulWorkflowStart CounterState Unit := {
   state := { value := input.length, trace := [s!"initial:{input}"] }
@@ -5794,6 +5899,7 @@ def runTests : IO Unit := do
   testAsynchronousUpdateEngineReplay
   testUpdateSignalEventOrdering
   testWorkflowStateAwait
+  testWorkflowStateAwaitFor
   testStatefulSignalUpdateAndQuery
   testStatefulNonStickyReplay
   testStatefulAsyncUpdateAcrossSuspension

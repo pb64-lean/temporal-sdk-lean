@@ -226,6 +226,11 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   /-- Park until typed Workflow state satisfies a deterministic predicate. -/
   | waitCondition
       (predicate : Shared → Bool) (retry next : Program)
+  /-- Race a typed-state predicate against one already-tracked Timer. -/
+  | waitConditionOrTimer
+      (predicate : Shared → Bool) (retry : Program)
+      (seq : OperationSeq) (onSatisfied : Program)
+      (onTimer : Activation.TimerResolution → Program)
   /-- Stateless adapter form of a parked deterministic predicate. -/
   | waitStaticCondition
       (predicate : Unit → Bool) (retry next : Program)
@@ -395,6 +400,9 @@ def toStateless :
       .yieldNow next
   | .waitCondition predicate retry next =>
       .waitCondition predicate retry next
+  | .waitConditionOrTimer predicate _retry seq onSatisfied onTimer =>
+      if predicate () then .yieldNow onSatisfied
+      else .waitTimer seq onTimer
   | .waitStaticCondition predicate retry next =>
       .waitCondition predicate retry next
   | .join fiberId resume => .join fiberId resume
@@ -1166,6 +1174,8 @@ private def resolveOperation
           pure <| enqueue {
             scheduler with
             operationWaiters := remaining
+            conditionWaiters := scheduler.conditionWaiters.filter fun fiber =>
+              fiber.id != waiter.fiberId
             resolutions := scheduler.resolutions ++ [{
               seq
               kind := resolutionKind
@@ -1518,6 +1528,28 @@ private def applyStatefulStep
       if predicate shared then
         pure (enqueue scheduler { fiber with program := next }, shared, actions)
       else
+        pure ({ scheduler with
+          conditionWaiters := scheduler.conditionWaiters ++
+            [{ fiber with program := retry }]
+        }, shared, actions)
+  | .waitConditionOrTimer predicate retry seq onSatisfied onTimer =>
+      if predicate shared then
+        let scheduler := {
+          scheduler with
+          operationWaiters := scheduler.operationWaiters.filter fun waiter =>
+            waiter.fiberId != fiber.id
+        }
+        pure (enqueue scheduler { fiber with program := onSatisfied }, shared,
+          actions)
+      else do
+        let alreadyRegistered := scheduler.operationWaiters.any fun waiter =>
+          waiter.fiberId == fiber.id && waiter.seq == seq &&
+            waiter.kind == .timer
+        let scheduler ← if alreadyRegistered then pure scheduler else
+          registerOperation scheduler fiber.id seq .timer
+            (fun resolution => match resolution with
+              | .timer _ value => some (onTimer value)
+              | _ => none)
         pure ({ scheduler with
           conditionWaiters := scheduler.conditionWaiters ++
             [{ fiber with program := retry }]
@@ -1910,9 +1942,11 @@ def ActivationBoundary.resume
   if scheduler.rootExit.isSome then
     scheduler
   else
+    let priorConditionWaiters := boundary.priorConditionWaiters.filter
+      fun waiter => !scheduler.ready.any fun ready => ready.id == waiter.id
     { scheduler with
       ready := scheduler.ready ++ boundary.priorReady ++
-        boundary.priorConditionWaiters ++ boundary.priorQuiescent
+        priorConditionWaiters ++ boundary.priorQuiescent
     }
 
 /--

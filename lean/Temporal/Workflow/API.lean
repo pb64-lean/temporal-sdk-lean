@@ -13,6 +13,13 @@ import Temporal.Workflow.SideEffect
 
 namespace Temporal.Workflow
 
+/-- Outcome of racing a typed Workflow-state predicate against a Timer. -/
+inductive ConditionWaitResult where
+  | satisfied
+  | timedOut
+  | canceled
+deriving BEq, DecidableEq, Repr
+
 /--
 Immutable information for the physical Workflow activation currently driving
 the computation. Identity comes from the validated poll envelope, while the
@@ -104,6 +111,9 @@ inductive Program (Shared : Type := Unit) where
       (transition : Shared → Shared × Program Shared)
   | waitCondition
       (predicate : Shared → Bool) (next : Program Shared)
+  | waitConditionOrTimer
+      (predicate : Shared → Bool) (seq : Activation.OperationSeq)
+      (next : ConditionWaitResult → Program Shared)
   | allocateOperation
       (family : Scheduler.OperationFamily)
       (resume : Activation.OperationSeq → Program Shared)
@@ -293,6 +303,11 @@ def statefulDriver
     | .modifyState transition => .modifyState transition
     | current@(.waitCondition predicate next) =>
         .waitCondition predicate current next
+    | current@(.waitConditionOrTimer predicate seq next) =>
+        .waitConditionOrTimer predicate current seq (next .satisfied)
+          (fun
+            | .fired => next .timedOut
+            | .canceled => next .canceled)
     | .allocateOperation family resume => .allocateOperation family resume
     | .emit action next =>
         match Interceptor.interceptOutbound context.interceptors
@@ -853,6 +868,37 @@ def sleepFor
   await handle
 
 end Timer
+
+namespace WorkflowState
+
+/--
+Wait until `predicate` is satisfied or one durable timeout elapses. An already
+true predicate emits no Timer. When a later state transition wins, the SDK
+cancels and consumes the losing Timer before returning; when the Timer wins,
+the scheduler removes the parked predicate before resuming.
+-/
+def awaitFor
+    (duration : Timer.Duration) (predicate : Shared → Bool)
+    (cancellationScope : CancellationScope := .inherit) :
+    StatefulWorkflow Shared ConditionWaitResult := do
+  if predicate (← get) then
+    pure .satisfied
+  else
+    let timer ← Timer.startFor duration cancellationScope
+    let outcome ← ⟨fun next =>
+      .waitConditionOrTimer predicate timer.seq next⟩
+    match outcome with
+    | .satisfied =>
+        Timer.cancel timer
+        match ← Timer.await timer with
+        | .canceled => pure .satisfied
+        | .fired =>
+            ⟨fun _ => .abort (.nondeterminism
+              "condition won after its timeout Timer fired")⟩
+    | .timedOut => pure .timedOut
+    | .canceled => pure .canceled
+
+end WorkflowState
 
 namespace Activity
 

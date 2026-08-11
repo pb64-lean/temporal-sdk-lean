@@ -417,7 +417,9 @@ scheduled and replayed with Workflow fibers. Workflow reset histories replace
 the random stream from the canonical new-run seed before later jobs resume.
 Typed-state condition waits park without spinning or forcing a Workflow Task,
 recheck after same-turn atomic mutations, and re-arm across activation and
-replay boundaries.
+replay boundaries. Bounded waits race that predicate against one durable Timer,
+distinguish timeout from cancellation, and deterministically retire whichever
+waiter loses.
 Queries and Update validators receive read-only snapshots; accepted Update
 handlers and ordinary Workflow code can change the live state through
 deterministic instructions.

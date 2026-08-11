@@ -154,7 +154,8 @@ replay skipped calls without invoking live capture or equality code.
 Duration-based Workflow Timers use SDK-owned replay-stable identities and
 validate positive canonical timeouts before allocating durable operations.
 Typed-state condition waits park without spinning, wake after same-turn atomic
-mutations, and re-arm across activation and replay boundaries.
+mutations, and re-arm across activation and replay boundaries. Bounded waits
+race one durable Timer and retire the losing waiter without double resumption.
 Typed Signal contracts span Client calls, inbound waits, external Workflow
 commands, and exact-run signaling of successfully started Child Workflows.
 They can long-poll configured time-skipping fast-forward outcomes against the
