@@ -728,19 +728,18 @@ private def failingOutputQueryRegistration : Registered Unit Unit := {
 private def updateWorkflow (_ : Unit) : Workflow Unit :=
   Workflow.quiesce
 
+private def setStatusUpdate : UpdateDefinition String String := {
+  name := "set-status"
+  inputCodec := stringCodec
+  outputCodec := stringCodec
+}
+
 private def updateRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
   workflow := updateWorkflow
-  update := some fun _ update => do
-    let some input := update.request.input
-      | throw "Workflow update input is missing"
-    unless input.name == "set-status" do
-      throw s!"unsupported Workflow update '{input.name}'"
-    let arguments := input.args.getD { payloads := #[] }
-    let status ← stringCodec.decode arguments
-      |>.mapError fun error => s!"invalid Workflow update input: {repr error}"
-    pure (.completeSuccess (stringCodec.encode s!"updated:{status}"))
+  update := some <| UpdateHandler.typed setStatusUpdate fun _ status =>
+    pure s!"updated:{status}"
 }
 
 private def workflowUpdateRequest
@@ -894,6 +893,64 @@ private def testSynchronousWorkflowUpdate : IO Unit := do
         "public Workflow Update handler error changed its rejection failure"
   | _ => fail "public Workflow Update handler error was not rejected"
 
+private def failingUpdateEncodeStage : _root_.Temporal.PayloadCodec.Stage := {
+  name := "failing-update-output"
+  encode := fun _ => throw "intentional typed Update output failure"
+  decode := pure
+}
+
+private def failingUpdateEncodeChain : _root_.Temporal.PayloadCodec.Chain :=
+  match _root_.Temporal.PayloadCodec.Chain.create
+      #[failingUpdateEncodeStage] with
+  | .ok chain => chain
+  | .error _ => .empty
+
+private def malformedInputUpdate : UpdateDefinition String String := {
+  name := "malformed-update-input"
+  inputCodec := stringCodec
+  outputCodec := stringCodec
+  payloadCodecs := queryEnvelopeChain
+}
+
+private def failingOutputUpdate : UpdateDefinition String String := {
+  name := "failing-update-output"
+  inputCodec := stringCodec
+  outputCodec := stringCodec
+  payloadCodecs := failingUpdateEncodeChain
+}
+
+private def typedSyncUpdateRegistration
+    (definition : UpdateDefinition String String) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := updateWorkflow
+  update := some <| UpdateHandler.typed definition fun _ input => pure input
+}
+
+private def expectTypedUpdateRejection
+    (definition : UpdateDefinition String String)
+    (expectedStage expectedDetail : String) : IO Unit := do
+  let activation ← updateActivation definition.name
+  let registration := typedSyncUpdateRegistration definition
+  let turn ← match registration.frontend.activate registration.frontend.initial
+      Machine.Store.empty activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"typed Update rejection failed: {repr error}"
+  let some result := turn.updateResults[0]?
+    | fail "typed Update rejection omitted its result"
+  match result.response with
+  | .reject failure =>
+      expect (failure.«message».contains expectedStage &&
+          failure.«message».contains expectedDetail)
+        "typed Update rejection lost codec-stage provenance"
+  | _ => fail "typed Update conversion failure was accepted"
+
+private def testTypedUpdateConversionFailures : IO Unit := do
+  expectTypedUpdateRejection malformedInputUpdate "query-envelope"
+    "Query envelope is absent"
+  expectTypedUpdateRejection failingOutputUpdate "failing-update-output"
+    "intentional typed Update output failure"
+
 private def asynchronousUpdateRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
@@ -945,6 +1002,51 @@ private def asynchronousUpdateRegistration : Registered Unit Unit := {
         throw s!"unsupported Workflow update '{input.name}'"
   }
 }
+
+private def replayTypedAsyncUpdate : UpdateDefinition String String := {
+  name := "typed-replay"
+  inputCodec := stringCodec
+  outputCodec := stringCodec
+}
+
+private def replayTypedAsyncRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => Workflow.quiesce
+  asyncUpdate := some <| AsyncUpdateHandler.typed replayTypedAsyncUpdate
+    (fun _ input => pure (pure s!"replayed:{input}"))
+    (fun _ _ => pure (.reject (Payloads.failureOf "live validation ran")))
+}
+
+private def testTypedAsyncUpdateReplayValidation : IO Unit := do
+  let liveActivation ← updateActivation replayTypedAsyncUpdate.name
+  let frontend := replayTypedAsyncRegistration.frontend
+  let live ← match frontend.activate frontend.initial
+      Machine.Store.empty liveActivation with
+    | .ok turn => pure turn
+    | .error error => fail s!"live typed Update validation failed: {repr error}"
+  let some liveResult := live.updateResults[0]?
+    | fail "live typed Update validation omitted its result"
+  match liveResult.response with
+  | .reject failure =>
+      expect (failure.«message» == "live validation ran")
+        "live typed Update changed its validator rejection"
+  | _ => fail "live typed Update skipped validation"
+
+  let replayActivation ← updateActivation replayTypedAsyncUpdate.name true
+  let replay ← match frontend.activate frontend.initial
+      Machine.Store.empty replayActivation with
+    | .ok turn => pure turn
+    | .error error => fail s!"replayed typed Update failed: {repr error}"
+  let some completion := replay.updateResults[1]?
+    | fail "replayed typed Update omitted completion"
+  match completion.response with
+  | .completeSuccess payloads =>
+      match replayTypedAsyncUpdate.outputConverter.decode payloads with
+      | .ok "replayed:ready" => pure ()
+      | .ok value => fail s!"replayed typed Update returned {value}"
+      | .error error => fail s!"replayed typed Update result failed: {repr error}"
+  | _ => fail "replayed typed Update reran live validation"
 
 private def updateResultStage (failEncoding : Bool := false) :
     _root_.Temporal.PayloadCodec.Stage := {
@@ -1756,6 +1858,12 @@ private def testStatefulNonStickyReplay : IO Unit := do
         "signal:replay-sender"])
     "non-sticky replay did not reconstruct the same typed Workflow state"
 
+private def asyncCounterUpdate : UpdateDefinition String String := {
+  name := "async"
+  inputCodec := stringCodec
+  outputCodec := stringCodec
+}
+
 private def asyncCounterRegistration :
     StatefulRegistered String CounterState Unit := {
   inputCodec := stringCodec
@@ -1767,23 +1875,23 @@ private def asyncCounterRegistration :
       Workflow.quiesce
   }
   query := some counterQuery
-  asyncUpdate := some {
-    validate := fun _ state _ =>
-      if state.value == 4 then pure .accept
-      else pure (.reject (Payloads.failureOf "unexpected initial state"))
-    handle := fun _ state _ => do
+  asyncUpdate := some <| StatefulAsyncUpdateHandler.typed asyncCounterUpdate
+    (fun _ state input => do
       unless state.value == 4 do
         throw "asynchronous handler observed the wrong admission snapshot"
-      pure (StatefulAsyncUpdateHandler.resultWithConverter
-        (.ofCodec stringCodec) do
+      unless input == "ready" do
+        throw "asynchronous handler decoded the wrong typed input"
+      pure (do
         incrementCounter "async-before-timer" 20
         let resolution ← Timer.sleep timerAttributes
         unless resolution == .fired do
           Workflow.failMessage "stateful Update Timer did not fire"
         incrementCounter "async-after-timer" 30
         let settled ← WorkflowState.get
-        pure s!"async:{settled.value}")
-  }
+        pure s!"async:{settled.value}"))
+    (fun _ state input =>
+      if state.value == 4 && input == "ready" then pure .accept
+      else pure (.reject (Payloads.failureOf "unexpected typed admission")))
 }
 
 private def asyncCounterActivation : IO Activation.WorkflowActivation := do
@@ -4908,7 +5016,9 @@ def runTests : IO Unit := do
   testImmediateCommandValidation
   testDeterministicRandomLanguageAPI
   testSynchronousWorkflowUpdate
+  testTypedUpdateConversionFailures
   testAsynchronousWorkflowUpdate
+  testTypedAsyncUpdateReplayValidation
   testAsyncUpdateResultConverter
   testUpdateAdmissionBeforeHandlerCompletions
   testAsyncUpdateDoesNotDeferRootTerminal

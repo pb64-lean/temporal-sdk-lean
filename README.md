@@ -117,7 +117,10 @@ arguments or answers become isolated Query failures with codec-stage provenance.
 Deterministic
 asynchronous Update handlers can encode retained completions through a full
 `DataConverter`; a stage failure fails the Workflow Task with stage provenance
-before any invalid protocol completion is emitted.
+before any invalid protocol completion is emitted. Definition-backed Update
+adapters also decode requests for synchronous and asynchronous stateless or
+stateful handlers. Live validation receives the typed input, while accepted
+replay reconstructs the typed handler without rerunning validation.
 
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,

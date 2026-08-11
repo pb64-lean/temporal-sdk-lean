@@ -1923,6 +1923,56 @@ abbrev StatefulUpdateHandler (Shared : Type) :=
     Shared → Activation.WorkflowUpdate →
     Except String (Shared × UpdateHandlerResult)
 
+private def decodeTypedUpdateInput
+    (definition : UpdateDefinition Input Output)
+    (update : Activation.WorkflowUpdate) : Except String Input := do
+  let some requestInput := update.request.input
+    | throw s!"Workflow update '{definition.name}' input is missing"
+  unless requestInput.name == definition.name do
+    throw s!"unsupported Workflow update '{requestInput.name}'"
+  let arguments := requestInput.args.getD { payloads := #[] }
+  definition.inputConverter.decode arguments
+    |>.mapError fun error =>
+      s!"Workflow update '{definition.name}' input conversion failed: {repr error}"
+
+private def encodeTypedUpdateResult
+    (definition : UpdateDefinition Input Output)
+    (output : Output) : Except String Activation.Payloads :=
+  definition.outputConverter.encode output
+    |>.mapError fun error =>
+      s!"Workflow update '{definition.name}' result conversion failed: {repr error}"
+
+namespace UpdateHandler
+
+/-- Adapt a shared typed Update contract to an atomic stateless handler. -/
+def typed
+    (definition : UpdateDefinition Input Output)
+    (handler : Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      Input → Except String Output) : UpdateHandler :=
+  fun scheduler update => do
+    let input ← decodeTypedUpdateInput definition update
+    let output ← handler scheduler input
+    pure (.completeSuccess (← encodeTypedUpdateResult definition output))
+
+end UpdateHandler
+
+namespace StatefulUpdateHandler
+
+/-- Adapt a shared typed Update contract to an atomic state transition. -/
+def typed
+    (definition : UpdateDefinition Input Output)
+    (handler : Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → Input → Except String (Shared × Output)) :
+    StatefulUpdateHandler Shared :=
+  fun scheduler shared update => do
+    let input ← decodeTypedUpdateInput definition update
+    let (nextShared, output) ← handler scheduler shared input
+    pure (nextShared,
+      .completeSuccess (← encodeTypedUpdateResult definition output))
+
+end StatefulUpdateHandler
+
 abbrev UpdateValidation := Deterministic.AsyncUpdateValidation
 
 /--
@@ -1978,6 +2028,26 @@ def resultWith
     StatefulWorkflow Shared Activation.Payloads :=
   resultWithConverter (.ofCodec codec) workflow
 
+/--
+Build a retained stateless Update handler from one shared typed contract.
+Accepted replay reconstructs the same typed handler while the engine continues
+to own the rule that validation runs only for live admission.
+-/
+def typed
+    (definition : UpdateDefinition Input Output)
+    (handler : Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      Input → Except String (Workflow Output))
+    (validate : Scheduler.Scheduler Internal.Program Internal.ResultEnvelope →
+      Input → Except String UpdateValidation := fun _ _ => pure .accept) :
+    AsyncUpdateHandler := {
+  validate := fun scheduler update => do
+    validate scheduler (← decodeTypedUpdateInput definition update)
+  handle := fun scheduler update => do
+    let input ← decodeTypedUpdateInput definition update
+    let workflow ← handler scheduler input
+    pure (resultWithConverter definition.outputConverter workflow)
+}
+
 end AsyncUpdateHandler
 
 namespace StatefulAsyncUpdateHandler
@@ -1993,6 +2063,26 @@ def resultWith
     (codec : Payloads.Codec α) (workflow : StatefulWorkflow Shared α) :
     StatefulWorkflow Shared Activation.Payloads :=
   AsyncUpdateHandler.resultWith codec workflow
+
+/-- Build a retained stateful Update handler from a shared typed contract. -/
+def typed
+    (definition : UpdateDefinition Input Output)
+    (handler : Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → Input →
+        Except String (StatefulWorkflow Shared Output))
+    (validate : Scheduler.Scheduler
+        (Internal.StatefulProgram Shared) Internal.ResultEnvelope →
+      Shared → Input → Except String UpdateValidation :=
+        fun _ _ _ => pure .accept) : StatefulAsyncUpdateHandler Shared := {
+  validate := fun scheduler shared update => do
+    validate scheduler shared
+      (← decodeTypedUpdateInput definition update)
+  handle := fun scheduler shared update => do
+    let input ← decodeTypedUpdateInput definition update
+    let workflow ← handler scheduler shared input
+    pure (resultWithConverter definition.outputConverter workflow)
+}
 
 end StatefulAsyncUpdateHandler
 
