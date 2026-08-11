@@ -29,6 +29,11 @@ def root : FiberId :=
 
 end FiberId
 
+/-- A scheduler-owned deterministic promise identifier. -/
+structure PromiseId where
+  value : Nat
+deriving BEq, DecidableEq, Repr
+
 /-- A scheduler-owned deterministic mutex identifier. -/
 structure MutexId where
   value : Nat
@@ -215,6 +220,8 @@ inductive Error where
   | unknownFiber (fiberId : FiberId)
   | emptyJoinRace
   | duplicateJoinRaceTarget (fiberId : FiberId)
+  | unknownPromise (promiseId : PromiseId)
+  | duplicatePromiseResolution (promiseId : PromiseId)
   | unknownMutex (mutexId : MutexId)
   | reentrantMutexLock (mutexId : MutexId) (fiberId : FiberId)
   | mutexUnlockByNonOwner (mutexId : MutexId) (fiberId : FiberId)
@@ -283,6 +290,12 @@ inductive StatefulStep (Program Action Result Shared : Type) where
       (waitGroupId : WaitGroupId) (child : Program)
       (resume : FiberId → Program)
   | fiberFinished (fiberId : FiberId) (resume : Bool → Program)
+  | allocatePromise (resume : PromiseId → Program)
+  | resolvePromise
+      (promiseId : PromiseId) (exit : FiberExit Result) (next : Program)
+  | promiseReady (promiseId : PromiseId) (resume : Bool → Program)
+  | waitPromise
+      (promiseId : PromiseId) (resume : FiberExit Result → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -408,6 +421,12 @@ inductive Step (Program Action Result : Type) where
       (waitGroupId : WaitGroupId) (child : Program)
       (resume : FiberId → Program)
   | fiberFinished (fiberId : FiberId) (resume : Bool → Program)
+  | allocatePromise (resume : PromiseId → Program)
+  | resolvePromise
+      (promiseId : PromiseId) (exit : FiberExit Result) (next : Program)
+  | promiseReady (promiseId : PromiseId) (resume : Bool → Program)
+  | waitPromise
+      (promiseId : PromiseId) (resume : FiberExit Result → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -514,6 +533,11 @@ def toStateful
   | .spawnWaitGroup waitGroupId child resume =>
       .spawnWaitGroup waitGroupId child resume
   | .fiberFinished fiberId resume => .fiberFinished fiberId resume
+  | .allocatePromise resume => .allocatePromise resume
+  | .resolvePromise promiseId exit next =>
+      .resolvePromise promiseId exit next
+  | .promiseReady promiseId resume => .promiseReady promiseId resume
+  | .waitPromise promiseId resume => .waitPromise promiseId resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -589,6 +613,11 @@ def toStateless :
   | .spawnWaitGroup waitGroupId child resume =>
       .spawnWaitGroup waitGroupId child resume
   | .fiberFinished fiberId resume => .fiberFinished fiberId resume
+  | .allocatePromise resume => .allocatePromise resume
+  | .resolvePromise promiseId exit next =>
+      .resolvePromise promiseId exit next
+  | .promiseReady promiseId resume => .promiseReady promiseId resume
+  | .waitPromise promiseId resume => .waitPromise promiseId resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -813,6 +842,16 @@ structure FinishedFiber (Result : Type) where
   fiberId : FiberId
   exit : FiberExit Result
 
+structure PromiseWaiter (Program Result : Type) where
+  fiberId : FiberId
+  resume : FiberExit Result → Program
+
+/-- One reusable deterministic future with any number of readers. -/
+structure PromiseState (Program Result : Type) where
+  id : PromiseId
+  outcome : Option (FiberExit Result) := none
+  waiters : List (PromiseWaiter Program Result) := []
+
 structure MutexWaiter (Program : Type) where
   fiberId : FiberId
   resume : Program
@@ -907,6 +946,8 @@ structure Scheduler (Program Result : Type) where
   quiescent : List (Fiber Program)
   conditionWaiters : List (Fiber Program)
   nextFiberValue : Nat
+  nextPromiseValue : Nat
+  promises : List (PromiseState Program Result)
   nextMutexValue : Nat
   mutexes : List (MutexState Program)
   handlerWaiters : List (Fiber Program)
@@ -971,6 +1012,8 @@ def create
     quiescent := []
     conditionWaiters := []
     nextFiberValue := 1
+    nextPromiseValue := 1
+    promises := []
     nextMutexValue := 1
     mutexes := []
     handlerWaiters := []
@@ -1651,6 +1694,47 @@ private def finishChildFiber
       finishedFibers := scheduler.finishedFibers ++ [{ fiberId, exit }]
     }
 
+private def promiseState?
+    (scheduler : Scheduler Program Result) (promiseId : PromiseId) :
+    Option (PromiseState Program Result) :=
+  findWhere (fun promise : PromiseState Program Result =>
+    promise.id == promiseId) scheduler.promises
+
+private def replacePromise
+    (scheduler : Scheduler Program Result)
+    (replacement : PromiseState Program Result) : Scheduler Program Result := {
+  scheduler with
+  promises := scheduler.promises.map fun promise =>
+    if promise.id == replacement.id then replacement else promise
+}
+
+private def resolvePromise
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (promiseId : PromiseId) (exit : FiberExit Result) (next : Program) :
+    Except Error (Scheduler Program Result) := do
+  let some promise := promiseState? scheduler promiseId
+    | throw (.unknownPromise promiseId)
+  if promise.outcome.isSome then throw (.duplicatePromiseResolution promiseId)
+  let scheduler := replacePromise scheduler {
+    promise with outcome := some exit, waiters := []
+  }
+  let scheduler := promise.waiters.foldl (fun scheduler waiter =>
+    enqueue scheduler { id := waiter.fiberId, program := waiter.resume exit })
+    scheduler
+  pure <| enqueue scheduler { fiber with program := next }
+
+private def waitPromise
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (promiseId : PromiseId) (resume : FiberExit Result → Program) :
+    Except Error (Scheduler Program Result) := do
+  let some promise := promiseState? scheduler promiseId
+    | throw (.unknownPromise promiseId)
+  match promise.outcome with
+  | some exit => pure <| enqueue scheduler { fiber with program := resume exit }
+  | none => pure <| replacePromise scheduler { promise with
+      waiters := promise.waiters ++ [{ fiberId := fiber.id, resume }]
+    }
+
 private def mutexState?
     (scheduler : Scheduler Program Result) (mutexId : MutexId) :
     Option (MutexState Program) :=
@@ -2249,6 +2333,7 @@ private def finishFiber
       ready := []
       quiescent := []
       conditionWaiters := []
+      promises := []
       mutexes := []
       handlerWaiters := []
       semaphores := []
@@ -2444,6 +2529,27 @@ private def applyStatefulStep
       pure (enqueue scheduler {
         fiber with program := resume (finished || joined)
       }, shared, actions)
+  | .allocatePromise resume =>
+      let promiseId : PromiseId := { value := scheduler.nextPromiseValue }
+      let scheduler := {
+        scheduler with
+        nextPromiseValue := scheduler.nextPromiseValue + 1
+        promises := scheduler.promises ++ [{ id := promiseId }]
+      }
+      pure (enqueue scheduler { fiber with program := resume promiseId },
+        shared, actions)
+  | .resolvePromise promiseId exit next => do
+      let scheduler ← resolvePromise scheduler fiber promiseId exit next
+      pure (scheduler, shared, actions)
+  | .promiseReady promiseId resume => do
+      let some promise := promiseState? scheduler promiseId
+        | throw (.unknownPromise promiseId)
+      pure (enqueue scheduler {
+        fiber with program := resume promise.outcome.isSome
+      }, shared, actions)
+  | .waitPromise promiseId resume => do
+      let scheduler ← waitPromise scheduler fiber promiseId resume
+      pure (scheduler, shared, actions)
   | .allocateMutex resume =>
       let mutexId : MutexId := { value := scheduler.nextMutexValue }
       let scheduler := {

@@ -430,6 +430,9 @@ when both are already complete, preserves failures as typed exit values, and
 leaves the unselected handle independently joinable.
 `Fiber.isFinished` probes readiness without consuming either a successful or
 failed result and remains true after the handle is joined.
+Typed deterministic `Promise` values separate reusable `Future` readers from
+an exactly-once `Resolver`; settlement wakes every parked reader and remains
+available to later readiness checks and awaits.
 Scheduler-owned `Mutex` values provide Workflow-safe mutual exclusion without
 host threads or locks. Acquisitions queue FIFO, `tryLock` never parks, misuse
 fails deterministic task processing, `isLocked` observes current ownership,

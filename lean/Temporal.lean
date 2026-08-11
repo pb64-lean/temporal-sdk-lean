@@ -101,6 +101,8 @@ Deterministic Workflow concurrency includes typed child fibers and pairwise
 first-completion selection with stable tie breaking and independently joinable
 losers.
 Fiber readiness inspection is non-consuming and remains stable after joining.
+Typed Workflow promises expose reusable futures and exactly-once resolvers,
+waking every reader while retaining successful or failed settlement.
 Scheduler-owned Workflow mutexes provide FIFO acquisition, nonblocking probes,
 replay-stable ownership inspection, owner validation, and failure-safe handoff
 without host synchronization.

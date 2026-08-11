@@ -184,6 +184,10 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .spawn _ _
   | .spawnWaitGroup _ _ _
   | .fiberFinished _ _
+  | .allocatePromise _
+  | .resolvePromise _ _ _
+  | .promiseReady _ _
+  | .waitPromise _ _
   | .yieldNow _
   | .allocateMutex _
   | .lockMutex _ _

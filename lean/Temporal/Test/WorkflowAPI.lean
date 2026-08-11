@@ -5906,6 +5906,44 @@ private def firstCompletedFiberWorkflow : StatefulWorkflow Bool String := do
   let loser ← Fiber.joinOrFail left
   pure s!"{selected}:{loser}"
 
+private def reusablePromiseWorkflow (_ : Unit) : Workflow String := do
+  let (future, resolver) ← Promise.create stringCodec
+  let pending ← Promise.isReady future
+  let first ← Fiber.spawn stringCodec (Promise.awaitOrFail future)
+  let second ← Fiber.spawn stringCodec (Promise.awaitOrFail future)
+  Workflow.yieldNow
+  Promise.resolve resolver "settled"
+  let ready ← Promise.isReady future
+  let firstValue ← Fiber.joinOrFail first
+  let secondValue ← Fiber.joinOrFail second
+  let later ← Promise.awaitOrFail future
+  pure s!"{pending}:{ready}:{firstValue}:{secondValue}:{later}"
+
+private def failedPromiseWorkflow (_ : Unit) : Workflow String := do
+  let (future, resolver) ← Promise.create stringCodec
+  let waiter ← Fiber.spawn stringCodec do
+    match ← Promise.await future with
+    | .failed failure => pure failure.«message»
+    | .completed _ => Workflow.failMessage "failed promise completed"
+  Promise.fail resolver { «message» := "promised failure" }
+  let waited ← Fiber.joinOrFail waiter
+  let later ← match ← Promise.await future with
+    | .failed failure => pure failure.«message»
+    | .completed _ => Workflow.failMessage "failed promise later completed"
+  pure s!"{waited}:{later}"
+
+private def reusablePromiseRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := reusablePromiseWorkflow
+}
+
+private def failedPromiseRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := failedPromiseWorkflow
+}
+
 private def completedFiberTieWorkflow (_ : Unit) : Workflow String := do
   let right ← Fiber.spawn stringCodec (pure "right")
   let left ← Fiber.spawn stringCodec (pure "left")
@@ -5960,6 +5998,12 @@ private def expectCompletedString
       | .ok value => expect (value == expected) s!"{label} returned {value}"
       | .error error => fail s!"{label} result was invalid: {repr error}"
   | _ => fail s!"{label} selected the wrong root terminal"
+
+private def testDeterministicPromises : IO Unit := do
+  expectCompletedString "reusable deterministic Promise"
+    "false:true:settled:settled:settled" reusablePromiseRegistration
+  expectCompletedString "failed deterministic Promise"
+    "promised failure:promised failure" failedPromiseRegistration
 
 private def testFiberJoinFirst : IO Unit := do
   let first ← getOk "Fiber.joinFirst completion race" <|
@@ -6680,6 +6724,17 @@ private def managedWaitGroupDoubleDoneRegistration : Registered Unit Unit := {
   workflow := managedWaitGroupDoubleDoneWorkflow
 }
 
+private def duplicatePromiseResolutionWorkflow (_ : Unit) : Workflow Unit := do
+  let (_, resolver) ← Promise.create unitCodec
+  Promise.resolve resolver ()
+  Promise.resolve resolver ()
+
+private def duplicatePromiseResolutionRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := duplicatePromiseResolutionWorkflow
+}
+
 private def duplicateChannelSelectWorkflow (_ : Unit) : Workflow Unit := do
   let channel ← Channel.create unitCodec
   let _ ← Channel.receiveFirst channel channel
@@ -6773,6 +6828,13 @@ private def testFiberTaskProcessingErrors : IO Unit := do
   | .error error =>
       fail s!"managed wait-group double completion error changed: {repr error}"
   | .ok _ => fail "managed wait-group double completion did not fail task processing"
+  match Engine.run "payments" duplicatePromiseResolutionRegistration.frontend
+      firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.duplicatePromiseResolution _))) => pure ()
+  | .error error =>
+      fail s!"duplicate Promise resolution error changed: {repr error}"
+  | .ok _ => fail "duplicate Promise resolution did not fail task processing"
 
 def runTests : IO Unit := do
   testOperationOrdering
@@ -6834,6 +6896,7 @@ def runTests : IO Unit := do
   testTypedContinueAsNewCurrentSearchAttributes
   testTypedContinueAsNewImmediateSearchAttributeUpsert
   testTypedFibers
+  testDeterministicPromises
   testFiberJoinFirst
   testDeterministicMutex
   testDeterministicSemaphore

@@ -126,6 +126,15 @@ inductive Program (Shared : Type := Unit) where
       (resume : Scheduler.FiberId → Program Shared)
   | fiberFinished
       (fiberId : Scheduler.FiberId) (resume : Bool → Program Shared)
+  | allocatePromise (resume : Scheduler.PromiseId → Program Shared)
+  | resolvePromise
+      (promiseId : Scheduler.PromiseId)
+      (exit : Scheduler.FiberExit ResultEnvelope) (next : Program Shared)
+  | promiseReady
+      (promiseId : Scheduler.PromiseId) (resume : Bool → Program Shared)
+  | waitPromise
+      (promiseId : Scheduler.PromiseId)
+      (resume : Scheduler.FiberExit ResultEnvelope → Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -382,6 +391,11 @@ def statefulDriver
     | .spawnWaitGroup waitGroupId child resume =>
         .spawnWaitGroup waitGroupId child resume
     | .fiberFinished fiberId resume => .fiberFinished fiberId resume
+    | .allocatePromise resume => .allocatePromise resume
+    | .resolvePromise promiseId exit next =>
+        .resolvePromise promiseId exit next
+    | .promiseReady promiseId resume => .promiseReady promiseId resume
+    | .waitPromise promiseId resume => .waitPromise promiseId resume
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -939,6 +953,69 @@ def joinFirst
         | .completed (.terminal _) => invalidTerminalResult right.id⟩
 
 end Fiber
+
+namespace Promise
+
+/-- A reusable typed deterministic future. -/
+structure Future (α : Type) where
+  private mk ::
+  id : Scheduler.PromiseId
+  codec : Payloads.Codec α
+
+/-- The exactly-once settlement capability paired with a `Future`. -/
+structure Resolver (α : Type) where
+  private mk ::
+  id : Scheduler.PromiseId
+  codec : Payloads.Codec α
+
+/-- Allocate one unresolved future and its resolver atomically. -/
+def create
+    (codec : Payloads.Codec α) :
+    StatefulWorkflow Shared (Future α × Resolver α) :=
+  ⟨fun next => .allocatePromise fun id =>
+    next (⟨id, codec⟩, ⟨id, codec⟩)⟩
+
+/-- Resolve the future successfully. A second settlement is deterministic misuse. -/
+def resolve
+    (resolver : Resolver α) (value : α) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .resolvePromise resolver.id
+    (.completed (.value (resolver.codec.encode value))) (next ())⟩
+
+/-- Resolve the future with an application failure. -/
+def fail
+    (resolver : Resolver α) (failure : Activation.Failure) :
+    StatefulWorkflow Shared Unit :=
+  ⟨fun next => .resolvePromise resolver.id (.failed failure) (next ())⟩
+
+/-- Probe readiness without consuming the reusable result. -/
+def isReady (future : Future α) : StatefulWorkflow Shared Bool :=
+  ⟨fun next => .promiseReady future.id next⟩
+
+private def malformedResult
+    (promiseId : Scheduler.PromiseId) (error : Payloads.Error) :
+    Internal.StatefulProgram Shared :=
+  .abort (.malformedData
+    s!"promise {promiseId.value}: result data is invalid: {repr error}")
+
+/-- Wait for settlement while preserving application failure as a typed value. -/
+def await (future : Future α) : StatefulWorkflow Shared (Fiber.Exit α) :=
+  ⟨fun next => .waitPromise future.id fun exit =>
+    match exit with
+    | .failed failure => next (.failed failure)
+    | .completed (.value payloads) =>
+        match future.codec.decode payloads with
+        | .ok value => next (.completed value)
+        | .error error => malformedResult future.id error
+    | .completed (.terminal _) => .abort (.nondeterminism
+        s!"promise {future.id.value} contained a root-only terminal result")⟩
+
+/-- Wait for settlement and propagate an application failure in this fiber. -/
+def awaitOrFail (future : Future α) : StatefulWorkflow Shared α := do
+  match ← await future with
+  | .completed value => pure value
+  | .failed failure => Workflow.fail failure
+
+end Promise
 
 namespace Mutex
 
