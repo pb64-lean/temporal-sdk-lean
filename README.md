@@ -198,6 +198,12 @@ first explicit heartbeat is sent immediately, rapid successors coalesce to the
 latest details, and a handler which never heartbeats receives no artificial
 liveness. A `Temporal.Activity.Definition` gives Workflow callers and Worker
 registration one shared Activity name plus input/output codecs.
+`Registry.registerAsyncDefinition?` closes the asynchronous-completion loop:
+the handler may transfer its exact opaque task token from `ActivityContext`
+and return `willCompleteAsync`. The Worker then releases local capacity,
+continues polling without fabricating a heartbeat, and sends no terminal
+response; an `AsyncActivityHandle` must later settle that token through
+Temporal.
 `Workflow.Activity.startTyped` and `executeTyped` require a close-timeout
 choice, inherit the Workflow's original normal Task Queue when none is
 specified, encode the input through that definition, and expose completed,

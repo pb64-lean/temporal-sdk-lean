@@ -200,6 +200,8 @@ inductive ActivityReply where
   | completed (result : Option Payloads := none)
   | failed (failure : Failure)
   | canceled (details : Option Payloads := none)
+  /-- The task token escaped to an external owner; send no terminal response. -/
+  | willCompleteAsync
 
 /-- Primary and full-fidelity cancellation evidence for one Activity body. -/
 abbrev ActivityCancellationReason :=
@@ -501,6 +503,12 @@ private def superviseActivity
       suppressSettlement := true
     }
   match reply with
+  | .willCompleteAsync =>
+      pure {
+        reply := .willCompleteAsync
+        lastHeartbeatDetails := latest
+        suppressSettlement := true
+      }
   | .canceled details =>
       if primary?.any (fun reason => reason.isServerControl) then
         let suppress ← flushPendingHeartbeat sendHeartbeat effects settled.pending
@@ -543,6 +551,17 @@ server-canceled reply is sent only after Temporal requested cancellation.
 abbrev ActivityHandler (Input Output : Type) :=
   Input → ActivityContext → Temporal.Cancellation →
     IO (Except Temporal.Payloads.ActivityError Output)
+
+/-- Result of a handler which may transfer completion to an external owner. -/
+inductive AsyncActivityResult (Output : Type) where
+  | completed (output : Output)
+  /-- The handler transferred `ActivityContext.task.task_token` externally. -/
+  | willCompleteAsync
+
+/-- Typed handler that can deliberately suppress automatic Worker settlement. -/
+abbrev AsyncActivityHandler (Input Output : Type) :=
+  Input → ActivityContext → Temporal.Cancellation →
+    IO (Except Temporal.Payloads.ActivityError (AsyncActivityResult Output))
 
 private structure ActivityEntry where
   name : String
@@ -599,12 +618,52 @@ private def registerConverted?
       })
       registry.livenessEffects)
 
+private def registerAsyncConverted?
+    (registry : Registry) (name : String)
+    (decode : Payloads → Except String Input)
+    (encode : Output → Except String Payloads)
+    (handler : AsyncActivityHandler Input Output) : Option Registry :=
+  if !Temporal.Identifiers.isSafeNonBlank name ||
+      registry.entries.any (·.name == name) then
+    none
+  else
+    some (.mk
+      (registry.entries.push {
+        name
+        run := fun context input => do
+          match decode input with
+          | .error error =>
+              pure (failureReply s!"{name} payload was invalid: {error}")
+          | .ok decoded =>
+              match ← handler decoded context context.cancellation with
+              | .ok (.completed output) =>
+                  match encode output with
+                  | .ok encoded => pure (.completed (some encoded))
+                  | .error error =>
+                      pure (failureReply s!"{name} result encoding failed: {error}")
+              | .ok .willCompleteAsync => pure .willCompleteAsync
+              | .error (.canceled details) => pure (.canceled details)
+              | .error error =>
+                  pure (.failed (Temporal.Payloads.failureOfError error))
+      })
+      registry.livenessEffects)
+
 def register?
     (registry : Registry) (name : String)
     (decode : Payloads → Except Temporal.Payloads.Error Input)
     (encode : Output → Payloads)
     (handler : ActivityHandler Input Output) : Option Registry :=
   registry.registerConverted? name
+    (fun payloads => decode payloads |>.mapError fun error => toString (repr error))
+    (fun output => pure (encode output)) handler
+
+/-- Register a typed Activity whose handler may transfer its task token. -/
+def registerAsync?
+    (registry : Registry) (name : String)
+    (decode : Payloads → Except Temporal.Payloads.Error Input)
+    (encode : Output → Payloads)
+    (handler : AsyncActivityHandler Input Output) : Option Registry :=
+  registry.registerAsyncConverted? name
     (fun payloads => decode payloads |>.mapError fun error => toString (repr error))
     (fun output => pure (encode output)) handler
 
@@ -617,6 +676,22 @@ def registerDefinition?
     (definition : Temporal.Activity.Definition Input Output)
     (handler : ActivityHandler Input Output) : Option Registry :=
   registry.registerConverted? definition.name
+    (fun payloads => definition.inputConverter.decode payloads
+      |>.mapError fun error => toString (repr error))
+    (fun output => definition.outputConverter.encode output
+      |>.mapError fun error => toString (repr error))
+    handler
+
+/--
+Register a shared typed Activity whose handler may transfer the opaque task
+token to an external completer. Returning `.willCompleteAsync` releases Worker
+capacity without sending a terminal Activity response.
+-/
+def registerAsyncDefinition?
+    (registry : Registry)
+    (definition : Temporal.Activity.Definition Input Output)
+    (handler : AsyncActivityHandler Input Output) : Option Registry :=
+  registry.registerAsyncConverted? definition.name
     (fun payloads => definition.inputConverter.decode payloads
       |>.mapError fun error => toString (repr error))
     (fun output => definition.outputConverter.encode output
@@ -3017,6 +3092,7 @@ private def settleActivity
     (lastHeartbeatDetails : Option Payloads := none) :
     IO (Except Error Unit) :=
   match reply with
+  | .willCompleteAsync => pure (.ok ())
   | .completed result =>
       replyWithRetry runtime .activityResponse
         "could not complete the Temporal activity task" 2 <|

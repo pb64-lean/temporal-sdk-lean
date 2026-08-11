@@ -6919,6 +6919,7 @@ private def replyDocument
   | .completed none => fail "completed reply omitted its payloads"
   | .failed failure => fail s!"reply unexpectedly failed: {failure.«message»}"
   | .canceled _ => fail "reply was unexpectedly canceled"
+  | .willCompleteAsync => fail "reply unexpectedly deferred completion"
 
 private def expectFailedReply
     (reply : Temporal.Worker.Runtime.ActivityReply)
@@ -6929,6 +6930,7 @@ private def expectFailedReply
         s!"{detail}: failure message lost '{fragment}': {failure.«message»}"
   | .completed _ => fail s!"{detail}: reply unexpectedly completed"
   | .canceled _ => fail s!"{detail}: reply was unexpectedly canceled"
+  | .willCompleteAsync => fail s!"{detail}: reply unexpectedly deferred completion"
 
 private def testRegistryRegistrationIsUnambiguous : IO Unit := do
   let handler := fun (value : String) (_ : RegistryContext)
@@ -7002,8 +7004,42 @@ private def testRegistrySharedDefinitionUsesExactContract : IO Unit := do
   | .failed failure =>
       fail s!"shared Activity dispatch unexpectedly failed: {failure.«message»}"
   | .canceled _ => fail "shared Activity dispatch unexpectedly canceled"
+  | .willCompleteAsync => fail "shared Activity dispatch unexpectedly deferred"
   expectEq (← observedInputs.get) #["contract-input"]
     "shared Activity dispatch did not use the definition input codec exactly once"
+
+private def testRegistryAsyncDefinitionTransfersExactToken : IO Unit := do
+  let observed ← IO.mkRef
+    (none : Option (String × ByteArray × Bool))
+  let handler : Temporal.Worker.Runtime.AsyncActivityHandler String String :=
+    fun value context cancellation => do
+      observed.set (some (value, context.task.task_token,
+        ← Temporal.Cancellation.same cancellation context.cancellation))
+      pure (.ok .willCompleteAsync)
+  let some registry :=
+      (Temporal.Worker.Runtime.Registry.empty).registerAsyncDefinition?
+        sharedActivityDefinition handler
+    | fail "asynchronous Activity definition was rejected"
+  expect ((registry.registerAsyncDefinition?
+      sharedActivityDefinition handler).isNone)
+    "asynchronous Activity registration bypassed duplicate-name rejection"
+  let shutdown ← Temporal.Cancellation.create
+  let heartbeats ← IO.mkRef (0 : Nat)
+  let token := ByteArray.mk #[0xa1, 0x00, 0xff, 0xa2]
+  let encodedInput ← match
+      sharedActivityDefinition.inputConverter.encode "async-input" with
+    | .ok payloads => pure payloads
+    | .error error => fail s!"asynchronous Activity input failed: {repr error}"
+  let context ← registryContext {
+    registryTask sharedActivityDefinition.name (some encodedInput) with
+    task_token := token
+  } shutdown heartbeats
+  match ← registry.dispatch context with
+  | .ok .willCompleteAsync => pure ()
+  | .ok _ => fail "asynchronous Activity returned a terminal reply"
+  | .error detail => fail s!"asynchronous Activity dispatch failed: {detail}"
+  expect ((← observed.get) == some ("async-input", token, true))
+    "asynchronous Activity changed input, task token, or cancellation ownership"
 
 private def testRegistryRoutesByActivityTypeWithDecodedInputs : IO Unit := do
   let echoInputs ← IO.mkRef (#[] : Array String)
@@ -7132,6 +7168,7 @@ private def testRegistryPlainStringFailureStaysMessageOnly : IO Unit := do
         "a plain String failure gained application failure metadata"
   | .completed _ => fail "a failed plain body reported completion"
   | .canceled _ => fail "a failed plain body settled as canceled"
+  | .willCompleteAsync => fail "a failed plain body deferred completion"
 
 /--
 A structured `ActivityFailure` reaches the wire: the runtime's
@@ -7223,6 +7260,72 @@ private def testRegistryStructuredFailureReachesWire : IO Unit := do
       fail s!"the structured failure details were invalid: {repr error}"
 
 /-- A handler which never records a heartbeat must not acquire fake liveness. -/
+private def testAsyncActivityHandoffSuppressesWorkerSettlement : IO Unit := do
+  let delivered ← IO.mkRef false
+  let repolled : IO.Promise (Option Unit) ← IO.Promise.new
+  let handedOff : IO.Promise (Option Unit) ← IO.Promise.new
+  let terminalCalls ← IO.mkRef (0 : Nat)
+  let heartbeatCalls ← IO.mkRef (0 : Nat)
+  let observedToken ← IO.mkRef ByteArray.empty
+  let encodedInput ← match
+      sharedActivityDefinition.inputConverter.encode "handoff" with
+    | .ok payloads => pure payloads
+    | .error error => fail s!"asynchronous handoff input failed: {repr error}"
+  let exact := {
+    registryTask sharedActivityDefinition.name (some encodedInput) with
+    task_token := ByteArray.mk #[0xd1, 0x00, 0xff, 0xd2]
+  }
+  let base := baseService
+    (fun _ _ => fail "an Activity-only async test polled Workflow Tasks")
+    (fun cancellation _ => do
+      if !(← delivered.get) then
+        delivered.set true
+        pure (.ok (some exact))
+      else
+        repolled.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled))
+  let service : Service := {
+    base with
+    heartbeatActivityTask := fun _ => do
+      heartbeatCalls.modify (· + 1)
+      pure (.ok {})
+    completeActivityTask := fun _ => do
+      terminalCalls.modify (· + 1)
+      pure (.ok ())
+    failActivityTask := fun _ => do
+      terminalCalls.modify (· + 1)
+      pure (.ok ())
+    cancelActivityTask := fun _ => do
+      terminalCalls.modify (· + 1)
+      pure (.ok ())
+  }
+  let some registry :=
+      (Temporal.Worker.Runtime.Registry.empty
+        (livenessEffects := fastLiveness)).registerAsyncDefinition?
+        sharedActivityDefinition
+        (fun (_ : String) context _ => do
+          observedToken.set context.task.task_token
+          handedOff.resolve (some ())
+          pure (.ok .willCompleteAsync))
+    | fail "asynchronous Activity runtime registration was rejected"
+  let owner ← match ←
+      (runtime service
+        (Temporal.Worker.Runtime.Handlers.ofActivityRegistry registry)).start with
+    | .ok owner => pure owner
+    | .error error => fail s!"asynchronous Activity worker failed: {repr error}"
+  awaitSignal handedOff
+  awaitSignal repolled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"asynchronous Activity worker close failed: {repr error}"
+  expect ((← observedToken.get) == exact.task_token)
+    "asynchronous Activity handoff changed the opaque task token"
+  expectEq (← terminalCalls.get) 0
+    "Worker sent a terminal response after asynchronous Activity handoff"
+  expectEq (← heartbeatCalls.get) 0
+    "asynchronous Activity handoff fabricated a heartbeat"
+
 private def testRegistrySendsNoUnsolicitedHeartbeat : IO Unit := do
   let delivered ← IO.mkRef false
   let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -8198,10 +8301,12 @@ def main : IO Unit := do
   testConnectionAuthorityRebindsQueueAndIdentity
   testRegistryRegistrationIsUnambiguous
   testRegistrySharedDefinitionUsesExactContract
+  testRegistryAsyncDefinitionTransfersExactToken
   testRegistryRoutesByActivityTypeWithDecodedInputs
   testRegistryTaskLocalFailureShapes
   testRegistryPlainStringFailureStaysMessageOnly
   testRegistryStructuredFailureReachesWire
+  testAsyncActivityHandoffSuppressesWorkerSettlement
   testRegistrySendsNoUnsolicitedHeartbeat
   testRegistryManagedHeartbeatCancellationEvidence
   testRegistryCanceledFlushesLatestPendingHeartbeat
