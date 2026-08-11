@@ -753,7 +753,16 @@ private def typedSearchAttributeWorkflow (_ : Unit) : Workflow Unit := do
   let tenantValue ← match tenant.value "tenant-a" with
     | .ok value => pure value
     | .error error => Workflow.failMessage s!"typed value failed: {repr error}"
+  unless (← Workflow.getSearchAttribute tenant).isNone do
+    Workflow.failMessage "absent initial Search Attribute became present"
   Workflow.upsertTypedSearchAttributes #[tenantValue.update, enabled.unset]
+  unless (← Workflow.getSearchAttribute tenant) == some "tenant-a" do
+    Workflow.failMessage "same-turn Search Attribute set was not visible"
+  unless (← Workflow.getSearchAttribute enabled).isNone do
+    Workflow.failMessage "same-turn Search Attribute unset remained visible"
+  let current ← Workflow.currentSearchAttributes
+  unless current.indexed_fields.get? "Tenant" |>.isSome do
+    Workflow.failMessage "current Search Attributes omitted a same-turn set"
   Workflow.quiesce
 
 private def typedSearchAttributeRegistration : Registered Unit Unit := {
@@ -780,6 +789,79 @@ private def testTypedSearchAttributeWorkflowAPI : IO Unit := do
       String.fromUTF8? tenant.data == some "\"tenant-a\"" &&
       Temporal.Payloads.isNullPayload enabled)
     "typed Search Attribute Workflow changed its set or unset envelopes"
+
+private def seededSearchAttributeWorkflow (_ : Unit) : Workflow Unit := do
+  let tenant ← match Temporal.SearchAttributes.keywordKey "Tenant" with
+    | .ok key => pure key
+    | .error error => Workflow.failMessage s!"typed key failed: {repr error}"
+  unless (← Workflow.getSearchAttribute tenant) == some "seed" do
+    Workflow.failMessage "started Search Attribute was not visible"
+  let changed ← match tenant.value "changed" with
+    | .ok value => pure value
+    | .error error => Workflow.failMessage s!"typed value failed: {repr error}"
+  Workflow.upsertTypedSearchAttributes #[changed.update]
+  unless (← Workflow.getSearchAttribute tenant) == some "changed" do
+    Workflow.failMessage "updated Search Attribute was not visible"
+  Workflow.quiesce
+
+private def seededSearchAttributeRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := seededSearchAttributeWorkflow
+}
+
+private def searchAttributeStartEvent
+    (attributes : Activation.SearchAttributes) : Event := {
+  event 1 Temporal.Proto.eventWorkflowExecutionStarted with
+  attributes := some (.workflow_execution_started_event_attributes {
+    workflow_type := some { name := "PublicWorkflow" }
+    original_execution_run_id := "run-1"
+    first_execution_run_id := "run-1"
+    attempt := 1
+    search_attributes := some attributes
+  })
+}
+
+private def searchAttributesUpsertedEvent
+    (attributes : Activation.SearchAttributes) : Event := {
+  event 5 Temporal.Proto.eventUpsertWorkflowSearchAttributes with
+  attributes := some (.upsert_workflow_search_attributes_event_attributes {
+    workflow_task_completed_event_id := 4
+    search_attributes := some attributes
+  })
+}
+
+private def testCurrentSearchAttributesReplay : IO Unit := do
+  let tenant ← match Temporal.SearchAttributes.keywordKey "Tenant" with
+    | .ok key => pure key
+    | .error error => fail s!"typed replay key failed: {repr error}"
+  let seed ← match tenant.value "seed" with
+    | .ok value => pure value
+    | .error error => fail s!"typed replay seed failed: {repr error}"
+  let changed ← match tenant.value "changed" with
+    | .ok value => pure value
+    | .error error => fail s!"typed replay update failed: {repr error}"
+  let initial := Temporal.SearchAttributes.ofValues #[seed]
+  let update := Temporal.SearchAttributes.ofUpdates #[changed.update]
+  let replayTask := task #[] 7
+  let replayTask := { replayTask with
+    history := some { events := #[
+      searchAttributeStartEvent initial,
+      workflowTaskScheduled 2,
+      workflowTaskStarted 3 2 1_700_000_000 7,
+      workflowTaskCompleted 4 2 3,
+      searchAttributesUpsertedEvent update,
+      workflowTaskScheduled 6,
+      workflowTaskStarted 7 6 1_700_000_001 7
+    ] }
+    previous_started_event_id := 3
+  }
+  let result ← getOk "current Search Attributes replay failed" <|
+    Engine.run "payments" seededSearchAttributeRegistration.frontend replayTask
+  expect (result.activationCount == 2 &&
+      result.completion.intents.map commandKind == #[.terminal] &&
+      result.matchedCommands.map (·.eventId) == #[5])
+    "current Search Attributes diverged across replay and same-turn update"
 
 private def invalidMarkerWorkflow (_ : Unit) : Workflow Unit := do
   Workflow.recordMarker {}
@@ -8104,6 +8186,7 @@ def runTests : IO Unit := do
   testTimerMetadataOptions
   testLocalCancellationScopeAPI
   testTypedSearchAttributeWorkflowAPI
+  testCurrentSearchAttributesReplay
   testImmediateCommandValidation
   testDeterministicRandomLanguageAPI
   testSynchronousWorkflowUpdate

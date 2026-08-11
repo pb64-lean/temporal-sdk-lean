@@ -174,6 +174,10 @@ inductive Program (Shared : Type := Unit) where
       (resume : Option Activation.Payloads → Program Shared)
   | lastError (resume : Option Activation.Failure → Program Shared)
   | unhandledSignalNames (resume : Array String → Program Shared)
+  | currentSearchAttributes
+      (resume : Activation.SearchAttributes → Program Shared)
+  | mergeSearchAttributes
+      (updates : Activation.SearchAttributes) (next : Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -521,6 +525,9 @@ def statefulDriver
     | .lastCompletionResult resume => .lastCompletionResult resume
     | .lastError resume => .lastError resume
     | .unhandledSignalNames resume => .unhandledSignalNames resume
+    | .currentSearchAttributes resume => .currentSearchAttributes resume
+    | .mergeSearchAttributes updates next =>
+        .mergeSearchAttributes updates next
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -707,6 +714,21 @@ def getLastError : StatefulWorkflow Shared (Option Activation.Failure) :=
 def unhandledSignalNames : StatefulWorkflow Shared (Array String) :=
   ⟨fun next => .unhandledSignalNames next⟩
 
+/-- Canonical merged Search Attributes currently visible to this Workflow. -/
+def currentSearchAttributes :
+    StatefulWorkflow Shared Activation.SearchAttributes :=
+  ⟨fun next => .currentSearchAttributes next⟩
+
+/-- Decode one typed Search Attribute from the current merged view. -/
+def getSearchAttribute
+    (key : Temporal.SearchAttributes.Key α) :
+    StatefulWorkflow Shared (Option α) :=
+  ⟨fun next => .currentSearchAttributes fun attributes =>
+    match key.get attributes with
+    | .ok value => next value
+    | .error error => .abort (.malformedData
+        s!"current Search Attribute '{key.name}' is invalid: {repr error}")⟩
+
 def yieldNow : StatefulWorkflow Shared Unit :=
   ⟨fun next => .yieldNow (next ())⟩
 
@@ -867,7 +889,10 @@ def upsertSearchAttributes
     (attributes : Command.UpsertSearchAttributes) :
     StatefulWorkflow Shared Unit :=
   ⟨fun next =>
-    .emit (.emitImmediate (.upsertSearchAttributes attributes)) (next ())⟩
+    .emit (.emitImmediate (.upsertSearchAttributes attributes)) <|
+      match attributes.search_attributes with
+      | none => next ()
+      | some updates => .mergeSearchAttributes updates (next ())⟩
 
 /-- Set or unset typed Search Attributes in deterministic Workflow order. -/
 def upsertTypedSearchAttributes

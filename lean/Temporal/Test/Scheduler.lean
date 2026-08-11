@@ -196,6 +196,8 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .lastCompletionResult _
   | .lastError _
   | .unhandledSignalNames _
+  | .currentSearchAttributes _
+  | .mergeSearchAttributes _ _
   | .yieldNow _
   | .allocateMutex _
   | .lockMutex _ _
