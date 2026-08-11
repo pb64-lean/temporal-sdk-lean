@@ -4472,6 +4472,75 @@ private def testInvalidTypedActivityCloseTimeouts : IO Unit := do
     | .ok _ =>
         fail "invalid typed Activity close timeout emitted a command"
 
+private def invalidTypedActivityOptionsRegistration
+    (definition : Temporal.Activity.Definition String String)
+    (options : Activity.Options) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let _ ← Activity.startTyped definition "request" options
+    Workflow.quiesce
+}
+
+private def testInvalidTypedActivityOptions : IO Unit := do
+  let base : Activity.Options := {
+    closeTimeouts := .startToClose (duration 10)
+  }
+  let cases : Array (String × Activity.Options) := #[
+    (" ID", { base with activityId := "bad\nactivity" }),
+    ("task queue", { base with taskQueue := some " " }),
+    ("schedule-to-start", {
+      base with scheduleToStartTimeout := some (duration 0) }),
+    ("heartbeat", {
+      base with heartbeatTimeout := some (duration 1 1_000_000_000) }),
+    ("RetryPolicy durations", { base with retryPolicy := some {
+      initial_interval := some (duration 0)
+    } }),
+    ("backoff coefficient", { base with retryPolicy := some {
+      backoff_coefficient := 0.5
+    } }),
+    ("maximum attempts", { base with retryPolicy := some {
+      maximum_attempts := -1
+    } }),
+    ("maximum interval", { base with retryPolicy := some {
+      initial_interval := some (duration 2)
+      maximum_interval := some (duration 1)
+    } }),
+    ("Priority key", { base with priority := some {
+      priority_key := -1
+    } }),
+    ("fairness key", { base with priority := some {
+      fairness_key := String.ofList (List.replicate 65 'x')
+    } }),
+    ("fairness weight", { base with priority := some {
+      fairness_weight := -1.0
+    } })
+  ]
+  for (expected, options) in cases do
+    match Engine.run "payments"
+        (invalidTypedActivityOptionsRegistration typedActivityDefinition options).frontend
+        firstTask with
+    | .error (.frontendFailure 3
+        (.scheduler (.driverAbort (.handlerFailure detail)))) =>
+        expect (detail.contains "TypedActivity" && detail.contains expected)
+          s!"invalid typed Activity {expected} diagnostic lost its provenance"
+    | .error error =>
+        fail s!"invalid typed Activity {expected} error changed: {repr error}"
+    | .ok _ =>
+        fail s!"invalid typed Activity {expected} allocated an operation"
+
+  let invalidDefinition := { typedActivityDefinition with name := " " }
+  match Engine.run "payments"
+      (invalidTypedActivityOptionsRegistration invalidDefinition base).frontend
+      firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.driverAbort (.handlerFailure detail)))) =>
+      expect (detail.contains "Activity type" && detail.contains "identity")
+        "invalid typed Activity type diagnostic lost its provenance"
+  | .error error =>
+      fail s!"invalid typed Activity type error changed: {repr error}"
+  | .ok _ => fail "invalid typed Activity type allocated an operation"
+
 private def requireActivityCanceled :
     Activation.ActivityResolution → Workflow Unit
   | .canceled _ => pure ()
@@ -5742,6 +5811,14 @@ private def testInvalidTypedChildOptions : IO Unit := do
       workflowId := "child-1"
       retryPolicy := some { maximum_attempts := -1 }
     }
+  expectInvalidTypedChild "RetryPolicy maximum before initial"
+    "maximum interval precedes" typedChildDefinition {
+      workflowId := "child-1"
+      retryPolicy := some {
+        initial_interval := some (duration 2)
+        maximum_interval := some (duration 1)
+      }
+    }
   expectInvalidTypedChild "unknown parent-close policy"
     "unknown parent-close policy" typedChildDefinition {
       workflowId := "child-1"
@@ -6722,6 +6799,12 @@ private def testInvalidTypedContinueAsNewOptions : IO Unit := do
   expectInvalidTypedContinue "negative Continue-As-New Retry Policy attempts"
     "nonnegative maximum attempts"
     (options := { retryPolicy := some { maximum_attempts := -1 } })
+  expectInvalidTypedContinue "Continue-As-New Retry Policy maximum before initial"
+    "maximum interval precedes"
+    (options := { retryPolicy := some {
+      initial_interval := some (duration 2)
+      maximum_interval := some (duration 1)
+    } })
   expectInvalidTypedContinue "unknown Continue-As-New versioning behavior"
     "initial versioning behavior is unknown"
     (options := { initialVersioningBehavior := .«Unknown.Value» 99 })
@@ -8542,6 +8625,7 @@ def runTests : IO Unit := do
   testTypedActivityPayloadCodecs
   testMalformedTypedActivityResult
   testInvalidTypedActivityCloseTimeouts
+  testInvalidTypedActivityOptions
   testRootCancellationScopes
   testRetainedRootCancellationMatchesReplay
   testLocalActivityBackoffCancellationScope

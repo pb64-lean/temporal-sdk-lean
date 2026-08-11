@@ -1047,6 +1047,19 @@ private def validRetryPolicyScalars : Option RetryPolicy → Bool
         (coefficient.isFinite && coefficient >= 1.0)) &&
         policy.maximum_attempts >= 0
 
+private def durationLessThan (left right : Duration) : Bool :=
+  left.seconds < right.seconds ||
+    (left.seconds == right.seconds && left.nanos < right.nanos)
+
+private def validRetryPolicyOrder : Option RetryPolicy → Bool
+  | none => true
+  | some policy =>
+      match policy.maximum_interval with
+      | none => true
+      | some maximum =>
+          !durationLessThan maximum
+            (policy.initial_interval.getD { seconds := 1 })
+
 /-- Build the canonical Core request whose omitted fields still mean inherit. -/
 def Options.toRequest
     (options : Options)
@@ -1088,6 +1101,8 @@ def Options.validate
     throw s!"Continue-As-New RetryPolicy durations must be positive canonical protobuf durations"
   unless validRetryPolicyScalars options.retryPolicy do
     throw "Continue-As-New RetryPolicy requires a finite backoff coefficient of zero or at least one and nonnegative maximum attempts"
+  unless validRetryPolicyOrder options.retryPolicy do
+    throw "Continue-As-New RetryPolicy maximum interval precedes its initial interval"
   unless options.versioningIntent.isKnown do
     throw "Continue-As-New versioning intent is unknown"
   unless options.initialVersioningBehavior.isKnown do
@@ -2105,6 +2120,54 @@ private def validCloseTimeouts : CloseTimeouts → Bool
       positiveCanonicalDuration scheduleToClose &&
         positiveCanonicalDuration startToClose
 
+private def validOptionalDuration : Option Duration → Bool
+  | none => true
+  | some timeout => positiveCanonicalDuration timeout
+
+private def durationLessThan (left right : Duration) : Bool :=
+  left.seconds < right.seconds ||
+    (left.seconds == right.seconds && left.nanos < right.nanos)
+
+private def validateTypedOptions
+    (definition : _root_.Temporal.Activity.Definition Input Output)
+    (options : Options) : Except String Unit := do
+  unless validCloseTimeouts options.closeTimeouts do
+    throw s!"Activity '{definition.name}' close timeouts must be positive canonical protobuf durations"
+  unless _root_.Temporal.Identifiers.isSafeNonBlank definition.name do
+    throw s!"Activity type '{definition.name}' is not a safe nonblank identity"
+  unless options.activityId.isEmpty ||
+      _root_.Temporal.Identifiers.isSafeNonBlank options.activityId do
+    throw s!"Activity '{definition.name}' ID '{options.activityId}' is not a safe nonblank identity"
+  if let some taskQueue := options.taskQueue then
+    unless _root_.Temporal.Identifiers.isSafeNonBlank taskQueue do
+      throw s!"Activity '{definition.name}' task queue '{taskQueue}' is not a safe nonblank identity"
+  unless validOptionalDuration options.scheduleToStartTimeout do
+    throw s!"Activity '{definition.name}' schedule-to-start timeout must be a positive canonical protobuf duration"
+  unless validOptionalDuration options.heartbeatTimeout do
+    throw s!"Activity '{definition.name}' heartbeat timeout must be a positive canonical protobuf duration"
+  if let some retryPolicy := options.retryPolicy then
+    unless validOptionalDuration retryPolicy.initial_interval &&
+        validOptionalDuration retryPolicy.maximum_interval do
+      throw s!"Activity '{definition.name}' RetryPolicy durations must be positive canonical protobuf durations"
+    let coefficient := retryPolicy.backoff_coefficient
+    unless coefficient == 0.0 ||
+        (coefficient.isFinite && coefficient >= 1.0) do
+      throw s!"Activity '{definition.name}' RetryPolicy requires a finite backoff coefficient of zero or at least one"
+    unless retryPolicy.maximum_attempts >= 0 do
+      throw s!"Activity '{definition.name}' RetryPolicy maximum attempts must be nonnegative"
+    if let some maximum := retryPolicy.maximum_interval then
+      let initial := retryPolicy.initial_interval.getD { seconds := 1 }
+      if durationLessThan maximum initial then
+        throw s!"Activity '{definition.name}' RetryPolicy maximum interval precedes its initial interval"
+  if let some priority := options.priority then
+    unless priority.priority_key >= 0 do
+      throw s!"Activity '{definition.name}' Priority key must be nonnegative"
+    if priority.fairness_key.toUTF8.size > 64 then
+      throw s!"Activity '{definition.name}' Priority fairness key exceeds 64 UTF-8 bytes"
+    unless priority.fairness_weight.isFinite &&
+        priority.fairness_weight >= 0.0 do
+      throw s!"Activity '{definition.name}' Priority fairness weight must be finite and nonnegative"
+
 private def typedAttributes
     (definition : _root_.Temporal.Activity.Definition Input Output)
     (encodedInput : Activation.Payloads) (options : Options)
@@ -2137,10 +2200,9 @@ def startTyped
     (definition : _root_.Temporal.Activity.Definition Input Output)
     (input : Input) (options : Options) :
     StatefulWorkflow Shared (TypedHandle Output) :=
-  if !validCloseTimeouts options.closeTimeouts then
-    ⟨fun _ => .abort (.handlerFailure
-      s!"Activity '{definition.name}' close timeouts must be positive canonical protobuf durations")⟩
-  else match definition.inputConverter.encode input with
+  match validateTypedOptions definition options with
+  | .error detail => ⟨fun _ => .abort (.handlerFailure detail)⟩
+  | .ok () => match definition.inputConverter.encode input with
   | .error error =>
       ⟨fun _ => .abort (.handlerFailure
         s!"Activity '{definition.name}' input encoding failed: {repr error}")⟩
@@ -2894,6 +2956,19 @@ private def validRetryPolicyScalars : Option RetryPolicy → Bool
         (coefficient.isFinite && coefficient >= 1.0)) &&
         policy.maximum_attempts >= 0
 
+private def durationLessThan (left right : Duration) : Bool :=
+  left.seconds < right.seconds ||
+    (left.seconds == right.seconds && left.nanos < right.nanos)
+
+private def validRetryPolicyOrder : Option RetryPolicy → Bool
+  | none => true
+  | some policy =>
+      match policy.maximum_interval with
+      | none => true
+      | some maximum =>
+          !durationLessThan maximum
+            (policy.initial_interval.getD { seconds := 1 })
+
 private def safeIdentity (value : String) : Bool :=
   _root_.Temporal.Identifiers.isSafeNonBlank value
 
@@ -2944,6 +3019,8 @@ private def validateTypedStart
     throw s!"Child Workflow '{definition.name}' timeouts must be positive canonical protobuf durations"
   unless validRetryPolicyScalars options.retryPolicy do
     throw s!"Child Workflow '{definition.name}' RetryPolicy requires a finite backoff coefficient of zero or at least one and nonnegative maximum attempts"
+  unless validRetryPolicyOrder options.retryPolicy do
+    throw s!"Child Workflow '{definition.name}' RetryPolicy maximum interval precedes its initial interval"
   unless options.parentClosePolicy.isKnown do
     throw s!"Child Workflow '{definition.name}' has an unknown parent-close policy"
   unless options.workflowIdReusePolicy.isKnown do
