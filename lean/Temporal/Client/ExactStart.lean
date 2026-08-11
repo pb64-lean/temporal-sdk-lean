@@ -229,6 +229,24 @@ private def evidenceStableVersioningOverride
                 validIdentifier version.build_id
         | _ => false
 
+private def positiveCanonicalDuration
+    (duration : _root_.google.protobuf.Duration) : Bool :=
+  duration.seconds >= 0 && duration.seconds <= 315_576_000_000 &&
+    duration.nanos >= 0 && duration.nanos < 1_000_000_000 &&
+    (duration.seconds > 0 || duration.nanos > 0)
+
+private def evidenceStableTimeSkippingConfig
+    (config : Option _root_.temporal.api.common.v1.TimeSkippingConfig) : Bool :=
+  match config with
+  | none => true
+  | some config =>
+      config.max_session_skip_count >= 0 &&
+        match config.fast_forward_config with
+        | none => true
+        | some fastForward =>
+            config.enabled && validIdentifier fastForward.id &&
+              fastForward.duration.any positiveCanonicalDuration
+
 /--
 An OK response is ownership evidence only with safe nonblank workflow and
 immutable request IDs plus reject/fail workflow-ID policy. Ordinary mode
@@ -251,7 +269,7 @@ private def successfulStartIsFenced
     request.last_completion_result.isNone &&
     request.on_conflict_options.isNone &&
     request.eager_worker_deployment_options.isNone &&
-    request.time_skipping_config.isNone &&
+    evidenceStableTimeSkippingConfig request.time_skipping_config &&
     evidenceStableSearchAttributes request.search_attributes &&
     evidenceStableVersioningOverride request.versioning_override
 

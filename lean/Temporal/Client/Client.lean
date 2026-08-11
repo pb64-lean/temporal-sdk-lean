@@ -57,6 +57,8 @@ abbrev UserMetadata := _root_.temporal.api.sdk.v1.UserMetadata
 abbrev VersioningOverride :=
   _root_.temporal.api.workflow.v1.VersioningOverride
 abbrev Priority := _root_.temporal.api.common.v1.Priority
+abbrev TimeSkippingConfig :=
+  _root_.temporal.api.common.v1.TimeSkippingConfig
 abbrev WorkflowIdReusePolicy :=
   _root_.temporal.api.enums.v1.WorkflowIdReusePolicy
 abbrev WorkflowIdConflictPolicy :=
@@ -197,6 +199,7 @@ inductive WorkflowOptionsError where
   | invalidCompletionCallback
   | invalidSearchAttributeType (key : String)
   | unsupportedVersioningOverride
+  | invalidTimeSkippingConfig
 deriving Repr
 
 /-- Invalid policy combinations specific to atomic Update-With-Start. -/
@@ -315,13 +318,13 @@ abbrev WorkflowDefinition (Input Result : Type) :=
 /--
 Typed options for one exact Workflow Start. Canonical Temporal messages remain
 available where their contents are intentionally open-ended, so Headers,
-Memo, Search Attributes, callbacks, links, versioning, and priority cross this
-facade without lossy SDK-owned copies. Omitted timeouts and partial Retry
-Policies are frozen to stable wire defaults before the immutable request is
-first sent; explicit duration values must be positive and within Temporal's
-persistence bound. A supplied Retry Policy must use a positive maximum-attempt
-count because a zero value can be replaced by cluster policy before event-1
-evidence is persisted.
+Memo, Search Attributes, callbacks, links, versioning, priority, and time
+skipping cross this facade without lossy SDK-owned copies. Omitted timeouts and
+partial Retry Policies are frozen to stable wire defaults before the immutable
+request is first sent; explicit duration values must be positive and within
+Temporal's persistence bound. A supplied Retry Policy uses Temporal's
+canonical nonnegative maximum-attempt count, where zero means unlimited
+attempts.
 
 Workflow-ID reuse is fixed to `REJECT_DUPLICATE` and conflict handling to
 `FAIL`. Ordinary `startWorkflow` keeps eager execution disabled;
@@ -345,6 +348,7 @@ structure WorkflowOptions where
   links : Array Link := #[]
   versioningOverride : Option VersioningOverride := none
   priority : Option Priority := none
+  timeSkippingConfig : Option TimeSkippingConfig := none
 
 /-- Typed configuration for a namespace-scoped standalone Activity execution. -/
 structure StandaloneActivityOptions where
@@ -609,6 +613,7 @@ structure SignalWithStartOptions where
   links : Array Link := #[]
   versioningOverride : Option VersioningOverride := none
   priority : Option Priority := none
+  timeSkippingConfig : Option TimeSkippingConfig := none
 
 /--
 Typed Start configuration for one atomic Update-With-Start operation.
@@ -636,6 +641,7 @@ structure UpdateWithStartOptions where
   versioningOverride : Option VersioningOverride := none
   onConflictOptions : Option OnConflictOptions := none
   priority : Option Priority := none
+  timeSkippingConfig : Option TimeSkippingConfig := none
 
 private def SignalWithStartOptions.workflowOptions
     (options : SignalWithStartOptions) : WorkflowOptions := {
@@ -654,6 +660,7 @@ private def SignalWithStartOptions.workflowOptions
   links := options.links
   versioningOverride := options.versioningOverride
   priority := options.priority
+  timeSkippingConfig := options.timeSkippingConfig
 }
 
 private def UpdateWithStartOptions.workflowOptions
@@ -672,6 +679,7 @@ private def UpdateWithStartOptions.workflowOptions
   links := options.links
   versioningOverride := options.versioningOverride
   priority := options.priority
+  timeSkippingConfig := options.timeSkippingConfig
 }
 
 private def retainedStartMapPayload
@@ -806,6 +814,17 @@ private def validateVersioningOverride
         throw (.invalidWorkflowOptions .unsupportedVersioningOverride)
   | _ => throw (.invalidWorkflowOptions .unsupportedVersioningOverride)
 
+private def validateTimeSkippingConfig
+    (config : Option TimeSkippingConfig) : Except Error Unit := do
+  let some config := config | return
+  unless config.max_session_skip_count >= 0 do
+    throw (.invalidWorkflowOptions .invalidTimeSkippingConfig)
+  if let some fastForward := config.fast_forward_config then
+    unless config.enabled &&
+        Temporal.Identifiers.isSafeNonBlank fastForward.id &&
+        fastForward.duration.any positiveDuration do
+      throw (.invalidWorkflowOptions .invalidTimeSkippingConfig)
+
 def validate (options : WorkflowOptions) : Except Error Unit := do
   validateDuration .workflowExecutionTimeout options.workflowExecutionTimeout
   validateDuration .workflowRunTimeout options.workflowRunTimeout
@@ -820,6 +839,7 @@ def validate (options : WorkflowOptions) : Except Error Unit := do
   validateCallbacks options.completionCallbacks
   validateSearchAttributes options.searchAttributes
   validateVersioningOverride options.versioningOverride
+  validateTimeSkippingConfig options.timeSkippingConfig
   match options.workflowExecutionTimeout, options.workflowRunTimeout with
   | some execution, some run =>
       if durationLessThan execution run then
@@ -1608,6 +1628,7 @@ private def startRequest
   links := requestLinks callbacks options.links
   versioning_override := options.versioningOverride
   priority := options.priority
+  time_skipping_config := options.timeSkippingConfig
 }
 
 /--
@@ -1720,6 +1741,7 @@ private def signalWithStartRequest
     links := options.links
     versioning_override := options.versioningOverride
     priority := options.priority
+    time_skipping_config := options.timeSkippingConfig
   }
 
 private def updateWithStartRequest

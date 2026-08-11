@@ -231,6 +231,15 @@ private def richRequest : StartRequest := {
     fairness_key := "tenant"
     fairness_weight := 1.5
   }
+  time_skipping_config := some {
+    enabled := true
+    fast_forward_config := some {
+      id := "fast-forward-2026-08-11"
+      duration := some { seconds := 90, nanos := 7 }
+    }
+    disable_propagation := true
+    max_session_skip_count := 8
+  }
 }
 
 private def unavailable (detail : String) : ClientError :=
@@ -394,7 +403,7 @@ private def testInvalidPreflightMakesNoRpc : IO Unit := do
       temporalNamespace),
     ({ validRequest with time_skipping_config := some {
         enabled := true
-        max_session_skip_count := 1
+        max_session_skip_count := -1
       } }, temporalNamespace),
     ({ validRequest with search_attributes := some {
         indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert

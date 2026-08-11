@@ -224,6 +224,16 @@ private def configuredPriority : Priority := {
   fairness_weight := 1.5
 }
 
+private def configuredTimeSkipping : TimeSkippingConfig := {
+  enabled := true
+  fast_forward_config := some {
+    id := "fast-forward-start"
+    duration := some (duration 30 4)
+  }
+  disable_propagation := true
+  max_session_skip_count := 5
+}
+
 private def configuredWorkflowOptions : WorkflowOptions := {
   workflowId := "workflow-configured"
   taskQueue := some "payments-configured"
@@ -240,6 +250,7 @@ private def configuredWorkflowOptions : WorkflowOptions := {
   links := #[configuredCallbackLink, configuredLink]
   versioningOverride := some configuredVersioningOverride
   priority := some configuredPriority
+  timeSkippingConfig := some configuredTimeSkipping
 }
 
 private def configuredSignalWithStartOptions : SignalWithStartOptions := {
@@ -257,6 +268,7 @@ private def configuredSignalWithStartOptions : SignalWithStartOptions := {
   links := #[configuredCallbackLink, configuredLink]
   versioningOverride := some configuredVersioningOverride
   priority := some configuredPriority
+  timeSkippingConfig := some configuredTimeSkipping
 }
 
 private def configuredUpdateWithStartOptions : UpdateWithStartOptions := {
@@ -281,6 +293,7 @@ private def configuredUpdateWithStartOptions : UpdateWithStartOptions := {
     attach_links := true
   }
   priority := some configuredPriority
+  timeSkippingConfig := some configuredTimeSkipping
 }
 
 private def config : Config := {
@@ -921,8 +934,15 @@ private def testConfiguredWorkflowOptions : IO Unit := do
       priority.fairness_key == "tenant-a" &&
       priority.fairness_weight == 1.5)
     "configured Start changed its Priority"
-  expect request.time_skipping_config.isNone
-    "configured Start enabled unsupported time skipping"
+  let some timeSkipping := request.time_skipping_config
+    | fail "configured Start omitted TimeSkippingConfig"
+  let some fastForward := timeSkipping.fast_forward_config
+    | fail "configured Start omitted FastForwardConfig"
+  expect (timeSkipping.enabled && timeSkipping.disable_propagation &&
+      timeSkipping.max_session_skip_count == 5 &&
+      fastForward.id == "fast-forward-start" &&
+      durationValue fastForward.duration == some (30, 4))
+    "configured Start changed TimeSkippingConfig"
 
   let delayed := requests[1]!
   expect (durationValue delayed.workflow_start_delay == some (9, 4) &&
@@ -1097,9 +1117,17 @@ private def testSignalWithStartConstructionAndConfirmation : IO Unit := do
   let some priority := configured.priority
     | fail "Signal-With-Start omitted its configured Priority"
   expect (priority.priority_key == 2 && priority.fairness_key == "tenant-a" &&
-      priority.fairness_weight == 1.5 &&
-      configured.time_skipping_config.isNone)
-    "Signal-With-Start changed Priority or enabled time skipping"
+      priority.fairness_weight == 1.5)
+    "Signal-With-Start changed Priority"
+  let some timeSkipping := configured.time_skipping_config
+    | fail "Signal-With-Start omitted TimeSkippingConfig"
+  let some fastForward := timeSkipping.fast_forward_config
+    | fail "Signal-With-Start omitted FastForwardConfig"
+  expect (timeSkipping.enabled && timeSkipping.disable_propagation &&
+      timeSkipping.max_session_skip_count == 5 &&
+      fastForward.id == "fast-forward-start" &&
+      durationValue fastForward.duration == some (30, 4))
+    "Signal-With-Start changed TimeSkippingConfig"
 
   let existingRequest := atomicCapture.signalWithStarts[1]!
   expect (existingRequest.workflow_id == "workflow-sws-existing" &&
@@ -1307,6 +1335,32 @@ private def testValidationBeforeEffects : IO Unit := do
     { workflowId := "workflow-1"
       versioningOverride := some {
         override := some (.auto_upgrade false)
+      } },
+    { workflowId := "workflow-1"
+      timeSkippingConfig := some { max_session_skip_count := -1 } },
+    { workflowId := "workflow-1"
+      timeSkippingConfig := some {
+        enabled := true
+        fast_forward_config := some {
+          id := " "
+          duration := some (duration 1)
+        }
+      } },
+    { workflowId := "workflow-1"
+      timeSkippingConfig := some {
+        enabled := false
+        fast_forward_config := some {
+          id := "fast-forward"
+          duration := some (duration 1)
+        }
+      } },
+    { workflowId := "workflow-1"
+      timeSkippingConfig := some {
+        enabled := true
+        fast_forward_config := some {
+          id := "fast-forward"
+          duration := some (duration 0)
+        }
       } }
   ]
   for options in invalidOptions do
@@ -1626,7 +1680,8 @@ private def testUpdateWithStartConstructionAndHandles : IO Unit := do
       startRequest.links.size == 1 && startRequest.memo.isSome &&
       startRequest.search_attributes.isSome && startRequest.header.isSome &&
       startRequest.user_metadata.isSome &&
-      startRequest.versioning_override.isSome && startRequest.priority.isSome)
+      startRequest.versioning_override.isSome && startRequest.priority.isSome &&
+      startRequest.time_skipping_config.isSome)
     "Update-With-Start dropped configured canonical Start fields"
   let some encodedWorkflowInput := startRequest.input
     | fail "Update-With-Start omitted Workflow input"

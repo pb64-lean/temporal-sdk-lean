@@ -315,6 +315,10 @@ An independent engine can be developed in the following tiers:
 Workflow handles also long-poll time-skipping fast-forward outcomes against the
 exact result Run ID. Poll cancellation remains caller-owned, and response
 result/failure/fast-forward correlation is validated before publication.
+Regular Start, Signal-With-Start, and Update-With-Start accept the canonical
+start-time Time Skipping configuration. Fast-forward IDs and durations are
+validated before effects, and exact Start ownership retains and compares the
+complete configuration as event-1 evidence.
 
 Standalone Activity exact-run handles additionally support pause, unpause,
 reset, and typed mutable-option updates or original-option restoration through
