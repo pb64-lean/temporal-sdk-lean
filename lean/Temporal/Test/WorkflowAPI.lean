@@ -5295,9 +5295,9 @@ private def typedChildOptionsWorkflow (_ : Unit) : Workflow Unit := do
     staticSummary := "configured child"
     staticDetails := "child details"
     taskQueue := some "child-queue"
-    workflowExecutionTimeout := some (duration 10 1)
-    workflowRunTimeout := some (duration 11 2)
-    workflowTaskTimeout := some (duration 12 3)
+    workflowExecutionTimeout := some (duration 13 1)
+    workflowRunTimeout := some (duration 12 2)
+    workflowTaskTimeout := some (duration 11 3)
     parentClosePolicy := .PARENT_CLOSE_POLICY_REQUEST_CANCEL
     workflowIdReusePolicy := .WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE
     retryPolicy := some typedActivityRetryPolicy
@@ -5397,9 +5397,9 @@ private def testTypedChildOptions : IO Unit := do
       "configured-input")
     "typed Child input codec changed its command payload"
   expect (durationValue configured.workflow_execution_timeout ==
-      some (10, 1) &&
-      durationValue configured.workflow_run_timeout == some (11, 2) &&
-      durationValue configured.workflow_task_timeout == some (12, 3))
+      some (13, 1) &&
+      durationValue configured.workflow_run_timeout == some (12, 2) &&
+      durationValue configured.workflow_task_timeout == some (11, 3))
     "typed Child changed one of its timeout fields"
   expect (configured.parent_close_policy ==
       .PARENT_CLOSE_POLICY_REQUEST_CANCEL &&
@@ -5801,6 +5801,23 @@ private def testInvalidTypedChildOptions : IO Unit := do
   for options in invalidDurations do
     expectInvalidTypedChild "invalid Child timeout"
       "positive canonical protobuf durations" typedChildDefinition options
+  expectInvalidTypedChild "oversized Child Workflow Task timeout"
+    "must not exceed 120 seconds" typedChildDefinition {
+      workflowId := "child-1"
+      workflowTaskTimeout := some (duration 120 1)
+    }
+  expectInvalidTypedChild "Child run timeout beyond execution timeout"
+    "run timeout exceeds" typedChildDefinition {
+      workflowId := "child-1"
+      workflowExecutionTimeout := some (duration 10)
+      workflowRunTimeout := some (duration 11)
+    }
+  expectInvalidTypedChild "Child Workflow Task timeout beyond run timeout"
+    "Workflow Task timeout exceeds" typedChildDefinition {
+      workflowId := "child-1"
+      workflowRunTimeout := some (duration 10)
+      workflowTaskTimeout := some (duration 11)
+    }
   expectInvalidTypedChild "small RetryPolicy coefficient"
     "finite backoff coefficient" typedChildDefinition {
       workflowId := "child-1"
@@ -5818,6 +5835,23 @@ private def testInvalidTypedChildOptions : IO Unit := do
         initial_interval := some (duration 2)
         maximum_interval := some (duration 1)
       }
+    }
+  expectInvalidTypedChild "negative Child Priority key"
+    "Priority key" typedChildDefinition {
+      workflowId := "child-1"
+      priority := some { priority_key := -1 }
+    }
+  expectInvalidTypedChild "oversized Child Priority fairness key"
+    "fairness key" typedChildDefinition {
+      workflowId := "child-1"
+      priority := some {
+        fairness_key := String.ofList (List.replicate 65 'x')
+      }
+    }
+  expectInvalidTypedChild "negative Child Priority fairness weight"
+    "fairness weight" typedChildDefinition {
+      workflowId := "child-1"
+      priority := some { fairness_weight := -1.0 }
     }
   expectInvalidTypedChild "unknown parent-close policy"
     "unknown parent-close policy" typedChildDefinition {
@@ -6672,7 +6706,7 @@ private def continueAsNewOverrideRetryPolicy : ContinueAsNew.RetryPolicy := {
 
 private def continueAsNewOverrideOptions : ContinueAsNew.Options := {
   taskQueue := some "next-queue"
-  workflowRunTimeout := some (duration 101 1)
+  workflowRunTimeout := some (duration 103 1)
   workflowTaskTimeout := some (duration 102 2)
   backoffStartInterval := some (duration 3 4)
   retryPolicy := some continueAsNewOverrideRetryPolicy
@@ -6695,7 +6729,7 @@ private def testTypedContinueAsNewOverrides : IO Unit := do
       attributes.task_queue.map (·.name) == some "next-queue" &&
       attributes.task_queue.map (·.kind) ==
         some Temporal.Proto.taskQueueKindNormal &&
-      durationValue attributes.workflow_run_timeout == some (101, 1) &&
+      durationValue attributes.workflow_run_timeout == some (103, 1) &&
       durationValue attributes.workflow_task_timeout == some (102, 2) &&
       durationValue attributes.backoff_start_interval == some (3, 4) &&
       !attributes.inherit_build_id &&
@@ -6785,6 +6819,16 @@ private def testInvalidTypedContinueAsNewOptions : IO Unit := do
   for options in invalidDurations do
     expectInvalidTypedContinue "invalid Continue-As-New timeout"
       "positive canonical protobuf durations" (options := options)
+  expectInvalidTypedContinue "oversized Continue-As-New Workflow Task timeout"
+    "must not exceed 120 seconds"
+    (options := { workflowTaskTimeout := some (duration 120 1) })
+  expectInvalidTypedContinue
+    "Continue-As-New Workflow Task timeout beyond run timeout"
+    "Workflow Task timeout exceeds"
+    (options := {
+      workflowRunTimeout := some (duration 10)
+      workflowTaskTimeout := some (duration 11)
+    })
   expectInvalidTypedContinue "negative Continue-As-New backoff"
     "nonnegative canonical protobuf duration"
     (options := { backoffStartInterval := some (duration (-1)) })

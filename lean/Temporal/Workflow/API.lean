@@ -1033,6 +1033,12 @@ private def validOptionalNonnegativeDuration : Option Duration → Bool
   | none => true
   | some value => nonnegativeCanonicalDuration value
 
+private def validWorkflowTaskTimeout : Option Duration → Bool
+  | none => true
+  | some value =>
+      value.seconds < 120 ||
+        (value.seconds == 120 && value.nanos == 0)
+
 private def validRetryPolicyDurations : Option RetryPolicy → Bool
   | none => true
   | some policy =>
@@ -1095,6 +1101,13 @@ def Options.validate
   unless validOptionalPositiveDuration options.workflowRunTimeout &&
       validOptionalPositiveDuration options.workflowTaskTimeout do
     throw s!"Continue-As-New Workflow timeouts must be positive canonical protobuf durations"
+  unless validWorkflowTaskTimeout options.workflowTaskTimeout do
+    throw "Continue-As-New Workflow Task timeout must not exceed 120 seconds"
+  match options.workflowRunTimeout, options.workflowTaskTimeout with
+  | some run, some task =>
+      if durationLessThan run task then
+        throw "Continue-As-New Workflow Task timeout exceeds its run timeout"
+  | _, _ => pure ()
   unless validOptionalNonnegativeDuration options.backoffStartInterval do
     throw s!"Continue-As-New backoff must be a nonnegative canonical protobuf duration"
   unless validRetryPolicyDurations options.retryPolicy do
@@ -2942,6 +2955,12 @@ private def validOptionalDuration : Option Duration → Bool
   | none => true
   | some timeout => positiveCanonicalDuration timeout
 
+private def validWorkflowTaskTimeout : Option Duration → Bool
+  | none => true
+  | some timeout =>
+      timeout.seconds < 120 ||
+        (timeout.seconds == 120 && timeout.nanos == 0)
+
 private def validRetryPolicyDurations : Option RetryPolicy → Bool
   | none => true
   | some policy =>
@@ -2968,6 +2987,18 @@ private def validRetryPolicyOrder : Option RetryPolicy → Bool
       | some maximum =>
           !durationLessThan maximum
             (policy.initial_interval.getD { seconds := 1 })
+
+private def validatePriority
+    (workflowName : String) (priority : Option Priority) :
+    Except String Unit := do
+  let some priority := priority | return
+  unless priority.priority_key >= 0 do
+    throw s!"Child Workflow '{workflowName}' Priority key must be nonnegative"
+  if priority.fairness_key.toUTF8.size > 64 then
+    throw s!"Child Workflow '{workflowName}' Priority fairness key exceeds 64 UTF-8 bytes"
+  unless priority.fairness_weight.isFinite &&
+      priority.fairness_weight >= 0.0 do
+    throw s!"Child Workflow '{workflowName}' Priority fairness weight must be finite and nonnegative"
 
 private def safeIdentity (value : String) : Bool :=
   _root_.Temporal.Identifiers.isSafeNonBlank value
@@ -3017,10 +3048,26 @@ private def validateTypedStart
       validOptionalDuration options.workflowTaskTimeout &&
       validRetryPolicyDurations options.retryPolicy do
     throw s!"Child Workflow '{definition.name}' timeouts must be positive canonical protobuf durations"
+  unless validWorkflowTaskTimeout options.workflowTaskTimeout do
+    throw s!"Child Workflow '{definition.name}' Workflow Task timeout must not exceed 120 seconds"
+  match options.workflowExecutionTimeout, options.workflowRunTimeout with
+  | some execution, some run =>
+      if durationLessThan execution run then
+        throw s!"Child Workflow '{definition.name}' run timeout exceeds its execution timeout"
+  | _, _ => pure ()
+  let effectiveRunTimeout :=
+    options.workflowRunTimeout.orElse fun _ =>
+      options.workflowExecutionTimeout
+  match effectiveRunTimeout, options.workflowTaskTimeout with
+  | some run, some task =>
+      if durationLessThan run task then
+        throw s!"Child Workflow '{definition.name}' Workflow Task timeout exceeds its run timeout"
+  | _, _ => pure ()
   unless validRetryPolicyScalars options.retryPolicy do
     throw s!"Child Workflow '{definition.name}' RetryPolicy requires a finite backoff coefficient of zero or at least one and nonnegative maximum attempts"
   unless validRetryPolicyOrder options.retryPolicy do
     throw s!"Child Workflow '{definition.name}' RetryPolicy maximum interval precedes its initial interval"
+  validatePriority definition.name options.priority
   unless options.parentClosePolicy.isKnown do
     throw s!"Child Workflow '{definition.name}' has an unknown parent-close policy"
   unless options.workflowIdReusePolicy.isKnown do
