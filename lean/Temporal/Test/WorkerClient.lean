@@ -52,6 +52,7 @@ private def encodeResponse
             worker_heartbeats := supported
             worker_poll_complete_on_shutdown := supported
             poller_autoscaling_auto_enroll := supported
+            poller_autoscaling := supported
           }
           limits := completionLimit.map fun limit => {
             workflow_task_completion_size_limit_error := limit
@@ -257,6 +258,8 @@ private def testNamespaceDescriptionCarriesInitialRouting : IO Unit := do
         "namespace description lost server-assisted poll shutdown support"
       expect description.pollerAutoscalingAutoEnrollSupported
         "namespace description lost poller autoscaling auto-enrollment"
+      expect description.pollerAutoscalingSupported
+        "namespace description lost poller autoscaling support"
       expectEq description.workflowTaskCompletionSizeLimitError 1024
         "namespace description changed the Workflow Task completion size limit"
       let some groups := description.pollerGroupsInfo
@@ -275,6 +278,8 @@ private def testNamespaceCompletionCapabilityNormalization : IO Unit := do
     "namespace description default fabricated poll shutdown support"
   expect (!defaults.pollerAutoscalingAutoEnrollSupported)
     "namespace description default fabricated poller auto-enrollment"
+  expect (!defaults.pollerAutoscalingSupported)
+    "namespace description default fabricated poller autoscaling support"
   expectEq defaults.workflowTaskCompletionSizeLimitError 0
     "namespace description default fabricated a completion size limit"
 

@@ -1119,6 +1119,8 @@ structure Runtime where
   workerPollCompleteOnShutdownSupported : Bool := false
   /-- Generation-local default enrollment into server-advised poller scaling. -/
   pollerAutoscalingAutoEnrollSupported : Bool := false
+  /-- Generation-local support for safe autoscaled empty-poll reclamation. -/
+  pollerAutoscalingSupported : Bool := false
   /--
   Local transport ceiling for one encoded Workflow Task completion request.
   This stays stable across connection generations.
@@ -1311,6 +1313,7 @@ def Runtime.createForTest
     (workerHeartbeatsSupported : Bool := false)
     (workerPollCompleteOnShutdownSupported : Bool := false)
     (pollerAutoscalingAutoEnrollSupported : Bool := false)
+    (pollerAutoscalingSupported : Bool := false)
     (workerHeartbeatIntervalMilliseconds : Nat := 30000)
     (workerInstanceKey : String := identity) : Runtime := {
   service
@@ -1321,6 +1324,7 @@ def Runtime.createForTest
   workerHeartbeatsSupported
   workerPollCompleteOnShutdownSupported
   pollerAutoscalingAutoEnrollSupported
+  pollerAutoscalingSupported
   workflowTaskCompletionMaximumRequestBytes
   runWorkerGenerationForTest
   temporalNamespace
@@ -4268,7 +4272,11 @@ private partial def workflowLoop
       match ← settlePollerGroup "Temporal workflow poll"
           reservation none with
       | .error error => pure (.error error)
-      | .ok () => workflowLoop runtime signals activities readiness .clear
+      | .ok () =>
+          if let some scaling := runtime.workflowPollerScaling then
+            discard <| scaling.scaleDownAfterEmpty
+              runtime.pollerAutoscalingSupported
+          workflowLoop runtime signals activities readiness .clear
   | .ok (some task) =>
       if let some scaling := runtime.workflowPollerScaling then
         if let some decision := task.poller_scaling_decision then
@@ -4697,7 +4705,11 @@ private partial def activityLoop
         "Temporal activity poll" reservation none
       match ← finishActivityPollReservation activities slot routing with
       | .error error => pure (.error error)
-      | .ok () => activityLoop runtime signals activities readiness .clear
+      | .ok () =>
+          if let some scaling := runtime.activityPollerScaling then
+            discard <| scaling.scaleDownAfterEmpty
+              runtime.pollerAutoscalingSupported
+          activityLoop runtime signals activities readiness .clear
   | .ok (some task) =>
       if let some scaling := runtime.activityPollerScaling then
         if let some decision := task.poller_scaling_decision then
@@ -4829,7 +4841,11 @@ private partial def nexusLoop
   | .ok none =>
       match ← settlePollerGroup "Temporal Nexus poll" reservation none with
       | .error error => return .error error
-      | .ok () => return ← nexusLoop runtime signals readiness .clear
+      | .ok () =>
+          if let some scaling := runtime.nexusPollerScaling then
+            discard <| scaling.scaleDownAfterEmpty
+              runtime.pollerAutoscalingSupported
+          return ← nexusLoop runtime signals readiness .clear
   | .ok (some task) =>
       if let some scaling := runtime.nexusPollerScaling then
         if let some decision := task.poller_scaling_decision then
@@ -5958,6 +5974,8 @@ private def Runtime.startOnGeneration
                     namespaceDescription.workerPollCompleteOnShutdownSupported
                   pollerAutoscalingAutoEnrollSupported :=
                     namespaceDescription.pollerAutoscalingAutoEnrollSupported
+                  pollerAutoscalingSupported :=
+                    namespaceDescription.pollerAutoscalingSupported
                   initialPollerGroupsInfo :=
                     namespaceDescription.pollerGroupsInfo
                   initialLegacyPollerGroups :=

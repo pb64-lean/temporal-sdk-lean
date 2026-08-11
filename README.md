@@ -394,7 +394,11 @@ maximum. When those settings are absent and the namespace advertises poller
 autoscaling auto-enrollment, each enabled normal poll stream instead starts at
 five pollers (clamped to its maximum), retains a minimum of one, and applies
 canonical signed scaling decisions. Explicit settings always win; reserved
-sticky Workflow pollers remain independently fixed.
+sticky Workflow pollers remain independently fixed. Empty long polls reclaim
+one autoscaled poller down to its minimum when the namespace advertises native
+poller autoscaling. On older servers this scale-down is enabled only after the
+stream has observed a server scaling decision, preserving a proven path back
+up.
 
 Workers can also opt into modern Worker Deployment routing with
 `Temporal.Worker.Runtime.WorkerDeploymentConfig`. Its canonical generated

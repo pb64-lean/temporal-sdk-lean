@@ -95,6 +95,8 @@ structure NamespaceDescription where
   workerPollCompleteOnShutdownSupported : Bool := false
   /-- Whether unset poller behavior should default to server autoscaling. -/
   pollerAutoscalingAutoEnrollSupported : Bool := false
+  /-- Whether empty polls may safely reduce autoscaled poller counts. -/
+  pollerAutoscalingSupported : Bool := false
   /--
   Maximum cumulative encoded size of standalone Commands Temporal buffers
   across intermediate Workflow Task completion pages. The pagination-capable
@@ -259,6 +261,8 @@ def namespaceDescription
         (fun capabilities => capabilities.worker_poll_complete_on_shutdown)
       pollerAutoscalingAutoEnrollSupported := info.capabilities.any
         (fun capabilities => capabilities.poller_autoscaling_auto_enroll)
+      pollerAutoscalingSupported := info.capabilities.any
+        (fun capabilities => capabilities.poller_autoscaling)
       workflowTaskCompletionSizeLimitError :=
         info.limits.map
           (fun limits => normalizeWorkflowTaskCompletionSizeLimit

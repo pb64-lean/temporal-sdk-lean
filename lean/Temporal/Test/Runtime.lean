@@ -8951,6 +8951,49 @@ private def testExplicitPollerScalingOverridesAutoEnrollment : IO Unit := do
   | .ok () => pure ()
   | .error error => fail s!"explicit-scaling Activity Worker close failed: {repr error}"
 
+private def testAutoscalingCapabilityReclaimsEmptyPollers : IO Unit := do
+  let initialCalls ← IO.mkRef (0 : Nat)
+  let initialBarrier : IO.Promise (Option Unit) ← IO.Promise.new
+  let blockedPolls ← IO.mkRef (0 : Nat)
+  let reclaimed : IO.Promise (Option Unit) ← IO.Promise.new
+  let pollActivity := fun cancellation _ => do
+    let call ← initialCalls.modifyGet fun current => (current, current + 1)
+    if call < 5 then
+      if call == 4 then initialBarrier.resolve (some ())
+      awaitSignal initialBarrier
+      pure (.ok none)
+    else if call < 100 then
+      pure (.ok none)
+    else
+      let active ← blockedPolls.modifyGet fun current =>
+        let next := current + 1
+        (next, next)
+      if active == 1 then reclaimed.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      blockedPolls.modify (· - 1)
+      pure (.error cancelled)
+  let service := baseService
+    (fun _ _ => fail "empty-poll autoscaling Worker polled Workflows")
+    pollActivity
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .activityOnly
+  }
+  let configured := Temporal.Worker.Runtime.Runtime.createForTest service
+    "default" "queue-1" "worker-1" activityOnly
+    (maxConcurrentActivityPollers := 8)
+    (pollerAutoscalingAutoEnrollSupported := true)
+    (pollerAutoscalingSupported := true)
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"empty-poll autoscaling Worker failed: {repr error}"
+  awaitSignal reclaimed
+  IO.sleep 10
+  expectEq (← blockedPolls.get) 1
+    "autoscaling capability did not reclaim empty pollers to the minimum"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"empty-poll autoscaling Worker close failed: {repr error}"
+
 def main : IO Unit := do
   testActivitySupervisorSnapshotRejectsInvalidOwnership
   testWorkflowContextCallbackPreferenceAndPropagation
@@ -8968,6 +9011,7 @@ def main : IO Unit := do
   testServerAdvisedActivityPollerScaling
   testNamespaceAutoEnrollsActivityPollers
   testExplicitPollerScalingOverridesAutoEnrollment
+  testAutoscalingCapabilityReclaimsEmptyPollers
   testActivityTaskQueueRateReachesPollMetadata
   testInvalidActivityTaskQueueRatesFailBeforePolling
   testWorkerActivityRateSpacesHandlerStarts

@@ -23,6 +23,12 @@ private def apply (controller : Controller) (delta : Int32) : IO Change := do
   | .ok change => pure change
   | .error error => fail s!"poller scaling decision failed: {repr error}"
 
+private def scaleDownAfterEmpty
+    (controller : Controller) (serverSupportsAutoscaling : Bool) : IO Change := do
+  match ← controller.scaleDownAfterEmpty serverSupportsAutoscaling with
+  | .ok change => pure change
+  | .error error => fail s!"empty-poll scale-down failed: {repr error}"
+
 private def testBoundsAndSignedSuggestions : IO Unit := do
   match ← Controller.create 0 4 with
   | .error (.invalidBounds 0 4) => pure ()
@@ -65,8 +71,28 @@ private def testBoundsAndSignedSuggestions : IO Unit := do
       (← scaling.snapshot).valid)
     "zero suggestion changed a valid controller"
 
+private def testEmptyPollScaleDownSafety : IO Unit := do
+  let legacy ← match ← Controller.createWithInitial 1 8 5 with
+    | .ok controller => pure controller
+    | .error error => fail s!"legacy empty-poll controller failed: {repr error}"
+  let beforeDecision ← scaleDownAfterEmpty legacy false
+  expect (beforeDecision == { previous := 5, desired := 5 })
+    "legacy server scaled down before proving a scale-up path"
+  discard <| apply legacy 0
+  let afterDecision ← scaleDownAfterEmpty legacy false
+  expect (afterDecision == { previous := 5, desired := 4 })
+    "server decision did not unlock safe empty-poll scale-down"
+
+  let modern ← match ← Controller.createWithInitial 1 8 5 with
+    | .ok controller => pure controller
+    | .error error => fail s!"modern empty-poll controller failed: {repr error}"
+  let capability ← scaleDownAfterEmpty modern true
+  expect (capability == { previous := 5, desired := 4 })
+    "poller autoscaling capability did not permit empty-poll scale-down"
+
 def run : IO Unit := do
   testBoundsAndSignedSuggestions
+  testEmptyPollScaleDownSafety
   IO.println "Temporal poller scaling controller tests passed"
 
 end Temporal.Test.PollerScaling
