@@ -2688,6 +2688,88 @@ private def testStandaloneNexusOperationLifecycle : IO Unit := do
   | .ok (.confirmed _) => fail "ambiguous Nexus Start was falsely confirmed"
   | .error error => fail s!"ambiguous Nexus Start lost custody: {repr error}"
 
+private def testBatchOperationLifecycle : IO Unit := do
+  let h ← harness [started "unused"]
+  let starts ← IO.mkRef (#[] : Array Temporal.WorkflowClient.StartBatchOperationRequest)
+  let stops ← IO.mkRef (#[] : Array Temporal.WorkflowClient.StopBatchOperationRequest)
+  let listTokens ← IO.mkRef (#[] : Array ByteArray)
+  let listPage ← IO.mkRef 0
+  let service : Service := {
+    h.service with
+    startBatchOperation := fun _ request => do
+      starts.modify (·.push request)
+      pure (.ok ())
+    stopBatchOperation := fun _ request => do
+      stops.modify (·.push request)
+      pure (.ok ())
+    describeBatchOperation := fun _ request => pure (.ok {
+      job_id := request.job_id, total_operation_count := 5,
+      complete_operation_count := 3 })
+    listBatchOperations := fun _ request => do
+      listTokens.modify (·.push request.next_page_token)
+      let page ← listPage.get
+      listPage.set (page + 1)
+      if page == 0 then pure (.ok {
+        operation_info := #[{ job_id := "batch-1" }]
+        next_page_token := "next-batch-page".toUTF8
+      }) else pure (.ok { operation_info := #[{ job_id := "batch-2" }] })
+  }
+  let ids ← generator []
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error => fail s!"Batch client failed: {repr error}"
+  let cancellation ← Temporal.Cancellation.create
+  let handle ← match ← client.startBatchOperation cancellation {
+      jobId := "batch-1"
+      reason := "notify running workflows"
+      target := .visibilityQuery "ExecutionStatus = 'Running'"
+      operation := .signalWorkflows {
+        signal := "refresh"
+        input := some (inputCodec.encode { name := "batch", count := 1 })
+        identity := "caller-must-not-control-this"
+      }
+      maxOperationsPerSecond := 25.0
+    } with
+  | .ok handle => pure handle
+  | .error error => fail s!"Batch Start failed: {repr error}"
+  let startLog ← starts.get
+  expect (startLog.size == 1 && startLog[0]!.job_id == "batch-1" &&
+      startLog[0]!.visibility_query == "ExecutionStatus = 'Running'" &&
+      startLog[0]!.target_executions.isEmpty &&
+      startLog[0]!.max_operations_per_second == 25.0 &&
+      startLog[0]!.operation.any (fun
+        | .signal_operation signal =>
+            signal.signal == "refresh" && signal.identity == "lean-client@test"
+        | _ => false))
+    "typed Batch Start lost selector, rate, operation, or SDK identity"
+  match ← handle.describe cancellation with
+  | .ok response =>
+      expect (response.job_id == "batch-1" && response.total_operation_count == 5)
+        "Batch Describe lost exact job progress"
+  | .error error => fail s!"Batch Describe failed: {repr error}"
+  match ← handle.stop cancellation "operator stop" with
+  | .ok () => pure ()
+  | .error error => fail s!"Batch Stop failed: {repr error}"
+  expect ((← stops.get)[0]?.any fun request =>
+      request.job_id == "batch-1" && request.identity == "lean-client@test" &&
+        request.reason == "operator stop")
+    "Batch Stop lost durable job identity or operator identity"
+  match ← client.listBatchOperations cancellation { maximumPages := 2 } with
+  | .ok operations => expect (operations.size == 2) "Batch listing lost a page"
+  | .error error => fail s!"Batch listing failed: {repr error}"
+  expect ((← listTokens.get) == #[ByteArray.empty, "next-batch-page".toUTF8])
+    "Batch listing changed its opaque cursor"
+  match ← client.startBatchOperation cancellation {
+      jobId := "invalid-batch", reason := "reason"
+      target := .executions #[]
+      operation := .cancelWorkflows
+    } with
+  | .error (.invalidBatchOperationOptions _) => pure ()
+  | .error error => fail s!"empty Batch target returned {repr error}"
+  | .ok _ => fail "empty Batch target reached transport"
+  expect ((← starts.get).size == 1 && (← ids.calls.get) == 0)
+    "invalid Batch Start reached transport or consumed a request ID"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -2705,6 +2787,7 @@ def run : IO Unit := do
   testEagerWorkflowStartHandoff
   testStandaloneActivityLifecycle
   testStandaloneNexusOperationLifecycle
+  testBatchOperationLifecycle
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

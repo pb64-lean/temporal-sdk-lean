@@ -125,6 +125,18 @@ abbrev TerminateNexusOperationExecutionRequest :=
   _root_.temporal.api.workflowservice.v1.TerminateNexusOperationExecutionRequest
 abbrev DeleteNexusOperationExecutionRequest :=
   _root_.temporal.api.workflowservice.v1.DeleteNexusOperationExecutionRequest
+abbrev StartBatchOperationRequest :=
+  _root_.temporal.api.workflowservice.v1.StartBatchOperationRequest
+abbrev StopBatchOperationRequest :=
+  _root_.temporal.api.workflowservice.v1.StopBatchOperationRequest
+abbrev DescribeBatchOperationRequest :=
+  _root_.temporal.api.workflowservice.v1.DescribeBatchOperationRequest
+abbrev DescribeBatchOperationResponse :=
+  _root_.temporal.api.workflowservice.v1.DescribeBatchOperationResponse
+abbrev ListBatchOperationsRequest :=
+  _root_.temporal.api.workflowservice.v1.ListBatchOperationsRequest
+abbrev ListBatchOperationsResponse :=
+  _root_.temporal.api.workflowservice.v1.ListBatchOperationsResponse
 abbrev HeartbeatActivityByIdRequest :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest
 abbrev HeartbeatActivityByIdResponse :=
@@ -285,6 +297,8 @@ inductive Error where
   | invalidActivityResponse
   | invalidNexusOperationRequest
   | invalidNexusOperationResponse
+  | invalidBatchOperationRequest
+  | invalidBatchOperationResponse
   | invalidHistoryResponse
   | invalidRawHistory
   | unsupportedHistoryEncoding (encoding : Int32)
@@ -1221,6 +1235,63 @@ def deleteNexusOperationExecution
       none (some cancellation) request with
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
+
+def startBatchOperation
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : StartBatchOperationRequest) : IO (Except Error Unit) := do
+  let hasQuery := !request.visibility_query.isEmpty
+  let hasExecutions := !request.target_executions.isEmpty
+  if request.«namespace».isEmpty || request.job_id.isEmpty || request.reason.isEmpty ||
+      hasQuery == hasExecutions || request.operation.isNone ||
+      !request.max_operations_per_second.isFinite ||
+      request.max_operations_per_second < 0.0 then
+    return .error .invalidBatchOperationRequest
+  match ← invoke client Temporal.Proto.startBatchOperationMethod
+      _root_.temporal.api.workflowservice.v1.StartBatchOperationRequest.encode
+      _root_.temporal.api.workflowservice.v1.StartBatchOperationResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def stopBatchOperation
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : StopBatchOperationRequest) : IO (Except Error Unit) := do
+  if request.«namespace».isEmpty || request.job_id.isEmpty ||
+      request.reason.isEmpty || request.identity.isEmpty then
+    return .error .invalidBatchOperationRequest
+  match ← invoke client Temporal.Proto.stopBatchOperationMethod
+      _root_.temporal.api.workflowservice.v1.StopBatchOperationRequest.encode
+      _root_.temporal.api.workflowservice.v1.StopBatchOperationResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def describeBatchOperation
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DescribeBatchOperationRequest) :
+    IO (Except Error DescribeBatchOperationResponse) := do
+  if request.«namespace».isEmpty || request.job_id.isEmpty then
+    return .error .invalidBatchOperationRequest
+  let response ← match ← invoke client Temporal.Proto.describeBatchOperationMethod
+      _root_.temporal.api.workflowservice.v1.DescribeBatchOperationRequest.encode
+      _root_.temporal.api.workflowservice.v1.DescribeBatchOperationResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.job_id != request.job_id then
+    pure (.error .invalidBatchOperationResponse)
+  else pure (.ok response)
+
+def listBatchOperations
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ListBatchOperationsRequest) :
+    IO (Except Error ListBatchOperationsResponse) := do
+  if request.«namespace».isEmpty || request.page_size < 0 then
+    return .error .invalidBatchOperationRequest
+  invoke client Temporal.Proto.listBatchOperationsMethod
+    _root_.temporal.api.workflowservice.v1.ListBatchOperationsRequest.encode
+    _root_.temporal.api.workflowservice.v1.ListBatchOperationsResponse.decode
+    none (some cancellation) request
 
 def heartbeatActivityById
     (client : Client) (cancellation : Temporal.Cancellation)
@@ -2358,6 +2429,20 @@ structure Service where
     Temporal.Cancellation → DeleteNexusOperationExecutionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  startBatchOperation :
+    Temporal.Cancellation → StartBatchOperationRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  stopBatchOperation :
+    Temporal.Cancellation → StopBatchOperationRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  describeBatchOperation :
+    Temporal.Cancellation → DescribeBatchOperationRequest →
+      IO (Except Error DescribeBatchOperationResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  listBatchOperations :
+    Temporal.Cancellation → ListBatchOperationsRequest →
+      IO (Except Error ListBatchOperationsResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   heartbeatActivityById :
     Temporal.Cancellation → HeartbeatActivityByIdRequest →
       IO (Except Error HeartbeatActivityByIdResponse) :=
@@ -2533,6 +2618,10 @@ def Client.service (client : Client) : Service := {
   terminateNexusOperationExecution :=
     WorkflowClient.terminateNexusOperationExecution client
   deleteNexusOperationExecution := WorkflowClient.deleteNexusOperationExecution client
+  startBatchOperation := WorkflowClient.startBatchOperation client
+  stopBatchOperation := WorkflowClient.stopBatchOperation client
+  describeBatchOperation := WorkflowClient.describeBatchOperation client
+  listBatchOperations := WorkflowClient.listBatchOperations client
   heartbeatActivityById := WorkflowClient.heartbeatActivityById client
   completeActivityById := WorkflowClient.completeActivityById client
   failActivityById := WorkflowClient.failActivityById client

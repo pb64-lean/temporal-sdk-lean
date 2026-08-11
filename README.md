@@ -151,6 +151,13 @@ ramping routing with the server conflict token; and delete drained versions or
 deployments. Mutating creation calls receive one SDK-generated request ID,
 every operation retains the configured namespace and identity, and deployment
 RPCs participate in the same ordered Client interceptor chain.
+Batch Operations expose a typed union covering the canonical bulk Workflow
+termination, Signal, cancellation, deletion, reset, and option-update variants,
+plus Activity unpause, reset, option update, cancellation, termination, and
+deletion. A target is either one visibility query or a nonempty array of
+canonical Workflow/Activity executions, making the server's exclusivity rule
+explicit. Successful Start returns a durable job handle for exact Describe and
+Stop; direct pages and bounded collection preserve opaque listing tokens.
 
 `PayloadCodec.Chain` provides the raw envelope layer required by compression,
 encryption, and external codec implementations. Encoding applies named stages

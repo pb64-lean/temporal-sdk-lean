@@ -110,6 +110,9 @@ operation execution lifecycle through the interceptor-capable service surface.
 Typed Nexus Starts enforce the protocol's one-Payload boundary, retain
 ambiguous requests, and return exact-run result/lifecycle handles; Client
 visibility supports opaque pages and bounded collection.
+Batch Operations provide every canonical Workflow and Activity bulk-operation
+variant, exclusive typed target selection, durable Describe/Stop job handles,
+and bounded opaque-token listing through the Client interceptor surface.
 The Client also manages modern Worker Deployments and versions with canonical
 conflict-token routing and bounded opaque-token pagination.
 Workflow handles additionally provide idempotent pause and unpause control with

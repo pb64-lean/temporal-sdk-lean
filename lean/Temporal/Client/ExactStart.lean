@@ -121,6 +121,8 @@ private def ambiguousStart : ClientError → Bool
   | .invalidActivityResponse
   | .invalidNexusOperationRequest
   | .invalidNexusOperationResponse
+  | .invalidBatchOperationRequest
+  | .invalidBatchOperationResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false

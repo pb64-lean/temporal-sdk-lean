@@ -3199,6 +3199,69 @@ private def testNexusOperationExecutionMethodsUseCanonicalTransport : IO Unit :=
     "terminate:terminate-id", "delete:nexus-run-1"
   ] "Nexus operation execution methods did not use canonical RPC bindings"
 
+private def testBatchOperationMethodsUseCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect cancellation.isSome "Batch Operation RPC lost caller cancellation"
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes
+        | .error _ => return .error .requestEncoding
+      let response ←
+        if method == Temporal.Proto.startBatchOperationMethod then
+          match _root_.temporal.api.workflowservice.v1.StartBatchOperationRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"start:{request.job_id}")
+              pure (_root_.temporal.api.workflowservice.v1.StartBatchOperationResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.stopBatchOperationMethod then
+          match _root_.temporal.api.workflowservice.v1.StopBatchOperationRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"stop:{request.job_id}")
+              pure (_root_.temporal.api.workflowservice.v1.StopBatchOperationResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.describeBatchOperationMethod then
+          match _root_.temporal.api.workflowservice.v1.DescribeBatchOperationRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"describe:{request.job_id}")
+              pure (_root_.temporal.api.workflowservice.v1.DescribeBatchOperationResponse.encode {
+                job_id := request.job_id })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.listBatchOperationsMethod then
+          match _root_.temporal.api.workflowservice.v1.ListBatchOperationsRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"list:{request.page_size}")
+              pure (_root_.temporal.api.workflowservice.v1.ListBatchOperationsResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else return .error .requestEncoding
+      match response with
+      | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+      | .error _ => pure (.error .responseDecoding)
+  }
+  let cancellation ← Temporal.Cancellation.create
+  expectClientOk "Batch Start transport failed" <|
+    WorkflowClient.startBatchOperation client cancellation {
+      «namespace» := "default", visibility_query := "Running"
+      job_id := "batch-1", reason := "maintenance"
+      operation := some (.cancellation_operation { identity := "client" })
+    }
+  expectClientOk "Batch Stop transport failed" <|
+    WorkflowClient.stopBatchOperation client cancellation {
+      «namespace» := "default", job_id := "batch-1"
+      reason := "stop", identity := "client"
+    }
+  expectClientOk "Batch Describe transport failed" <|
+    WorkflowClient.describeBatchOperation client cancellation {
+      «namespace» := "default", job_id := "batch-1"
+    }
+  expectClientOk "Batch List transport failed" <|
+    WorkflowClient.listBatchOperations client cancellation {
+      «namespace» := "default", page_size := 13
+    }
+  expectEq (← calls.get)
+    #["start:batch-1", "stop:batch-1", "describe:batch-1", "list:13"]
+    "Batch Operation methods did not use canonical RPC bindings"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3226,6 +3289,7 @@ def run : IO Unit := do
   testScheduleMethodsUseCanonicalTransport
   testStandaloneActivityMethodsUseCanonicalTransport
   testNexusOperationExecutionMethodsUseCanonicalTransport
+  testBatchOperationMethodsUseCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

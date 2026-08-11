@@ -273,6 +273,10 @@ private def testStandaloneActivityCoverage : IO Unit := do
     requestCancelNexusOperationExecution := fun _ _ => pure (.ok ())
     terminateNexusOperationExecution := fun _ _ => pure (.ok ())
     deleteNexusOperationExecution := fun _ _ => pure (.ok ())
+    startBatchOperation := fun _ _ => pure (.ok ())
+    stopBatchOperation := fun _ _ => pure (.ok ())
+    describeBatchOperation := fun _ _ => pure (.ok {})
+    listBatchOperations := fun _ _ => pure (.ok {})
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.startActivityExecution cancellation {}).isOk
@@ -315,8 +319,16 @@ private def testStandaloneActivityCoverage : IO Unit := do
     "intercepted Nexus operation Terminate lost success"
   expect (← service.deleteNexusOperationExecution cancellation {}).isOk
     "intercepted Nexus operation Delete lost success"
+  expect (← service.startBatchOperation cancellation {}).isOk
+    "intercepted Batch Start lost success"
+  expect (← service.stopBatchOperation cancellation {}).isOk
+    "intercepted Batch Stop lost success"
+  expect (← service.describeBatchOperation cancellation {}).isOk
+    "intercepted Batch Describe lost success"
+  expect (← service.listBatchOperations cancellation {}).isOk
+    "intercepted Batch List lost success"
   let observed ← events.get
-  expect (observed.size == 40)
+  expect (observed.size == 48)
     "standalone execution calls did not all traverse both interceptor phases"
   for operation in #[
       "startActivityExecution", "describeActivityExecution",
@@ -328,7 +340,9 @@ private def testStandaloneActivityCoverage : IO Unit := do
       "startNexusOperationExecution", "describeNexusOperationExecution",
       "pollNexusOperationExecution", "listNexusOperationExecutions",
       "countNexusOperationExecutions", "requestCancelNexusOperationExecution",
-      "terminateNexusOperationExecution", "deleteNexusOperationExecution"] do
+      "terminateNexusOperationExecution", "deleteNexusOperationExecution",
+      "startBatchOperation", "stopBatchOperation", "describeBatchOperation",
+      "listBatchOperations"] do
     expect (observed.contains
       s!"trace:before:Temporal.ClientInterceptor.Operation.{operation}")
       s!"standalone Activity operation {operation} bypassed interception"

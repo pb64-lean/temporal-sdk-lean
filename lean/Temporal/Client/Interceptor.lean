@@ -43,6 +43,10 @@ inductive Operation where
   | requestCancelNexusOperationExecution
   | terminateNexusOperationExecution
   | deleteNexusOperationExecution
+  | startBatchOperation
+  | stopBatchOperation
+  | describeBatchOperation
+  | listBatchOperations
   | heartbeatActivity
   | completeActivity
   | failActivity
@@ -237,6 +241,18 @@ def intercept
   deleteNexusOperationExecution := fun cancellation request =>
     invoke interceptors .deleteNexusOperationExecution clientReject
       (service.deleteNexusOperationExecution cancellation request)
+  startBatchOperation := fun cancellation request =>
+    invoke interceptors .startBatchOperation clientReject
+      (service.startBatchOperation cancellation request)
+  stopBatchOperation := fun cancellation request =>
+    invoke interceptors .stopBatchOperation clientReject
+      (service.stopBatchOperation cancellation request)
+  describeBatchOperation := fun cancellation request =>
+    invoke interceptors .describeBatchOperation clientReject
+      (service.describeBatchOperation cancellation request)
+  listBatchOperations := fun cancellation request =>
+    invoke interceptors .listBatchOperations clientReject
+      (service.listBatchOperations cancellation request)
   heartbeatActivityById := fun cancellation request =>
     invoke interceptors .heartbeatActivity clientReject
       (service.heartbeatActivityById cancellation request)

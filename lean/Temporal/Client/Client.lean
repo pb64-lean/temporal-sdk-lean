@@ -87,6 +87,22 @@ abbrev ListNexusOperationExecutionsResponse :=
   Temporal.WorkflowClient.ListNexusOperationExecutionsResponse
 abbrev CountNexusOperationExecutionsResponse :=
   Temporal.WorkflowClient.CountNexusOperationExecutionsResponse
+abbrev Execution := _root_.temporal.api.common.v1.Execution
+abbrev BatchOperationDescription :=
+  Temporal.WorkflowClient.DescribeBatchOperationResponse
+abbrev ListBatchOperationsResponse :=
+  Temporal.WorkflowClient.ListBatchOperationsResponse
+abbrev BatchTermination := _root_.temporal.api.batch.v1.BatchOperationTermination
+abbrev BatchSignal := _root_.temporal.api.batch.v1.BatchOperationSignal
+abbrev BatchReset := _root_.temporal.api.batch.v1.BatchOperationReset
+abbrev BatchUpdateWorkflowOptions :=
+  _root_.temporal.api.batch.v1.BatchOperationUpdateWorkflowExecutionOptions
+abbrev BatchUnpauseActivities :=
+  _root_.temporal.api.batch.v1.BatchOperationUnpauseActivities
+abbrev BatchResetActivities :=
+  _root_.temporal.api.batch.v1.BatchOperationResetActivities
+abbrev BatchUpdateActivityOptions :=
+  _root_.temporal.api.batch.v1.BatchOperationUpdateActivityOptions
 
 inductive Field where
   | temporalNamespace
@@ -106,6 +122,7 @@ inductive Field where
   | nexusService
   | nexusOperation
   | nexusOperationId
+  | batchJobId
 deriving BEq, DecidableEq, Repr
 
 /-- Duration-bearing fields whose wire values are validated before Start. -/
@@ -175,6 +192,11 @@ inductive Error where
   | invalidNexusOperationOptions (detail : String)
   | invalidNexusOperationOutcome
   | nexusOperationFailureDecoding (error : Temporal.Failure.Error)
+  | invalidBatchOperationPageSize (pageSize : Nat)
+  | invalidBatchOperationPageLimit (maximumPages : Nat)
+  | batchOperationPageLimitExceeded (maximumPages : Nat)
+  | invalidBatchOperationOptions (detail : String)
+  | invalidBatchOperationDescription
   | invalidActivityOptions (detail : String)
   | invalidActivityOutcome
   | activityFailureDecoding (error : Temporal.Failure.Error)
@@ -184,6 +206,7 @@ inductive Error where
   | workerDeployment (error : ClientError)
   | activity (error : ClientError)
   | nexusOperation (error : ClientError)
+  | batchOperation (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
@@ -376,6 +399,48 @@ structure NexusOperationListPageOptions where
 deriving BEq, Repr
 
 structure NexusOperationListOptions extends NexusOperationListPageOptions where
+  maximumPages : Nat := 1024
+deriving BEq, Repr
+
+/-- A selector for exactly one Batch Operation target family. -/
+inductive BatchOperationTarget where
+  | visibilityQuery (query : String)
+  | executions (values : Array Execution)
+
+/-- Canonical Batch Operation variants with Client identity filled by the SDK. -/
+inductive BatchOperation where
+  | terminateWorkflows (options : BatchTermination := {})
+  | signalWorkflows (options : BatchSignal)
+  | cancelWorkflows
+  | deleteWorkflows
+  | resetWorkflows (options : BatchReset)
+  | updateWorkflowOptions (options : BatchUpdateWorkflowOptions)
+  | unpauseActivities (options : BatchUnpauseActivities)
+  | resetActivities (options : BatchResetActivities)
+  | updateActivityOptions (options : BatchUpdateActivityOptions)
+  | cancelActivities (reason : String := "")
+  | terminateActivities (reason : String := "")
+  | deleteActivities
+
+structure StartBatchOperationOptions where
+  jobId : String
+  reason : String
+  target : BatchOperationTarget
+  operation : BatchOperation
+  maxOperationsPerSecond : Float32 := 0.0
+
+structure BatchOperationHandle where
+  private mk ::
+  temporalNamespace : String
+  jobId : String
+  private service : Service
+  private clientIdentity : String
+
+structure BatchOperationListPageOptions where
+  pageSize : Nat := 0
+deriving BEq, Repr
+
+structure BatchOperationListOptions extends BatchOperationListPageOptions where
   maximumPages : Nat := 1024
 deriving BEq, Repr
 
@@ -1611,6 +1676,8 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .invalidActivityResponse
   | .invalidNexusOperationRequest
   | .invalidNexusOperationResponse
+  | .invalidBatchOperationRequest
+  | .invalidBatchOperationResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false
@@ -1895,6 +1962,86 @@ def replayStandaloneNexusOperationStart
   | .error error =>
       if nexusOperationStartMayHaveCommitted error then pure (.ok (.uncertain request))
       else pure (.error (.nexusOperation error))
+
+private def BatchOperation.toWire
+    (operation : BatchOperation) (identity : String) :
+    _root_.temporal.api.workflowservice.v1.StartBatchOperationRequest.operation_Type :=
+  match operation with
+  | .terminateWorkflows options =>
+      .termination_operation { options with identity }
+  | .signalWorkflows options =>
+      .signal_operation { options with identity }
+  | .cancelWorkflows => .cancellation_operation { identity }
+  | .deleteWorkflows => .deletion_operation { identity }
+  | .resetWorkflows options => .reset_operation { options with identity }
+  | .updateWorkflowOptions options =>
+      .update_workflow_options_operation { options with identity }
+  | .unpauseActivities options =>
+      .unpause_activities_operation { options with identity }
+  | .resetActivities options =>
+      .reset_activities_operation { options with identity }
+  | .updateActivityOptions options =>
+      .update_activity_options_operation { options with identity }
+  | .cancelActivities reason =>
+      .cancel_activities_operation { identity, reason }
+  | .terminateActivities reason =>
+      .terminate_activities_operation { identity, reason }
+  | .deleteActivities => .delete_activities_operation {}
+
+private def validBatchReason (reason : String) : Bool :=
+  Temporal.Identifiers.isSafeNonBlank reason
+
+private def validateBatchOperation
+    (options : StartBatchOperationOptions) : Except Error Unit := do
+  Config.validateField .batchJobId options.jobId
+  unless validBatchReason options.reason do
+    throw (.invalidBatchOperationOptions "Batch Operation reason is invalid")
+  unless options.maxOperationsPerSecond.isFinite &&
+      options.maxOperationsPerSecond >= 0.0 do
+    throw (.invalidBatchOperationOptions "Batch Operation rate limit is invalid")
+  match options.target with
+  | .visibilityQuery query =>
+      unless Temporal.Identifiers.isSafeNonBlank query do
+        throw (.invalidBatchOperationOptions "visibility query is invalid")
+  | .executions values =>
+      if values.isEmpty then
+        throw (.invalidBatchOperationOptions "Batch Operation has no executions")
+      for execution in values do
+        unless Temporal.Identifiers.isSafeNonBlank execution.business_id &&
+            (execution.type.toInt32 == 1 || execution.type.toInt32 == 2) do
+          throw (.invalidBatchOperationOptions "Batch target identity is invalid")
+  match options.operation with
+  | .signalWorkflows signal =>
+      unless Temporal.Identifiers.isSafeNonBlank signal.signal do
+        throw (.invalidBatchOperationOptions "Batch Signal name is invalid")
+  | .cancelActivities reason | .terminateActivities reason =>
+      unless reason.isEmpty || validBatchReason reason do
+        throw (.invalidBatchOperationOptions "Batch Activity reason is invalid")
+  | _ => pure ()
+
+/-- Start a validated Batch Operation and return its durable job handle. -/
+def startBatchOperation
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : StartBatchOperationOptions) :
+    IO (Except Error BatchOperationHandle) := do
+  match validateBatchOperation options with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let (visibilityQuery, targetExecutions) := match options.target with
+    | .visibilityQuery query => (query, #[])
+    | .executions executions => ("", executions)
+  match ← client.service.startBatchOperation cancellation {
+      «namespace» := client.config.temporalNamespace
+      visibility_query := visibilityQuery
+      job_id := options.jobId
+      reason := options.reason
+      target_executions := targetExecutions
+      max_operations_per_second := options.maxOperationsPerSecond
+      operation := some (BatchOperation.toWire options.operation client.config.identity)
+    } with
+  | .ok () => pure (.ok (.mk client.config.temporalNamespace options.jobId
+      client.service client.config.identity))
+  | .error error => pure (.error (.batchOperation error))
 
 end Client
 
@@ -2274,6 +2421,38 @@ def delete
   | .error error => pure (.error (.nexusOperation error))
 
 end StandaloneNexusOperationHandle
+
+namespace BatchOperationHandle
+
+def describe
+    (handle : BatchOperationHandle)
+    (cancellation : Temporal.Cancellation) :
+    IO (Except Error BatchOperationDescription) := do
+  match ← handle.service.describeBatchOperation cancellation {
+      «namespace» := handle.temporalNamespace
+      job_id := handle.jobId
+    } with
+  | .ok response =>
+      if response.job_id == handle.jobId then pure (.ok response)
+      else pure (.error .invalidBatchOperationDescription)
+  | .error error => pure (.error (.batchOperation error))
+
+def stop
+    (handle : BatchOperationHandle)
+    (cancellation : Temporal.Cancellation) (reason : String) :
+    IO (Except Error Unit) := do
+  unless Temporal.Identifiers.isSafeNonBlank reason do
+    return .error (.invalidBatchOperationOptions "Batch stop reason is invalid")
+  match ← handle.service.stopBatchOperation cancellation {
+      «namespace» := handle.temporalNamespace
+      job_id := handle.jobId
+      reason
+      identity := handle.clientIdentity
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.batchOperation error))
+
+end BatchOperationHandle
 
 namespace Client
 
@@ -2929,6 +3108,57 @@ def countNexusOperationExecutions
     } with
   | .ok response => pure (.ok response)
   | .error error => pure (.error (.nexusOperation error))
+
+private def batchOperationPageSize (pageSize : Nat) : Except Error Int32 := do
+  if maximumWorkflowListPageSize < pageSize then
+    throw (.invalidBatchOperationPageSize pageSize)
+  pure (Int32.ofInt (Int.ofNat pageSize))
+
+def listBatchOperationsPage
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : BatchOperationListPageOptions := {})
+    (nextPageToken : ByteArray := ByteArray.empty) :
+    IO (Except Error ListBatchOperationsResponse) := do
+  let pageSize ← match batchOperationPageSize options.pageSize with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← client.service.listBatchOperations cancellation {
+      «namespace» := client.config.temporalNamespace
+      page_size := pageSize
+      next_page_token := nextPageToken
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.batchOperation error))
+
+private partial def collectBatchOperationPages
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : BatchOperationListOptions) (nextPageToken : ByteArray)
+    (pagesFetched : Nat)
+    (accumulated : Array _root_.temporal.api.batch.v1.BatchOperationInfo) :
+    IO (Except Error (Array _root_.temporal.api.batch.v1.BatchOperationInfo)) := do
+  let response ← match ← client.listBatchOperationsPage cancellation
+      { pageSize := options.pageSize } nextPageToken with
+    | .ok response => pure response
+    | .error error => return .error error
+  let accumulated := accumulated ++ response.operation_info
+  if response.next_page_token.isEmpty then pure (.ok accumulated)
+  else if options.maximumPages <= pagesFetched + 1 then
+    pure (.error (.batchOperationPageLimitExceeded options.maximumPages))
+  else
+    collectBatchOperationPages client cancellation options
+      response.next_page_token (pagesFetched + 1) accumulated
+
+def listBatchOperations
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : BatchOperationListOptions := {}) :
+    IO (Except Error (Array _root_.temporal.api.batch.v1.BatchOperationInfo)) := do
+  if options.maximumPages == 0 then
+    return .error (.invalidBatchOperationPageLimit options.maximumPages)
+  match batchOperationPageSize options.pageSize with
+  | .error error => pure (.error error)
+  | .ok _ =>
+      collectBatchOperationPages client cancellation options
+        ByteArray.empty 0 #[]
 
 private def schedulePageSize (pageSize : Nat) : Except Error Int32 := do
   if maximumWorkflowListPageSize < pageSize then

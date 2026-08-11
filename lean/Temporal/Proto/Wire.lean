@@ -113,6 +113,18 @@ abbrev terminateNexusOperationExecutionMethod : Grpc.MethodName :=
 abbrev deleteNexusOperationExecutionMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.DeleteNexusOperationExecutionMethod
 
+abbrev startBatchOperationMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.StartBatchOperationMethod
+
+abbrev stopBatchOperationMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.StopBatchOperationMethod
+
+abbrev describeBatchOperationMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.DescribeBatchOperationMethod
+
+abbrev listBatchOperationsMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ListBatchOperationsMethod
+
 abbrev recordActivityTaskHeartbeatByIdMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.RecordActivityTaskHeartbeatByIdMethod
 
