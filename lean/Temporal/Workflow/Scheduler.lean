@@ -234,6 +234,8 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
   | unlockMutex (mutexId : MutexId) (next : Program)
+  | handlersFinished (resume : Bool → Program)
+  | waitHandlersFinished (next : Program)
   | yieldNow (next : Program)
   /-- Atomically transform typed Workflow state and resume with its result. -/
   | modifyState (transition : Shared → Shared × Program)
@@ -318,6 +320,8 @@ inductive Step (Program Action Result : Type) where
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
   | unlockMutex (mutexId : MutexId) (next : Program)
+  | handlersFinished (resume : Bool → Program)
+  | waitHandlersFinished (next : Program)
   | yieldNow (next : Program)
   | waitCondition
       (predicate : Unit → Bool) (retry next : Program)
@@ -384,6 +388,8 @@ def toStateful
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
   | .unlockMutex mutexId next => .unlockMutex mutexId next
+  | .handlersFinished resume => .handlersFinished resume
+  | .waitHandlersFinished next => .waitHandlersFinished next
   | .yieldNow next => .yieldNow next
   | .waitCondition predicate retry next =>
       .waitStaticCondition predicate retry next
@@ -427,6 +433,8 @@ def toStateless :
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
   | .unlockMutex mutexId next => .unlockMutex mutexId next
+  | .handlersFinished resume => .handlersFinished resume
+  | .waitHandlersFinished next => .waitHandlersFinished next
   | .yieldNow next => .yieldNow next
   | .modifyState transition =>
       let (_, next) := transition ()
@@ -667,6 +675,7 @@ structure Scheduler (Program Result : Type) where
   nextFiberValue : Nat
   nextMutexValue : Nat
   mutexes : List (MutexState Program)
+  handlerWaiters : List (Fiber Program)
   nextOperationValue : Nat
   nextSideEffectValue : Nat
   mutableSideEffectDecisions : List MutableSideEffectDecision
@@ -723,6 +732,7 @@ def create
     nextFiberValue := 1
     nextMutexValue := 1
     mutexes := []
+    handlerWaiters := []
     nextOperationValue := 1
     nextSideEffectValue := 1
     mutableSideEffectDecisions := []
@@ -1487,12 +1497,18 @@ private def finalizeRetainedRoot
           finished.fiberId == rootId)
         scheduler.retainedRootExits with
     | none => scheduler
-    | some (finished, remaining) => {
-        scheduler with
-        retainedRoots := removeFiberId rootId scheduler.retainedRoots
-        retainedRootExits := remaining
-        retainedExits := scheduler.retainedExits ++ [finished]
-      }
+    | some (finished, remaining) =>
+        let scheduler := {
+          scheduler with
+          retainedRoots := removeFiberId rootId scheduler.retainedRoots
+          retainedRootExits := remaining
+          retainedExits := scheduler.retainedExits ++ [finished]
+        }
+        if scheduler.retainedRoots.isEmpty then {
+          scheduler with
+          ready := scheduler.ready ++ scheduler.handlerWaiters
+          handlerWaiters := []
+        } else scheduler
 
 private def finishRetainedFiber
     (scheduler : Scheduler Program Result)
@@ -1522,6 +1538,7 @@ private def finishFiber
       quiescent := []
       conditionWaiters := []
       mutexes := []
+      handlerWaiters := []
       signalWaiters := []
       signalBuffer := []
       cancellationWaiters := []
@@ -1696,6 +1713,18 @@ private def applyStatefulStep
   | .unlockMutex mutexId next => do
       let scheduler ← unlockMutex scheduler fiber mutexId next
       pure (scheduler, shared, actions)
+  | .handlersFinished resume =>
+      pure (enqueue scheduler {
+        fiber with program := resume scheduler.retainedRoots.isEmpty
+      }, shared, actions)
+  | .waitHandlersFinished next =>
+      if scheduler.retainedRoots.isEmpty then
+        pure (enqueue scheduler { fiber with program := next }, shared, actions)
+      else
+        pure ({ scheduler with
+          handlerWaiters := scheduler.handlerWaiters ++
+            [{ fiber with program := next }]
+        }, shared, actions)
   | .yieldNow next =>
       let yieldedFibers := match retainedOwner? scheduler fiber.id with
         | some rootId =>

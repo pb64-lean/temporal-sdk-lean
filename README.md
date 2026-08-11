@@ -435,6 +435,10 @@ to its oldest waiter so failed child fibers cannot orphan it.
 Queries and Update validators receive read-only snapshots; accepted Update
 handlers and ordinary Workflow code can change the live state through
 deterministic instructions.
+`Workflow.allHandlersFinished` exposes the settled snapshot of retained
+asynchronous handlers, while `Workflow.waitAllHandlersFinished` parks the root
+until those accepted handler lineages finish across later Workflow Tasks. This
+lets a Workflow deliberately drain concurrent Update work before returning.
 
 Persisted `WorkflowTaskCompleted` SDK metadata is preflighted before any
 Workflow frontend runs or opaque handler is dispatched. Full-history,

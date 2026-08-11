@@ -187,6 +187,8 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .lockMutex _ _
   | .tryLockMutex _ _
   | .unlockMutex _ _
+  | .handlersFinished _
+  | .waitHandlersFinished _
   | .waitCondition _ _ _
   | .join _ _
   | .joinFirst _ _

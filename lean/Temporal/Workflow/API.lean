@@ -126,6 +126,8 @@ inductive Program (Shared : Type := Unit) where
   | tryLockMutex
       (mutexId : Scheduler.MutexId) (resume : Bool → Program Shared)
   | unlockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
+  | handlersFinished (resume : Bool → Program Shared)
+  | waitHandlersFinished (next : Program Shared)
   | join
       (fiberId : Scheduler.FiberId)
       (resume : Scheduler.FiberExit ResultEnvelope → Program Shared)
@@ -329,6 +331,8 @@ def statefulDriver
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
     | .unlockMutex mutexId next => .unlockMutex mutexId next
+    | .handlersFinished resume => .handlersFinished resume
+    | .waitHandlersFinished next => .waitHandlersFinished next
     | .join fiberId resume => .join fiberId resume
     | .joinFirst fiberIds resume => .joinFirst fiberIds resume
     | .waitSignal name resume => .waitSignal name fun signal =>
@@ -441,6 +445,14 @@ def yieldNow : StatefulWorkflow Shared Unit :=
 
 def quiesce : StatefulWorkflow Shared Unit :=
   ⟨fun next => .quiesce (next ())⟩
+
+/-- Return whether every retained asynchronous handler has settled. -/
+def allHandlersFinished : StatefulWorkflow Shared Bool :=
+  ⟨fun next => .handlersFinished next⟩
+
+/-- Suspend until every currently retained asynchronous handler has settled. -/
+def waitAllHandlersFinished : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .waitHandlersFinished (next ())⟩
 
 def waitSignal
     (name : String) : StatefulWorkflow Shared Activation.WorkflowSignal :=

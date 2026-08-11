@@ -1293,6 +1293,16 @@ private def asynchronousUpdateRegistration : Registered Unit Unit := {
   }
 }
 
+private def handlerDrainRegistration : Registered Unit Unit := {
+  asynchronousUpdateRegistration with
+  workflow := fun _ => do
+    if ← Workflow.allHandlersFinished then
+      Workflow.failMessage "accepted handler was not visible to root"
+    Workflow.waitAllHandlersFinished
+    unless ← Workflow.allHandlersFinished do
+      Workflow.failMessage "handler drain resumed before settlement"
+}
+
 private def replayTypedAsyncUpdate : UpdateDefinition String String := {
   name := "typed-replay"
   inputCodec := stringCodec
@@ -1691,6 +1701,45 @@ private def testAsynchronousWorkflowUpdate : IO Unit := do
   | .accept, .reject _, .completeFailure _ => pure ()
   | _, _, _ =>
       fail "multiple Updates crossed or collapsed their lifecycle transitions"
+
+private def testWorkflowHandlerDrain : IO Unit := do
+  let activation ← updateActivation "set-status"
+  let frontend := handlerDrainRegistration.frontend
+  let admitted ← match frontend.activate frontend.initial Machine.Store.empty
+      activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"handler-drain admission failed: {repr error}"
+  let some scheduler := admitted.state.scheduler
+    | fail "handler-drain admission lost scheduler state"
+  expect (!admitted.state.terminalSelected &&
+      scheduler.retainedRoots.length == 1 &&
+      scheduler.handlerWaiters.length == 1)
+    "root did not park behind the accepted asynchronous handler"
+  let some acceptance := admitted.updateResults[0]?
+    | fail "handler-drain admission omitted Update acceptance"
+  let encoded ← match UpdateBoundary.advance UpdateBoundary.State.empty
+      { updates := #[acceptance.update] } admitted.updateResults with
+    | .ok (_, encoded) => pure encoded
+    | .error error => fail s!"handler-drain acceptance encoding failed: {repr error}"
+  let protocolStore ← encoded.effects.foldlM (fun store effect =>
+    match Machine.Store.emitProtocol store effect with
+    | .ok store => pure store
+    | .error error =>
+        fail s!"handler-drain acceptance emission failed: {repr error}")
+    admitted.store
+  let finalized ← match Machine.Store.finalizeCommands protocolStore with
+    | .ok finalized => pure finalized
+    | .error error => fail s!"handler-drain Timer finalization failed: {repr error}"
+  let followup ← followupUpdateActivation
+  let completed ← match frontend.activate admitted.state finalized.store
+      followup with
+    | .ok turn => pure turn
+    | .error error => fail s!"handler-drain completion failed: {repr error}"
+  let some scheduler := completed.state.scheduler
+    | fail "handler-drain completion lost scheduler state"
+  expect (completed.state.terminalSelected && scheduler.rootExit.isSome &&
+      scheduler.retainedRoots.isEmpty && scheduler.handlerWaiters.isEmpty)
+    "settled handler did not wake and complete the parked root"
 
 private def testUpdateAdmissionBeforeHandlerCompletions : IO Unit := do
   let admitted ← activateAsyncUpdate "set-status"
@@ -6163,6 +6212,7 @@ def runTests : IO Unit := do
   testSynchronousWorkflowUpdate
   testTypedUpdateConversionFailures
   testAsynchronousWorkflowUpdate
+  testWorkflowHandlerDrain
   testTypedAsyncUpdateReplayValidation
   testAsyncUpdateResultConverter
   testUpdateAdmissionBeforeHandlerCompletions
