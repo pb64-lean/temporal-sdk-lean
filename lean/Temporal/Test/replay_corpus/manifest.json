@@ -437,6 +437,68 @@
         "compatibility with other Temporal server versions",
         "a broad replay corpus or cross-version release matrix"
       ]
+    },
+    {
+      "id": "temporal-sdk-go-a8750ab-continue",
+      "file": "temporal-sdk-go-a8750ab-continue.history.pb.hex",
+      "wireType": "temporal.api.history.v1.History",
+      "encoding": "lowercase-hex-of-protobuf-binary",
+      "decodedBytes": 823,
+      "sourceBinarySha256": "0c266cb997b5e487e044f50a5c5d1875f52955eda0f48ad521464e9842dfa3da",
+      "transformation": "Lossless lowercase hexadecimal of deterministic canonical protobuf binary; decoding removes ASCII whitespace only.",
+      "source": {
+        "project": "temporalio/sdk-go",
+        "repositoryUrl": "https://github.com/temporalio/sdk-go",
+        "commit": "a8750ab4caa9470a1f74f05956deebc7eda5e916",
+        "sdkName": "temporal-go",
+        "sdkVersionRecordedInHistory": "1.47.0",
+        "apiDependency": "go.temporal.io/api v1.63.4",
+        "goVersion": "1.26.5"
+      },
+      "capture": {
+        "kind": "live-cross-sdk-execute-save-replay",
+        "capturedAt": "2026-08-11T08:40:31-04:00",
+        "producerSdk": "temporal-go 1.47.0 at a8750ab4caa9470a1f74f05956deebc7eda5e916",
+        "serverVersion": "1.31.1",
+        "clusterId": "e3e722b3-2b2a-4662-a4a8-df06008a178c",
+        "persistence": "PostgreSQL",
+        "visibility": "PostgreSQL",
+        "historyPageCount": 1,
+        "cleanup": "The exact continued first run and successfully completed successor run were deleted after first-run History encoding and hashing.",
+        "method": "A disposable Go SDK Worker executed a finite two-run Continue-As-New chain on the local default namespace. After the successor completed, the exact first run was fetched directly through every GetWorkflowExecutionHistory page, temporal.api.history.v1.History was deterministically encoded and hashed, and both exact runs were deleted."
+      },
+      "workflow": {
+        "type": "LeanConformanceGoContinueA8750ab",
+        "taskQueue": "temporal-sdk-lean-conformance",
+        "workerIdentity": "3029373@bill-nixos-beta@",
+        "successorRunId": "43f21d89-915a-4fe8-a72e-93e5a2440137",
+        "successorResult": "continued",
+        "semantics": "continue the first run with one true input payload, then complete the successor run"
+      },
+      "replayEnvelope": {
+        "namespace": "default",
+        "workflowId": "temporal-sdk-lean-conformance-go-continue-a8750ab-20260811",
+        "runId": "019ff0d6-b773-7284-90fc-163e16f42d52",
+        "identitySource": "The exact first run came from the original Go SDK ExecuteWorkflow result retained before result traversal; its terminal event independently records the exact successor Run ID."
+      },
+      "expected": {
+        "activationCount": 1,
+        "terminalEventId": 5,
+        "matchedCommandEventIds": [5],
+        "matchedCommandKinds": ["continueAsNew"]
+      },
+      "evidence": [
+        "full deterministic Engine replay of an exact live first-run Continue-As-New history produced by the Go SDK",
+        "Continue-As-New terminal-command and successor identity interoperability with temporal-go 1.47.0",
+        "compatibility with Temporal server 1.31.1 using PostgreSQL persistence and visibility",
+        "changed Lean Workflow code is rejected as nondeterministic against the Go-produced Continue-As-New history"
+      ],
+      "notEvidence": [
+        "backward compatibility with a released temporal-sdk-lean version",
+        "interoperability for command families other than Timer, Activity, Child Workflow, external Signal, external cancellation, Continue-As-New, and Workflow completion",
+        "compatibility with other Temporal server versions",
+        "a broad replay corpus or cross-version release matrix"
+      ]
     }
   ]
 }

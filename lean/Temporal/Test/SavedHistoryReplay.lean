@@ -103,6 +103,7 @@ private structure FixtureDigests where
   goChild : String
   goSignal : String
   goCancel : String
+  goContinue : String
 
 private def fixtureById?
     (fixtures : Array Temporal.Json.Value) (id : String) :
@@ -115,8 +116,8 @@ private def testManifest : IO FixtureDigests := do
     "saved replay manifest format version changed"
   let some fixtures := arrayField? manifest "fixtures"
     | fail "saved replay manifest has no fixtures array"
-  expect (fixtures.size == 7)
-    "saved replay manifest must describe exactly seven checked-in fixtures"
+  expect (fixtures.size == 8)
+    "saved replay manifest must describe exactly eight checked-in fixtures"
   let some upstream := fixtureById? fixtures "sdk-core-e3f54276-timer"
     | fail "saved upstream replay fixture is missing"
   let some sameBuild :=
@@ -133,6 +134,8 @@ private def testManifest : IO FixtureDigests := do
     | fail "saved Go SDK Signal replay fixture is missing"
   let some goCancel := fixtureById? fixtures "temporal-sdk-go-a8750ab-cancel"
     | fail "saved Go SDK cancellation replay fixture is missing"
+  let some goContinue := fixtureById? fixtures "temporal-sdk-go-a8750ab-continue"
+    | fail "saved Go SDK Continue-As-New replay fixture is missing"
   let some upstreamDigest := stringField? upstream "sourceBinarySha256"
     | fail "saved upstream replay fixture SHA-256 is missing"
   let some sameBuildDigest := stringField? sameBuild "sourceBinarySha256"
@@ -147,6 +150,8 @@ private def testManifest : IO FixtureDigests := do
     | fail "saved Go SDK Signal replay fixture SHA-256 is missing"
   let some goCancelDigest := stringField? goCancel "sourceBinarySha256"
     | fail "saved Go SDK cancellation replay fixture SHA-256 is missing"
+  let some goContinueDigest := stringField? goContinue "sourceBinarySha256"
+    | fail "saved Go SDK Continue-As-New replay fixture SHA-256 is missing"
   expect (stringField? upstream "file" ==
         some "sdk-core-e3f54276-timer.history.pb.hex" &&
       stringField? upstream "wireType" ==
@@ -452,6 +457,48 @@ private def testManifest : IO FixtureDigests := do
       stringArrayField? goCancelExpected "matchedCommandKinds" ==
         some #["requestCancelExternalWorkflow", "completeWorkflow"])
     "saved Go SDK cancellation replay expectations changed"
+  expect (stringField? goContinue "file" ==
+        some "temporal-sdk-go-a8750ab-continue.history.pb.hex" &&
+      stringField? goContinue "wireType" ==
+        some "temporal.api.history.v1.History" &&
+      integerField? goContinue "decodedBytes" == some 823 &&
+      goContinueDigest ==
+        "0c266cb997b5e487e044f50a5c5d1875f52955eda0f48ad521464e9842dfa3da")
+    "saved Go SDK Continue-As-New fixture identity or integrity metadata changed"
+  let some goContinueSource := objectField? goContinue "source"
+    | fail "saved Go SDK Continue-As-New producer provenance is missing"
+  expect (stringField? goContinueSource "project" == some "temporalio/sdk-go" &&
+      stringField? goContinueSource "commit" ==
+        some "a8750ab4caa9470a1f74f05956deebc7eda5e916" &&
+      stringField? goContinueSource "sdkVersionRecordedInHistory" == some "1.47.0")
+    "saved Go SDK Continue-As-New producer provenance changed"
+  let some goContinueCapture := objectField? goContinue "capture"
+    | fail "saved Go SDK Continue-As-New server provenance is missing"
+  expect (stringField? goContinueCapture "kind" ==
+        some "live-cross-sdk-execute-save-replay" &&
+      stringField? goContinueCapture "serverVersion" == some "1.31.1" &&
+      stringField? goContinueCapture "clusterId" ==
+        some "e3e722b3-2b2a-4662-a4a8-df06008a178c" &&
+      stringField? goContinueCapture "persistence" == some "PostgreSQL" &&
+      stringField? goContinueCapture "visibility" == some "PostgreSQL" &&
+      integerField? goContinueCapture "historyPageCount" == some 1)
+    "saved Go SDK Continue-As-New server provenance changed"
+  let some goContinueEnvelope := objectField? goContinue "replayEnvelope"
+    | fail "saved Go SDK Continue-As-New replay envelope is missing"
+  expect (stringField? goContinueEnvelope "namespace" == some "default" &&
+      stringField? goContinueEnvelope "workflowId" ==
+        some "temporal-sdk-lean-conformance-go-continue-a8750ab-20260811" &&
+      stringField? goContinueEnvelope "runId" ==
+        some "019ff0d6-b773-7284-90fc-163e16f42d52")
+    "saved Go SDK Continue-As-New replay envelope changed"
+  let some goContinueExpected := objectField? goContinue "expected"
+    | fail "saved Go SDK Continue-As-New expectations are missing"
+  expect (integerField? goContinueExpected "activationCount" == some 1 &&
+      integerField? goContinueExpected "terminalEventId" == some 5 &&
+      integerArrayField? goContinueExpected "matchedCommandEventIds" == some #[5] &&
+      stringArrayField? goContinueExpected "matchedCommandKinds" ==
+        some #["continueAsNew"])
+    "saved Go SDK Continue-As-New replay expectations changed"
   pure {
     upstream := upstreamDigest
     sameBuild := sameBuildDigest
@@ -460,6 +507,7 @@ private def testManifest : IO FixtureDigests := do
     goChild := goChildDigest
     goSignal := goSignalDigest
     goCancel := goCancelDigest
+    goContinue := goContinueDigest
   }
 
 private def lowercaseHexNibble? (character : Char) : Option UInt8 :=
@@ -594,6 +642,25 @@ private def goCancelRegistration : Registered Unit Unit := {
     | _ => Workflow.failMessage "Go external cancellation failed"
 }
 
+private def goContinueRegistration : Registered Unit Unit := {
+  inputCodec := { unitCodec with decode := fun _ => pure () }
+  resultCodec := unitCodec
+  workflow := fun _ =>
+    Workflow.continueAsNew {
+      workflow_type := some { name := "LeanConformanceGoContinueA8750ab" }
+      task_queue := some {
+        name := "temporal-sdk-lean-conformance"
+        kind := Temporal.Proto.taskQueueKindNormal
+      }
+      input := some { payloads := #[{
+        metadata := ({} : Std.HashMap String ByteArray).insert
+          "encoding" "json/plain".toUTF8
+        data := "true".toUTF8
+      }] }
+      workflow_task_timeout := some { seconds := 10 }
+    }
+}
+
 private def upstreamExecution : Activation.WorkflowExecution := {
   workflow_id := "timer_workflow_NqA7v+rB"
   run_id := "8212ae33-7a76-4bb1-8496-5e0515d2ce1a"
@@ -658,6 +725,15 @@ private def goCancelExecution : Activation.WorkflowExecution := {
 
 private def goCancelWorkflowType : Engine.WireWorkflowType := {
   name := "LeanConformanceGoCancelSenderA8750ab"
+}
+
+private def goContinueExecution : Activation.WorkflowExecution := {
+  workflow_id := "temporal-sdk-lean-conformance-go-continue-a8750ab-20260811"
+  run_id := "019ff0d6-b773-7284-90fc-163e16f42d52"
+}
+
+private def goContinueWorkflowType : Engine.WireWorkflowType := {
+  name := "LeanConformanceGoContinueA8750ab"
 }
 
 private def loadHistoryBytes
@@ -952,6 +1028,52 @@ private def testGoCancelHistoryProvenance (encoded : ByteArray) : IO Unit := do
         SdkMetadata.temporalGoProtocolMessageCommand)
     "Go SDK cancellation History omitted producer SDK metadata"
 
+private def testGoContinueHistoryProvenance (encoded : ByteArray) : IO Unit := do
+  let history ← match _root_.temporal.api.history.v1.History.decode encoded with
+    | .ok history => pure history
+    | .error error =>
+        fail s!"Go SDK Continue-As-New History did not decode: {repr error}"
+  expect (history.events.size == 5)
+    "Go SDK Continue-As-New History event count changed"
+  let some first := history.events[0]?
+    | fail "Go SDK Continue-As-New History omitted its start event"
+  let some (.workflow_execution_started_event_attributes started) :=
+      first.attributes
+    | fail "Go SDK Continue-As-New History start attributes changed"
+  expect (started.workflow_id == goContinueExecution.workflow_id &&
+      started.original_execution_run_id == goContinueExecution.run_id &&
+      started.first_execution_run_id == goContinueExecution.run_id &&
+      started.workflow_type.map (·.name) == some goContinueWorkflowType.name)
+    "Go SDK Continue-As-New first-run identity changed"
+  let some terminal := history.events[4]?
+    | fail "Go SDK Continue-As-New History omitted its terminal event"
+  let some (.workflow_execution_continued_as_new_event_attributes continued) :=
+      terminal.attributes
+    | fail "Go SDK Continue-As-New terminal attributes changed"
+  let some input := continued.input
+    | fail "Go SDK Continue-As-New terminal input was omitted"
+  let some payload := input.payloads[0]?
+    | fail "Go SDK Continue-As-New terminal input payload was omitted"
+  expect (continued.new_execution_run_id ==
+        "43f21d89-915a-4fe8-a72e-93e5a2440137" &&
+      continued.workflow_type.map (·.name) == some goContinueWorkflowType.name &&
+      continued.task_queue.map (·.name) ==
+        some "temporal-sdk-lean-conformance" &&
+      continued.workflow_task_timeout.map (·.seconds) == some 10 &&
+      payload.metadata.get? "encoding" == some "json/plain".toUTF8 &&
+      payload.data == "true".toUTF8)
+    "Go SDK Continue-As-New successor identity or input changed"
+  let some completion := history.events[3]?
+    | fail "Go SDK Continue-As-New History omitted Workflow Task completion"
+  let some (.workflow_task_completed_event_attributes completed) :=
+      completion.attributes
+    | fail "Go SDK Continue-As-New Workflow Task completion attributes changed"
+  expect (completed.sdk_metadata.any fun metadata =>
+      metadata.sdk_name == "temporal-go" && metadata.sdk_version == "1.47.0" &&
+      metadata.lang_used_flags.contains
+        SdkMetadata.temporalGoProtocolMessageCommand)
+    "Go SDK Continue-As-New History omitted producer SDK metadata"
+
 private def testPersistedTimerReplay
     (label temporalNamespace timerId : String)
     (execution : Activation.WorkflowExecution)
@@ -1142,6 +1264,47 @@ private def testChangedCancelWorkflowNondeterminism
   | .ok _ =>
       fail "a changed Timer Workflow replayed against Go SDK cancellation History"
 
+private def testPersistedGoContinueReplay (encoded : ByteArray) : IO Unit := do
+  let result ← match goContinueRegistration.replayClosedProto "default"
+      goContinueExecution goContinueWorkflowType encoded {
+        maxMessageBytes := 4096
+        maxRecursionDepth := 64
+      } with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"persisted Go SDK Continue-As-New History failed replay: {repr error}"
+  expect (result.activationCount == 1 && result.terminalEventId == 5 &&
+      result.finalState.terminalSelected &&
+      result.finalStore.pendingJobs.isEmpty &&
+      Machine.Store.commandPlanSize result.finalStore == 0)
+    "persisted Go SDK Continue-As-New History did not settle the engine"
+  match result.finalStore.terminal with
+  | .closed close =>
+      expect (close.family == .continuedAsNew && close.eventId == 5)
+        "persisted Go SDK Continue-As-New terminal machine result changed"
+  | _ => fail "persisted Go SDK Continue-As-New did not close the terminal machine"
+  expect (result.matchedCommands.map (·.eventId) == #[5] &&
+      result.matchedCommands.map (·.kind) == #[.continueAsNew])
+    "persisted Go SDK Continue-As-New command matches changed"
+
+private def testChangedContinueWorkflowNondeterminism
+    (encoded : ByteArray) : IO Unit := do
+  let changed : Registered Unit Unit := {
+    changedRegistration with
+    inputCodec := { unitCodec with decode := fun _ => pure () }
+  }
+  match changed.replayClosedProto "default" goContinueExecution
+      goContinueWorkflowType encoded {
+        maxMessageBytes := 4096
+        maxRecursionDepth := 64
+      } with
+  | .error (.replay (.commandReplay (.commandKindMismatch
+      5 0 .scheduleActivity .continueAsNew))) => pure ()
+  | .error error =>
+      fail s!"changed Go SDK Continue-As-New nondeterminism error changed: {repr error}"
+  | .ok _ =>
+      fail "a changed Activity Workflow replayed against Go SDK Continue-As-New History"
+
 private def testChangedWorkflowNondeterminism
     (label temporalNamespace : String)
     (execution : Activation.WorkflowExecution)
@@ -1202,6 +1365,11 @@ def runTests : IO Unit := do
   testGoCancelHistoryProvenance goCancel
   testPersistedGoCancelReplay goCancel
   testChangedCancelWorkflowNondeterminism goCancel
+  let goContinue ← loadHistoryBytes
+    "temporal-sdk-go-a8750ab-continue.history.pb.hex" 823 digests.goContinue
+  testGoContinueHistoryProvenance goContinue
+  testPersistedGoContinueReplay goContinue
+  testChangedContinueWorkflowNondeterminism goContinue
   IO.println "Temporal persisted History replay conformance tests passed"
 
 end Temporal.Test.SavedHistoryReplay
