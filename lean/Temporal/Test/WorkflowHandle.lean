@@ -76,6 +76,7 @@ private structure Captured where
   signals : Array Temporal.WorkflowClient.SignalRequest := #[]
   cancelRequests : Array Temporal.WorkflowClient.CancelRequest := #[]
   terminations : Array Temporal.WorkflowClient.TerminateRequest := #[]
+  resets : Array Temporal.WorkflowClient.ResetRequest := #[]
   descriptions : Array Temporal.WorkflowClient.DescribeRequest := #[]
   queries : Array Temporal.WorkflowClient.QueryRequest := #[]
   queryCancellations : Array Temporal.Cancellation := #[]
@@ -114,6 +115,10 @@ private def Harness.service (harness : Harness) :
     harness.captured.modify fun captured =>
       { captured with terminations := captured.terminations.push request }
     pure (.ok ())
+  reset := fun request => do
+    harness.captured.modify fun captured =>
+      { captured with resets := captured.resets.push request }
+    pure (.ok "run-reset")
   query := fun cancellation request => do
     harness.captured.modify fun captured => {
       captured with
@@ -664,6 +669,15 @@ private def testLifecycleRequests : IO Unit := do
       "operator terminated with details" "termination-detail" stringCodec with
   | .ok () => pure ()
   | .error error => fail s!"typed termination failed: {repr error}"
+  let resetHandle ← match ← handle.reset {
+      reason := "operator requested reset"
+      workflowTaskFinishEventId := 42
+      requestId := "reset-request"
+      reapplyExcludeTypes := #[.RESET_REAPPLY_EXCLUDE_TYPE_SIGNAL]
+      postResetOperations := #[{}]
+    } with
+    | .ok handle => pure handle
+    | .error error => fail s!"reset failed: {repr error}"
   let description ← match ← handle.describe with
     | .ok description => pure description
     | .error error => fail s!"exact Describe failed: {repr error}"
@@ -674,7 +688,8 @@ private def testLifecycleRequests : IO Unit := do
 
   let captured ← h.captured.get
   expect (captured.signals.size == 1 && captured.cancelRequests.size == 1 &&
-      captured.terminations.size == 2 && captured.descriptions.size == 1)
+      captured.terminations.size == 2 && captured.resets.size == 1 &&
+      captured.descriptions.size == 1)
     "lifecycle conveniences issued the wrong RPC counts"
   let signal := captured.signals[0]!
   expect (signal.«namespace» == "default" &&
@@ -719,6 +734,25 @@ private def testLifecycleRequests : IO Unit := do
   | none => fail "typed termination omitted details"
   expect (exactExecution captured.descriptions[0]!.execution)
     "Describe request did not target the exact handle run"
+  let reset := captured.resets[0]!
+  expect (reset.«namespace» == "default" &&
+      exactExecution reset.workflow_execution &&
+      reset.reason == "operator requested reset" &&
+      reset.workflow_task_finish_event_id == 42 &&
+      reset.request_id == "reset-request" &&
+      reset.reset_reapply_exclude_types ==
+        #[.RESET_REAPPLY_EXCLUDE_TYPE_SIGNAL] &&
+      reset.post_reset_operations.size == 1 &&
+      reset.identity == "lean-client@test")
+    "Reset changed canonical request fields"
+  match ← resetHandle.describe with
+  | .ok _ => pure ()
+  | .error error => fail s!"reset handle was unusable: {repr error}"
+  let resetDescribe := (← h.captured.get).descriptions[1]!
+  expect (resetDescribe.execution.any fun execution =>
+      execution.workflow_id == "workflow-1" &&
+        execution.run_id == "run-reset")
+    "Reset result handle did not pin lifecycle operations to the new run"
 
 private def testCurrentChainLifecycleRequests : IO Unit := do
   let h ← harness [completedPage "chain-result"] [
@@ -794,6 +828,22 @@ private def testLifecycleValidationAndErrors : IO Unit := do
   expectInvalidLifecycle
     (handle.terminate " ")
     .terminationReason "blank termination reason"
+  match ← handle.reset {
+      reason := "reset"
+      workflowTaskFinishEventId := 0
+      requestId := "request"
+    } with
+  | .error (.invalidResetEventId 0) => pure ()
+  | .error error => fail s!"invalid Reset event ID returned {repr error}"
+  | .ok _ => fail "invalid Reset event ID was accepted"
+  match ← handle.reset {
+      reason := " "
+      workflowTaskFinishEventId := 2
+      requestId := "request"
+    } with
+  | .error (.invalidRequest .resetReason _) => pure ()
+  | .error error => fail s!"invalid Reset reason returned {repr error}"
+  | .ok _ => fail "invalid Reset reason was accepted"
 
   let unsafeHandle : Handle String :=
     Handle.ofService h.service (← identity) stringCodec "bad\u0000identity"
@@ -803,7 +853,7 @@ private def testLifecycleValidationAndErrors : IO Unit := do
   | .ok () => fail "unsafe client identity was accepted"
   let captured ← h.captured.get
   expect (captured.signals.isEmpty && captured.cancelRequests.isEmpty &&
-      captured.terminations.isEmpty)
+      captured.terminations.isEmpty && captured.resets.isEmpty)
     "lifecycle validation issued an RPC"
 
   let rejectingService := {

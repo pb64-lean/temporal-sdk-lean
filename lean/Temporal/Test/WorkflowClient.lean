@@ -41,6 +41,7 @@ private structure Captured where
   descriptions : Array DescribeRequest := #[]
   cancellations : Array CancelRequest := #[]
   terminations : Array TerminateRequest := #[]
+  resets : Array ResetRequest := #[]
   signals : Array SignalRequest := #[]
   signalWithStarts : Array SignalWithStartRequest := #[]
   lists : Array ListRequest := #[]
@@ -55,6 +56,7 @@ private structure Harness where
   captured : IO.Ref Captured
   startResponse : IO.Ref StartResponse
   signalWithStartResponse : IO.Ref SignalWithStartResponse
+  resetResponse : IO.Ref ResetResponse
   namespaceResponse : IO.Ref DescribeNamespaceResponse
   describeResponse : IO.Ref DescribeResponse
   listResponse : IO.Ref ListResponse
@@ -156,6 +158,18 @@ private def Harness.client (h : Harness) : Client :=
               pure <|
                 (_root_.temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse.encode
                   {})
+                |>.mapError fun _ => .responseDecoding
+        else if method == Temporal.Proto.resetWorkflowExecutionMethod then
+          match
+              _root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest.decode
+                encodedRequest with
+          | .error _ => pure (Except.error .requestEncoding)
+          | .ok decoded => do
+              h.captured.modify fun state =>
+                { state with resets := state.resets.push decoded }
+              pure <|
+                (_root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse.encode
+                  (← h.resetResponse.get))
                 |>.mapError fun _ => .responseDecoding
         else if method ==
             Temporal.Proto.signalWorkflowExecutionMethod then
@@ -281,6 +295,7 @@ private def harness : IO Harness := do
   let signalWithStartResponse ← IO.mkRef ({
     run_id := "run-signal-with-start"
   } : SignalWithStartResponse)
+  let resetResponse ← IO.mkRef ({ run_id := "run-reset" } : ResetResponse)
   let namespaceResponse ← IO.mkRef ({
     namespace_info := some {
       name := "default"
@@ -307,6 +322,7 @@ private def harness : IO Harness := do
     captured
     startResponse
     signalWithStartResponse
+    resetResponse
     namespaceResponse
     describeResponse
     listResponse
@@ -580,6 +596,19 @@ private def terminateRequest : TerminateRequest := {
   reason := "operator requested termination"
   identity := "client-instance"
   first_execution_run_id := "run-7"
+}
+
+private def resetRequest : ResetRequest := {
+  «namespace» := "default"
+  workflow_execution := some {
+    workflow_id := "workflow-7"
+    run_id := "run-7"
+  }
+  reason := "operator requested reset"
+  workflow_task_finish_event_id := 42
+  request_id := "reset-7"
+  reset_reapply_exclude_types := #[.RESET_REAPPLY_EXCLUDE_TYPE_SIGNAL]
+  identity := "client-instance"
 }
 
 private def signalRequest : SignalRequest := {
@@ -1269,6 +1298,16 @@ private def testSignalWithStartErrors : IO Unit := do
       fail s!"Signal-With-Start changed the local error: {repr error}"
   | .ok _ => fail "Signal-With-Start local transport failure was accepted"
 
+private def testResetResponseValidation : IO Unit := do
+  let malformed ← harness
+  malformed.resetResponse.set {}
+  match ← WorkflowClient.reset (Harness.client malformed) resetRequest with
+  | .error .invalidResetResponse => pure ()
+  | .error error => fail s!"empty Reset Run ID returned {repr error}"
+  | .ok _ => fail "empty Reset Run ID was accepted"
+  expectEq (← malformed.captured.get).resets.size 1
+    "malformed Reset response changed the RPC count"
+
   let defaultService : Service := {
     start := fun _ => pure (.error (.transport .actionFailed))
     describe := fun _ => pure (.error (.transport .actionFailed))
@@ -1664,6 +1703,11 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   | .ok () => pure ()
   | .error error => fail s!"terminate failed: {repr error}"
 
+  let resetRunId ← match ← WorkflowClient.reset client resetRequest with
+    | .ok runId => pure runId
+    | .error error => fail s!"reset failed: {repr error}"
+  expectEq resetRunId "run-reset" "reset lost the new run identity"
+
   match ← WorkflowClient.signal client signalRequest with
   | .ok () => pure ()
   | .error error => fail s!"signal failed: {repr error}"
@@ -1747,6 +1791,12 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     },
     {
       path :=
+        "/temporal.api.workflowservice.v1.WorkflowService/ResetWorkflowExecution"
+      deadlineSeconds := none
+      cancellation := false
+    },
+    {
+      path :=
         "/temporal.api.workflowservice.v1.WorkflowService/SignalWorkflowExecution"
       deadlineSeconds := none
       cancellation := false
@@ -1773,6 +1823,7 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     "cancel request was not invoked exactly once"
   expectEq captured.terminations.size 1
     "terminate request was not invoked exactly once"
+  expectEq captured.resets.size 1 "reset request was not invoked exactly once"
   expectEq captured.signals.size 1
     "signal request was not invoked exactly once"
   expectEq captured.queries.size 1
@@ -1803,6 +1854,18 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   expect ((← encodeTerminate captured.terminations[0]!) ==
     (← encodeTerminate terminateRequest))
     "terminate request changed across the typed invoker"
+  let encodedReset ← match
+      _root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest.encode
+        captured.resets[0]! with
+    | .ok bytes => pure bytes
+    | .error error => fail s!"captured reset did not encode: {repr error}"
+  let expectedReset ← match
+      _root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest.encode
+        resetRequest with
+    | .ok bytes => pure bytes
+    | .error error => fail s!"expected reset did not encode: {repr error}"
+  expect (encodedReset == expectedReset)
+    "reset request changed across the typed invoker"
   expect ((← encodeSignal captured.signals[0]!) ==
     (← encodeSignal signalRequest))
     "signal request changed across the typed invoker"
@@ -2575,6 +2638,7 @@ def run : IO Unit := do
   testCancellableStartFailureParity
   testSignalWithStartTransportAndResponse
   testSignalWithStartErrors
+  testResetResponseValidation
   testUpdateWithStartAcceptedAndCompleted
   testUpdateWithStartInvalidRequests
   testUpdateWithStartResponseShapeAndCorrelation

@@ -38,6 +38,9 @@ abbrev signalWorkflowExecutionMethod : Grpc.MethodName :=
 abbrev signalWithStartWorkflowExecutionMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.SignalWithStartWorkflowExecutionMethod
 
+abbrev resetWorkflowExecutionMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ResetWorkflowExecutionMethod
+
 abbrev queryWorkflowMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.QueryWorkflowMethod
 

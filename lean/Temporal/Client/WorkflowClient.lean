@@ -42,6 +42,10 @@ abbrev SignalWithStartRequest :=
   _root_.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest
 abbrev SignalWithStartResponse :=
   _root_.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse
+abbrev ResetRequest :=
+  _root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest
+abbrev ResetResponse :=
+  _root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse
 abbrev QueryRequest :=
   _root_.temporal.api.workflowservice.v1.QueryWorkflowRequest
 abbrev QueryResponse :=
@@ -117,6 +121,7 @@ inductive Error where
   | interceptor (detail : String)
   | invalidStartResponse
   | invalidSignalWithStartResponse
+  | invalidResetResponse
   | invalidNamespaceResponse
   | invalidDescribeResponse
   | invalidQueryRequest
@@ -671,6 +676,22 @@ def terminate
       none none request with
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
+
+/-- Reset one Workflow execution and return the exact new run ID. -/
+def reset
+    (client : Client) (request : ResetRequest) :
+    IO (Except Error String) := do
+  let response ← match ← invoke client
+      Temporal.Proto.resetWorkflowExecutionMethod
+      _root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest.encode
+      _root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse.decode
+      none none request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if response.run_id.isEmpty then
+    pure (.error .invalidResetResponse)
+  else
+    pure (.ok response.run_id)
 
 def signal
     (client : Client) (request : SignalRequest) :
@@ -1467,6 +1488,8 @@ structure Service where
       fun _ => pure (.error (.transport .channelClosed))
   terminate : TerminateRequest → IO (Except Error Unit) :=
     fun _ => pure (.error (.transport .channelClosed))
+  reset : ResetRequest → IO (Except Error String) :=
+    fun _ => pure (.error (.transport .channelClosed))
   signal : SignalRequest → IO (Except Error Unit) :=
     fun _ => pure (.error (.transport .channelClosed))
   signalWithStart :
@@ -1540,6 +1563,7 @@ def Client.service (client : Client) : Service := {
   describeDetailed := WorkflowClient.describeDetailed client
   getStartEvidence := WorkflowClient.getStartEvidence client
   terminate := WorkflowClient.terminate client
+  reset := WorkflowClient.reset client
   signal := WorkflowClient.signal client
   signalWithStart := WorkflowClient.signalWithStart client
   listWorkflowExecutions := WorkflowClient.listWorkflowExecutions client

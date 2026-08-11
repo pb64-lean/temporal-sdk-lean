@@ -115,11 +115,28 @@ private def testTypedUpdateRejections : IO Unit := do
   | .error (.update (.client (.interceptor "maintenance"))) => pure ()
   | _ => fail "Update-With-Start rejection used the wrong error boundary"
 
+private def testResetCoverage : IO Unit := do
+  let starts ← IO.mkRef 0
+  let signals ← IO.mkRef 0
+  let events ← IO.mkRef #[]
+  let service := intercept {
+    baseService starts signals with
+    reset := fun _ => pure (.ok "run-reset")
+  } #[recording "trace" events]
+  match ← service.reset {} with
+  | .ok "run-reset" => pure ()
+  | _ => fail "intercepted Reset changed its new run identity"
+  expect ((← events.get) == #[
+      "trace:before:Temporal.ClientInterceptor.Operation.resetWorkflow",
+      "trace:after:Temporal.ClientInterceptor.Operation.resetWorkflow:Temporal.ClientInterceptor.Outcome.succeeded",
+    ]) "Reset did not traverse the Client interceptor chain"
+
 def run : IO Unit := do
   testNestedOrdering
   testRejectionAndOuterUnwind
   testAfterFailureIsolation
   testTypedUpdateRejections
+  testResetCoverage
   IO.println "Temporal client interceptor tests passed"
 
 end Temporal.Test.ClientInterceptor

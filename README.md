@@ -34,8 +34,11 @@ high-level Client and Workflow handles cover start, result polling across
 linked runs, atomic Signal-With-Start, Signals, Queries, Workflow Update
 start/poll/execute,
 cancellation, termination, describe, and cancellable Workflow visibility
-listing/counting. Start-derived handles anchor results at the exact reconciled
-run while lifecycle calls use the service's current-run selector; Update,
+listing/counting. Handles can reset an addressed execution at a positive
+Workflow Task boundary Event ID while preserving canonical event-reapply
+exclusions and post-reset operations; the result is a capability pinned to the
+exact new run returned by Temporal. Start-derived handles anchor results at the
+exact reconciled run while lifecycle calls use the service's current-run selector; Update,
 cancellation, and termination also carry the immutable first-run fence.
 Explicitly acquired handles remain exact-run capabilities. The service has no
 first-run fence on Signal, Query, or Describe, so their current-run selector has

@@ -34,6 +34,9 @@ abbrev Payloads := _root_.temporal.api.common.v1.Payloads
 abbrev Header := _root_.temporal.api.common.v1.Header
 abbrev Callback := _root_.temporal.api.common.v1.Callback
 abbrev Link := _root_.temporal.api.common.v1.Link
+abbrev ResetReapplyExcludeType :=
+  _root_.temporal.api.enums.v1.ResetReapplyExcludeType
+abbrev PostResetOperation := _root_.temporal.api.workflow.v1.PostResetOperation
 
 inductive IdentityField where
   | temporalNamespace
@@ -51,6 +54,7 @@ inductive RequestField where
   | requestId
   | cancellationReason
   | terminationReason
+  | resetReason
 deriving BEq, DecidableEq, Repr
 
 /-- One exact run, refined before it can enter a handle or RPC request. -/
@@ -78,7 +82,16 @@ inductive Error where
   | paginationLimitExceeded (maximumEmptyPages : Nat)
   | runChainCycle (runId : String)
   | currentRunUpdateRequiresExactReference
+  | invalidResetEventId (eventId : Int64)
 deriving Repr
+
+/-- Canonical controls for resetting a Workflow at a Workflow Task boundary. -/
+structure ResetOptions where
+  reason : String
+  workflowTaskFinishEventId : Int64
+  requestId : String
+  reapplyExcludeTypes : Array ResetReapplyExcludeType := #[]
+  postResetOperations : Array PostResetOperation := #[]
 
 /-- Server-side state under which a Workflow Query should be rejected. -/
 inductive QueryRejectCondition where
@@ -670,6 +683,43 @@ def terminateWithDetails
     (details : Details)
     (codec : Temporal.Payloads.Codec Details) : IO (Except Error Unit) :=
   handle.terminateUsing reason (some (codec.encode details))
+
+/--
+Reset this handle's addressed execution and return a handle pinned to the exact
+new run. The returned handle deliberately does not inherit a first-run mutation
+fence: Reset has no such request field, and a current-run selector may race
+Workflow-ID reuse. Pinning the new run preserves honest ownership evidence.
+-/
+def reset
+    (handle : Handle Result) (options : ResetOptions) :
+    IO (Except Error (Handle Result)) := do
+  match handle.validateClientIdentity with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateRequestText .resetReason options.reason with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match validateRequestText .requestId options.requestId with
+  | .error error => return .error error
+  | .ok () => pure ()
+  if options.workflowTaskFinishEventId <= 0 then
+    return .error (.invalidResetEventId options.workflowTaskFinishEventId)
+  match ← handle.service.reset {
+      «namespace» := handle.identity.temporalNamespace
+      workflow_execution := some handle.operationExecution
+      reason := options.reason
+      workflow_task_finish_event_id := options.workflowTaskFinishEventId
+      request_id := options.requestId
+      reset_reapply_exclude_types := options.reapplyExcludeTypes
+      post_reset_operations := options.postResetOperations
+      identity := handle.clientIdentity
+    } with
+  | .error error => pure (.error (.client error))
+  | .ok runId =>
+      match Identity.nextRun handle.identity runId with
+      | .error error => pure (.error error)
+      | .ok identity => pure (.ok (.mk identity (some runId) none
+          handle.service handle.converter handle.clientIdentity))
 
 /--
 Describe this handle's exact run or the Workflow ID's server-selected current

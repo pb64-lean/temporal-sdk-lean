@@ -1255,6 +1255,7 @@ private def updateWithStartRequest
 private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .interceptor _ => false
   | .invalidSignalWithStartResponse | .invalidStartResponse => true
+  | .invalidResetResponse => false
   | .invalidNamespaceResponse
   | .invalidDescribeResponse
   | .invalidQueryRequest
