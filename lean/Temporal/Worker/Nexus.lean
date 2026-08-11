@@ -164,6 +164,13 @@ def registerDefinition?
 def names (registry : Registry) : Array (String × String) :=
   registry.entries.map fun entry => (entry.service, entry.operation)
 
+/-- Transform every registered handler while preserving exact registry keys. -/
+def mapHandlers (registry : Registry) (transform : Handler → Handler) : Registry := {
+  entries := registry.entries.map fun entry => {
+    entry with handler := transform entry.handler
+  }
+}
+
 private def find?
     (registry : Registry) (service operation : String) : Option Handler :=
   registry.entries.findSome? fun entry =>

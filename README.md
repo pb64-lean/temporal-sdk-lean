@@ -290,7 +290,8 @@ same worker accepts canonical standalone Activity tasks, which intentionally
 omit Workflow execution/type fields, and routes heartbeats and terminal
 settlement by Activity resource ID without fabricating Workflow identity. The
 public `Worker.Interceptor.intercept` decorator wraps Workflow Tasks, retained
-sticky-session starts and advancements, direct Queries, and Activities. Its
+sticky-session starts and advancements, direct Queries, Activities, and Nexus
+start/cancellation handlers. Its
 before-hooks can reject before application code runs; after-hooks use nested
 reverse ordering and isolate observability failures. Runtime-owned polling,
 cache publication/disposal, and task settlement remain outside user-code

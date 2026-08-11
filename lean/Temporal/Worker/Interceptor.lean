@@ -20,6 +20,7 @@ inductive Operation where
   | workflowQuery
   | activity
   | localActivity
+  | nexus
 deriving BEq, DecidableEq, Repr
 
 inductive Outcome where
@@ -75,6 +76,25 @@ private def workflowReject (detail : String) : WorkflowHandlerError :=
 private def activityReject (detail : String) : String :=
   s!"Worker interceptor rejected Activity execution: {detail}"
 
+private def nexusReject (detail : String) : Temporal.Worker.Nexus.Failure := {
+  «message» := s!"Worker interceptor rejected Nexus execution: {detail}"
+  source := "temporal-sdk-lean"
+  failure_info := some (.nexus_handler_failure_info {
+    type := "internal"
+    retry_behavior :=
+      .NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE
+  })
+}
+
+private def wrapNexusHandler
+    (handler : Temporal.Worker.Nexus.Handler)
+    (interceptors : Array Interceptor) : Temporal.Worker.Nexus.Handler := {
+  start := fun context =>
+    invoke interceptors .nexus nexusReject (handler.start context)
+  cancel? := handler.cancel?.map fun cancel context =>
+    invoke interceptors .nexus nexusReject (cancel context)
+}
+
 private def wrapRetained
     (retained : RetainedWorkflow)
     (interceptors : Array Interceptor) : RetainedWorkflow := {
@@ -125,6 +145,8 @@ def intercept
     handlers.startRetainedWithContext?.map fun start context =>
       invokeStart interceptors (start context)
   requiresRetainedWorkflowTasks := handlers.requiresRetainedWorkflowTasks
+  nexus := handlers.nexus.map fun registry =>
+    registry.mapHandlers (wrapNexusHandler · interceptors)
 }
 
 /--

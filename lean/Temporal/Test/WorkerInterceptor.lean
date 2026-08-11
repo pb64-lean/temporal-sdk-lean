@@ -203,6 +203,64 @@ private def testLocalActivityCoverage : IO Unit := do
   expect ((← bodyCalls.get) == 1)
     "rejected Local Activity reached application code"
 
+private def testNexusCoverage : IO Unit := do
+  let events ← IO.mkRef #[]
+  let workflowCalls ← IO.mkRef 0
+  let activityCalls ← IO.mkRef 0
+  let nexusCalls ← IO.mkRef 0
+  let some registry := Temporal.Worker.Nexus.Registry.empty.register?
+      "payments" "charge" {
+        start := fun _ => do
+          nexusCalls.modify (· + 1)
+          pure (.ok { variant := some (.async_success {
+            operation_token := "operation-1"
+          }) })
+      }
+    | fail "Nexus interceptor registration failed"
+  let handlers := intercept {
+      baseHandlers workflowCalls activityCalls with nexus := some registry
+    } #[recording "outer" events, recording "inner" events]
+  let some intercepted := handlers.nexus
+    | fail "Worker interception removed Nexus polling capability"
+  let result ← Temporal.Worker.Nexus.dispatch intercepted {
+    variant := some (.start_operation {
+      service := "payments"
+      operation := "charge"
+    })
+  }
+  expect result.isOk "intercepted Nexus handler lost success"
+  expect ((← nexusCalls.get) == 1)
+    "intercepted Nexus handler changed invocation cardinality"
+  expect ((← events.get) == #[
+      "outer:before:Temporal.Worker.Interceptor.Operation.nexus",
+      "inner:before:Temporal.Worker.Interceptor.Operation.nexus",
+      "inner:after:Temporal.Worker.Interceptor.Operation.nexus:Temporal.Worker.Interceptor.Outcome.succeeded",
+      "outer:after:Temporal.Worker.Interceptor.Operation.nexus:Temporal.Worker.Interceptor.Outcome.succeeded",
+    ]) "Nexus interceptors did not nest in declaration order"
+
+  let rejected := intercept {
+      baseHandlers workflowCalls activityCalls with nexus := some registry
+    } #[{
+      before := fun operation =>
+        if operation == .nexus then pure (.error "draining")
+        else pure (.ok ())
+    }]
+  let some rejectedRegistry := rejected.nexus
+    | fail "Nexus rejection removed the handler registry"
+  match ← Temporal.Worker.Nexus.dispatch rejectedRegistry {
+      variant := some (.start_operation {
+        service := "payments"
+        operation := "charge"
+      })
+    } with
+  | .error (.handlerFailure failure) =>
+      expect (failure.«message» ==
+        "Worker interceptor rejected Nexus execution: draining")
+        "Nexus rejection lost its classified handler failure"
+  | _ => fail "Nexus interceptor rejection escaped dispatch classification"
+  expect ((← nexusCalls.get) == 1)
+    "rejected Nexus execution reached application code"
+
 def run : IO Unit := do
   testWorkflowOrdering
   testRetainedSessionCoverage
@@ -210,6 +268,7 @@ def run : IO Unit := do
   testContextAwareRetainedCoverage
   testAfterFailureIsolation
   testLocalActivityCoverage
+  testNexusCoverage
   IO.println "Temporal Worker interceptor tests passed"
 
 end Temporal.Test.WorkerInterceptor
