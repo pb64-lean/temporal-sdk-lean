@@ -8494,6 +8494,7 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
     { reportWorkerHeartbeatFailure := fun detail => reports.modify (·.push detail) }
     (workerHeartbeatsSupported := true)
     (workerHeartbeatIntervalMilliseconds := 1)
+    (workerInstanceKey := "instance-1")
   let owner ← match ← configured.start with
     | .ok owner => pure owner
     | .error error => fail s!"Worker heartbeat runtime failed to start: {repr error}"
@@ -8512,7 +8513,7 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       request.resource_id == "worker-1" && request.worker_heartbeat.size == 1)
     "Worker heartbeat changed its canonical request ownership"
   let heartbeat := request.worker_heartbeat[0]!
-  expect (heartbeat.worker_instance_key == "worker-1" &&
+  expect (heartbeat.worker_instance_key == "instance-1" &&
       heartbeat.worker_identity == "worker-1" &&
       heartbeat.task_queue == "queue-1" &&
       heartbeat.sdk_name == Temporal.Worker.Capabilities.sdkName &&
@@ -8542,9 +8543,9 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
         started.seconds == finalStarted.seconds &&
           started.nanos == finalStarted.nanos
     | _, _ => false
-  expect (shutdown.worker_instance_key == "worker-1" &&
+  expect (shutdown.worker_instance_key == "instance-1" &&
       shutdown.worker_heartbeat.any fun finalHeartbeat =>
-        finalHeartbeat.worker_instance_key == "worker-1" &&
+        finalHeartbeat.worker_instance_key == "instance-1" &&
           finalHeartbeat.status == .WORKER_STATUS_SHUTTING_DOWN &&
           sameStartTime &&
           finalHeartbeat.heartbeat_time.isSome)
@@ -8642,6 +8643,46 @@ private def testRejectedGracefulPollShutdownCancelsLocally : IO Unit := do
   | .error error => fail s!"graceful fallback Worker failed to close: {repr error}"
   expect (← pollCancellationObserved.get)
     "rejected graceful shutdown left the in-flight poll uncanceled"
+
+private def testWorkerInstanceKeyIsSdkOwnedAndStable : IO Unit := do
+  let observed : IO.Promise (Option
+    _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) ←
+      IO.Promise.new
+  let shutdownRequest ← IO.mkRef
+    (none : Option Temporal.WorkerClient.ShutdownWorkerRequest)
+  let service : Service := {
+    baseService
+      (fun _ _ => fail "instance-key Activity-only Worker polled Workflow Tasks")
+      (fun cancellation request => do
+        observed.resolve (some request)
+        Temporal.Cancellation.wait cancellation
+        pure (.error cancelled)) with
+    shutdownWorker := fun request => do
+      shutdownRequest.set (some request)
+      pure (.ok ())
+  }
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .activityOnly
+  }
+  let configured := Temporal.Worker.Runtime.Runtime.createForTest service
+    "default" "queue-1" "shared-worker-identity" activityOnly
+    (workerInstanceKey := "")
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"instance-key Worker failed to start: {repr error}"
+  let some (some pollRequest) ← IO.wait observed.result?
+    | fail "instance-key Worker did not publish its first poll"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"instance-key Worker failed to close: {repr error}"
+  let key := pollRequest.worker_instance_key
+  expect (pollRequest.identity == "shared-worker-identity" &&
+      key != pollRequest.identity && key.length == 36)
+    "Worker instance key was not SDK-owned UUID identity"
+  let some shutdown := ← shutdownRequest.get
+    | fail "instance-key Worker omitted shutdown notification"
+  expectEq shutdown.worker_instance_key key
+    "Worker instance key changed between polling and shutdown"
 
 private def testActivityTaskQueueRateReachesPollMetadata : IO Unit := do
   let observed : IO.Promise (Option Float) ← IO.Promise.new
@@ -8849,6 +8890,7 @@ def main : IO Unit := do
   testUnsupportedWorkerHeartbeatsStaySilent
   testServerCompletesOutstandingPollsOnShutdown
   testRejectedGracefulPollShutdownCancelsLocally
+  testWorkerInstanceKeyIsSdkOwnedAndStable
   testServerAdvisedActivityPollerScaling
   testActivityTaskQueueRateReachesPollMetadata
   testInvalidActivityTaskQueueRatesFailBeforePolling

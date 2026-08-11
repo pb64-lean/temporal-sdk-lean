@@ -1130,6 +1130,8 @@ structure Runtime where
   temporalNamespace : String
   taskQueue : String
   identity : String
+  /-- Namespace-unique SDK-owned identity for this Worker instance. -/
+  workerInstanceKey : String := ""
   /-- Period between Worker heartbeat snapshots when the namespace supports it. -/
   workerHeartbeatIntervalMilliseconds : Nat := 30000
   /-- Modern Worker Deployment identity and default Workflow routing policy. -/
@@ -1306,7 +1308,8 @@ def Runtime.createForTest
     (workerLocalActivitiesPerSecond : Option Float := none)
     (workerHeartbeatsSupported : Bool := false)
     (workerPollCompleteOnShutdownSupported : Bool := false)
-    (workerHeartbeatIntervalMilliseconds : Nat := 30000) : Runtime := {
+    (workerHeartbeatIntervalMilliseconds : Nat := 30000)
+    (workerInstanceKey : String := identity) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -1319,6 +1322,7 @@ def Runtime.createForTest
   temporalNamespace
   taskQueue
   identity
+  workerInstanceKey
   workerHeartbeatIntervalMilliseconds
   deployment
   handlers
@@ -2319,7 +2323,7 @@ private def workflowPollRequest
       }
   poller_group_id := pollerGroupId
   identity := runtime.identity
-  worker_instance_key := runtime.identity
+  worker_instance_key := runtime.workerInstanceKey
   deployment_options := runtime.deployment.map (·.options)
 }
 
@@ -2333,7 +2337,7 @@ private def activityPollRequest
   }
   poller_group_id := pollerGroupId
   identity := runtime.identity
-  worker_instance_key := runtime.identity
+  worker_instance_key := runtime.workerInstanceKey
   task_queue_metadata := runtime.taskQueueActivitiesPerSecond.map fun rate => {
     max_tasks_per_second := some { value := rate }
   }
@@ -2350,7 +2354,7 @@ private def nexusPollRequest
   }
   poller_group_id := pollerGroupId
   identity := runtime.identity
-  worker_instance_key := runtime.identity
+  worker_instance_key := runtime.workerInstanceKey
   deployment_options := runtime.deployment.map (·.options)
 }
 
@@ -3217,7 +3221,7 @@ private def completeWorkflowLease
     commands := reply.commands
     messages := reply.messages
     identity := runtime.identity
-    worker_instance_key := runtime.identity
+    worker_instance_key := runtime.workerInstanceKey
     sticky_attributes :=
       if advertiseSticky then
         runtime.sticky.map fun sticky => {
@@ -4912,7 +4916,7 @@ private def workerHeartbeat
     runtime.nexusPollerScaling
   let heartbeatTime ← wallClockTimestamp
   pure {
-    worker_instance_key := runtime.identity
+    worker_instance_key := runtime.workerInstanceKey
     worker_identity := runtime.identity
     host_info := some { worker_grouping_key := runtime.identity }
     task_queue := runtime.taskQueue
@@ -4988,7 +4992,7 @@ private def notifyWorkerShutdown
       «namespace» := runtime.temporalNamespace
       sticky_task_queue := runtime.sticky.map (·.taskQueue) |>.getD ""
       identity := runtime.identity
-      worker_instance_key := runtime.identity
+      worker_instance_key := runtime.workerInstanceKey
       reason := "worker shutdown"
       worker_heartbeat := finalHeartbeat
       task_queue := runtime.taskQueue
@@ -6021,6 +6025,19 @@ available for protocol/supervisor tests; an optional test selector exercises
 the same fail-closed retry and namespace checks without owning a real socket.
 -/
 def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
+  let runtime ← if runtime.workerInstanceKey.isEmpty then
+      try
+        pure { runtime with
+          workerInstanceKey := ← Temporal.Identifiers.randomUuidV4 }
+      catch _ =>
+        return .error (.localFailure .supervisor
+          "could not allocate the Temporal Worker instance key")
+    else
+      pure runtime
+  if !Temporal.Identifiers.isSafeNonBlank runtime.workerInstanceKey ||
+      runtime.workerInstanceKey.toUTF8.size > 256 then
+    return .error (.localFailure .configuration
+      "Temporal Worker instance key is invalid")
   let runtime ← match ← runtime.ensurePollerGroupRouters with
     | .ok runtime => pure runtime
     | .error error => return .error error

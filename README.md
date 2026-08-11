@@ -195,6 +195,11 @@ exact Worker instance, Count by visibility query, and fetch either one page or
 a bounded sequence of pages. Listing preserves opaque continuation tokens and
 supports the server's system-Worker inclusion option; all four RPCs are
 intercepted.
+Each production Worker allocates one namespace-unique UUIDv4 instance key
+before its first connection generation and retains it across reconnects. That
+key is propagated through every task poll, Workflow Task completion, heartbeat,
+and shutdown notification; it remains distinct from the caller-configurable
+Worker identity and from the resource-group routing key.
 Namespace administration preserves Temporal's generated configuration,
 replication, archival, filter, and security-token records. Register, strongly
 or weakly consistent Describe by name, Describe by immutable ID, Update, and
