@@ -124,6 +124,8 @@ inductive Program (Shared : Type := Unit) where
   | spawnWaitGroup
       (waitGroupId : Scheduler.WaitGroupId) (child : Program Shared)
       (resume : Scheduler.FiberId → Program Shared)
+  | fiberFinished
+      (fiberId : Scheduler.FiberId) (resume : Bool → Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -376,6 +378,7 @@ def statefulDriver
     | .spawn child resume => .spawn child resume
     | .spawnWaitGroup waitGroupId child resume =>
         .spawnWaitGroup waitGroupId child resume
+    | .fiberFinished fiberId resume => .fiberFinished fiberId resume
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -869,6 +872,10 @@ def spawn
     .spawn
       (child.run fun value => .done (.value (codec.encode value)))
       (fun id => next ⟨id, codec⟩)⟩
+
+/-- Return whether the child has exited without consuming its join result. -/
+def isFinished (handle : Handle α) : StatefulWorkflow Shared Bool :=
+  ⟨fun next => .fiberFinished handle.id next⟩
 
 private def malformedResult
     (fiberId : Scheduler.FiberId) (error : Payloads.Error) :

@@ -5866,6 +5866,33 @@ private def fiberRegistration : Registered Unit String := {
   workflow := fiberWorkflow
 }
 
+private def fiberReadinessWorkflow : StatefulWorkflowStart Bool String := {
+  state := false
+  workflow := do
+    let child ← Fiber.spawn stringCodec do
+      WorkflowState.await id
+      pure "ready"
+    let pending ← Fiber.isFinished child
+    WorkflowState.set true
+    Workflow.yieldNow
+    let completed ← Fiber.isFinished child
+    let _ ← Fiber.joinOrFail child
+    let joined ← Fiber.isFinished child
+    let failed ← Fiber.spawn unitCodec (Workflow.failMessage "expected failure")
+    Workflow.yieldNow
+    let failureReady ← Fiber.isFinished failed
+    let _ ← Fiber.join failed
+    let failureJoined ← Fiber.isFinished failed
+    pure s!"{pending}:{completed}:{joined}:{failureReady}:{failureJoined}"
+}
+
+private def fiberReadinessRegistration :
+    StatefulRegistered Unit Bool String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fun _ => fiberReadinessWorkflow
+}
+
 private def firstCompletedFiberWorkflow : StatefulWorkflow Bool String := do
   let left ← Fiber.spawn stringCodec do
     WorkflowState.await id
@@ -6345,6 +6372,8 @@ private def testTypedFibers : IO Unit := do
     | fail "typed fiber execution did not retain its scheduler"
   expect (scheduler.nextFiberValue == 3)
     "Fiber.spawn did not use the scheduler-owned ID sequence"
+  expectStatefulCompletedString "non-consuming Fiber readiness"
+    "false:true:true:true:true" fiberReadinessRegistration.frontend
 
 private def recoveringFiberWorkflow (_ : Unit) : Workflow String := do
   let child ← Fiber.spawn stringCodec

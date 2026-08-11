@@ -278,6 +278,7 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | spawnWaitGroup
       (waitGroupId : WaitGroupId) (child : Program)
       (resume : FiberId → Program)
+  | fiberFinished (fiberId : FiberId) (resume : Bool → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -399,6 +400,7 @@ inductive Step (Program Action Result : Type) where
   | spawnWaitGroup
       (waitGroupId : WaitGroupId) (child : Program)
       (resume : FiberId → Program)
+  | fiberFinished (fiberId : FiberId) (resume : Bool → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -501,6 +503,7 @@ def toStateful
   | .spawn child resume => .spawn child resume
   | .spawnWaitGroup waitGroupId child resume =>
       .spawnWaitGroup waitGroupId child resume
+  | .fiberFinished fiberId resume => .fiberFinished fiberId resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -573,6 +576,7 @@ def toStateless :
   | .spawn child resume => .spawn child resume
   | .spawnWaitGroup waitGroupId child resume =>
       .spawnWaitGroup waitGroupId child resume
+  | .fiberFinished fiberId resume => .fiberFinished fiberId resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -2412,6 +2416,14 @@ private def applyStatefulStep
         ]
       }
       pure (scheduler, shared, actions)
+  | .fiberFinished fiberId resume =>
+      let finished := scheduler.finishedFibers.any fun fiber =>
+        fiber.fiberId == fiberId
+      let joined := scheduler.joinedFibers.any fun joinedId =>
+        joinedId == fiberId
+      pure (enqueue scheduler {
+        fiber with program := resume (finished || joined)
+      }, shared, actions)
   | .allocateMutex resume =>
       let mutexId : MutexId := { value := scheduler.nextMutexValue }
       let scheduler := {

@@ -328,6 +328,8 @@ The deterministic concurrency surface includes typed child fibers, individual
 joins, and a two-fiber first-completion selector. Selection is stable when both
 children are already complete, application failures remain values, and the
 unselected child is neither canceled nor consumed.
+Fiber readiness can be inspected without consuming its eventual typed result
+and remains observable after a join.
 Workflow-safe mutexes are scheduler state rather than host synchronization:
 they use deterministic FIFO handoff, support nonblocking acquisition, reject
 reentrant or non-owner misuse, expose replay-stable ownership state, and
