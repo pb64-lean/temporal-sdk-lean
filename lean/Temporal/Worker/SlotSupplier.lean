@@ -235,8 +235,7 @@ respect CPU/memory targets, the maximum, and the per-kind ramp throttle.
 def resourceBased
     (options : ResourceOptions) (effects : ResourceEffects) :
     IO (Option Supplier) := do
-  if options.minimumSlots == 0 ||
-      options.minimumSlots > options.maximumSlots ||
+  if options.minimumSlots > options.maximumSlots ||
       !validFraction options.targetCpuUsage ||
       !validFraction options.targetMemoryUsage then
     return none

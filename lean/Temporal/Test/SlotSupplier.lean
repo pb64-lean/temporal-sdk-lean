@@ -96,10 +96,32 @@ private def testResourceThresholdsAndMinimum : IO Unit := do
   } { cpuUsage := cpu.get, memoryUsage := memory.get }
   expect invalid.isNone "resource supplier accepted inverted bounds"
 
+private def testResourceZeroMinimum : IO Unit := do
+  let cpu ← IO.mkRef 0.9
+  let memory ← IO.mkRef 0.9
+  let some supplier ← resourceBased {
+      minimumSlots := 0
+      maximumSlots := 2
+      targetCpuUsage := 0.5
+      targetMemoryUsage := 0.5
+    } {
+      cpuUsage := cpu.get
+      memoryUsage := memory.get
+    }
+    | fail "resource supplier rejected a zero minimum"
+  expect ((← supplier.tryReserve context).isNone)
+    "zero-minimum resource supplier bypassed utilization checks"
+  cpu.set 0.2
+  memory.set 0.3
+  let some admitted ← supplier.tryReserve context
+    | fail "zero-minimum resource supplier rejected healthy utilization"
+  discard <| admitted.release
+
 def run : IO Unit := do
   testFixedCapacityAndCancellation
   testCustomLifecycleIsExactlyOnce
   testResourceThresholdsAndMinimum
+  testResourceZeroMinimum
   IO.println "Temporal Worker slot supplier tests passed"
 
 end Temporal.Test.SlotSupplier
