@@ -333,7 +333,8 @@ private def runtime
       none)
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
       none)
-    (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none) :
+    (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
+    (plugins : Array Temporal.Worker.Runtime.Plugin := #[]) :
     WorkerRuntime :=
   Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "queue-1" "worker-1" handlers effects maxConcurrentActivities
@@ -350,6 +351,7 @@ private def runtime
     (activitySlotSupplier := activitySlotSupplier)
     (workflowSlotSupplier := workflowSlotSupplier)
     (tuner := tuner)
+    (plugins := plugins)
 
 private partial def waitForActivityOwnership
     (owner : Temporal.Worker.Runtime.Owner)
@@ -570,6 +572,122 @@ private def baseService
   heartbeatActivityTask := fun _ => pure (.ok {})
   getHistoryPage := fun _ _ => pure (.ok {})
 }
+
+private def lifecyclePlugin
+    (name : String) (events : IO.Ref (Array String))
+    (startFailure : Option String := none)
+    (stopFailure : Option String := none) : Temporal.Worker.Runtime.Plugin := {
+  name
+  start := do
+    events.modify (·.push s!"start:{name}")
+    if let some detail := startFailure then
+      pure (.error detail)
+    else
+      pure (.ok {
+        stop := do
+          events.modify (·.push s!"stop:{name}")
+          match stopFailure with
+          | none => pure (.ok ())
+          | some detail => pure (.error detail)
+      })
+}
+
+private def pluginTestService
+    (polls : IO.Ref Nat) : Service :=
+  baseService
+    (fun _ _ => fail "an Activity-only plugin fixture polled Workflow Tasks")
+    (fun cancellation _ => do
+      polls.modify (· + 1)
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled))
+
+private def testWorkerPluginLifecycle : IO Unit := do
+  let events ← IO.mkRef (#[] : Array String)
+  let polls ← IO.mkRef 0
+  let activityOnly := { handlers with pollerMode := .activityOnly }
+  let configured := runtime (pluginTestService polls) activityOnly
+    (plugins := #[
+      lifecyclePlugin "first" events,
+      lifecyclePlugin "second" events
+    ])
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"plugin Worker failed to start: {repr error}"
+  expect ((← events.get) == #["start:first", "start:second"])
+    "Worker plugins did not start in declaration order"
+  let firstClose ← IO.asTask owner.close Task.Priority.dedicated
+  let secondClose ← IO.asTask owner.close Task.Priority.dedicated
+  for closing in #[firstClose, secondClose] do
+    match ← IO.wait closing with
+    | .ok (.ok ()) => pure ()
+    | .ok (.error error) =>
+        fail s!"plugin Worker close failed: {repr error}"
+    | .error _ => fail "plugin Worker close threw"
+  expect ((← events.get) ==
+      #["start:first", "start:second", "stop:second", "stop:first"])
+    "Worker plugins were not stopped exactly once in reverse order"
+
+private def testWorkerPluginPartialStartUnwinds : IO Unit := do
+  let events ← IO.mkRef (#[] : Array String)
+  let polls ← IO.mkRef 0
+  let activityOnly := { handlers with pollerMode := .activityOnly }
+  let configured := runtime (pluginTestService polls) activityOnly
+    (plugins := #[
+      lifecyclePlugin "acquired" events,
+      lifecyclePlugin "rejected" events (startFailure := some "no")
+    ])
+  match ← configured.start with
+  | .ok owner =>
+      discard <| owner.close
+      fail "Worker survived a plugin start rejection"
+  | .error error =>
+      expect (error.phase == .supervisor &&
+          error.detail.contains "plugin 'rejected' start failed")
+        "plugin start rejection changed its failure classification"
+  expect ((← events.get) ==
+      #["start:acquired", "start:rejected", "stop:acquired"])
+    "partial plugin start did not unwind acquired instances"
+
+private def testWorkerPluginStopFailureStillUnwinds : IO Unit := do
+  let events ← IO.mkRef (#[] : Array String)
+  let polls ← IO.mkRef 0
+  let activityOnly := { handlers with pollerMode := .activityOnly }
+  let configured := runtime (pluginTestService polls) activityOnly
+    (plugins := #[
+      lifecyclePlugin "first" events,
+      lifecyclePlugin "failing" events (stopFailure := some "no")
+    ])
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"stop-failure plugin Worker did not start: {repr error}"
+  match ← owner.close with
+  | .ok () => fail "plugin stop rejection reported clean Worker shutdown"
+  | .error error =>
+      expect (error.phase == .supervisor &&
+          error.detail.contains "plugin 'failing' stop failed")
+        "plugin stop rejection changed its failure classification"
+  expect ((← events.get) ==
+      #["start:first", "start:failing", "stop:failing", "stop:first"])
+    "plugin stop rejection prevented remaining reverse cleanup"
+
+private def testWorkerPluginValidationPrecedesPolling : IO Unit := do
+  let events ← IO.mkRef (#[] : Array String)
+  let polls ← IO.mkRef 0
+  let activityOnly := { handlers with pollerMode := .activityOnly }
+  let configured := runtime (pluginTestService polls) activityOnly
+    (plugins := #[
+      lifecyclePlugin "duplicate" events,
+      lifecyclePlugin "duplicate" events
+    ])
+  match ← configured.start with
+  | .ok owner =>
+      discard <| owner.close
+      fail "Worker accepted duplicate plugin names"
+  | .error error =>
+      expect (error.phase == .configuration)
+        "duplicate plugin names changed failure classification"
+  expect ((← polls.get) == 0 && (← events.get).isEmpty)
+    "invalid plugin configuration performed Worker effects"
 
 private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
   let delivered ← IO.mkRef false
@@ -9221,6 +9339,10 @@ private def testWorkerCommandCapabilityGatesSharedPoller : IO Unit := do
   runWorkerCommandCapabilityCase true
 
 def main : IO Unit := do
+  testWorkerPluginLifecycle
+  testWorkerPluginPartialStartUnwinds
+  testWorkerPluginStopFailureStillUnwinds
+  testWorkerPluginValidationPrecedesPolling
   testActivitySupervisorSnapshotRejectsInvalidOwnership
   testWorkflowContextCallbackPreferenceAndPropagation
   testTransferredEagerWorkflowTaskUsesWorkerRuntime

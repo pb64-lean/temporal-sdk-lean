@@ -341,6 +341,10 @@ nonblocking eager reservation, mark-used, and exactly-once release semantics;
 the runtime rejects mixing a tuner with loose per-kind supplier overrides.
 `resourceBasedTuner` applies one CPU/memory probe and the standard distinct
 Workflow-class and Activity-class minimum, maximum, and ramp defaults.
+Worker plugins provide process-lifecycle extensions around an otherwise ready
+Worker. They start in declaration order; shutdown stops acquired instances
+exactly once in reverse order. Invalid names fail before polling, and a partial
+start failure closes the Worker before unwinding already-acquired plugins.
 When the namespace advertises server-assisted Worker poll completion, graceful
 close sends one canonical `ShutdownWorker` notification before joining
 outstanding Workflow, Activity, and Nexus long polls and does not cancel their

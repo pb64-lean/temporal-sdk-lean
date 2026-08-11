@@ -1084,6 +1084,18 @@ structure WorkerDeploymentConfig where
   defaultVersioningBehavior : WorkflowVersioningBehavior :=
     .VERSIONING_BEHAVIOR_UNSPECIFIED
 
+/-- Exact lifecycle acquired from one successfully started Worker plugin. -/
+structure PluginInstance where
+  stop : IO (Except String Unit)
+
+/--
+Worker extension started after the Worker has published readiness. Runtime
+owns successful instances and stops them in reverse declaration order.
+-/
+structure Plugin where
+  name : String
+  start : IO (Except String PluginInstance)
+
 private inductive WorkflowPollKind where
   | normal
   | sticky (config : StickyConfig)
@@ -1153,6 +1165,7 @@ structure Runtime where
   deployment : Option WorkerDeploymentConfig := none
   handlers : Handlers
   effects : Effects := {}
+  plugins : Array Plugin := #[]
   /-- Coherent Worker admission policy; mutually exclusive with loose suppliers. -/
   tuner : Option Temporal.Worker.SlotSupplier.Tuner := none
   maxConcurrentActivities : Nat := 512
@@ -1277,7 +1290,8 @@ def Runtime.ofConnection
     (localActivitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
       none)
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
-    (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none) :
+    (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
+    (plugins : Array Plugin := #[]) :
     Runtime := {
   service := connection.workerService
   connection := some connection
@@ -1292,6 +1306,7 @@ def Runtime.ofConnection
   deployment
   handlers
   effects
+  plugins
   tuner
   maxConcurrentActivities
   activitySlotSupplier
@@ -1359,7 +1374,8 @@ def Runtime.createForTest
     (localActivitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
       none)
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
-    (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none) :
+    (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
+    (plugins : Array Plugin := #[]) :
     Runtime := {
   service
   namespaceIdentity
@@ -1381,6 +1397,7 @@ def Runtime.createForTest
   deployment
   handlers
   effects
+  plugins
   tuner
   maxConcurrentActivities
   activitySlotSupplier
@@ -6622,7 +6639,7 @@ generation before any enabled poller begins. Deterministic services remain
 available for protocol/supervisor tests; an optional test selector exercises
 the same fail-closed retry and namespace checks without owning a real socket.
 -/
-def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
+private def Runtime.startBase (runtime : Runtime) : IO (Except Error Owner) := do
   let runtime ← if runtime.workerInstanceKey.isEmpty then
       try
         pure { runtime with
@@ -6648,6 +6665,107 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
       match runtime.runWorkerGenerationForTest with
       | none => runtime.startPinned
       | some runGeneration => runtime.startOnGeneration runGeneration
+
+private def stopPluginInstances
+    (instances : Array (String × PluginInstance)) : IO (Option Error) := do
+  let mut firstError : Option Error := none
+  for (name, acquired) in instances.toList.reverse do
+    let result : Except IO.Error (Except String Unit) ← try
+      pure (Except.ok (← acquired.stop))
+    catch error => pure (Except.error error)
+    match result with
+    | Except.ok (Except.ok ()) => pure ()
+    | Except.ok (Except.error detail) =>
+        if firstError.isNone then
+          firstError := some (.localFailure .supervisor
+            s!"Temporal Worker plugin '{name}' stop failed: {detail}")
+    | Except.error _ =>
+        if firstError.isNone then
+          firstError := some (.localFailure .supervisor
+            s!"Temporal Worker plugin '{name}' stop threw unexpectedly")
+  pure firstError
+
+private structure PluginOwnerState where
+  finishing : Bool := false
+
+private def attachPlugins
+    (owner : Owner) (plugins : Array Plugin) : IO (Except Error Owner) := do
+  if plugins.isEmpty then return .ok owner
+  match ← owner.awaitPollingStarted with
+  | .ok () => pure ()
+  | .error error =>
+      owner.requestClose
+      discard <| owner.await
+      return .error error
+  let mut instances : Array (String × PluginInstance) := #[]
+  for plugin in plugins do
+    let started : Except IO.Error (Except String PluginInstance) ← try
+      pure (Except.ok (← plugin.start))
+    catch error => pure (Except.error error)
+    match started with
+    | Except.ok (Except.ok acquired) =>
+        instances := instances.push (plugin.name, acquired)
+    | Except.ok (Except.error detail) =>
+        owner.requestClose
+        discard <| owner.await
+        discard <| stopPluginInstances instances
+        return .error (.localFailure .supervisor
+          s!"Temporal Worker plugin '{plugin.name}' start failed: {detail}")
+    | Except.error _ =>
+        owner.requestClose
+        discard <| owner.await
+        discard <| stopPluginInstances instances
+        return .error (.localFailure .supervisor
+          s!"Temporal Worker plugin '{plugin.name}' start threw unexpectedly")
+  let state ← Std.Mutex.new ({} : PluginOwnerState)
+  let finished : IO.Promise (Option (Except Error Unit)) ← IO.Promise.new
+  let finish : IO (Except Error Unit) := do
+    let workerResult ← owner.await
+    let ownsStop ← state.atomically do
+      let current ← get
+      if current.finishing then
+        pure false
+      else
+        set { current with finishing := true }
+        pure true
+    if ownsStop then
+      let pluginError ← stopPluginInstances instances
+      let result : Except Error Unit := match workerResult, pluginError with
+        | .error error, _ => Except.error error
+        | .ok (), some error => Except.error error
+        | .ok (), none => Except.ok ()
+      finished.resolve (some result)
+      pure result
+    else
+      let some (some result) := ← IO.wait finished.result?
+        | return .error (.localFailure .supervisor
+            "Temporal Worker plugin cleanup result was dropped")
+      pure result
+  pure (.ok {
+    await := finish
+    awaitPollingStarted := owner.awaitPollingStarted
+    requestClose := owner.requestClose
+    close := do
+      owner.requestClose
+      finish
+    activitySupervisorSnapshot := owner.activitySupervisorSnapshot
+  })
+
+/--
+Start a Worker and then acquire its plugins in declaration order. Invalid
+plugin names fail before Worker effects; partial acquisition closes the Worker
+and unwinds acquired instances in reverse order.
+-/
+def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
+  let names := runtime.plugins.map (fun plugin => plugin.name)
+  if names.any (fun name => !Temporal.Identifiers.isSafeNonBlank name) ||
+      names.eraseDups.size != names.size then
+    return .error (.localFailure .configuration
+      "Temporal Worker plugin names are invalid or duplicated")
+  let owner ← match ← runtime.startBase with
+    | .ok owner => pure owner
+    | .error error => return .error error
+  attachPlugins owner runtime.plugins
 
 private def eagerHandoffFailure (detail : String) : String :=
   s!"Temporal eager Workflow Task handoff failed: {detail}"
