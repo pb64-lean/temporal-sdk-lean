@@ -2851,6 +2851,73 @@ private def testWorkflowRuleLifecycle : IO Unit := do
   expect ((← listTokens.get) == #[ByteArray.empty, "next-rule-page".toUTF8])
     "Workflow Rule listing changed its opaque cursor"
 
+private def testWorkerVisibilityLifecycle : IO Unit := do
+  let h ← harness [started "unused"]
+  let heartbeats ← IO.mkRef (#[] : Array Temporal.WorkflowClient.RecordWorkerHeartbeatRequest)
+  let listTokens ← IO.mkRef (#[] : Array ByteArray)
+  let listPage ← IO.mkRef 0
+  let service : Service := {
+    h.service with
+    recordWorkerHeartbeat := fun _ request => do
+      heartbeats.modify (·.push request)
+      pure (.ok ())
+    listWorkers := fun _ request => do
+      listTokens.modify (·.push request.next_page_token)
+      let page ← listPage.get
+      listPage.set (page + 1)
+      if page == 0 then pure (.ok {
+        workers := #[{ worker_instance_key := "worker-1" }]
+        next_page_token := "next-worker-page".toUTF8
+      }) else pure (.ok { workers := #[{ worker_instance_key := "worker-2" }] })
+    describeWorker := fun _ request =>
+      let heartbeat : WorkerHeartbeat := {
+        worker_instance_key := request.worker_instance_key
+        worker_identity := "worker@test"
+        task_queue := "payments-default"
+      }
+      pure (.ok { worker_info := some { worker_heartbeat := some heartbeat } })
+    countWorkers := fun _ request => do
+      expect (request.«namespace» == "payments" && request.query == "Running" &&
+        request.include_system_workers) "Worker Count lost namespace or filters"
+      pure (.ok { count := 2 })
+  }
+  let ids ← generator []
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error => fail s!"Worker visibility client failed: {repr error}"
+  let cancellation ← Temporal.Cancellation.create
+  let heartbeat : WorkerHeartbeat := {
+    worker_instance_key := "worker-1"
+    worker_identity := "worker@test"
+    task_queue := "payments-default"
+  }
+  match ← client.recordWorkerHeartbeat cancellation "grouping-1" #[heartbeat] with
+  | .ok () => pure ()
+  | .error error => fail s!"Worker heartbeat failed: {repr error}"
+  expect ((← heartbeats.get)[0]?.any fun request =>
+      request.«namespace» == "payments" && request.identity == "lean-client@test" &&
+        request.resource_id == "grouping-1" && request.worker_heartbeat.size == 1)
+    "Worker heartbeat lost namespace, SDK identity, grouping, or snapshot"
+  match ← client.describeWorker cancellation "worker-1" with
+  | .ok info => expect (info.worker_heartbeat.any
+      (·.worker_instance_key == "worker-1")) "Worker Describe changed instance identity"
+  | .error error => fail s!"Worker Describe failed: {repr error}"
+  match ← client.listWorkers cancellation {
+      query := "Running", includeSystemWorkers := true, maximumPages := 2 } with
+  | .ok workers => expect (workers.size == 2) "Worker listing lost a page"
+  | .error error => fail s!"Worker listing failed: {repr error}"
+  expect ((← listTokens.get) == #[ByteArray.empty, "next-worker-page".toUTF8])
+    "Worker listing changed its opaque cursor"
+  match ← client.countWorkers cancellation "Running" true with
+  | .ok response => expect (response.count == 2) "Worker Count changed result"
+  | .error error => fail s!"Worker Count failed: {repr error}"
+  match ← client.recordWorkerHeartbeat cancellation "grouping-1" #[] with
+  | .error (.invalidWorkerHeartbeat _) => pure ()
+  | .error error => fail s!"empty Worker heartbeat returned {repr error}"
+  | .ok () => fail "empty Worker heartbeat reached transport"
+  expect ((← heartbeats.get).size == 1 && (← ids.calls.get) == 0)
+    "invalid Worker heartbeat reached transport or consumed a request ID"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -2870,6 +2937,7 @@ def run : IO Unit := do
   testStandaloneNexusOperationLifecycle
   testBatchOperationLifecycle
   testWorkflowRuleLifecycle
+  testWorkerVisibilityLifecycle
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

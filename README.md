@@ -164,6 +164,13 @@ handle plus any force-scan Batch job ID. Handles Describe, Trigger against an
 exact Workflow execution, and Delete the stored rule; callers can also trigger
 an inline specification without creating it. Listing preserves opaque tokens
 and enforces a caller-selected page bound, and every RPC is intercepted.
+Worker observability uses the generated heartbeat and visibility records.
+Clients can publish explicit heartbeat snapshots under a caller-selected
+resource grouping with the configured namespace and identity, Describe an
+exact Worker instance, Count by visibility query, and fetch either one page or
+a bounded sequence of pages. Listing preserves opaque continuation tokens and
+supports the server's system-Worker inclusion option; all four RPCs are
+intercepted.
 
 `PayloadCodec.Chain` provides the raw envelope layer required by compression,
 encryption, and external codec implementations. Encoding applies named stages

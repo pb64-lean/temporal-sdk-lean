@@ -332,6 +332,11 @@ Workflow Rule management retains generated specifications and records, creates
 rules idempotently, exposes durable Describe/Trigger/Delete handles, supports
 inline one-execution evaluation, and returns force-scan Batch job identity.
 Rule listing is cancellation-aware, bounded, and opaque-token preserving.
+Worker visibility support publishes explicit canonical heartbeat snapshots
+with the Client namespace and identity, and exposes exact-instance Describe,
+query-based Count, and single-page or bounded List operations. Pagination
+preserves opaque continuation tokens, system Workers can be included
+explicitly, and the complete surface participates in Client interception.
 
 The central architectural conclusion is that **Tier 3 is an engine project, not primarily an SDK API project**. The language-facing `workflow.sleep()`, `execute_activity()`, decorators/annotations and handles are comparatively thin. The difficult artifact underneath them is:
 

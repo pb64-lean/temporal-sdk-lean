@@ -140,6 +140,18 @@ abbrev listWorkflowRulesMethod : Grpc.MethodName :=
 abbrev triggerWorkflowRuleMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.TriggerWorkflowRuleMethod
 
+abbrev recordWorkerHeartbeatMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.RecordWorkerHeartbeatMethod
+
+abbrev listWorkersMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ListWorkersMethod
+
+abbrev describeWorkerMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.DescribeWorkerMethod
+
+abbrev countWorkersMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.CountWorkersMethod
+
 abbrev recordActivityTaskHeartbeatByIdMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.RecordActivityTaskHeartbeatByIdMethod
 

@@ -155,6 +155,20 @@ abbrev TriggerWorkflowRuleRequest :=
   _root_.temporal.api.workflowservice.v1.TriggerWorkflowRuleRequest
 abbrev TriggerWorkflowRuleResponse :=
   _root_.temporal.api.workflowservice.v1.TriggerWorkflowRuleResponse
+abbrev RecordWorkerHeartbeatRequest :=
+  _root_.temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest
+abbrev ListWorkersRequest :=
+  _root_.temporal.api.workflowservice.v1.ListWorkersRequest
+abbrev ListWorkersResponse :=
+  _root_.temporal.api.workflowservice.v1.ListWorkersResponse
+abbrev DescribeWorkerRequest :=
+  _root_.temporal.api.workflowservice.v1.DescribeWorkerRequest
+abbrev DescribeWorkerResponse :=
+  _root_.temporal.api.workflowservice.v1.DescribeWorkerResponse
+abbrev CountWorkersRequest :=
+  _root_.temporal.api.workflowservice.v1.CountWorkersRequest
+abbrev CountWorkersResponse :=
+  _root_.temporal.api.workflowservice.v1.CountWorkersResponse
 abbrev HeartbeatActivityByIdRequest :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest
 abbrev HeartbeatActivityByIdResponse :=
@@ -319,6 +333,8 @@ inductive Error where
   | invalidBatchOperationResponse
   | invalidWorkflowRuleRequest
   | invalidWorkflowRuleResponse
+  | invalidWorkerVisibilityRequest
+  | invalidWorkerVisibilityResponse
   | invalidHistoryResponse
   | invalidRawHistory
   | unsupportedHistoryEncoding (encoding : Int32)
@@ -1381,6 +1397,56 @@ def triggerWorkflowRule
   invoke client Temporal.Proto.triggerWorkflowRuleMethod
     _root_.temporal.api.workflowservice.v1.TriggerWorkflowRuleRequest.encode
     _root_.temporal.api.workflowservice.v1.TriggerWorkflowRuleResponse.decode
+    none (some cancellation) request
+
+def recordWorkerHeartbeat
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : RecordWorkerHeartbeatRequest) : IO (Except Error Unit) := do
+  if request.«namespace».isEmpty || request.identity.isEmpty ||
+      request.resource_id.isEmpty || request.worker_heartbeat.isEmpty ||
+      request.worker_heartbeat.any (fun heartbeat =>
+        heartbeat.worker_instance_key.isEmpty || heartbeat.worker_identity.isEmpty) then
+    return .error .invalidWorkerVisibilityRequest
+  match ← invoke client Temporal.Proto.recordWorkerHeartbeatMethod
+      _root_.temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest.encode
+      _root_.temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def listWorkers
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ListWorkersRequest) : IO (Except Error ListWorkersResponse) := do
+  if request.«namespace».isEmpty || request.page_size < 0 then
+    return .error .invalidWorkerVisibilityRequest
+  invoke client Temporal.Proto.listWorkersMethod
+    _root_.temporal.api.workflowservice.v1.ListWorkersRequest.encode
+    _root_.temporal.api.workflowservice.v1.ListWorkersResponse.decode
+    none (some cancellation) request
+
+def describeWorker
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : DescribeWorkerRequest) : IO (Except Error DescribeWorkerResponse) := do
+  if request.«namespace».isEmpty || request.worker_instance_key.isEmpty then
+    return .error .invalidWorkerVisibilityRequest
+  let response ← match ← invoke client Temporal.Proto.describeWorkerMethod
+      _root_.temporal.api.workflowservice.v1.DescribeWorkerRequest.encode
+      _root_.temporal.api.workflowservice.v1.DescribeWorkerResponse.decode
+      none (some cancellation) request with
+    | .ok response => pure response
+    | .error error => return .error error
+  if !response.worker_info.any (fun info => info.worker_heartbeat.any
+      (·.worker_instance_key == request.worker_instance_key)) then
+    pure (.error .invalidWorkerVisibilityResponse)
+  else pure (.ok response)
+
+def countWorkers
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : CountWorkersRequest) : IO (Except Error CountWorkersResponse) := do
+  if request.«namespace».isEmpty then return .error .invalidWorkerVisibilityRequest
+  invoke client Temporal.Proto.countWorkersMethod
+    _root_.temporal.api.workflowservice.v1.CountWorkersRequest.encode
+    _root_.temporal.api.workflowservice.v1.CountWorkersResponse.decode
     none (some cancellation) request
 
 def heartbeatActivityById
@@ -2552,6 +2618,21 @@ structure Service where
     Temporal.Cancellation → TriggerWorkflowRuleRequest →
       IO (Except Error TriggerWorkflowRuleResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  recordWorkerHeartbeat :
+    Temporal.Cancellation → RecordWorkerHeartbeatRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  listWorkers :
+    Temporal.Cancellation → ListWorkersRequest →
+      IO (Except Error ListWorkersResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  describeWorker :
+    Temporal.Cancellation → DescribeWorkerRequest →
+      IO (Except Error DescribeWorkerResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  countWorkers :
+    Temporal.Cancellation → CountWorkersRequest →
+      IO (Except Error CountWorkersResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   heartbeatActivityById :
     Temporal.Cancellation → HeartbeatActivityByIdRequest →
       IO (Except Error HeartbeatActivityByIdResponse) :=
@@ -2736,6 +2817,10 @@ def Client.service (client : Client) : Service := {
   deleteWorkflowRule := WorkflowClient.deleteWorkflowRule client
   listWorkflowRules := WorkflowClient.listWorkflowRules client
   triggerWorkflowRule := WorkflowClient.triggerWorkflowRule client
+  recordWorkerHeartbeat := WorkflowClient.recordWorkerHeartbeat client
+  listWorkers := WorkflowClient.listWorkers client
+  describeWorker := WorkflowClient.describeWorker client
+  countWorkers := WorkflowClient.countWorkers client
   heartbeatActivityById := WorkflowClient.heartbeatActivityById client
   completeActivityById := WorkflowClient.completeActivityById client
   failActivityById := WorkflowClient.failActivityById client

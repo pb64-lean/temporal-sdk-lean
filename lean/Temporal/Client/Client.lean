@@ -108,6 +108,10 @@ abbrev WorkflowRule := _root_.temporal.api.rules.v1.WorkflowRule
 abbrev WorkflowExecution := _root_.temporal.api.common.v1.WorkflowExecution
 abbrev TriggerWorkflowRuleResponse :=
   Temporal.WorkflowClient.TriggerWorkflowRuleResponse
+abbrev WorkerHeartbeat := _root_.temporal.api.worker.v1.WorkerHeartbeat
+abbrev WorkerInfo := _root_.temporal.api.worker.v1.WorkerInfo
+abbrev WorkerListInfo := _root_.temporal.api.worker.v1.WorkerListInfo
+abbrev WorkerCountResponse := Temporal.WorkflowClient.CountWorkersResponse
 
 inductive Field where
   | temporalNamespace
@@ -207,6 +211,11 @@ inductive Error where
   | workflowRulePageLimitExceeded (maximumPages : Nat)
   | invalidWorkflowRuleOptions (detail : String)
   | invalidWorkflowRuleDescription
+  | invalidWorkerPageSize (pageSize : Nat)
+  | invalidWorkerPageLimit (maximumPages : Nat)
+  | workerPageLimitExceeded (maximumPages : Nat)
+  | invalidWorkerHeartbeat (detail : String)
+  | invalidWorkerDescription
   | invalidActivityOptions (detail : String)
   | invalidActivityOutcome
   | activityFailureDecoding (error : Temporal.Failure.Error)
@@ -218,6 +227,7 @@ inductive Error where
   | nexusOperation (error : ClientError)
   | batchOperation (error : ClientError)
   | workflowRule (error : ClientError)
+  | workerVisibility (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
@@ -474,6 +484,16 @@ structure CreatedWorkflowRule where
   batchJobId : Option String
 
 structure WorkflowRuleListOptions where
+  maximumPages : Nat := 1024
+deriving BEq, Repr
+
+structure WorkerListPageOptions where
+  query : String := ""
+  pageSize : Nat := 0
+  includeSystemWorkers : Bool := false
+deriving BEq, Repr
+
+structure WorkerListOptions extends WorkerListPageOptions where
   maximumPages : Nat := 1024
 deriving BEq, Repr
 
@@ -1713,6 +1733,8 @@ private def signalWithStartMayHaveCommitted : ClientError → Bool
   | .invalidBatchOperationResponse
   | .invalidWorkflowRuleRequest
   | .invalidWorkflowRuleResponse
+  | .invalidWorkerVisibilityRequest
+  | .invalidWorkerVisibilityResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false
@@ -3335,6 +3357,109 @@ def listWorkflowRules
     return .error (.invalidWorkflowRulePageLimit options.maximumPages)
   collectWorkflowRulePages client cancellation options.maximumPages
     ByteArray.empty 0 #[]
+
+/-- Publish one canonical heartbeat snapshot for a Worker grouping. -/
+def recordWorkerHeartbeat
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (resourceId : String) (heartbeats : Array WorkerHeartbeat) :
+    IO (Except Error Unit) := do
+  unless Temporal.Identifiers.isSafeNonBlank resourceId do
+    return .error (.invalidWorkerHeartbeat "Worker grouping resource ID is invalid")
+  if heartbeats.isEmpty then
+    return .error (.invalidWorkerHeartbeat "Worker heartbeat batch is empty")
+  for heartbeat in heartbeats do
+    unless Temporal.Identifiers.isSafeNonBlank heartbeat.worker_instance_key &&
+        Temporal.Identifiers.isSafeNonBlank heartbeat.worker_identity &&
+        Temporal.Identifiers.isSafeNonBlank heartbeat.task_queue do
+      return .error (.invalidWorkerHeartbeat "Worker heartbeat identity is invalid")
+  match ← client.service.recordWorkerHeartbeat cancellation {
+      «namespace» := client.config.temporalNamespace
+      identity := client.config.identity
+      worker_heartbeat := heartbeats
+      resource_id := resourceId
+    } with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (.workerVisibility error))
+
+private def workerPageSize (pageSize : Nat) : Except Error Int32 := do
+  if maximumWorkflowListPageSize < pageSize then
+    throw (.invalidWorkerPageSize pageSize)
+  pure (Int32.ofInt (Int.ofNat pageSize))
+
+def listWorkersPage
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : WorkerListPageOptions := {})
+    (nextPageToken : ByteArray := ByteArray.empty) :
+    IO (Except Error Temporal.WorkflowClient.ListWorkersResponse) := do
+  let pageSize ← match workerPageSize options.pageSize with
+    | .ok value => pure value
+    | .error error => return .error error
+  match ← client.service.listWorkers cancellation {
+      «namespace» := client.config.temporalNamespace
+      page_size := pageSize
+      next_page_token := nextPageToken
+      query := options.query
+      include_system_workers := options.includeSystemWorkers
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.workerVisibility error))
+
+private partial def collectWorkerPages
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : WorkerListOptions) (nextPageToken : ByteArray)
+    (pagesFetched : Nat) (accumulated : Array WorkerListInfo) :
+    IO (Except Error (Array WorkerListInfo)) := do
+  let response ← match ← client.listWorkersPage cancellation {
+      query := options.query
+      pageSize := options.pageSize
+      includeSystemWorkers := options.includeSystemWorkers
+    } nextPageToken with
+    | .ok response => pure response
+    | .error error => return .error error
+  let accumulated := accumulated ++ response.workers
+  if response.next_page_token.isEmpty then pure (.ok accumulated)
+  else if options.maximumPages <= pagesFetched + 1 then
+    pure (.error (.workerPageLimitExceeded options.maximumPages))
+  else
+    collectWorkerPages client cancellation options response.next_page_token
+      (pagesFetched + 1) accumulated
+
+def listWorkers
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : WorkerListOptions := {}) : IO (Except Error (Array WorkerListInfo)) := do
+  if options.maximumPages == 0 then
+    return .error (.invalidWorkerPageLimit options.maximumPages)
+  match workerPageSize options.pageSize with
+  | .error error => pure (.error error)
+  | .ok _ => collectWorkerPages client cancellation options ByteArray.empty 0 #[]
+
+def describeWorker
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (workerInstanceKey : String) : IO (Except Error WorkerInfo) := do
+  unless Temporal.Identifiers.isSafeNonBlank workerInstanceKey do
+    return .error .invalidWorkerDescription
+  match ← client.service.describeWorker cancellation {
+      «namespace» := client.config.temporalNamespace
+      worker_instance_key := workerInstanceKey
+    } with
+  | .error error => pure (.error (.workerVisibility error))
+  | .ok response =>
+      let some info := response.worker_info | return .error .invalidWorkerDescription
+      if info.worker_heartbeat.any (·.worker_instance_key == workerInstanceKey) then
+        pure (.ok info)
+      else pure (.error .invalidWorkerDescription)
+
+def countWorkers
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (query : String := "") (includeSystemWorkers := false) :
+    IO (Except Error WorkerCountResponse) := do
+  match ← client.service.countWorkers cancellation {
+      «namespace» := client.config.temporalNamespace
+      query
+      include_system_workers := includeSystemWorkers
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.workerVisibility error))
 
 private def schedulePageSize (pageSize : Nat) : Except Error Int32 := do
   if maximumWorkflowListPageSize < pageSize then

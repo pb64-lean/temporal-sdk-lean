@@ -3339,6 +3339,72 @@ private def testWorkflowRuleMethodsUseCanonicalTransport : IO Unit := do
     "delete:rule-1", "list:0", "trigger:client"]
     "Workflow Rule methods did not use canonical RPC bindings"
 
+private def testWorkerVisibilityMethodsUseCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect cancellation.isSome "Worker visibility RPC lost caller cancellation"
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes | .error _ => return .error .requestEncoding
+      let response ←
+        if method == Temporal.Proto.recordWorkerHeartbeatMethod then
+          match _root_.temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"heartbeat:{request.resource_id}")
+              pure (_root_.temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.listWorkersMethod then
+          match _root_.temporal.api.workflowservice.v1.ListWorkersRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"list:{request.page_size}")
+              pure (_root_.temporal.api.workflowservice.v1.ListWorkersResponse.encode {})
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.describeWorkerMethod then
+          match _root_.temporal.api.workflowservice.v1.DescribeWorkerRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"describe:{request.worker_instance_key}")
+              pure (_root_.temporal.api.workflowservice.v1.DescribeWorkerResponse.encode {
+                worker_info := some { worker_heartbeat := some {
+                  worker_instance_key := request.worker_instance_key } } })
+          | .error _ => return .error .requestEncoding
+        else if method == Temporal.Proto.countWorkersMethod then
+          match _root_.temporal.api.workflowservice.v1.CountWorkersRequest.decode bytes with
+          | .ok request =>
+              calls.modify (·.push s!"count:{request.query}")
+              pure (_root_.temporal.api.workflowservice.v1.CountWorkersResponse.encode { count := 2 })
+          | .error _ => return .error .requestEncoding
+        else return .error .requestEncoding
+      match response with
+      | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+      | .error _ => pure (.error .responseDecoding)
+  }
+  let cancellation ← Temporal.Cancellation.create
+  let heartbeat : _root_.temporal.api.worker.v1.WorkerHeartbeat := {
+    worker_instance_key := "worker-1"
+    worker_identity := "worker"
+    task_queue := "queue"
+  }
+  expectClientOk "Worker heartbeat transport failed" <|
+    WorkflowClient.recordWorkerHeartbeat client cancellation {
+      «namespace» := "default", identity := "client", resource_id := "grouping-1",
+      worker_heartbeat := #[heartbeat]
+    }
+  expectClientOk "Worker List transport failed" <|
+    WorkflowClient.listWorkers client cancellation {
+      «namespace» := "default", page_size := 7
+    }
+  expectClientOk "Worker Describe transport failed" <|
+    WorkflowClient.describeWorker client cancellation {
+      «namespace» := "default", worker_instance_key := "worker-1"
+    }
+  expectClientOk "Worker Count transport failed" <|
+    WorkflowClient.countWorkers client cancellation {
+      «namespace» := "default", query := "Running"
+    }
+  expectEq (← calls.get)
+    #["heartbeat:grouping-1", "list:7", "describe:worker-1", "count:Running"]
+    "Worker visibility methods did not use canonical RPC bindings"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3368,6 +3434,7 @@ def run : IO Unit := do
   testNexusOperationExecutionMethodsUseCanonicalTransport
   testBatchOperationMethodsUseCanonicalTransport
   testWorkflowRuleMethodsUseCanonicalTransport
+  testWorkerVisibilityMethodsUseCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

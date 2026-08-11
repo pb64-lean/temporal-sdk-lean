@@ -125,6 +125,8 @@ private def ambiguousStart : ClientError → Bool
   | .invalidBatchOperationResponse
   | .invalidWorkflowRuleRequest
   | .invalidWorkflowRuleResponse
+  | .invalidWorkerVisibilityRequest
+  | .invalidWorkerVisibilityResponse
   | .invalidHistoryResponse
   | .invalidRawHistory
   | .unsupportedHistoryEncoding _ => false
