@@ -334,7 +334,8 @@ private def runtime
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
       none)
     (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
-    (plugins : Array Temporal.Worker.Runtime.Plugin := #[]) :
+    (plugins : Array Temporal.Worker.Runtime.Plugin := #[])
+    (storageDriverTypes : Array String := #[]) :
     WorkerRuntime :=
   Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "queue-1" "worker-1" handlers effects maxConcurrentActivities
@@ -352,6 +353,7 @@ private def runtime
     (workflowSlotSupplier := workflowSlotSupplier)
     (tuner := tuner)
     (plugins := plugins)
+    (storageDriverTypes := storageDriverTypes)
 
 private partial def waitForActivityOwnership
     (owner : Temporal.Worker.Runtime.Owner)
@@ -715,6 +717,17 @@ private def testWorkerPluginValidationPrecedesPolling : IO Unit := do
         "invalid plugin version changed failure classification"
   expect ((← polls.get) == 0 && (← events.get).isEmpty)
     "invalid plugin version performed Worker effects"
+  let invalidDrivers := runtime (pluginTestService polls) activityOnly
+    (storageDriverTypes := #["MemoryDriver", "MemoryDriver"])
+  match ← invalidDrivers.start with
+  | .ok owner =>
+      discard <| owner.close
+      fail "Worker accepted duplicate storage driver types"
+  | .error error =>
+      expect (error.phase == .configuration)
+        "duplicate storage driver types changed failure classification"
+  expect ((← polls.get) == 0 && (← events.get).isEmpty)
+    "invalid storage driver configuration performed Worker effects"
 
 private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
   let delivered ← IO.mkRef false
@@ -8879,6 +8892,7 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
     (workerInstanceKey := "instance-1")
     (plugins := #[lifecyclePlugin "heartbeat-plugin" pluginEvents
       (version := "1.2.3")])
+    (storageDriverTypes := #["MemoryDriver"])
   let owner ← match ← configured.start with
     | .ok owner => pure owner
     | .error error => fail s!"Worker heartbeat runtime failed to start: {repr error}"
@@ -8924,6 +8938,8 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       heartbeat.plugins.size == 1 &&
       heartbeat.plugins[0]!.name == "heartbeat-plugin" &&
       heartbeat.plugins[0]!.version == "1.2.3" &&
+      heartbeat.drivers.size == 1 &&
+      heartbeat.drivers[0]!.type == "MemoryDriver" &&
       heartbeat.environment.any fun environment =>
         environment.runtimes.size == 1 &&
           environment.runtimes[0]!.type == .RUNTIME_TYPE_NATIVE &&
@@ -8991,6 +9007,8 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
           finalHeartbeat.plugins.size == 1 &&
           finalHeartbeat.plugins[0]!.name == "heartbeat-plugin" &&
           finalHeartbeat.plugins[0]!.version == "1.2.3" &&
+          finalHeartbeat.drivers.size == 1 &&
+          finalHeartbeat.drivers[0]!.type == "MemoryDriver" &&
           sameStartTime &&
           finalHeartbeat.heartbeat_time.isSome)
     "Worker shutdown omitted its final canonical heartbeat"

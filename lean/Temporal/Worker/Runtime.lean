@@ -1237,6 +1237,8 @@ structure Runtime where
   handlers : Handlers
   effects : Effects := {}
   plugins : Array Plugin := #[]
+  /-- Stable type names of external payload-storage drivers used by this Worker. -/
+  storageDriverTypes : Array String := #[]
   /-- Coherent Worker admission policy; mutually exclusive with loose suppliers. -/
   tuner : Option Temporal.Worker.SlotSupplier.Tuner := none
   maxConcurrentActivities : Nat := 512
@@ -1374,7 +1376,8 @@ def Runtime.ofConnection
       none)
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
-    (plugins : Array Plugin := #[]) :
+    (plugins : Array Plugin := #[])
+    (storageDriverTypes : Array String := #[]) :
     Runtime := {
   service := connection.workerService
   connection := some connection
@@ -1390,6 +1393,7 @@ def Runtime.ofConnection
   handlers
   effects
   plugins
+  storageDriverTypes
   tuner
   maxConcurrentActivities
   activitySlotSupplier
@@ -1458,7 +1462,8 @@ def Runtime.createForTest
       none)
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
-    (plugins : Array Plugin := #[]) :
+    (plugins : Array Plugin := #[])
+    (storageDriverTypes : Array String := #[]) :
     Runtime := {
   service
   namespaceIdentity
@@ -1481,6 +1486,7 @@ def Runtime.createForTest
   handlers
   effects
   plugins
+  storageDriverTypes
   tuner
   maxConcurrentActivities
   activitySlotSupplier
@@ -5721,6 +5727,9 @@ private def workerHeartbeat
       name := plugin.name
       version := plugin.version
     }
+    drivers := runtime.storageDriverTypes.map fun driverType => {
+      type := driverType
+    }
     environment := some {
       runtimes := #[{
         type := .RUNTIME_TYPE_NATIVE
@@ -7101,6 +7110,11 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
       names.eraseDups.size != names.size then
     return .error (.localFailure .configuration
       "Temporal Worker plugin names or versions are invalid, or names are duplicated")
+  if runtime.storageDriverTypes.any
+        (fun driverType => !Temporal.Identifiers.isSafeNonBlank driverType) ||
+      runtime.storageDriverTypes.eraseDups.size != runtime.storageDriverTypes.size then
+    return .error (.localFailure .configuration
+      "Temporal Worker storage driver types are invalid or duplicated")
   let runtime ← if runtime.workerInstanceKey.isEmpty then
       try
         pure { runtime with
