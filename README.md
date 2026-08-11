@@ -95,6 +95,12 @@ canonical visibility counts round out the Schedule read surface.
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,
 registration and dispatch, graceful shutdown, and reconnect supervision. The
+public `Worker.Interceptor.intercept` decorator wraps Workflow Tasks, retained
+sticky-session starts and advancements, direct Queries, and Activities. Its
+before-hooks can reject before application code runs; after-hooks use nested
+reverse ordering and isolate observability failures. Runtime-owned polling,
+cache publication/disposal, and task settlement remain outside user-code
+interception.
 first explicit heartbeat is sent immediately, rapid successors coalesce to the
 latest details, and a handler which never heartbeats receives no artificial
 liveness. A `Temporal.Activity.Definition` gives Workflow callers and Worker
