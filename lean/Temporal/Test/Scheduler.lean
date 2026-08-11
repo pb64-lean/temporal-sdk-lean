@@ -185,6 +185,7 @@ private def isStatelessCompletion : Step Program String String → Bool
   | .yieldNow _
   | .waitCondition _ _ _
   | .join _ _
+  | .joinFirst _ _
   | .waitSignal _ _
   | .waitCancellation _
   | .waitActivity _ _

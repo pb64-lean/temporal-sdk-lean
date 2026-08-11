@@ -124,6 +124,10 @@ inductive Program (Shared : Type := Unit) where
   | join
       (fiberId : Scheduler.FiberId)
       (resume : Scheduler.FiberExit ResultEnvelope → Program Shared)
+  | joinFirst
+      (fiberIds : List Scheduler.FiberId)
+      (resume : Scheduler.FiberId →
+        Scheduler.FiberExit ResultEnvelope → Program Shared)
   | waitSignal
       (name : String)
       (resume : Activation.WorkflowSignal → Program Shared)
@@ -317,6 +321,7 @@ def statefulDriver
             s!"Workflow outbound interceptor rejected action: {detail}")
     | .spawn child resume => .spawn child resume
     | .join fiberId resume => .join fiberId resume
+    | .joinFirst fiberIds resume => .joinFirst fiberIds resume
     | .waitSignal name resume => .waitSignal name fun signal =>
         match Interceptor.interceptSignal context.interceptors signal with
         | .ok signal => resume signal
@@ -755,6 +760,11 @@ inductive Exit (α : Type) where
   | completed (value : α)
   | failed (failure : Activation.Failure)
 
+/-- The typed winner of a deterministic two-fiber join race. -/
+inductive First (left : Type) (right : Type) where
+  | left (exit : Exit left)
+  | right (exit : Exit right)
+
 /-- Spawn a child workflow and enqueue it deterministically. -/
 def spawn
     (codec : Payloads.Codec α) (child : StatefulWorkflow Shared α) :
@@ -792,6 +802,33 @@ def joinOrFail (handle : Handle α) : StatefulWorkflow Shared α := do
   match ← join handle with
   | .completed value => pure value
   | .failed failure => Workflow.fail failure
+
+/--
+Wait for the first of two child fibers. If both are already complete, the
+left handle wins deterministically. The losing handle remains independently
+joinable and is not canceled or consumed.
+-/
+def joinFirst
+    (left : Handle α) (right : Handle β) :
+    StatefulWorkflow Shared (First α β) :=
+  ⟨fun next =>
+    .joinFirst [left.id, right.id] fun winner exit =>
+      if winner == left.id then
+        match exit with
+        | .failed failure => next (.left (.failed failure))
+        | .completed (.value payloads) =>
+            match left.codec.decode payloads with
+            | .ok value => next (.left (.completed value))
+            | .error error => malformedResult left.id error
+        | .completed (.terminal _) => invalidTerminalResult left.id
+      else
+        match exit with
+        | .failed failure => next (.right (.failed failure))
+        | .completed (.value payloads) =>
+            match right.codec.decode payloads with
+            | .ok value => next (.right (.completed value))
+            | .error error => malformedResult right.id error
+        | .completed (.terminal _) => invalidTerminalResult right.id⟩
 
 end Fiber
 

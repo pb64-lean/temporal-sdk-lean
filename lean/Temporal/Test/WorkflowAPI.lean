@@ -5817,6 +5817,95 @@ private def fiberRegistration : Registered Unit String := {
   workflow := fiberWorkflow
 }
 
+private def firstCompletedFiberWorkflow : StatefulWorkflow Bool String := do
+  let left ← Fiber.spawn stringCodec do
+    WorkflowState.await id
+    pure "left"
+  let right ← Fiber.spawn stringCodec (pure "right")
+  let winner ← Fiber.joinFirst left right
+  let selected ← match winner with
+    | .right (.completed value) => pure value
+    | _ => Workflow.failMessage "Fiber.joinFirst selected the wrong fiber"
+  WorkflowState.set true
+  let loser ← Fiber.joinOrFail left
+  pure s!"{selected}:{loser}"
+
+private def completedFiberTieWorkflow (_ : Unit) : Workflow String := do
+  let right ← Fiber.spawn stringCodec (pure "right")
+  let left ← Fiber.spawn stringCodec (pure "left")
+  Workflow.yieldNow
+  let winner ← Fiber.joinFirst left right
+  let selected ← match winner with
+    | .left (.completed value) => pure value
+    | _ => Workflow.failMessage "Fiber.joinFirst did not use argument order"
+  let loser ← Fiber.joinOrFail right
+  pure s!"{selected}:{loser}"
+
+private def failedFirstFiberWorkflow (_ : Unit) : Workflow String := do
+  let left ← Fiber.spawn stringCodec
+    (Workflow.failMessage "selected child failure")
+  let right ← Fiber.spawn stringCodec (pure "right")
+  let winner ← Fiber.joinFirst left right
+  let selected ← match winner with
+    | .left (.failed failure) => pure failure.«message»
+    | _ => Workflow.failMessage "Fiber.joinFirst lost the winning failure"
+  let loser ← Fiber.joinOrFail right
+  pure s!"{selected}:{loser}"
+
+private def firstCompletedFiberRegistration : StatefulRegistered Unit Bool String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fun _ => { state := false, workflow := firstCompletedFiberWorkflow }
+}
+
+private def completedFiberTieRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := completedFiberTieWorkflow
+}
+
+private def failedFirstFiberRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := failedFirstFiberWorkflow
+}
+
+private def expectCompletedString
+    (label expected : String) (registration : Registered Unit String) : IO Unit := do
+  let result ← getOk label <|
+    Engine.run "payments" registration.frontend firstTask
+  let some terminal := result.completion.intents.back?
+    | fail s!"{label} omitted root completion"
+  match terminal with
+  | .completeWorkflow attributes =>
+      let some payloads := attributes.result
+        | fail s!"{label} omitted its result"
+      match stringCodec.decode payloads with
+      | .ok value => expect (value == expected) s!"{label} returned {value}"
+      | .error error => fail s!"{label} result was invalid: {repr error}"
+  | _ => fail s!"{label} selected the wrong root terminal"
+
+private def testFiberJoinFirst : IO Unit := do
+  let first ← getOk "Fiber.joinFirst completion race" <|
+    Engine.run "payments" firstCompletedFiberRegistration.frontend firstTask
+  let some firstTerminal := first.completion.intents.back?
+    | fail "Fiber.joinFirst completion race omitted root completion"
+  match firstTerminal with
+  | .completeWorkflow attributes =>
+      let some payloads := attributes.result
+        | fail "Fiber.joinFirst completion race omitted its result"
+      match stringCodec.decode payloads with
+      | .ok value =>
+          expect (value == "right:left")
+            s!"Fiber.joinFirst completion race returned {value}"
+      | .error error =>
+          fail s!"Fiber.joinFirst completion race result was invalid: {repr error}"
+  | _ => fail "Fiber.joinFirst completion race selected the wrong root terminal"
+  expectCompletedString "Fiber.joinFirst completed tie" "left:right"
+    completedFiberTieRegistration
+  expectCompletedString "Fiber.joinFirst failure race"
+    "selected child failure:right" failedFirstFiberRegistration
+
 private def testTypedFibers : IO Unit := do
   let result ← getOk "typed deterministic fibers failed" <|
     Engine.run "payments" fiberRegistration.frontend firstTask
@@ -6012,6 +6101,7 @@ def runTests : IO Unit := do
   testTypedContinueAsNewCurrentSearchAttributes
   testTypedContinueAsNewImmediateSearchAttributeUpsert
   testTypedFibers
+  testFiberJoinFirst
   testFiberFailureValues
   testFiberTaskProcessingErrors
   IO.println "Temporal public deterministic Workflow API tests passed"

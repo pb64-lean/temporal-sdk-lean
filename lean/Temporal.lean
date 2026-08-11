@@ -97,6 +97,9 @@ operations without decomposing them into weaker RPC sequences; successful
 compound updates return same-run Workflow and Update capabilities, while
 ambiguous outcomes retain the exact canonical request as reconciliation
 evidence.
+Deterministic Workflow concurrency includes typed child fibers and pairwise
+first-completion selection with stable tie breaking and independently joinable
+losers.
 It also exposes exact-run and opaque-task-token asynchronous Activity handles
 for out-of-band typed heartbeats and terminal completion, failure, or
 cancellation reporting.

@@ -174,6 +174,8 @@ inductive Error where
   | duplicateWorkflowCancellation
   | selfJoin (fiberId : FiberId)
   | unknownFiber (fiberId : FiberId)
+  | emptyJoinRace
+  | duplicateJoinRaceTarget (fiberId : FiberId)
   | stepLimitExceeded (limit : Nat)
   | driverAbort (abort : DriverAbort)
 deriving BEq, DecidableEq, Repr
@@ -235,6 +237,9 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | waitStaticCondition
       (predicate : Unit → Bool) (retry next : Program)
   | join (fiberId : FiberId) (resume : FiberExit Result → Program)
+  | joinFirst
+      (fiberIds : List FiberId)
+      (resume : FiberId → FiberExit Result → Program)
   | waitSignal
       (name : String) (resume : Activation.WorkflowSignal → Program)
   | waitCancellation
@@ -301,6 +306,9 @@ inductive Step (Program Action Result : Type) where
   | waitCondition
       (predicate : Unit → Bool) (retry next : Program)
   | join (fiberId : FiberId) (resume : FiberExit Result → Program)
+  | joinFirst
+      (fiberIds : List FiberId)
+      (resume : FiberId → FiberExit Result → Program)
   | waitSignal
       (name : String) (resume : Activation.WorkflowSignal → Program)
   | waitCancellation
@@ -360,6 +368,7 @@ def toStateful
   | .waitCondition predicate retry next =>
       .waitStaticCondition predicate retry next
   | .join fiberId resume => .join fiberId resume
+  | .joinFirst fiberIds resume => .joinFirst fiberIds resume
   | .waitSignal name resume => .waitSignal name resume
   | .waitCancellation resume => .waitCancellation resume
   | .waitActivity seq resume => .waitActivity seq resume
@@ -406,6 +415,7 @@ def toStateless :
   | .waitStaticCondition predicate retry next =>
       .waitCondition predicate retry next
   | .join fiberId resume => .join fiberId resume
+  | .joinFirst fiberIds resume => .joinFirst fiberIds resume
   | .waitSignal name resume => .waitSignal name resume
   | .waitCancellation resume => .waitCancellation resume
   | .waitActivity seq resume => .waitActivity seq resume
@@ -1279,6 +1289,47 @@ private def registerJoin
           }]
         }
 
+private def firstFinishedTarget?
+    (targets : List FiberId) (finished : List (FinishedFiber Result)) :
+    Option (FiberId × FinishedFiber Result) :=
+  targets.findSome? fun target =>
+    (findWhere (fun item : FinishedFiber Result =>
+      item.fiberId == target) finished).map fun item => (target, item)
+
+private def registerJoinFirst
+    (scheduler : Scheduler Program Result)
+    (waitingFiberId : FiberId) (targetFiberIds : List FiberId)
+    (resume : FiberId → FiberExit Result → Program) :
+    Except Error (Scheduler Program Result) := do
+  if targetFiberIds.isEmpty then throw .emptyJoinRace
+  for target in targetFiberIds do
+    if target == waitingFiberId then throw (.selfJoin waitingFiberId)
+    if target.value >= scheduler.nextFiberValue then
+      throw (.unknownFiber target)
+    if (targetFiberIds.filter (· == target)).length > 1 then
+      throw (.duplicateJoinRaceTarget target)
+    if containsFiberId target scheduler.joinedFibers then
+      throw (.duplicateWaitRegistration (.join target))
+    if scheduler.joinWaiters.any fun waiter =>
+        waiter.targetFiberId == target then
+      throw (.duplicateWaitRegistration (.join target))
+  match firstFinishedTarget? targetFiberIds scheduler.finishedFibers with
+  | some (target, finished) =>
+      pure <| enqueue {
+        scheduler with
+        finishedFibers := scheduler.finishedFibers.filter fun item =>
+          item.fiberId != target
+        joinedFibers := scheduler.joinedFibers ++ [target]
+      } { id := waitingFiberId, program := resume target finished.exit }
+  | none => pure {
+      scheduler with
+      joinWaiters := scheduler.joinWaiters ++ targetFiberIds.map fun target => {
+        waitingFiberId
+        targetFiberId := target
+        resume := resume target
+      }
+    }
+
 private def finishChildFiber
     (scheduler : Scheduler Program Result)
     (fiberId : FiberId)
@@ -1288,6 +1339,8 @@ private def finishChildFiber
         waiter.targetFiberId == fiberId)
       scheduler.joinWaiters with
   | some (waiter, remaining) =>
+      let remaining := remaining.filter fun sibling =>
+        sibling.waitingFiberId != waiter.waitingFiberId
       enqueue {
         scheduler with
         joinWaiters := remaining
@@ -1564,6 +1617,9 @@ private def applyStatefulStep
         }, shared, actions)
   | .join target resume => do
       let scheduler ← registerJoin scheduler fiber.id target resume
+      pure (scheduler, shared, actions)
+  | .joinFirst targets resume => do
+      let scheduler ← registerJoinFirst scheduler fiber.id targets resume
       pure (scheduler, shared, actions)
   | .waitSignal name resume =>
       pure (registerSignal scheduler fiber.id name resume, shared, actions)
