@@ -470,6 +470,10 @@ distinguish temporary backpressure from terminal closure.
 `Channel.receiveFor` races an empty open channel against one durable Timer,
 returns distinct value, closed, timeout, and cancellation outcomes, and
 deterministically cancels and consumes the losing Timer when delivery wins.
+`Selector.select` composes typed Promise, channel receive, channel send, and
+default branches in one ordered deterministic choice. Registration is atomic;
+the first ready case wins by declaration order and every cross-resource loser
+is retired before its branch runs.
 Queries and Update validators receive read-only snapshots; accepted Update
 handlers and ordinary Workflow code can change the live state through
 deterministic instructions.

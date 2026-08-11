@@ -5987,6 +5987,88 @@ private def readyAnyPromiseTieWorkflow (_ : Unit) : Workflow String := do
   | 0, .completed value => pure value
   | _, _ => Workflow.failMessage "Promise.awaitAny ready tie ignored list order"
 
+private def mixedSelectorPromiseWorkflow (_ : Unit) : Workflow String := do
+  let receiveChannel ← Channel.create stringCodec
+  let sendChannel ← Channel.create stringCodec 1
+  Channel.send sendChannel "buffered"
+  let (future, resolver) ← Promise.create stringCodec
+  let selectedFiber ← Fiber.spawn stringCodec do
+    Selector.select [
+      .receive receiveChannel fun value => pure s!"receive:{value}",
+      .send sendChannel "stale" (pure "send"),
+      .promise future fun exit =>
+        match exit with
+        | .completed value => pure s!"promise:{value}"
+        | .failed failure => Workflow.fail failure
+    ]
+  Workflow.yieldNow
+  Promise.resolve resolver "settled"
+  let selected ← Fiber.joinOrFail selectedFiber
+  let staleReceiver ← Channel.trySend receiveChannel "unexpected"
+  let buffered ← Channel.receive sendChannel
+  let staleSender ← Channel.tryReceive sendChannel
+  pure s!"{selected}:{staleReceiver}:{buffered}:{staleSender.isNone}"
+
+private def mixedSelectorReadyOrderWorkflow (_ : Unit) : Workflow String := do
+  let channel ← Channel.create stringCodec 1
+  let (future, resolver) ← Promise.create stringCodec
+  Promise.resolve resolver "promise"
+  Channel.send channel "channel"
+  let selected ← Selector.select [
+    .receive channel fun value => pure s!"receive:{value}",
+    .promise future fun exit =>
+      match exit with
+      | .completed value => pure s!"promise:{value}"
+      | .failed failure => Workflow.fail failure
+  ]
+  let futureValue ← Promise.awaitOrFail future
+  pure s!"{selected}:{futureValue}"
+
+private def mixedSelectorSendWorkflow (_ : Unit) : Workflow String := do
+  let channel ← Channel.create stringCodec
+  let (future, resolver) ← Promise.create stringCodec
+  Promise.resolve resolver "promise"
+  let receiver ← Fiber.spawn stringCodec (Channel.receive channel)
+  let selected ← Selector.select [
+    .send channel "sent" (pure "send"),
+    .promise future fun exit =>
+      match exit with
+      | .completed value => pure s!"promise:{value}"
+      | .failed failure => Workflow.fail failure
+  ]
+  let received ← Fiber.joinOrFail receiver
+  let futureValue ← Promise.awaitOrFail future
+  pure s!"{selected}:{received}:{futureValue}"
+
+private def mixedSelectorParkedSendWorkflow (_ : Unit) : Workflow String := do
+  let channel ← Channel.create stringCodec
+  let (future, resolver) ← Promise.create stringCodec
+  let selectedFiber ← Fiber.spawn stringCodec do
+    Selector.select [
+      .promise future fun exit =>
+        match exit with
+        | .completed value => pure s!"promise:{value}"
+        | .failed failure => Workflow.fail failure,
+      .send channel "sent" (pure "send")
+    ]
+  Workflow.yieldNow
+  let received ← Channel.receive channel
+  Promise.resolve resolver "settled"
+  let selected ← Fiber.joinOrFail selectedFiber
+  let futureValue ← Promise.awaitOrFail future
+  pure s!"{selected}:{received}:{futureValue}"
+
+private def mixedSelectorDefaultWorkflow (_ : Unit) : Workflow String := do
+  let channel ← Channel.create stringCodec
+  let (future, _) ← Promise.create stringCodec
+  let selected ← Selector.select [
+    .receive channel fun value => pure s!"receive:{value}",
+    .promise future fun _ => pure "promise",
+    .otherwise (pure "default")
+  ]
+  let staleReceiver ← Channel.trySend channel "unexpected"
+  pure s!"{selected}:{staleReceiver}"
+
 private def reusablePromiseRegistration : Registered Unit String := {
   inputCodec := unitCodec
   resultCodec := stringCodec
@@ -6021,6 +6103,36 @@ private def readyAnyPromiseTieRegistration : Registered Unit String := {
   inputCodec := unitCodec
   resultCodec := stringCodec
   workflow := readyAnyPromiseTieWorkflow
+}
+
+private def mixedSelectorPromiseRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := mixedSelectorPromiseWorkflow
+}
+
+private def mixedSelectorReadyOrderRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := mixedSelectorReadyOrderWorkflow
+}
+
+private def mixedSelectorSendRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := mixedSelectorSendWorkflow
+}
+
+private def mixedSelectorParkedSendRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := mixedSelectorParkedSendWorkflow
+}
+
+private def mixedSelectorDefaultRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := mixedSelectorDefaultWorkflow
 }
 
 private def completedFiberTieWorkflow (_ : Unit) : Workflow String := do
@@ -6114,6 +6226,18 @@ private def testDeterministicPromises : IO Unit := do
     "second:first:third" selectedAnyPromiseRegistration
   expectCompletedString "ready Promise list selection tie"
     "first" readyAnyPromiseTieRegistration
+
+private def testMixedSelector : IO Unit := do
+  expectCompletedString "parked mixed selector Promise winner"
+    "promise:settled:false:buffered:true" mixedSelectorPromiseRegistration
+  expectCompletedString "mixed selector ready order"
+    "receive:channel:promise" mixedSelectorReadyOrderRegistration
+  expectCompletedString "mixed selector send winner"
+    "send:sent:promise" mixedSelectorSendRegistration
+  expectCompletedString "parked mixed selector send winner"
+    "send:sent:settled" mixedSelectorParkedSendRegistration
+  expectCompletedString "mixed selector default"
+    "default:false" mixedSelectorDefaultRegistration
 
 private def testFiberJoinFirst : IO Unit := do
   let first ← getOk "Fiber.joinFirst completion race" <|
@@ -6952,6 +7076,53 @@ private def emptyChannelSelectRegistration : Registered Unit Unit := {
   workflow := emptyChannelSelectWorkflow
 }
 
+private def emptyMixedSelectorWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Selector.select ([] : List (Selector.Case Unit Unit))
+
+private def emptyMixedSelectorRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := emptyMixedSelectorWorkflow
+}
+
+private def duplicateMixedChannelWorkflow (_ : Unit) : Workflow Unit := do
+  let channel ← Channel.create unitCodec
+  let _ ← Selector.select [
+    .receive channel fun _ => pure (),
+    .send channel () (pure ())
+  ]
+
+private def duplicateMixedChannelRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := duplicateMixedChannelWorkflow
+}
+
+private def duplicateMixedPromiseWorkflow (_ : Unit) : Workflow Unit := do
+  let (future, _) ← Promise.create unitCodec
+  let _ ← Selector.select [
+    .promise future fun _ => pure (),
+    .promise future fun _ => pure ()
+  ]
+
+private def duplicateMixedPromiseRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := duplicateMixedPromiseWorkflow
+}
+
+private def duplicateMixedDefaultWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Selector.select [
+    .otherwise (pure ()),
+    .otherwise (pure ())
+  ]
+
+private def duplicateMixedDefaultRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := duplicateMixedDefaultWorkflow
+}
+
 private def duplicateChannelCloseWorkflow (_ : Unit) : Workflow Unit := do
   let channel ← Channel.create unitCodec
   Channel.close channel
@@ -7060,6 +7231,27 @@ private def testFiberTaskProcessingErrors : IO Unit := do
   | .error (.frontendFailure 3 (.scheduler .emptyJoinRace)) => pure ()
   | .error error => fail s!"empty fiber selector error changed: {repr error}"
   | .ok _ => fail "empty fiber selector did not fail task processing"
+  match Engine.run "payments" emptyMixedSelectorRegistration.frontend firstTask with
+  | .error (.frontendFailure 3 (.scheduler .emptySelector)) => pure ()
+  | .error error => fail s!"empty mixed selector error changed: {repr error}"
+  | .ok _ => fail "empty mixed selector did not fail task processing"
+  match Engine.run "payments" duplicateMixedChannelRegistration.frontend
+      firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.duplicateSelectorChannel _))) => pure ()
+  | .error error => fail s!"duplicate mixed channel error changed: {repr error}"
+  | .ok _ => fail "duplicate mixed channel did not fail task processing"
+  match Engine.run "payments" duplicateMixedPromiseRegistration.frontend
+      firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.duplicateSelectorPromise _))) => pure ()
+  | .error error => fail s!"duplicate mixed Promise error changed: {repr error}"
+  | .ok _ => fail "duplicate mixed Promise did not fail task processing"
+  match Engine.run "payments" duplicateMixedDefaultRegistration.frontend
+      firstTask with
+  | .error (.frontendFailure 3 (.scheduler .multipleSelectorDefaults)) => pure ()
+  | .error error => fail s!"duplicate mixed default error changed: {repr error}"
+  | .ok _ => fail "duplicate mixed default did not fail task processing"
 
 def runTests : IO Unit := do
   testOperationOrdering
@@ -7122,6 +7314,7 @@ def runTests : IO Unit := do
   testTypedContinueAsNewImmediateSearchAttributeUpsert
   testTypedFibers
   testDeterministicPromises
+  testMixedSelector
   testFiberJoinFirst
   testDeterministicMutex
   testDeterministicSemaphore

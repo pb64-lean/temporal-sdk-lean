@@ -78,6 +78,16 @@ inductive FiberExit (Result : Type) where
   | completed (result : Result)
   | failed (failure : Activation.Failure)
 
+/-- One branch in an atomic mixed-resource Workflow selection. -/
+inductive SelectCase (Program Result : Type) where
+  | receive (channelId : ChannelId)
+      (resume : ChannelReceive Result → Program)
+  | promise (promiseId : PromiseId)
+      (resume : FiberExit Result → Program)
+  | send (channelId : ChannelId) (value : Result)
+      (resume : ChannelSendStatus → Program)
+  | default (resume : Program)
+
 /-- Operation families have one global sequence-number namespace. -/
 inductive OperationKind where
   | activity
@@ -242,6 +252,10 @@ inductive Error where
   | emptyChannelSelect
   | duplicateChannelSelectTarget (channelId : ChannelId)
   | channelSelectionInvariant (channelId : ChannelId)
+  | emptySelector
+  | duplicateSelectorPromise (promiseId : PromiseId)
+  | duplicateSelectorChannel (channelId : ChannelId)
+  | multipleSelectorDefaults
   | duplicateChannelClose (channelId : ChannelId)
   | stepLimitExceeded (limit : Nat)
   | driverAbort (abort : DriverAbort)
@@ -342,6 +356,7 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | receiveFirstChannel
       (channelIds : List ChannelId)
       (resume : ChannelId → ChannelReceive Result → Program)
+  | select (cases : List (SelectCase Program Result))
   | closeChannel (channelId : ChannelId) (next : Program)
   | yieldNow (next : Program)
   /-- Atomically transform typed Workflow state and resume with its result. -/
@@ -476,6 +491,7 @@ inductive Step (Program Action Result : Type) where
   | receiveFirstChannel
       (channelIds : List ChannelId)
       (resume : ChannelId → ChannelReceive Result → Program)
+  | select (cases : List (SelectCase Program Result))
   | closeChannel (channelId : ChannelId) (next : Program)
   | yieldNow (next : Program)
   | waitCondition
@@ -580,6 +596,7 @@ def toStateful
       .receiveChannelOrTimer channelId seq resume
   | .receiveFirstChannel channelIds resume =>
       .receiveFirstChannel channelIds resume
+  | .select cases => .select cases
   | .closeChannel channelId next => .closeChannel channelId next
   | .yieldNow next => .yieldNow next
   | .waitCondition predicate retry next =>
@@ -661,6 +678,7 @@ def toStateless :
       .receiveChannelOrTimer channelId seq resume
   | .receiveFirstChannel channelIds resume =>
       .receiveFirstChannel channelIds resume
+  | .select cases => .select cases
   | .closeChannel channelId next => .closeChannel channelId next
   | .yieldNow next => .yieldNow next
   | .modifyState transition =>
@@ -1719,13 +1737,20 @@ private def replacePromise
     if promise.id == replacement.id then replacement else promise
 }
 
-private def removePromiseWaiters
+private def removeSelectWaiters
     (scheduler : Scheduler Program Result) (fiberId : FiberId) :
     Scheduler Program Result := {
   scheduler with
   promises := scheduler.promises.map fun promise => { promise with
     waiters := promise.waiters.filter fun waiter => waiter.fiberId != fiberId
   }
+  channels := scheduler.channels.map fun channel => { channel with
+    senders := channel.senders.filter fun sender => sender.fiberId != fiberId
+    receivers := channel.receivers.filter fun receiver =>
+      receiver.fiberId != fiberId
+  }
+  operationWaiters := scheduler.operationWaiters.filter fun waiter =>
+    waiter.fiberId != fiberId
 }
 
 private def resolvePromise
@@ -1739,7 +1764,7 @@ private def resolvePromise
     promise with outcome := some exit, waiters := []
   }
   let scheduler := promise.waiters.foldl (fun scheduler waiter =>
-    enqueue (removePromiseWaiters scheduler waiter.fiberId) {
+    enqueue (removeSelectWaiters scheduler waiter.fiberId) {
       id := waiter.fiberId
       program := waiter.resume exit
     }) scheduler
@@ -2096,15 +2121,8 @@ private def replaceChannel
 
 private def removeChannelReceivers
     (scheduler : Scheduler Program Result) (fiberId : FiberId) :
-    Scheduler Program Result := {
-  scheduler with
-  channels := scheduler.channels.map fun channel => { channel with
-    receivers := channel.receivers.filter fun receiver =>
-      receiver.fiberId != fiberId
-  }
-  operationWaiters := scheduler.operationWaiters.filter fun waiter =>
-    waiter.fiberId != fiberId
-}
+    Scheduler Program Result :=
+  removeSelectWaiters scheduler fiberId
 
 private def sendChannel
     (scheduler : Scheduler Program Result) (fiber : Fiber Program)
@@ -2178,6 +2196,7 @@ private def receiveChannel
             values := remainingValues ++ [sender.value]
             senders := remainingSenders
           }
+          let scheduler := removeSelectWaiters scheduler sender.fiberId
           pure <| enqueue (enqueue scheduler {
             id := sender.fiberId
             program := sender.resume
@@ -2192,6 +2211,7 @@ private def receiveChannel
           let scheduler := replaceChannel scheduler {
             channel with senders := remaining
           }
+          let scheduler := removeSelectWaiters scheduler sender.fiberId
           pure <| enqueue (enqueue scheduler {
             id := sender.fiberId
             program := sender.resume
@@ -2221,6 +2241,7 @@ private def tryReceiveChannel
             values := remainingValues ++ [sender.value]
             senders := remainingSenders
           }
+          let scheduler := removeSelectWaiters scheduler sender.fiberId
           pure <| enqueue (enqueue scheduler {
             id := sender.fiberId
             program := sender.resume
@@ -2235,6 +2256,7 @@ private def tryReceiveChannel
           let scheduler := replaceChannel scheduler {
             channel with senders := remaining
           }
+          let scheduler := removeSelectWaiters scheduler sender.fiberId
           pure <| enqueue (enqueue scheduler {
             id := sender.fiberId
             program := sender.resume
@@ -2258,7 +2280,7 @@ private def takeReadyChannel
             values := remainingValues ++ [sender.value]
             senders := remainingSenders
           }
-          pure (enqueue scheduler {
+          pure (enqueue (removeSelectWaiters scheduler sender.fiberId) {
             id := sender.fiberId
             program := sender.resume
           }, .value value)
@@ -2269,9 +2291,9 @@ private def takeReadyChannel
   | [] =>
       match channel.senders with
       | sender :: remaining =>
-          pure (enqueue (replaceChannel scheduler {
+          pure (enqueue (removeSelectWaiters (replaceChannel scheduler {
             channel with senders := remaining
-          }) { id := sender.fiberId, program := sender.resume },
+          }) sender.fiberId) { id := sender.fiberId, program := sender.resume },
             .value sender.value)
       | [] =>
           if channel.closed then pure (scheduler, .closed)
@@ -2305,6 +2327,112 @@ private def receiveFirstChannel
           }]
         }) scheduler
 
+private def sendReady (channel : ChannelState Program Result) : Bool :=
+  channel.closed || !channel.receivers.isEmpty ||
+    channel.values.length < channel.capacity
+
+private def selectCaseReady
+    (scheduler : Scheduler Program Result) :
+    SelectCase Program Result → Except Error Bool
+  | .receive channelId _ => do
+      let some channel := channelState? scheduler channelId
+        | throw (.unknownChannel channelId)
+      pure (channelReady channel)
+  | .promise promiseId _ => do
+      let some promise := promiseState? scheduler promiseId
+        | throw (.unknownPromise promiseId)
+      pure promise.outcome.isSome
+  | .send channelId _ _ => do
+      let some channel := channelState? scheduler channelId
+        | throw (.unknownChannel channelId)
+      pure (sendReady channel)
+  | .default _ => pure false
+
+private def validateSelectCases
+    (scheduler : Scheduler Program Result)
+    (cases : List (SelectCase Program Result)) : Except Error Unit := do
+  if cases.isEmpty then throw .emptySelector
+  let mut promiseIds : List PromiseId := []
+  let mut channelIds : List ChannelId := []
+  let mut hasDefault := false
+  for selectCase in cases do
+    match selectCase with
+    | .promise promiseId _ =>
+        if promiseIds.contains promiseId then
+          throw (.duplicateSelectorPromise promiseId)
+        if (promiseState? scheduler promiseId).isNone then
+          throw (.unknownPromise promiseId)
+        promiseIds := promiseIds ++ [promiseId]
+    | .receive channelId _ | .send channelId _ _ =>
+        if channelIds.contains channelId then
+          throw (.duplicateSelectorChannel channelId)
+        if (channelState? scheduler channelId).isNone then
+          throw (.unknownChannel channelId)
+        channelIds := channelIds ++ [channelId]
+    | .default _ =>
+        if hasDefault then throw .multipleSelectorDefaults
+        hasDefault := true
+
+private def runSelectedCase
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program) :
+    SelectCase Program Result → Except Error (Scheduler Program Result)
+  | .receive channelId resume =>
+      receiveChannel scheduler fiber channelId resume
+  | .promise promiseId resume =>
+      waitPromise scheduler fiber promiseId resume
+  | .send channelId value resume =>
+      trySendChannel scheduler fiber channelId value resume
+  | .default resume =>
+      pure <| enqueue scheduler { fiber with program := resume }
+
+private def registerSelectCase
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program) :
+    SelectCase Program Result → Scheduler Program Result
+  | .receive channelId resume =>
+      match channelState? scheduler channelId with
+      | none => scheduler
+      | some channel => replaceChannel scheduler { channel with
+          receivers := channel.receivers ++ [{ fiberId := fiber.id, resume }]
+        }
+  | .promise promiseId resume =>
+      match promiseState? scheduler promiseId with
+      | none => scheduler
+      | some promise => replacePromise scheduler { promise with
+          waiters := promise.waiters ++ [{ fiberId := fiber.id, resume }]
+        }
+  | .send channelId value resume =>
+      match channelState? scheduler channelId with
+      | none => scheduler
+      | some channel => replaceChannel scheduler { channel with
+          senders := channel.senders ++ [{
+            fiberId := fiber.id
+            value
+            resume := resume .sent
+            onClosed := resume .closed
+          }]
+        }
+  | .default _ => scheduler
+
+private def select
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (cases : List (SelectCase Program Result)) :
+    Except Error (Scheduler Program Result) := do
+  validateSelectCases scheduler cases
+  let mut selected : Option (SelectCase Program Result) := none
+  let mut fallback : Option Program := none
+  for selectCase in cases do
+    match selectCase with
+    | .default resume => fallback := some resume
+    | _ =>
+        if selected.isNone && (← selectCaseReady scheduler selectCase) then
+          selected := some selectCase
+  match selected with
+  | some selectCase => runSelectedCase scheduler fiber selectCase
+  | none =>
+      match fallback with
+      | some resume => pure <| enqueue scheduler { fiber with program := resume }
+      | none => pure <| cases.foldl (registerSelectCase · fiber) scheduler
+
 private def closeChannel
     (scheduler : Scheduler Program Result) (channelId : ChannelId) :
     Except Error (Scheduler Program Result) := do
@@ -2322,7 +2450,9 @@ private def closeChannel
       program := receiver.resume .closed
     }) scheduler
   pure <| channel.senders.foldl (fun scheduler sender =>
-    enqueue scheduler { id := sender.fiberId, program := sender.onClosed })
+    enqueue (removeSelectWaiters scheduler sender.fiberId) {
+      id := sender.fiberId, program := sender.onClosed
+    })
     scheduler
 
 /--
@@ -2734,6 +2864,9 @@ private def applyStatefulStep
           pure (scheduler, shared, actions)
   | .receiveFirstChannel channelIds resume => do
       let scheduler ← receiveFirstChannel scheduler fiber channelIds resume
+      pure (scheduler, shared, actions)
+  | .select cases => do
+      let scheduler ← select scheduler fiber cases
       pure (scheduler, shared, actions)
   | .closeChannel channelId next => do
       let scheduler ← closeChannel scheduler channelId

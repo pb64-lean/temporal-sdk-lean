@@ -192,6 +192,8 @@ inductive Program (Shared : Type := Unit) where
       (channelIds : List Scheduler.ChannelId)
       (resume : Scheduler.ChannelId →
         Scheduler.ChannelReceive ResultEnvelope → Program Shared)
+  | select
+      (cases : List (Scheduler.SelectCase (Program Shared) ResultEnvelope))
   | closeChannel (channelId : Scheduler.ChannelId) (next : Program Shared)
   | join
       (fiberId : Scheduler.FiberId)
@@ -435,6 +437,7 @@ def statefulDriver
         .receiveChannelOrTimer channelId seq resume
     | .receiveFirstChannel channelIds resume =>
         .receiveFirstChannel channelIds resume
+    | .select cases => .select cases
     | .closeChannel channelId next => .closeChannel channelId next
     | .join fiberId resume => .join fiberId resume
     | .joinFirst fiberIds resume => .joinFirst fiberIds resume
@@ -1519,6 +1522,82 @@ def receiveFor
                     next (.value value)⟩
 
 end Channel
+
+namespace Selector
+
+/-- One typed branch in a deterministic mixed-resource selection. -/
+inductive Case (Shared Result : Type) where
+  | receive {α : Type} (channel : Channel.Handle α)
+      (run : α → StatefulWorkflow Shared Result)
+  | promise {α : Type} (future : Promise.Future α)
+      (run : Fiber.Exit α → StatefulWorkflow Shared Result)
+  | send {α : Type} (channel : Channel.Handle α) (value : α)
+      (run : StatefulWorkflow Shared Result)
+  | otherwise (run : StatefulWorkflow Shared Result)
+
+private def decodeChannel
+    (handle : Channel.Handle α) (result : Internal.ResultEnvelope)
+    (next : α → Internal.StatefulProgram Shared) :
+    Internal.StatefulProgram Shared :=
+  match result with
+  | .value payloads =>
+      match handle.codec.decode payloads with
+      | .ok value => next value
+      | .error error => .abort (.malformedData
+          s!"channel {handle.id.value}: value is invalid: {repr error}")
+  | .terminal _ => .abort (.nondeterminism
+      s!"channel {handle.id.value} received a root-only terminal value")
+
+private def decodePromise
+    (future : Promise.Future α) (exit : Scheduler.FiberExit Internal.ResultEnvelope)
+    (next : Fiber.Exit α → Internal.StatefulProgram Shared) :
+    Internal.StatefulProgram Shared :=
+  match exit with
+  | .failed failure => next (.failed failure)
+  | .completed (.value payloads) =>
+      match future.codec.decode payloads with
+      | .ok value => next (.completed value)
+      | .error error => .abort (.malformedData
+          s!"promise {future.id.value}: result data is invalid: {repr error}")
+  | .completed (.terminal _) => .abort (.nondeterminism
+      s!"promise {future.id.value} contained a root-only terminal result")
+
+private def compileCase
+    (next : Result → Internal.StatefulProgram Shared) :
+    Case Shared Result →
+      Scheduler.SelectCase (Internal.StatefulProgram Shared)
+        Internal.ResultEnvelope
+  | .receive channel run => .receive channel.id fun result =>
+      match result with
+      | .closed => .fail {
+          «message» := s!"selected drained closed channel {channel.id.value}"
+        }
+      | .value result => decodeChannel channel result fun value =>
+          (run value).run next
+  | .promise future run => .promise future.id fun exit =>
+      decodePromise future exit fun value => (run value).run next
+  | .send channel value run => .send channel.id
+      (.value (channel.codec.encode value)) fun status =>
+        match status with
+        | .sent => run.run next
+        | .closed => .fail {
+            «message» := s!"cannot send on closed channel {channel.id.value}"
+          }
+        | .full => .abort (.nondeterminism
+            s!"selected send on channel {channel.id.value} was not ready")
+  | .otherwise run => .default (run.run next)
+
+/--
+Select exactly one ready branch in list order. Promise, channel receive, and
+channel send cases park atomically when none is ready; `otherwise` runs only
+when no resource case is ready. Losing cases are retired before the selected
+branch runs.
+-/
+def select
+    (cases : List (Case Shared Result)) : StatefulWorkflow Shared Result :=
+  ⟨fun next => .select (cases.map (compileCase next))⟩
+
+end Selector
 
 namespace WorkflowState
 
