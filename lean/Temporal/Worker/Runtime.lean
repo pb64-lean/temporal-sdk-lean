@@ -1143,6 +1143,8 @@ structure Runtime where
   workflowPollerScalingMinimum : Option Nat := none
   /-- Enable server-advised Activity poll scaling from this minimum. -/
   activityPollerScalingMinimum : Option Nat := none
+  /-- Enable server-advised Nexus poll scaling from this minimum. -/
+  nexusPollerScalingMinimum : Option Nat := none
   /-- Number of Nexus long polls and maximum concurrent Nexus handlers. -/
   maxConcurrentNexusPollers : Nat := 1
   /-- Maximum concurrently polled or executing Workflow Tasks. -/
@@ -1186,8 +1188,11 @@ structure Runtime where
     Temporal.Worker.PollerScaling.Controller := none
   private activityPollerScaling : Option
     Temporal.Worker.PollerScaling.Controller := none
+  private nexusPollerScaling : Option
+    Temporal.Worker.PollerScaling.Controller := none
   private workflowPollerScalingIndex : Nat := 0
   private activityPollerScalingIndex : Nat := 0
+  private nexusPollerScalingIndex : Nat := 0
   private activityRateLimiter : Option
     Temporal.Worker.ActivityRateLimiter.Limiter := none
 
@@ -1220,7 +1225,8 @@ def Runtime.ofConnection
     (workflowPollerScalingMinimum : Option Nat := none)
     (activityPollerScalingMinimum : Option Nat := none)
     (taskQueueActivitiesPerSecond : Option Float := none)
-    (workerActivitiesPerSecond : Option Float := none) : Runtime := {
+    (workerActivitiesPerSecond : Option Float := none)
+    (nexusPollerScalingMinimum : Option Nat := none) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -1239,6 +1245,7 @@ def Runtime.ofConnection
   workerActivitiesPerSecond
   workflowPollerScalingMinimum
   activityPollerScalingMinimum
+  nexusPollerScalingMinimum
   maxConcurrentNexusPollers
   maxConcurrentWorkflowTasks
   defaultActivityHeartbeatThrottleMilliseconds
@@ -1276,7 +1283,8 @@ def Runtime.createForTest
     (workflowPollerScalingMinimum : Option Nat := none)
     (activityPollerScalingMinimum : Option Nat := none)
     (taskQueueActivitiesPerSecond : Option Float := none)
-    (workerActivitiesPerSecond : Option Float := none) : Runtime := {
+    (workerActivitiesPerSecond : Option Float := none)
+    (nexusPollerScalingMinimum : Option Nat := none) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -1298,6 +1306,7 @@ def Runtime.createForTest
   workerActivitiesPerSecond
   workflowPollerScalingMinimum
   activityPollerScalingMinimum
+  nexusPollerScalingMinimum
   maxConcurrentNexusPollers
   maxConcurrentWorkflowTasks
   defaultActivityHeartbeatThrottleMilliseconds
@@ -1371,13 +1380,17 @@ private def Runtime.ensurePollerScalingControllers
     (normalWorkflowPollerCount runtime)
   let activity ← createScalingController runtime.activityPollerScalingMinimum
     runtime.maxConcurrentActivityPollers
-  match workflow, activity with
-  | .ok workflow, .ok activity => pure (.ok {
+  let nexus ← createScalingController runtime.nexusPollerScalingMinimum
+    runtime.maxConcurrentNexusPollers
+  match workflow, activity, nexus with
+  | .ok workflow, .ok activity, .ok nexus => pure (.ok {
       runtime with
       workflowPollerScaling := workflow
       activityPollerScaling := activity
+      nexusPollerScaling := nexus
     })
-  | .error error, _ | _, .error error => pure (.error error)
+  | .error error, _, _ | _, .error error, _ | _, _, .error error =>
+      pure (.error error)
 
 private def ensureRouter
     (enabled : Bool) (maximum : Nat)
@@ -4731,6 +4744,11 @@ private partial def nexusLoop
     readiness.resolve (.error (.localFailure .nexusPoll
       "Temporal Nexus poller stopped before its first poll"))
     return .ok ()
+  if let some scaling := runtime.nexusPollerScaling then
+    if !(← scaling.active runtime.nexusPollerScalingIndex) then
+      readiness.resolve (.ok ())
+      IO.sleep 10
+      return ← nexusLoop runtime signals readiness localDeadlineStreak
   let reservation ← match ← reservePollerGroup
       "Temporal Nexus poll" runtime.nexusPollerGroups with
     | .ok reservation => pure reservation
@@ -4776,12 +4794,15 @@ private partial def nexusLoop
       | .error error => return .error error
       | .ok () => return ← nexusLoop runtime signals readiness .clear
   | .ok (some task) =>
+      if let some scaling := runtime.nexusPollerScaling then
+        if let some decision := task.poller_scaling_decision then
+          discard <| scaling.apply decision
       let update := nexusPollerGroupUpdate? task
       match ← settlePollerGroup "Temporal Nexus poll" reservation update with
       | .error error => return .error error
       | .ok () => pure ()
       if task.task_token.isEmpty then
-        if update.isSome then
+        if update.isSome || task.poller_scaling_decision.isSome then
           return ← nexusLoop runtime signals readiness .clear
         else
           return .error (.localFailure .nexusPoll
@@ -5015,7 +5036,9 @@ private def spawnNexusPollers
                   pure (Except.error (.localFailure .supervisor
                     s!"Temporal Nexus poller {index + 1} start observation failed"))
                 match observed with
-                | .ok () => nexusLoop runtime signals readiness
+                | .ok () =>
+                    nexusLoop ({ runtime with nexusPollerScalingIndex := index })
+                      signals readiness
                 | .error error =>
                     readiness.resolve (.error error)
                     pure (.error error)))))

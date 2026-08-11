@@ -9,6 +9,10 @@ private def expect (condition : Bool) (detail : String) : IO Unit :=
 private def cancelled : Temporal.WorkerClient.Error :=
   .transport (.rpc (Grpc.Status.error .cancelled "poll cancelled"))
 
+private def awaitSignal (signal : IO.Promise (Option Unit)) : IO Unit := do
+  let some (some ()) ← IO.wait signal.result?
+    | fail "Nexus runtime signal was dropped"
+
 private def baseService
     (pollNexus : Temporal.Cancellation →
       Temporal.WorkerClient.PollNexusRequest →
@@ -141,7 +145,7 @@ private def testRuntimeDispatchAndSettlement : IO Unit := do
   let failureRequest := failedRequests[0]!
   expect (failureRequest.task_token == ByteArray.mk #[5, 0, 6] &&
       failureRequest.poller_group_id == "nexus-group")
-    "Nexus failure changed its task ownership fence"
+      "Nexus failure changed its task ownership fence"
   let some failure := failureRequest.failure
     | fail "Nexus failure omitted canonical Failure"
   match failure.failure_info with
@@ -159,8 +163,47 @@ private def testRuntimeDispatchAndSettlement : IO Unit := do
       request.worker_instance_key == "worker-1")
     "Nexus runtime poll envelope changed"
 
+private def testServerAdvisedNexusPollerScaling : IO Unit := do
+  let blocked ← IO.mkRef (0 : Nat)
+  let scaled : IO.Promise (Option Unit) ← IO.Promise.new
+  let calls ← IO.mkRef (0 : Nat)
+  let poll := fun cancellation _ => do
+    let call ← calls.modifyGet fun current => (current, current + 1)
+    if call == 0 then
+      pure (.ok (some {
+        poller_scaling_decision := some {
+          poll_request_delta_suggestion := 2
+        }
+      }))
+    else
+      let active ← blocked.modifyGet fun current =>
+        let next := current + 1
+        (next, next)
+      if active == 3 then scaled.resolve (some ())
+      Temporal.Cancellation.wait cancellation
+      blocked.modify (· - 1)
+      pure (.error cancelled)
+  let runtime := Temporal.Worker.Runtime.Runtime.createForTest
+    (baseService poll) "default" "nexus-queue" "worker-1"
+    (Temporal.Worker.Runtime.Handlers.ofNexusRegistry
+      Temporal.Worker.Nexus.Registry.empty)
+    (maxConcurrentNexusPollers := 3)
+    (nexusPollerScalingMinimum := some 1)
+  let owner ← match ← runtime.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"Nexus scaling runtime failed to start: {repr error}"
+  awaitSignal scaled
+  expect ((← blocked.get) == 3)
+    "server advice did not activate all bounded Nexus pollers"
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"Nexus scaling runtime failed to close: {repr error}"
+  expect ((← blocked.get) == 0)
+    "scaled Nexus pollers were not joined on shutdown"
+
 def main : IO Unit := do
   testRuntimeDispatchAndSettlement
+  testServerAdvisedNexusPollerScaling
   IO.println "nexus runtime tests passed"
 
 end Temporal.Test.NexusRuntime

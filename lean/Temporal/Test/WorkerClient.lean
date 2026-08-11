@@ -744,6 +744,18 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
         "worker client fabricated an activity type"
   | _ => fail "token-bearing activity response was discarded"
 
+  h.nexusResponse.set {
+    poller_scaling_decision := some { poll_request_delta_suggestion := 2 }
+  }
+  match ← pollNexusTask client (← Temporal.Cancellation.create)
+      nexusPollRequest with
+  | .ok (some response) =>
+      expect (response.task_token.isEmpty &&
+          response.poller_scaling_decision.map
+            (·.poll_request_delta_suggestion) == some 2)
+        "Nexus poll discarded its scaling-only response"
+  | _ => fail "Nexus poll discarded a scaling-only response"
+
 private def testProtocolFieldNumbersAndPeerStatus : IO Unit := do
   let encoded ← match
       _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest.encode {

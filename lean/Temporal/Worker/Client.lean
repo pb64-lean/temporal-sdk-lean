@@ -285,9 +285,9 @@ def pollWorkflowTask
       (some pollDeadline) (some cancellation) request with
     | .ok response => pure response
     | .error error => return .error error
-  if response.task_token.isEmpty && response.poller_groups_info.isNone &&
-      response.poller_group_infos.isEmpty &&
-      response.poller_scaling_decision.isNone then
+  if response.task_token.isEmpty && response.poller_scaling_decision.isNone &&
+      response.poller_groups_info.isNone &&
+      response.poller_group_infos.isEmpty then
     pure (.ok none)
   else
     pure (.ok (some response))
@@ -304,9 +304,9 @@ def pollActivityTask
       (some pollDeadline) (some cancellation) request with
     | .ok response => pure response
     | .error error => return .error error
-  if response.task_token.isEmpty && response.poller_groups_info.isNone &&
-      response.poller_group_infos.isEmpty &&
-      response.poller_scaling_decision.isNone then
+  if response.task_token.isEmpty && response.poller_scaling_decision.isNone &&
+      response.poller_groups_info.isNone &&
+      response.poller_group_infos.isEmpty then
     pure (.ok none)
   else
     pure (.ok (some response))
@@ -324,7 +324,8 @@ def pollNexusTask
       (some pollDeadline) (some cancellation) request with
     | .ok response => pure response
     | .error error => return .error error
-  if response.task_token.isEmpty && response.poller_groups_info.isNone &&
+  if response.task_token.isEmpty && response.poller_scaling_decision.isNone &&
+      response.poller_groups_info.isNone &&
       response.poller_group_infos.isEmpty && response.poller_group_id.isEmpty then
     pure (.ok none)
   else
