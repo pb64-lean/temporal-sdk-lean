@@ -5957,6 +5957,36 @@ private def readyPromiseTieWorkflow (_ : Unit) : Workflow String := do
   let loser ← Promise.awaitOrFail right
   pure s!"{selected}:{loser}"
 
+private def selectedAnyPromiseWorkflow (_ : Unit) : Workflow String := do
+  let (first, firstResolver) ← Promise.create stringCodec
+  let (second, secondResolver) ← Promise.create stringCodec
+  let (third, thirdResolver) ← Promise.create stringCodec
+  let selector ← Fiber.spawn stringCodec do
+    let selected ← Promise.awaitAny [first, second, third]
+    match selected.index, selected.exit with
+    | 1, .completed value => pure value
+    | _, _ => Workflow.failMessage "Promise.awaitAny selected the wrong future"
+  Workflow.yieldNow
+  Promise.resolve secondResolver "second"
+  let selected ← Fiber.joinOrFail selector
+  Promise.resolve firstResolver "first"
+  Promise.resolve thirdResolver "third"
+  let firstValue ← Promise.awaitOrFail first
+  let thirdValue ← Promise.awaitOrFail third
+  pure s!"{selected}:{firstValue}:{thirdValue}"
+
+private def readyAnyPromiseTieWorkflow (_ : Unit) : Workflow String := do
+  let (first, firstResolver) ← Promise.create stringCodec
+  let (second, secondResolver) ← Promise.create stringCodec
+  let (third, thirdResolver) ← Promise.create stringCodec
+  Promise.resolve thirdResolver "third"
+  Promise.resolve secondResolver "second"
+  Promise.resolve firstResolver "first"
+  let selected ← Promise.awaitAny [first, second, third]
+  match selected.index, selected.exit with
+  | 0, .completed value => pure value
+  | _, _ => Workflow.failMessage "Promise.awaitAny ready tie ignored list order"
+
 private def reusablePromiseRegistration : Registered Unit String := {
   inputCodec := unitCodec
   resultCodec := stringCodec
@@ -5981,6 +6011,18 @@ private def readyPromiseTieRegistration : Registered Unit String := {
   workflow := readyPromiseTieWorkflow
 }
 
+private def selectedAnyPromiseRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := selectedAnyPromiseWorkflow
+}
+
+private def readyAnyPromiseTieRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := readyAnyPromiseTieWorkflow
+}
+
 private def completedFiberTieWorkflow (_ : Unit) : Workflow String := do
   let right ← Fiber.spawn stringCodec (pure "right")
   let left ← Fiber.spawn stringCodec (pure "left")
@@ -6002,6 +6044,29 @@ private def failedFirstFiberWorkflow (_ : Unit) : Workflow String := do
     | _ => Workflow.failMessage "Fiber.joinFirst lost the winning failure"
   let loser ← Fiber.joinOrFail right
   pure s!"{selected}:{loser}"
+
+private def joinedAnyFiberWorkflow : StatefulWorkflow Bool String := do
+  let first ← Fiber.spawn stringCodec do
+    WorkflowState.await id
+    pure "first"
+  let second ← Fiber.spawn stringCodec do
+    WorkflowState.await id
+    pure "second"
+  let third ← Fiber.spawn stringCodec (pure "third")
+  let selected ← Fiber.joinAny [first, second, third]
+  let winner ← match selected.index, selected.exit with
+    | 2, .completed value => pure value
+    | _, _ => Workflow.failMessage "Fiber.joinAny selected the wrong child"
+  WorkflowState.set true
+  let firstValue ← Fiber.joinOrFail first
+  let secondValue ← Fiber.joinOrFail second
+  pure s!"{winner}:{firstValue}:{secondValue}"
+
+private def joinedAnyFiberRegistration : StatefulRegistered Unit Bool String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fun _ => { state := false, workflow := joinedAnyFiberWorkflow }
+}
 
 private def firstCompletedFiberRegistration : StatefulRegistered Unit Bool String := {
   inputCodec := unitCodec
@@ -6045,6 +6110,10 @@ private def testDeterministicPromises : IO Unit := do
     "right:left" selectedPromiseRegistration
   expectCompletedString "ready Promise selection tie"
     "left:right" readyPromiseTieRegistration
+  expectCompletedString "parked Promise list selection"
+    "second:first:third" selectedAnyPromiseRegistration
+  expectCompletedString "ready Promise list selection tie"
+    "first" readyAnyPromiseTieRegistration
 
 private def testFiberJoinFirst : IO Unit := do
   let first ← getOk "Fiber.joinFirst completion race" <|
@@ -6066,6 +6135,20 @@ private def testFiberJoinFirst : IO Unit := do
     completedFiberTieRegistration
   expectCompletedString "Fiber.joinFirst failure race"
     "selected child failure:right" failedFirstFiberRegistration
+  let selected ← getOk "Fiber.joinAny completion race" <|
+    Engine.run "payments" joinedAnyFiberRegistration.frontend firstTask
+  let some terminal := selected.completion.intents.back?
+    | fail "Fiber.joinAny completion race omitted root completion"
+  match terminal with
+  | .completeWorkflow attributes =>
+      let some payloads := attributes.result
+        | fail "Fiber.joinAny completion race omitted its result"
+      match stringCodec.decode payloads with
+      | .ok value =>
+          expect (value == "third:first:second")
+            s!"Fiber.joinAny completion race returned {value}"
+      | .error error => fail s!"Fiber.joinAny result was invalid: {repr error}"
+  | _ => fail "Fiber.joinAny selected the wrong root terminal"
 
 private def mutexOrderWorkflow : StatefulWorkflowStart (List String) String := {
   state := []
@@ -6361,6 +6444,36 @@ private def selectedBufferedChannelWorkflow (_ : Unit) : Workflow String := do
   | .left value => pure s!"{value}:{loser}"
   | .right _ => Workflow.failMessage "channel tie ignored left argument order"
 
+private def selectedAnyChannelWorkflow (_ : Unit) : Workflow String := do
+  let first ← Channel.create stringCodec
+  let second ← Channel.create stringCodec
+  let third ← Channel.create stringCodec
+  let sender ← Fiber.spawn unitCodec do
+    Workflow.yieldNow
+    Channel.send second "second"
+  let selected ← Channel.receiveAny [first, second, third]
+  let _ ← Fiber.joinOrFail sender
+  let firstSender ← Fiber.spawn unitCodec (Channel.send first "first")
+  let thirdSender ← Fiber.spawn unitCodec (Channel.send third "third")
+  let firstValue ← Channel.receive first
+  let thirdValue ← Channel.receive third
+  let _ ← Fiber.joinOrFail firstSender
+  let _ ← Fiber.joinOrFail thirdSender
+  if selected.index == 1 then
+    pure s!"{selected.value}:{firstValue}:{thirdValue}"
+  else Workflow.failMessage "Channel.receiveAny selected the wrong channel"
+
+private def readyAnyChannelTieWorkflow (_ : Unit) : Workflow String := do
+  let first ← Channel.create stringCodec 1
+  let second ← Channel.create stringCodec 1
+  let third ← Channel.create stringCodec 1
+  Channel.send third "third"
+  Channel.send second "second"
+  Channel.send first "first"
+  let selected ← Channel.receiveAny [first, second, third]
+  if selected.index == 0 then pure selected.value
+  else Workflow.failMessage "Channel.receiveAny ready tie ignored list order"
+
 private def selectedRendezvousChannelRegistration : Registered Unit String := {
   inputCodec := unitCodec
   resultCodec := stringCodec
@@ -6373,11 +6486,27 @@ private def selectedBufferedChannelRegistration : Registered Unit String := {
   workflow := selectedBufferedChannelWorkflow
 }
 
+private def selectedAnyChannelRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := selectedAnyChannelWorkflow
+}
+
+private def readyAnyChannelTieRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := readyAnyChannelTieWorkflow
+}
+
 private def testChannelReceiveFirst : IO Unit := do
   expectCompletedString "parked channel selection" "right:left"
     selectedRendezvousChannelRegistration
   expectCompletedString "ready channel selection tie" "left:right"
     selectedBufferedChannelRegistration
+  expectCompletedString "parked channel list selection" "second:first:third"
+    selectedAnyChannelRegistration
+  expectCompletedString "ready channel list selection tie" "first"
+    readyAnyChannelTieRegistration
 
 private def closedBufferedChannelWorkflow (_ : Unit) : Workflow String := do
   let channel ← Channel.create stringCodec 2
@@ -6786,6 +6915,24 @@ private def duplicatePromiseSelectRegistration : Registered Unit Unit := {
   workflow := duplicatePromiseSelectWorkflow
 }
 
+private def emptyPromiseSelectWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Promise.awaitAny ([] : List (Promise.Future Unit))
+
+private def emptyPromiseSelectRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := emptyPromiseSelectWorkflow
+}
+
+private def emptyFiberSelectWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Fiber.joinAny ([] : List (Fiber.Handle Unit))
+
+private def emptyFiberSelectRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := emptyFiberSelectWorkflow
+}
+
 private def duplicateChannelSelectWorkflow (_ : Unit) : Workflow Unit := do
   let channel ← Channel.create unitCodec
   let _ ← Channel.receiveFirst channel channel
@@ -6794,6 +6941,15 @@ private def duplicateChannelSelectRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
   workflow := duplicateChannelSelectWorkflow
+}
+
+private def emptyChannelSelectWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← Channel.receiveAny ([] : List (Channel.Handle Unit))
+
+private def emptyChannelSelectRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := emptyChannelSelectWorkflow
 }
 
 private def duplicateChannelCloseWorkflow (_ : Unit) : Workflow Unit := do
@@ -6856,6 +7012,10 @@ private def testFiberTaskProcessingErrors : IO Unit := do
       (.scheduler (.duplicateChannelSelectTarget _))) => pure ()
   | .error error => fail s!"duplicate channel selector error changed: {repr error}"
   | .ok _ => fail "duplicate channel selector did not fail task processing"
+  match Engine.run "payments" emptyChannelSelectRegistration.frontend firstTask with
+  | .error (.frontendFailure 3 (.scheduler .emptyChannelSelect)) => pure ()
+  | .error error => fail s!"empty channel selector error changed: {repr error}"
+  | .ok _ => fail "empty channel selector did not fail task processing"
   match Engine.run "payments" duplicateChannelCloseRegistration.frontend
       firstTask with
   | .error (.frontendFailure 3
@@ -6892,6 +7052,14 @@ private def testFiberTaskProcessingErrors : IO Unit := do
       (.scheduler (.duplicatePromiseSelectTarget _))) => pure ()
   | .error error => fail s!"duplicate Promise selector error changed: {repr error}"
   | .ok _ => fail "duplicate Promise selector did not fail task processing"
+  match Engine.run "payments" emptyPromiseSelectRegistration.frontend firstTask with
+  | .error (.frontendFailure 3 (.scheduler .emptyPromiseSelect)) => pure ()
+  | .error error => fail s!"empty Promise selector error changed: {repr error}"
+  | .ok _ => fail "empty Promise selector did not fail task processing"
+  match Engine.run "payments" emptyFiberSelectRegistration.frontend firstTask with
+  | .error (.frontendFailure 3 (.scheduler .emptyJoinRace)) => pure ()
+  | .error error => fail s!"empty fiber selector error changed: {repr error}"
+  | .ok _ => fail "empty fiber selector did not fail task processing"
 
 def runTests : IO Unit := do
   testOperationOrdering

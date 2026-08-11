@@ -329,11 +329,13 @@ joins, and a two-fiber first-completion selector. Selection is stable when both
 children are already complete, application failures remain values, and the
 unselected child is neither canceled nor consumed.
 Fiber readiness can be inspected without consuming its eventual typed result
-and remains observable after a join.
+and remains observable after a join. Ordered homogeneous-list joins report the
+winning index, preserve list-order ties, and leave every loser joinable.
 Reusable deterministic promises separate read and settlement authority,
 support any number of current or future readers, preserve application failures
 as values, and reject a second resolution. Pairwise first-ready selection is
-stable by argument order and does not consume the unselected future.
+stable by argument order and does not consume the unselected future. Ordered
+homogeneous-list selection reports the winning index with the same semantics.
 Workflow-safe mutexes are scheduler state rather than host synchronization:
 they use deterministic FIFO handoff, support nonblocking acquisition, reject
 reentrant or non-owner misuse, expose replay-stable ownership state, and
@@ -351,6 +353,8 @@ send/receive probes. Their observable length includes buffered values and
 blocked sends. No host queue or thread synchronization participates.
 Pairwise typed receive selection parks one fiber on two channels, retires the
 losing registration, and resolves already-readable ties by argument order.
+Ordered homogeneous-list receive selection applies the same rule to any
+nonempty list and reports which channel supplied the consumed value.
 Deterministic channel closure drains existing buffered values before publishing
 closed status, wakes every parked receiver, and turns blocked or future sends
 into ordinary fiber failures rather than scheduler leaks.

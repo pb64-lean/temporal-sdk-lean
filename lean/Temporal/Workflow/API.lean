@@ -889,6 +889,11 @@ inductive First (left : Type) (right : Type) where
   | left (exit : Exit left)
   | right (exit : Exit right)
 
+/-- The indexed result of joining an ordered homogeneous fiber list. -/
+structure Selected (α : Type) where
+  index : Nat
+  exit : Exit α
+
 /-- Spawn a child workflow and enqueue it deterministically. -/
 def spawn
     (codec : Payloads.Codec α) (child : StatefulWorkflow Shared α) :
@@ -958,6 +963,35 @@ def joinFirst
             | .error error => malformedResult right.id error
         | .completed (.terminal _) => invalidTerminalResult right.id⟩
 
+private def findSelected?
+    (handles : List (Handle α)) (selected : Scheduler.FiberId)
+    (index : Nat := 0) : Option (Nat × Handle α) :=
+  match handles with
+  | [] => none
+  | handle :: remaining =>
+      if handle.id == selected then some (index, handle)
+      else findSelected? remaining selected (index + 1)
+
+/--
+Join the first completed fiber in an ordered homogeneous list. Ready ties use
+list order, and every unselected handle remains independently joinable. An
+empty list or duplicate handle is deterministic scheduler misuse.
+-/
+def joinAny
+    (handles : List (Handle α)) : StatefulWorkflow Shared (Selected α) :=
+  ⟨fun next => .joinFirst (handles.map (·.id)) fun selected exit =>
+    match findSelected? handles selected with
+    | none => .abort (.nondeterminism
+        s!"fiber selector returned unknown fiber {selected.value}")
+    | some (index, handle) =>
+        match exit with
+        | .failed failure => next { index, exit := .failed failure }
+        | .completed (.value payloads) =>
+            match handle.codec.decode payloads with
+            | .ok value => next { index, exit := .completed value }
+            | .error error => malformedResult handle.id error
+        | .completed (.terminal _) => invalidTerminalResult handle.id⟩
+
 end Fiber
 
 namespace Promise
@@ -977,6 +1011,11 @@ structure Resolver (α : Type) where
 inductive First (left right : Type) where
   | left (exit : Fiber.Exit left)
   | right (exit : Fiber.Exit right)
+
+/-- The indexed result of selecting from an ordered homogeneous future list. -/
+structure Selected (α : Type) where
+  index : Nat
+  exit : Fiber.Exit α
 
 /-- Allocate one unresolved future and its resolver atomically. -/
 def create
@@ -1051,6 +1090,36 @@ def awaitFirst
           | .error error => malformedResult right.id error
       | .completed (.terminal _) => .abort (.nondeterminism
           s!"promise {right.id.value} contained a root-only terminal result")⟩
+
+private def findSelected?
+    (futures : List (Future α)) (selected : Scheduler.PromiseId)
+    (index : Nat := 0) : Option (Nat × Future α) :=
+  match futures with
+  | [] => none
+  | future :: remaining =>
+      if future.id == selected then some (index, future)
+      else findSelected? remaining selected (index + 1)
+
+/--
+Wait for the first future in an ordered homogeneous list. Ready ties use list
+order, and every unselected future remains independently awaitable. An empty
+list or duplicate future is deterministic scheduler misuse.
+-/
+def awaitAny
+    (futures : List (Future α)) : StatefulWorkflow Shared (Selected α) :=
+  ⟨fun next => .waitFirstPromise (futures.map (·.id)) fun selected exit =>
+    match findSelected? futures selected with
+    | none => .abort (.nondeterminism
+        s!"promise selector returned unknown promise {selected.value}")
+    | some (index, future) =>
+        match exit with
+        | .failed failure => next { index, exit := .failed failure }
+        | .completed (.value payloads) =>
+            match future.codec.decode payloads with
+            | .ok value => next { index, exit := .completed value }
+            | .error error => malformedResult future.id error
+        | .completed (.terminal _) => .abort (.nondeterminism
+            s!"promise {future.id.value} contained a root-only terminal result")⟩
 
 end Promise
 
@@ -1200,6 +1269,11 @@ inductive First (left right : Type) where
   | left (value : left)
   | right (value : right)
 
+/-- The indexed value selected from an ordered homogeneous channel list. -/
+structure Selected (α : Type) where
+  index : Nat
+  value : α
+
 abbrev SendStatus := Scheduler.ChannelSendStatus
 
 inductive Poll (α : Type) where
@@ -1303,6 +1377,33 @@ def receiveFirst
           decode left result fun value => next (.left value)
         else
           decode right result fun value => next (.right value)⟩
+
+private def findSelected?
+    (handles : List (Handle α)) (selected : Scheduler.ChannelId)
+    (index : Nat := 0) : Option (Nat × Handle α) :=
+  match handles with
+  | [] => none
+  | handle :: remaining =>
+      if handle.id == selected then some (index, handle)
+      else findSelected? remaining selected (index + 1)
+
+/--
+Receive from the first readable channel in an ordered homogeneous list. Ready
+ties use list order and only the selected channel is consumed. An empty list or
+duplicate channel is deterministic scheduler misuse.
+-/
+def receiveAny
+    (handles : List (Handle α)) : StatefulWorkflow Shared (Selected α) :=
+  ⟨fun next => .receiveFirstChannel (handles.map (·.id)) fun selected result =>
+    match findSelected? handles selected with
+    | none => .abort (.nondeterminism
+        s!"channel selector returned unknown channel {selected.value}")
+    | some (index, handle) =>
+        match result with
+        | .closed => .fail {
+            «message» := s!"selected drained closed channel {selected.value}"
+          }
+        | .value result => decode handle result fun value => next { index, value }⟩
 
 /-- Close the channel, waking blocked receivers and rejecting blocked senders. -/
 def close (handle : Handle α) : StatefulWorkflow Shared Unit :=

@@ -430,11 +430,15 @@ when both are already complete, preserves failures as typed exit values, and
 leaves the unselected handle independently joinable.
 `Fiber.isFinished` probes readiness without consuming either a successful or
 failed result and remains true after the handle is joined.
+`Fiber.joinAny` extends stable first-completion selection to ordered
+homogeneous handle lists, reports the winning index, and leaves every loser
+joinable.
 Typed deterministic `Promise` values separate reusable `Future` readers from
 an exactly-once `Resolver`; settlement wakes every parked reader and remains
 available to later readiness checks and awaits. `Promise.awaitFirst` selects
 between heterogeneous futures, uses left-argument order for ready ties, and
-leaves the unselected future reusable.
+leaves the unselected future reusable. `Promise.awaitAny` extends the same
+contract to an ordered homogeneous list and reports the winning index.
 Scheduler-owned `Mutex` values provide Workflow-safe mutual exclusion without
 host threads or locks. Acquisitions queue FIFO, `tryLock` never parks, misuse
 fails deterministic task processing, `isLocked` observes current ownership,
@@ -457,6 +461,8 @@ blocked sends. Malformed values fail task processing.
 `Channel.receiveFirst` waits on two heterogeneous channels, removes the losing
 registration when one becomes readable, and uses left argument order when both
 are already ready without consuming the loser.
+`Channel.receiveAny` applies the same stable rule to an ordered homogeneous
+list, reports the winning index, and consumes only the selected channel.
 Closing a channel preserves and drains buffered values, wakes parked receivers
 with an explicit closed result, and resumes blocked senders with a joinable
 application failure. Close-aware `poll`, `receiveOrClosed`, and `trySendStatus`
