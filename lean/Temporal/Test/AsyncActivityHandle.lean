@@ -23,6 +23,10 @@ private structure Captured where
   completions : Array Temporal.WorkflowClient.CompleteActivityByIdRequest := #[]
   failures : Array Temporal.WorkflowClient.FailActivityByIdRequest := #[]
   cancellations : Array Temporal.WorkflowClient.CancelActivityByIdRequest := #[]
+  tokenHeartbeats : Array Temporal.WorkflowClient.HeartbeatActivityRequest := #[]
+  tokenCompletions : Array Temporal.WorkflowClient.CompleteActivityRequest := #[]
+  tokenFailures : Array Temporal.WorkflowClient.FailActivityRequest := #[]
+  tokenCancellations : Array Temporal.WorkflowClient.CancelActivityRequest := #[]
   cancellationCapabilities : Array Temporal.Cancellation := #[]
 
 private def baseService : Temporal.WorkflowClient.Service := {
@@ -59,6 +63,30 @@ private def service (captured : IO.Ref Captured) : Temporal.WorkflowClient.Servi
   cancelActivityById := fun cancellation request => do
     captured.modify fun state => { state with
       cancellations := state.cancellations.push request
+      cancellationCapabilities := state.cancellationCapabilities.push cancellation
+    }
+    pure (.ok ())
+  heartbeatActivity := fun cancellation request => do
+    captured.modify fun state => { state with
+      tokenHeartbeats := state.tokenHeartbeats.push request
+      cancellationCapabilities := state.cancellationCapabilities.push cancellation
+    }
+    pure (.ok { activity_reset := true })
+  completeActivity := fun cancellation request => do
+    captured.modify fun state => { state with
+      tokenCompletions := state.tokenCompletions.push request
+      cancellationCapabilities := state.cancellationCapabilities.push cancellation
+    }
+    pure (.ok ())
+  failActivity := fun cancellation request => do
+    captured.modify fun state => { state with
+      tokenFailures := state.tokenFailures.push request
+      cancellationCapabilities := state.cancellationCapabilities.push cancellation
+    }
+    pure (.ok { failures := #[{ «message» := "token validation" }] })
+  cancelActivity := fun cancellation request => do
+    captured.modify fun state => { state with
+      tokenCancellations := state.tokenCancellations.push request
       cancellationCapabilities := state.cancellationCapabilities.push cancellation
     }
     pure (.ok ())
@@ -147,6 +175,73 @@ private def testTypedHandle : IO Unit := do
       | .error _ => false)
     "typed cancellation details changed"
 
+private def testTaskTokenHandle : IO Unit := do
+  let captured ← IO.mkRef {}
+  let client ← match Temporal.Client.Client.ofService (service captured) {
+      temporalNamespace := "default"
+      defaultTaskQueue := "queue"
+      identity := "client-1"
+    } { next := pure "request-id" } with
+    | .ok client => pure client
+    | .error error => fail s!"could not create Client: {repr error}"
+  let token := "opaque-task-token".toUTF8
+  let handle ← match client.asyncActivityHandleForTaskToken token "workflow-1" with
+    | .ok handle => pure handle
+    | .error error => fail s!"could not create token Activity handle: {repr error}"
+  let cancellation ← Temporal.Cancellation.create
+  let converter := Temporal.PayloadCodec.DataConverter.ofCodec stringCodec
+  let status ← match ← handle.heartbeat cancellation converter "progress" with
+    | .ok status => pure status
+    | .error error => fail s!"token heartbeat failed: {repr error}"
+  expect (status == {
+      cancelRequested := false
+      activityPaused := false
+      activityReset := true
+    }) "token heartbeat control flags changed"
+  match ← handle.complete cancellation converter "result" with
+  | .ok () => pure ()
+  | .error error => fail s!"token completion failed: {repr error}"
+  let failure ← match Temporal.Failure.application "boom" "TokenFailure" with
+    | .ok failure => pure failure
+    | .error error => fail s!"could not construct token failure: {repr error}"
+  let serverFailures ← match ← handle.fail cancellation failure with
+    | .ok failures => pure failures
+    | .error error => fail s!"token failure settlement failed: {repr error}"
+  expect (serverFailures.size == 1 &&
+      serverFailures[0]!.«message» == "token validation")
+    "token settlement discarded server validation failures"
+  match ← handle.reportCancellation cancellation converter "canceled" with
+  | .ok () => pure ()
+  | .error error => fail s!"token cancellation report failed: {repr error}"
+  let requests ← captured.get
+  expect (requests.tokenHeartbeats.size == 1 &&
+      requests.tokenCompletions.size == 1 && requests.tokenFailures.size == 1 &&
+      requests.tokenCancellations.size == 1)
+    "task-token handle issued the wrong RPC counts"
+  let exact (observedToken : ByteArray) (namespaceValue identity resourceId : String) :=
+    observedToken == token && namespaceValue == "default" &&
+      identity == "client-1" && resourceId == "workflow-1"
+  expect (requests.tokenHeartbeats.all fun request => exact request.task_token
+      request.«namespace» request.identity request.resource_id)
+    "token heartbeat changed opaque routing"
+  expect (requests.tokenCompletions.all fun request => exact request.task_token
+      request.«namespace» request.identity request.resource_id)
+    "token completion changed opaque routing"
+  expect (requests.tokenFailures.all fun request => exact request.task_token
+      request.«namespace» request.identity request.resource_id)
+    "token failure changed opaque routing"
+  expect (requests.tokenCancellations.all fun request => exact request.task_token
+      request.«namespace» request.identity request.resource_id)
+    "token cancellation changed opaque routing"
+  expect (requests.tokenCompletions[0]!.deployment_options.isNone)
+    "Client-side completion fabricated Worker deployment ownership"
+  expect (requests.cancellationCapabilities.size == 4)
+    "task-token handle lost caller cancellation"
+  Temporal.Cancellation.cancel cancellation
+  for observed in requests.cancellationCapabilities do
+    expect (← observed.isCancelled)
+      "task-token handle substituted caller cancellation"
+
 private structure RawCall where
   method : Grpc.MethodName
   bytes : ByteArray
@@ -171,6 +266,16 @@ private def testLowLevelRouting : IO Unit := do
           pure <| _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdResponse.encode {}
         else if method == Temporal.Proto.respondActivityTaskCanceledByIdMethod then
           pure <| _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdResponse.encode {}
+        else if method == Temporal.Proto.recordActivityTaskHeartbeatMethod then
+          pure <| _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse.encode {
+            activity_paused := true
+          }
+        else if method == Temporal.Proto.respondActivityTaskCompletedMethod then
+          pure <| _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.encode {}
+        else if method == Temporal.Proto.respondActivityTaskFailedMethod then
+          pure <| _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.encode {}
+        else if method == Temporal.Proto.respondActivityTaskCanceledMethod then
+          pure <| _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse.encode {}
         else
           return .error .actionFailed
       match response with
@@ -221,12 +326,52 @@ private def testLowLevelRouting : IO Unit := do
   } with
   | .ok () => pure ()
   | .error error => fail s!"low-level cancellation failed: {repr error}"
+  let token := "opaque-token".toUTF8
+  let tokenCommon : Temporal.WorkflowClient.HeartbeatActivityRequest := {
+    task_token := token
+    identity := "client-1"
+    «namespace» := "default"
+    resource_id := "workflow-1"
+  }
+  match ← Temporal.WorkflowClient.heartbeatActivity client cancellation tokenCommon with
+  | .ok response =>
+    expect response.activity_paused
+      "task-token heartbeat response flags changed"
+  | .error error => fail s!"low-level token heartbeat failed: {repr error}"
+  match ← Temporal.WorkflowClient.completeActivity client cancellation {
+      task_token := tokenCommon.task_token
+      identity := tokenCommon.identity
+      «namespace» := tokenCommon.«namespace»
+      resource_id := tokenCommon.resource_id
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"low-level token completion failed: {repr error}"
+  match ← Temporal.WorkflowClient.failActivity client cancellation {
+      task_token := tokenCommon.task_token
+      identity := tokenCommon.identity
+      «namespace» := tokenCommon.«namespace»
+      resource_id := tokenCommon.resource_id
+    } with
+  | .ok _ => pure ()
+  | .error error => fail s!"low-level token failure failed: {repr error}"
+  match ← Temporal.WorkflowClient.cancelActivity client cancellation {
+      task_token := tokenCommon.task_token
+      identity := tokenCommon.identity
+      «namespace» := tokenCommon.«namespace»
+      resource_id := tokenCommon.resource_id
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"low-level token cancellation failed: {repr error}"
   let observed ← calls.get
   expect (observed.map (·.method.path) == #[
       "/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeatById",
       "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompletedById",
       "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailedById",
       "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCanceledById",
+      "/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeat",
+      "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompleted",
+      "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailed",
+      "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCanceled",
     ]) "By-ID Activity calls used the wrong generated methods"
   expect (observed.all (·.cancellation))
     "By-ID Activity calls lost caller cancellation"
@@ -243,11 +388,30 @@ private def testLowLevelRouting : IO Unit := do
       decoded.run_id == common.run_id && decoded.activity_id == common.activity_id &&
       decoded.identity == common.identity && decoded.resource_id == common.resource_id)
     "generated transport encoding changed By-ID Activity routing"
+  let tokenCall ← match observed[4]? with
+    | some call => pure call
+    | none => fail "task-token heartbeat call was not captured"
+  let decodedToken ← match
+      _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.decode
+        tokenCall.bytes with
+    | .ok request => pure request
+    | .error _ => fail "encoded task-token heartbeat request did not decode"
+  expect (decodedToken.task_token == tokenCommon.task_token &&
+      decodedToken.«namespace» == tokenCommon.«namespace» &&
+      decodedToken.identity == tokenCommon.identity &&
+      decodedToken.resource_id == tokenCommon.resource_id)
+    "generated transport encoding changed opaque Activity routing"
 
 private def testValidationAndErrors : IO Unit := do
   expect (match Identity.create "default" "workflow" "" "activity" with
     | .error (.invalidField .runId _) => true
     | _ => false) "empty exact Run ID was accepted"
+  expect (match TaskTokenIdentity.create "default" ByteArray.empty with
+    | .error (.invalidField .taskToken _) => true
+    | _ => false) "empty Activity task token was accepted"
+  expect (match TaskTokenIdentity.create "default" "token".toUTF8 "bad\u0000route" with
+    | .error (.invalidField .resourceId _) => true
+    | _ => false) "unsafe Activity resource ID was accepted"
   let identity ← match Identity.create "default" "workflow" "run" "activity" with
     | .ok identity => pure identity
     | .error error => fail s!"valid identity failed: {repr error}"
@@ -268,6 +432,7 @@ private def testValidationAndErrors : IO Unit := do
 
 def run : IO Unit := do
   testTypedHandle
+  testTaskTokenHandle
   testLowLevelRouting
   testValidationAndErrors
   IO.println "Temporal asynchronous Activity handle tests passed"

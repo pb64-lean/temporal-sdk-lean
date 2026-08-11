@@ -48,11 +48,13 @@ Describe resolves the current execution and first-run fence, result and History
 traversal stay anchored to that exact resolved run, and later lifecycle calls
 use the same current-chain routing as a Start-derived handle. No Start or
 request-ID generation occurs during acquisition.
-Client-side asynchronous Activity handles target one exact Workflow Run ID and
-Activity ID for out-of-band heartbeat, completion, failure, and cancellation
-reporting. Typed details/results use the shared payload-converter pipeline;
-heartbeat cancel/pause/reset flags and canonical server validation failures are
-preserved instead of collapsed into success.
+Client-side asynchronous Activity handles target either one exact Workflow Run
+and Activity ID or the opaque task token transferred from an Activity Worker
+for out-of-band heartbeat, completion, failure, and cancellation reporting.
+Typed details/results use the shared payload-converter pipeline; heartbeat
+cancel/pause/reset flags and canonical server validation failures are preserved
+instead of collapsed into success. Token handles accept an optional validated
+resource-routing hint and never fabricate Worker deployment ownership.
 `Temporal.Client.Connection` acquires and exactly owns the
 single reconnecting transport beneath an ordinary high-level Client, including
 the initial namespace-identity probe and compensating cleanup if that probe

@@ -149,6 +149,18 @@ def intercept
   cancelActivityById := fun cancellation request =>
     invoke interceptors .cancelActivity clientReject
       (service.cancelActivityById cancellation request)
+  heartbeatActivity := fun cancellation request =>
+    invoke interceptors .heartbeatActivity clientReject
+      (service.heartbeatActivity cancellation request)
+  completeActivity := fun cancellation request =>
+    invoke interceptors .completeActivity clientReject
+      (service.completeActivity cancellation request)
+  failActivity := fun cancellation request =>
+    invoke interceptors .failActivity clientReject
+      (service.failActivity cancellation request)
+  cancelActivity := fun cancellation request =>
+    invoke interceptors .cancelActivity clientReject
+      (service.cancelActivity cancellation request)
   signal := fun request =>
     invoke interceptors .signalWorkflow clientReject (service.signal request)
   signalWithStart := fun request =>

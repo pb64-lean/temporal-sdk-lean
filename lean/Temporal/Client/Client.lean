@@ -800,6 +800,19 @@ def asyncActivityHandle
   Temporal.AsyncActivityHandle.Handle.ofService
     client.service identity client.config.identity
 
+/--
+Create a Client-side asynchronous Activity handle from the opaque task token
+received by an Activity Worker. `resourceId` is an optional server routing hint.
+-/
+def asyncActivityHandleForTaskToken
+    (client : Client) (taskToken : ByteArray) (resourceId : String := "") :
+    Except Temporal.AsyncActivityHandle.Error
+      Temporal.AsyncActivityHandle.TaskTokenHandle := do
+  let identity ← Temporal.AsyncActivityHandle.TaskTokenIdentity.create
+    client.config.temporalNamespace taskToken resourceId
+  Temporal.AsyncActivityHandle.TaskTokenHandle.ofService
+    client.service identity client.config.identity
+
 private def validateScheduleId (scheduleId : String) : Except Error Unit :=
   Config.validateField .scheduleId scheduleId
 

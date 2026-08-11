@@ -89,8 +89,9 @@ operations without decomposing them into weaker RPC sequences; successful
 compound updates return same-run Workflow and Update capabilities, while
 ambiguous outcomes retain the exact canonical request as reconciliation
 evidence.
-It also exposes exact-run asynchronous Activity handles for out-of-band typed
-heartbeats and terminal completion, failure, or cancellation reporting.
+It also exposes exact-run and opaque-task-token asynchronous Activity handles
+for out-of-band typed heartbeats and terminal completion, failure, or
+cancellation reporting.
 It also provides durable Schedule handles with optimistic conflict-token
 updates, typed Workflow actions, control patches, matching-time calculation,
 deletion, counting, and bounded canonical visibility listing.

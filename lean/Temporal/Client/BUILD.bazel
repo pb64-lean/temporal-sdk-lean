@@ -92,6 +92,7 @@ lean_library(
     srcs = ["WorkflowClient.lean"],
     deps = [
         "//lean/Temporal/Proto:wire",
+        "//lean/Temporal/Proto:worker_wire",
         "//lean/Temporal/Proto:errordetails_v1_lean_proto",
         "//lean/Temporal/Proto:google_rpc_status_lean_proto",
         "//lean/Temporal/Transport:channel",

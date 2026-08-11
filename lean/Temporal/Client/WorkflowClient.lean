@@ -1,6 +1,7 @@
 import Google.Rpc.status
 import Temporal.Api.Errordetails.V1.message
 import Temporal.Proto.Wire
+import Temporal.Proto.WorkerWire
 import Temporal.Transport.Channel
 
 /-!
@@ -66,6 +67,22 @@ abbrev CancelActivityByIdRequest :=
   _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdRequest
 abbrev CancelActivityByIdResponse :=
   _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdResponse
+abbrev HeartbeatActivityRequest :=
+  _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest
+abbrev HeartbeatActivityResponse :=
+  _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse
+abbrev CompleteActivityRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest
+abbrev CompleteActivityResponse :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse
+abbrev FailActivityRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest
+abbrev FailActivityResponse :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse
+abbrev CancelActivityRequest :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest
+abbrev CancelActivityResponse :=
+  _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse
 abbrev QueryRequest :=
   _root_.temporal.api.workflowservice.v1.QueryWorkflowRequest
 abbrev QueryResponse :=
@@ -759,6 +776,43 @@ def cancelActivityById
   match ← invoke client Temporal.Proto.respondActivityTaskCanceledByIdMethod
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdRequest.encode
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def heartbeatActivity
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : HeartbeatActivityRequest) :
+    IO (Except Error HeartbeatActivityResponse) :=
+  invoke client Temporal.Proto.recordActivityTaskHeartbeatMethod
+    _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.encode
+    _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse.decode
+    none (some cancellation) request
+
+def completeActivity
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : CompleteActivityRequest) : IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.respondActivityTaskCompletedMethod
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.encode
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.decode
+      none (some cancellation) request with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error error)
+
+def failActivity
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : FailActivityRequest) : IO (Except Error FailActivityResponse) :=
+  invoke client Temporal.Proto.respondActivityTaskFailedMethod
+    _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.encode
+    _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.decode
+    none (some cancellation) request
+
+def cancelActivity
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : CancelActivityRequest) : IO (Except Error Unit) := do
+  match ← invoke client Temporal.Proto.respondActivityTaskCanceledMethod
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.encode
+      _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse.decode
       none (some cancellation) request with
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
@@ -1603,6 +1657,20 @@ structure Service where
   cancelActivityById :
     Temporal.Cancellation → CancelActivityByIdRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  heartbeatActivity :
+    Temporal.Cancellation → HeartbeatActivityRequest →
+      IO (Except Error HeartbeatActivityResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  completeActivity :
+    Temporal.Cancellation → CompleteActivityRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  failActivity :
+    Temporal.Cancellation → FailActivityRequest →
+      IO (Except Error FailActivityResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
+  cancelActivity :
+    Temporal.Cancellation → CancelActivityRequest → IO (Except Error Unit) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   signal : SignalRequest → IO (Except Error Unit) :=
     fun _ => pure (.error (.transport .channelClosed))
   signalWithStart :
@@ -1686,6 +1754,10 @@ def Client.service (client : Client) : Service := {
   completeActivityById := WorkflowClient.completeActivityById client
   failActivityById := WorkflowClient.failActivityById client
   cancelActivityById := WorkflowClient.cancelActivityById client
+  heartbeatActivity := WorkflowClient.heartbeatActivity client
+  completeActivity := WorkflowClient.completeActivity client
+  failActivity := WorkflowClient.failActivity client
+  cancelActivity := WorkflowClient.cancelActivity client
   signal := WorkflowClient.signal client
   signalWithStart := WorkflowClient.signalWithStart client
   listWorkflowExecutions := WorkflowClient.listWorkflowExecutions client

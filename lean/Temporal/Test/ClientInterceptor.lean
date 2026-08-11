@@ -175,6 +175,10 @@ private def testAsyncActivityCoverage : IO Unit := do
     completeActivityById := fun _ _ => pure (.ok ())
     failActivityById := fun _ _ => pure (.ok {})
     cancelActivityById := fun _ _ => pure (.ok ())
+    heartbeatActivity := fun _ _ => pure (.ok {})
+    completeActivity := fun _ _ => pure (.ok ())
+    failActivity := fun _ _ => pure (.ok {})
+    cancelActivity := fun _ _ => pure (.ok ())
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.heartbeatActivityById cancellation {}).isOk
@@ -185,7 +189,23 @@ private def testAsyncActivityCoverage : IO Unit := do
     "intercepted Activity failure lost success"
   expect (← service.cancelActivityById cancellation {}).isOk
     "intercepted Activity cancellation lost success"
+  expect (← service.heartbeatActivity cancellation {}).isOk
+    "intercepted token Activity heartbeat lost success"
+  expect (← service.completeActivity cancellation {}).isOk
+    "intercepted token Activity completion lost success"
+  expect (← service.failActivity cancellation {}).isOk
+    "intercepted token Activity failure lost success"
+  expect (← service.cancelActivity cancellation {}).isOk
+    "intercepted token Activity cancellation lost success"
   expect ((← events.get) == #[
+      "trace:before:Temporal.ClientInterceptor.Operation.heartbeatActivity",
+      "trace:after:Temporal.ClientInterceptor.Operation.heartbeatActivity:Temporal.ClientInterceptor.Outcome.succeeded",
+      "trace:before:Temporal.ClientInterceptor.Operation.completeActivity",
+      "trace:after:Temporal.ClientInterceptor.Operation.completeActivity:Temporal.ClientInterceptor.Outcome.succeeded",
+      "trace:before:Temporal.ClientInterceptor.Operation.failActivity",
+      "trace:after:Temporal.ClientInterceptor.Operation.failActivity:Temporal.ClientInterceptor.Outcome.succeeded",
+      "trace:before:Temporal.ClientInterceptor.Operation.cancelActivity",
+      "trace:after:Temporal.ClientInterceptor.Operation.cancelActivity:Temporal.ClientInterceptor.Outcome.succeeded",
       "trace:before:Temporal.ClientInterceptor.Operation.heartbeatActivity",
       "trace:after:Temporal.ClientInterceptor.Operation.heartbeatActivity:Temporal.ClientInterceptor.Outcome.succeeded",
       "trace:before:Temporal.ClientInterceptor.Operation.completeActivity",
