@@ -733,6 +733,47 @@ private def testRootCancellationScopesAndOrder : IO Unit := do
       | _ => fail "deferred root cancellation produced the wrong job family"
   | none => fail "deferred root cancellation omitted its Activity resolution"
 
+private def testLocalCancellationScope : IO Unit := do
+  let scope := CancellationScope.local 7
+  let signal ← getOk "local-scope Signal allocation failed"
+    (createExternalSignal empty (signalAttributes "local-signal") scope)
+  let detached ← getOk "local-scope detached Activity allocation failed"
+    (createActivity signal.store .TRY_CANCEL
+      (activityAttributes "local-detached") .detached)
+  let child ← getOk "local-scope Child allocation failed"
+    (createChild detached.store (childAttributes "local-child") scope)
+  let inherited ← getOk "local-scope inherited Timer allocation failed"
+    (createTimer child.store (timerAttributes "root-timer"))
+  let activity ← getOk "local-scope Activity allocation failed"
+    (createActivity inherited.store .TRY_CANCEL
+      (activityAttributes "local-activity") scope)
+  let nexus ← getOk "local-scope Nexus allocation failed"
+    (createNexus activity.store nexusAttributes scope)
+  let canceled ← getOk "local cancellation fanout failed"
+    (cancelLocalScopeOperations nexus.store 7 { reason := "local requested" })
+  let repeated ← getOk "repeated local cancellation failed"
+    (cancelLocalScopeOperations canceled 7 { reason := "ignored" })
+  let lateScoped ← getOk "late local-scope Timer allocation failed"
+    (createTimer repeated (timerAttributes "late-local") scope)
+  let otherScope ← getOk "other local-scope Timer allocation failed"
+    (createTimer lateScoped.store (timerAttributes "other-local") (.local 8))
+  let finalized ← getOk "local cancellation finalization failed"
+    (finalizeCommands otherScope.store)
+  expect (finalized.commands.map commandKind == #[
+      .scheduleActivity, .startTimer, .startTimer
+    ])
+    "local cancellation did not isolate detached, inherited, and other scopes"
+  let drained := drainJobs finalized.store
+  expect (drained.jobs.map (fun job => (jobSeq job).value) == #[1, 3, 5, 6, 7])
+    "local cancellation callbacks did not follow operation order"
+  expect (otherScope.seq.value == 8)
+    "local cancellation consumed or renumbered public operations"
+  match finalized.store.localCancellations with
+  | [(7, cancellation)] =>
+      expect (cancellation.reason == "local requested")
+        "repeated local cancellation replaced first metadata"
+  | _ => fail "local cancellation registry changed shape"
+
 private def testActivityAndTimerRouting : IO Unit := do
   let activity ← getOk "Activity allocation failed"
     (createActivity empty .TRY_CANCEL activityAttributes)
@@ -1395,6 +1436,7 @@ def run : IO Unit := do
   testUpdateAcceptanceReservationErrors
   testStartElisionAndLocalJobs
   testRootCancellationScopesAndOrder
+  testLocalCancellationScope
   testActivityAndTimerRouting
   testChildAndExternalRouting
   testNexusPlanRoutingAndCancellation

@@ -365,6 +365,10 @@ Mixed deterministic selectors combine typed Promise, channel receive, channel
 send, and default cases. They resolve ready ties by declaration order, park all
 resource cases atomically when needed, and remove every losing registration
 across resource types before executing the selected branch.
+Reusable local cancellation scopes group Activities, Local Activities, Timers,
+Child Workflows, Nexus operations, and outbound Signals under one deterministic
+capability. Cancellation fans out by global operation order, is level-triggered
+for later members, and remains isolated from root, detached, and sibling scopes.
 Workflow code can also inspect or await complete settlement of retained
 asynchronous handler lineages, allowing root completion to drain accepted
 Update work deliberately rather than abandoning it implicitly.

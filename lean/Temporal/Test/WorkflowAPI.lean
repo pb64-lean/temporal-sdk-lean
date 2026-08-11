@@ -678,6 +678,47 @@ private def testDurationTimerAPI : IO Unit := do
     let _ ← Timer.startFor { seconds := 1, nanos := 1_000_000_000 }
     Workflow.quiesce
 
+private def localCancellationScopeWorkflow (_ : Unit) : Workflow Unit := do
+  let scope ← CancellationScope.create
+  let _ ← Timer.startFor { seconds := 1 }
+    (CancellationScope.operationScope scope)
+  CancellationScope.cancel scope "local stop"
+  let _ ← Timer.startFor { seconds := 2 }
+    (CancellationScope.operationScope scope)
+  let _ ← Timer.startFor { seconds := 3 } .detached
+
+private def localCancellationScopeRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := localCancellationScopeWorkflow
+}
+
+private def testLocalCancellationScopeAPI : IO Unit := do
+  let result ← getOk "local cancellation scope Workflow failed" <|
+    Engine.run "payments" localCancellationScopeRegistration.frontend firstTask
+  expect (result.completion.intents.map commandKind == #[.timer, .terminal])
+    "local cancellation scope did not elide current and late scoped Timers"
+  expect (result.finalStore.localCancellations.map (fun entry => entry.1) == [1])
+    "local cancellation scope did not retain its deterministic identity"
+  match result.finalStore.localCancellations with
+  | [(_, cancellation)] =>
+      expect (cancellation.reason == "local stop")
+        "local cancellation scope changed its reason"
+  | _ => fail "local cancellation scope registry changed shape"
+  match result.finalStore.timers[0]?, result.finalStore.timers[1]?,
+      result.finalStore.timers[2]? with
+  | some first, some second, some third =>
+      expect (first.cancellationScope == .local 1 &&
+          second.cancellationScope == .local 1 &&
+          third.cancellationScope == .detached)
+        "public Timer starts lost their local cancellation scope"
+  | _, _, _ => fail "local cancellation scope omitted Timer machines"
+  let some scheduler := result.finalState.scheduler
+    | fail "local cancellation scope lost its scheduler"
+  expect (scheduler.nextCancellationScopeValue == 2 &&
+      scheduler.nextOperationValue == 4)
+    "local scope allocation consumed or changed the global operation sequence"
+
 private def typedSearchAttributeWorkflow (_ : Unit) : Workflow Unit := do
   let tenant ← match Temporal.SearchAttributes.keywordKey "Tenant" with
     | .ok key => pure key
@@ -7256,6 +7297,7 @@ private def testFiberTaskProcessingErrors : IO Unit := do
 def runTests : IO Unit := do
   testOperationOrdering
   testDurationTimerAPI
+  testLocalCancellationScopeAPI
   testTypedSearchAttributeWorkflowAPI
   testImmediateCommandValidation
   testDeterministicRandomLanguageAPI

@@ -316,6 +316,7 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | waitFirstPromise
       (promiseIds : List PromiseId)
       (resume : PromiseId → FiberExit Result → Program)
+  | allocateCancellationScope (resume : Nat → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -451,6 +452,7 @@ inductive Step (Program Action Result : Type) where
   | waitFirstPromise
       (promiseIds : List PromiseId)
       (resume : PromiseId → FiberExit Result → Program)
+  | allocateCancellationScope (resume : Nat → Program)
   | allocateMutex (resume : MutexId → Program)
   | lockMutex (mutexId : MutexId) (next : Program)
   | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
@@ -564,6 +566,7 @@ def toStateful
   | .promiseReady promiseId resume => .promiseReady promiseId resume
   | .waitPromise promiseId resume => .waitPromise promiseId resume
   | .waitFirstPromise promiseIds resume => .waitFirstPromise promiseIds resume
+  | .allocateCancellationScope resume => .allocateCancellationScope resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -646,6 +649,7 @@ def toStateless :
   | .promiseReady promiseId resume => .promiseReady promiseId resume
   | .waitPromise promiseId resume => .waitPromise promiseId resume
   | .waitFirstPromise promiseIds resume => .waitFirstPromise promiseIds resume
+  | .allocateCancellationScope resume => .allocateCancellationScope resume
   | .allocateMutex resume => .allocateMutex resume
   | .lockMutex mutexId next => .lockMutex mutexId next
   | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -977,6 +981,7 @@ structure Scheduler (Program Result : Type) where
   nextFiberValue : Nat
   nextPromiseValue : Nat
   promises : List (PromiseState Program Result)
+  nextCancellationScopeValue : Nat
   nextMutexValue : Nat
   mutexes : List (MutexState Program)
   handlerWaiters : List (Fiber Program)
@@ -1043,6 +1048,7 @@ def create
     nextFiberValue := 1
     nextPromiseValue := 1
     promises := []
+    nextCancellationScopeValue := 1
     nextMutexValue := 1
     mutexes := []
     handlerWaiters := []
@@ -2734,6 +2740,12 @@ private def applyStatefulStep
   | .waitFirstPromise promiseIds resume => do
       let scheduler ← waitFirstPromise scheduler fiber promiseIds resume
       pure (scheduler, shared, actions)
+  | .allocateCancellationScope resume =>
+      let id := scheduler.nextCancellationScopeValue
+      let scheduler := {
+        scheduler with nextCancellationScopeValue := id + 1
+      }
+      pure (enqueue scheduler { fiber with program := resume id }, shared, actions)
   | .allocateMutex resume =>
       let mutexId : MutexId := { value := scheduler.nextMutexValue }
       let scheduler := {

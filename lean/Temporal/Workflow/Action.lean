@@ -58,6 +58,8 @@ inductive Action where
       (attributes : Command.SignalExternalWorkflowAttributes)
       (cancellationScope : CancellationScope := .inherit)
   | cancelExternalSignal (seq : OperationSeq)
+  | cancelLocalScope
+      (id : Nat) (cancellation : Activation.WorkflowCancellation)
   | createExternalCancellation
       (seq : OperationSeq)
       (attributes : Command.RequestCancelExternalWorkflowAttributes)
@@ -117,6 +119,8 @@ def apply (store : Store) : Action → Except Error Store
         (Machine.Store.createExternalSignal store attributes cancellationScope)
   | .cancelExternalSignal seq =>
       fromStore (Machine.Store.cancelExternalSignal store seq)
+  | .cancelLocalScope id cancellation =>
+      fromStore (Machine.Store.cancelLocalScopeOperations store id cancellation)
   | .createExternalCancellation seq attributes =>
       acceptAllocation .externalCancellation seq
         (Machine.Store.createExternalCancel store attributes)

@@ -139,6 +139,7 @@ inductive Program (Shared : Type := Unit) where
       (promiseIds : List Scheduler.PromiseId)
       (resume : Scheduler.PromiseId →
         Scheduler.FiberExit ResultEnvelope → Program Shared)
+  | allocateCancellationScope (resume : Nat → Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -404,6 +405,7 @@ def statefulDriver
     | .waitPromise promiseId resume => .waitPromise promiseId resume
     | .waitFirstPromise promiseIds resume =>
         .waitFirstPromise promiseIds resume
+    | .allocateCancellationScope resume => .allocateCancellationScope resume
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -839,6 +841,32 @@ def continueAsNewTyped
           ⟨fun _next => .rootTerminal (.continueAsNewRequest request)⟩
 
 end Workflow
+
+namespace CancellationScope
+
+/-- A reusable deterministic local cancellation capability. -/
+structure Handle where
+  private mk ::
+  id : Nat
+deriving BEq, Repr
+
+/-- Allocate a local scope without consuming the global operation sequence. -/
+def create : StatefulWorkflow Shared Handle :=
+  ⟨fun next => .allocateCancellationScope fun id => next ⟨id⟩⟩
+
+/-- Select this local scope when starting one cancellable Workflow operation. -/
+def operationScope (handle : Handle) : CancellationScope :=
+  .local handle.id
+
+/--
+Cancel every current or future operation bound to this local scope. Repeated
+cancellation preserves the first deterministic cancellation metadata.
+-/
+def cancel
+    (handle : Handle) (reason : String := "") : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .emit (.cancelLocalScope handle.id { reason }) (next ())⟩
+
+end CancellationScope
 
 /-!
 Typed application state is an instruction in the deterministic scheduler, not

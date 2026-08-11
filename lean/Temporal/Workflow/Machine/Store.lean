@@ -118,6 +118,7 @@ structure Store where
   outboundMessages : Array Command.ProtocolMessage
   pendingJobs : Array Activation.Job
   rootCancellation : Option Activation.WorkflowCancellation
+  localCancellations : List (Nat × Activation.WorkflowCancellation)
   lastHistoryEventId : Option Activation.EventId
   lastWorkflowTaskCompletedEventId : Option Activation.EventId
   localActivityActivation : Option LocalActivityActivation
@@ -151,6 +152,7 @@ structure LocalActivityFinish where
   replayedEventIds : Array Int64 := #[]
 
 inductive Error where
+  | missingCancellationTarget (seq : Activation.OperationSeq)
   | command (error : Command.Error)
   | activity (error : Activity.Error)
   | localActivity (error : LocalActivity.Error)
@@ -210,6 +212,7 @@ def empty : Store := {
   outboundMessages := #[]
   pendingJobs := #[]
   rootCancellation := none
+  localCancellations := []
   lastHistoryEventId := none
   lastWorkflowTaskCompletedEventId := none
   localActivityActivation := none
@@ -945,41 +948,42 @@ private def less (left right : CancellationTarget) : Bool :=
 
 end CancellationTarget
 
-private def rootCancellationTargets (store : Store) : List CancellationTarget :=
+private def cancellationTargets
+    (store : Store) (scope : CancellationScope) : List CancellationTarget :=
   let activities := store.activities.toList.filterMap fun entry =>
-    if entry.cancellationScope == .inherit then
+    if entry.cancellationScope == scope then
       some (.activity entry.machine.seq)
     else
       none
   let localActivities := store.localActivities.toList.filterMap fun entry =>
-    if entry.cancellationScope == .inherit then
+    if entry.cancellationScope == scope then
       some (.localActivity entry.seq)
     else
       none
   let timers := store.timers.toList.filterMap fun entry =>
-    if entry.cancellationScope == .inherit then
+    if entry.cancellationScope == scope then
       some (.timer entry.machine.seq)
     else
       none
   let children := store.children.toList.filterMap fun entry =>
-    if entry.cancellationScope == .inherit then
+    if entry.cancellationScope == scope then
       some (.child entry.machine.seq)
     else
       none
   let nexusOperations := store.nexusOperations.toList.filterMap fun entry =>
-    if entry.cancellationScope == .inherit then
+    if entry.cancellationScope == scope then
       some (.nexus entry.machine.seq)
     else
       none
   let signals := store.externalSignals.toList.filterMap fun entry =>
-    if entry.cancellationScope == .inherit then
+    if entry.cancellationScope == scope then
       some (.externalSignal entry.machine.seq)
     else
       none
   (activities ++ localActivities ++ timers ++ children ++ nexusOperations ++
     signals).mergeSort CancellationTarget.less
 
-private def cancelRootTarget
+private def cancelTarget
     (cancellation : Activation.WorkflowCancellation)
     (store : Store) : CancellationTarget → Except Error Store
   | .activity seq => do
@@ -1008,21 +1012,40 @@ def cancelRootOperations
     Except Error Store := do
   let cancellation := store.rootCancellation.getD cancellation
   let store := { store with rootCancellation := some cancellation }
-  (rootCancellationTargets store).foldlM
-    (cancelRootTarget cancellation) store
+  (cancellationTargets store .inherit).foldlM
+    (cancelTarget cancellation) store
 
-private def bindRootCancellation
+/-- Cancel every retained operation bound to one reusable local scope. -/
+def cancelLocalScopeOperations
+    (store : Store) (id : Nat)
+    (cancellation : Activation.WorkflowCancellation) : Except Error Store := do
+  if store.localCancellations.any (·.1 == id) then return store
+  let store := {
+    store with localCancellations := store.localCancellations ++ [(id, cancellation)]
+  }
+  (cancellationTargets store (.local id)).foldlM (cancelTarget cancellation) store
+
+private def bindCancellation
     (cancellationScope : CancellationScope)
     (allocation : Except Error Allocation) : Except Error Allocation := do
   let allocation ← allocation
-  if cancellationScope == .detached then
-    pure allocation
-  else
-    match allocation.store.rootCancellation with
-    | none => pure allocation
-    | some cancellation => do
-        let store ← cancelRootOperations allocation.store cancellation
-        pure { allocation with store }
+  match cancellationScope with
+  | .detached => pure allocation
+  | .inherit =>
+      match allocation.store.rootCancellation with
+      | none => pure allocation
+      | some cancellation => do
+          let store ← cancelRootOperations allocation.store cancellation
+          pure { allocation with store }
+  | .local id =>
+      match allocation.store.localCancellations.find? (·.1 == id) with
+      | none => pure allocation
+      | some (_, cancellation) => do
+          let some target := (cancellationTargets allocation.store (.local id)).find?
+              (fun target => target.seq == allocation.seq)
+            | throw (.missingCancellationTarget allocation.seq)
+          let store ← cancelTarget cancellation allocation.store target
+          pure { allocation with store }
 
 /-- Allocate a Local Activity and bind it to the selected cancellation scope. -/
 def createLocalActivity
@@ -1030,7 +1053,7 @@ def createLocalActivity
     (request : Workflow.LocalActivity.Request)
     (cancellationScope : CancellationScope := .inherit) :
     Except Error Allocation :=
-  bindRootCancellation cancellationScope <|
+  bindCancellation cancellationScope <|
     createLocalActivityUnbound store request cancellationScope
 
 /-- Allocate an Activity and bind it to the selected cancellation scope. -/
@@ -1039,7 +1062,7 @@ def createActivity
     (attributes : Command.ScheduleActivityAttributes)
     (cancellationScope : CancellationScope := .inherit) :
     Except Error Allocation :=
-  bindRootCancellation cancellationScope <|
+  bindCancellation cancellationScope <|
     createActivityUnbound store policy attributes cancellationScope
 
 /-- Allocate a Timer and bind it to the selected cancellation scope. -/
@@ -1047,7 +1070,7 @@ def createTimer
     (store : Store) (attributes : Command.StartTimerAttributes)
     (cancellationScope : CancellationScope := .inherit) :
     Except Error Allocation :=
-  bindRootCancellation cancellationScope <|
+  bindCancellation cancellationScope <|
     createTimerUnbound store attributes cancellationScope
 
 /-- Allocate a Child Workflow and bind it to the selected cancellation scope. -/
@@ -1057,7 +1080,7 @@ def createChild
     (cancellationType : Child.CancellationType :=
       .WAIT_CANCELLATION_COMPLETED) :
     Except Error Allocation :=
-  bindRootCancellation cancellationScope <|
+  bindCancellation cancellationScope <|
     createChildUnbound store attributes cancellationScope cancellationType
 
 /-- Allocate a Nexus operation and bind it to the selected cancellation scope. -/
@@ -1067,7 +1090,7 @@ def createNexus
     (cancellationType : Nexus.CancellationType :=
       .WAIT_CANCELLATION_COMPLETED) :
     Except Error Allocation :=
-  bindRootCancellation cancellationScope <|
+  bindCancellation cancellationScope <|
     createNexusUnbound store attributes cancellationScope cancellationType
 
 /-- Allocate an external Signal and bind it to the selected cancellation scope. -/
@@ -1076,7 +1099,7 @@ def createExternalSignal
     (attributes : Command.SignalExternalWorkflowAttributes)
     (cancellationScope : CancellationScope := .inherit) :
     Except Error Allocation :=
-  bindRootCancellation cancellationScope <|
+  bindCancellation cancellationScope <|
     createExternalSignalUnbound store attributes cancellationScope
 
 /-- Reserve one of the four language terminal intents in API-call order. -/

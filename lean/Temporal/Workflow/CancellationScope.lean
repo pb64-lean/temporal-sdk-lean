@@ -12,6 +12,7 @@ namespace Temporal.Workflow
 inductive CancellationScope where
   | inherit
   | detached
+  | local (id : Nat)
 deriving BEq, DecidableEq, Repr
 
 end Temporal.Workflow
