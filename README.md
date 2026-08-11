@@ -152,7 +152,11 @@ sticky-session starts and advancements, direct Queries, and Activities. Its
 before-hooks can reject before application code runs; after-hooks use nested
 reverse ordering and isolate observability failures. Runtime-owned polling,
 cache publication/disposal, and task settlement remain outside user-code
-interception.
+interception. `Worker.Interceptor.interceptLocalActivities` applies the same
+ordered chain to a Local Activity registry before constructing its
+`BatchExecutor`; each physical handler attempt is reported as `localActivity`,
+including retries, while codec conversion and execution ownership remain at
+the registry boundary.
 first explicit heartbeat is sent immediately, rapid successors coalesce to the
 latest details, and a handler which never heartbeats receives no artificial
 liveness. A `Temporal.Activity.Definition` gives Workflow callers and Worker

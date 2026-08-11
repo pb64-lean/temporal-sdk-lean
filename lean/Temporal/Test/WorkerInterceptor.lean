@@ -157,12 +157,59 @@ private def testAfterFailureIsolation : IO Unit := do
   expect (← handlers.workflow {}).isOk
     "after-hook exception replaced a successful Workflow result"
 
+private def localStringCodec : Temporal.Payloads.Codec String := {
+  encode := fun value => { payloads := #[Temporal.Payloads.stringPayload value] }
+  decode := fun payloads => Temporal.Payloads.stringAt payloads.payloads 0 "input"
+}
+
+private def testLocalActivityCoverage : IO Unit := do
+  let events ← IO.mkRef #[]
+  let bodyCalls ← IO.mkRef 0
+  let registry ← match Temporal.Worker.LocalActivity.Registry.empty.register
+      "local-echo" localStringCodec localStringCodec
+      (fun input _ _ => do bodyCalls.modify (· + 1); pure (.ok input)) with
+    | .ok registry => pure registry
+    | .error error => fail s!"Local Activity registration failed: {repr error}"
+  let intercepted := interceptLocalActivities registry #[
+    recording "outer" events,
+    recording "inner" events,
+  ]
+  let shutdown ← Temporal.Cancellation.create
+  let request : Temporal.Worker.LocalActivity.Request := {
+    seq := 1
+    activity_id := "intercepted-local"
+    activity_type := "local-echo"
+    arguments := (localStringCodec.encode "hello").payloads
+    start_to_close_timeout := some { seconds := 60 }
+  }
+  expect (← Temporal.Worker.LocalActivity.execute intercepted shutdown request).isOk
+    "intercepted Local Activity lost success"
+  expect ((← bodyCalls.get) == 1)
+    "intercepted Local Activity changed invocation cardinality"
+  expect ((← events.get) == #[
+      "outer:before:Temporal.Worker.Interceptor.Operation.localActivity",
+      "inner:before:Temporal.Worker.Interceptor.Operation.localActivity",
+      "inner:after:Temporal.Worker.Interceptor.Operation.localActivity:Temporal.Worker.Interceptor.Outcome.succeeded",
+      "outer:after:Temporal.Worker.Interceptor.Operation.localActivity:Temporal.Worker.Interceptor.Outcome.succeeded",
+    ]) "Local Activity interceptors did not nest in declaration order"
+
+  let rejected := interceptLocalActivities registry #[{
+    before := fun operation =>
+      if operation == .localActivity then pure (.error "draining")
+      else pure (.ok ())
+  }]
+  expect (← Temporal.Worker.LocalActivity.execute rejected shutdown request).isOk
+    "Local Activity interceptor rejection escaped the executor boundary"
+  expect ((← bodyCalls.get) == 1)
+    "rejected Local Activity reached application code"
+
 def run : IO Unit := do
   testWorkflowOrdering
   testRetainedSessionCoverage
   testActivityRejection
   testContextAwareRetainedCoverage
   testAfterFailureIsolation
+  testLocalActivityCoverage
   IO.println "Temporal Worker interceptor tests passed"
 
 end Temporal.Test.WorkerInterceptor

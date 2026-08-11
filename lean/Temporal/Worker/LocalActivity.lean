@@ -107,12 +107,59 @@ deriving BEq, DecidableEq, Repr
 structure Registry where
   private entries : Array Entry := #[]
 
+/-- Outcome observed by a Local Activity registry interceptor. -/
+inductive InterceptorOutcome where
+  | succeeded
+  | failed
+deriving BEq, DecidableEq, Repr
+
+/--
+Observational and admission hooks around one Local Activity handler invocation.
+`after` is failure-isolated; rejecting in `before` produces a non-retryable
+application failure without decoding input or entering user code.
+-/
+structure Interceptor where
+  before : String → Context → IO (Except String Unit) :=
+    fun _ _ => pure (.ok ())
+  after : String → Context → InterceptorOutcome → IO Unit :=
+    fun _ _ _ => pure ()
+
 namespace Registry
 
 def empty : Registry := {}
 
 def names (registry : Registry) : Array String :=
   registry.entries.map (·.name)
+
+private def safeBefore
+    (interceptor : Interceptor) (name : String) (context : Context) :
+    IO (Except String Unit) :=
+  try interceptor.before name context
+  catch exception => pure (.error (toString exception))
+
+private def safeAfter
+    (interceptor : Interceptor) (name : String) (context : Context)
+    (outcome : InterceptorOutcome) : IO Unit :=
+  try interceptor.after name context outcome
+  catch _ => pure ()
+
+/-- Decorate every typed entry already present in this registry. -/
+def intercept (registry : Registry) (interceptor : Interceptor) : Registry := {
+  entries := registry.entries.map fun entry => {
+    entry with run := fun context cancellation arguments => do
+      match ← safeBefore interceptor entry.name context with
+      | .error detail =>
+          pure (.failed (applicationFailure "LocalActivityInterceptorError"
+            s!"Local Activity interceptor rejected execution: {detail}") true)
+      | .ok () =>
+          let result ← entry.run context cancellation arguments
+          safeAfter interceptor entry.name context <|
+            match result with
+            | .succeeded _ => .succeeded
+            | .failed _ _ | .canceled _ => .failed
+          pure result
+  }
+}
 
 private def find? (registry : Registry) (name : String) : Option Entry :=
   registry.entries.find? (·.name == name)

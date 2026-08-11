@@ -1,4 +1,5 @@
 import Temporal.Worker.Runtime
+import Temporal.Worker.LocalActivity
 
 /-!
 # Worker execution interceptors
@@ -18,6 +19,7 @@ inductive Operation where
   | workflowSessionAdvance
   | workflowQuery
   | activity
+  | localActivity
 deriving BEq, DecidableEq, Repr
 
 inductive Outcome where
@@ -124,5 +126,22 @@ def intercept
       invokeStart interceptors (start context)
   requiresRetainedWorkflowTasks := handlers.requiresRetainedWorkflowTasks
 }
+
+/--
+Decorate Local Activity entries with the same ordered Worker interceptor
+chain. Apply this before constructing the Local Activity batch executor.
+-/
+def interceptLocalActivities
+    (registry : Temporal.Worker.LocalActivity.Registry)
+    (interceptors : Array Interceptor) :
+    Temporal.Worker.LocalActivity.Registry :=
+  interceptors.foldr (fun interceptor registry =>
+    registry.intercept {
+      before := fun _ _ => safeBefore interceptor .localActivity
+      after := fun _ _ outcome => safeAfter interceptor .localActivity <|
+        match outcome with
+        | .succeeded => .succeeded
+        | .failed => .failed
+    }) registry
 
 end Temporal.Worker.Interceptor
