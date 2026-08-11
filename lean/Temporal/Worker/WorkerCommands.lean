@@ -1,4 +1,6 @@
 import Temporal.Cancellation
+import Temporal.Api.Nexusservices.Workerservice.V1.request_response
+import Temporal.Api.Worker.V1.message
 import Std.Sync.Mutex
 
 /-!
@@ -12,6 +14,13 @@ published outside it.
 -/
 
 namespace Temporal.Worker.WorkerCommands
+
+abbrev Command := _root_.temporal.api.worker.v1.WorkerCommand
+abbrev CommandResult := _root_.temporal.api.worker.v1.WorkerCommandResult
+abbrev ExecuteRequest :=
+  _root_.temporal.api.nexusservices.workerservice.v1.ExecuteCommandsRequest
+abbrev ExecuteResponse :=
+  _root_.temporal.api.nexusservices.workerservice.v1.ExecuteCommandsResponse
 
 inductive RegistrationError where
   | emptyTaskToken
@@ -90,6 +99,18 @@ def cancel (registry : Registry) (taskToken : ByteArray) : IO Bool := do
 def size (registry : Registry) : IO Nat :=
   registry.state.atomically do
     pure (← get).entries.length
+
+/-- Execute one canonical command batch, preserving request order and size. -/
+def execute (registry : Registry) (request : ExecuteRequest) : IO ExecuteResponse := do
+  let mut results := #[]
+  for command in request.commands do
+    let result : CommandResult ← match command.type with
+      | some (.cancel_activity cancelActivity) =>
+          discard <| registry.cancel cancelActivity.task_token
+          pure { type := some (.cancel_activity {}) }
+      | none => pure {}
+    results := results.push result
+  pure { results }
 
 end Registry
 

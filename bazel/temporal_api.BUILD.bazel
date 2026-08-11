@@ -330,6 +330,13 @@ proto_library(
 )
 
 proto_library(
+    name = "nexusservices_workerservice_v1_proto",
+    srcs = ["temporal/api/nexusservices/workerservice/v1/request_response.proto"],
+    deps = [":worker_v1_proto"],
+    strip_import_prefix = "/",
+)
+
+proto_library(
     name = "batch_v1_proto",
     srcs = ["temporal/api/batch/v1/message.proto"],
     deps = [

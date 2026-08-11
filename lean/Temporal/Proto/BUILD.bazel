@@ -355,6 +355,13 @@ lean_proto_library(
 )
 
 lean_proto_library(
+    name = "nexusservices_workerservice_v1_lean_proto",
+    module_prefix = "Temporal.Api.Nexusservices.Workerservice.V1",
+    proto = "@temporal_api//:nexusservices_workerservice_v1_proto",
+    proto_deps = [":worker_v1_lean_proto"],
+)
+
+lean_proto_library(
     name = "batch_v1_lean_proto",
     module_prefix = "Temporal.Api.Batch.V1",
     proto = "@temporal_api//:batch_v1_proto",

@@ -52,9 +52,40 @@ private def testRejectsInvalidRegistrations : IO Unit := do
   | .ok replacement => replacement.unregister
   | .error error => fail s!"completed task token could not be reused: {repr error}"
 
+private def testCanonicalBatchExecutionPreservesOrder : IO Unit := do
+  let registry ← Registry.create
+  let first ← Temporal.Cancellation.create
+  let untouched ← Temporal.Cancellation.create
+  let firstRegistration ← match ← registry.register (token "first") first with
+    | .ok registration => pure registration
+    | .error error => fail s!"batch registration failed: {repr error}"
+  let untouchedRegistration ←
+    match ← registry.register (token "untouched") untouched with
+    | .ok registration => pure registration
+    | .error error => fail s!"batch peer registration failed: {repr error}"
+  let request : ExecuteRequest := { commands := #[
+    { type := some (.cancel_activity { task_token := token "first" }) },
+    {},
+    { type := some (.cancel_activity { task_token := token "missing" }) }
+  ] }
+  let response ← registry.execute request
+  expect (response.results.size == request.commands.size)
+    "the canonical command response was not one-for-one"
+  match response.results[0]!.type, response.results[1]!.type,
+      response.results[2]!.type with
+  | some (.cancel_activity _), none, some (.cancel_activity _) => pure ()
+  | _, _, _ => fail "the canonical command result order changed"
+  expect (← first.isCancelled)
+    "the canonical cancel command did not reach its task token"
+  expect (!(← untouched.isCancelled))
+    "the canonical cancel command reached a different task token"
+  firstRegistration.unregister
+  untouchedRegistration.unregister
+
 def run : IO Unit := do
   testRegisterCancelAndUnregister
   testRejectsInvalidRegistrations
+  testCanonicalBatchExecutionPreservesOrder
   IO.println "Temporal Worker Command registry tests passed"
 
 end Temporal.Test.WorkerCommands

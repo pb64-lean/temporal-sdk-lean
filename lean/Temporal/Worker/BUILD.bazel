@@ -78,7 +78,11 @@ lean_library(
 lean_library(
     name = "worker_commands",
     srcs = ["WorkerCommands.lean"],
-    deps = ["//lean/Temporal:cancellation"],
+    deps = [
+        "//lean/Temporal:cancellation",
+        "//lean/Temporal/Proto:nexusservices_workerservice_v1_lean_proto",
+        "//lean/Temporal/Proto:worker_v1_lean_proto",
+    ],
     strip_module_prefix = "lean",
 )
 
