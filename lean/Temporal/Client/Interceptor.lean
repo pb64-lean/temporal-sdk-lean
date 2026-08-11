@@ -18,6 +18,9 @@ inductive Operation where
   | listNamespaces
   | updateNamespace
   | deprecateNamespace
+  | getClusterInfo
+  | getSystemInfo
+  | getSearchAttributes
   | describeWorkflow
   | requestCancelWorkflow
   | getStartEvidence
@@ -191,6 +194,15 @@ def intercept
   deprecateNamespace := fun cancellation request =>
     invoke interceptors .deprecateNamespace clientReject
       (service.deprecateNamespace cancellation request)
+  getClusterInfo := fun cancellation =>
+    invoke interceptors .getClusterInfo clientReject
+      (service.getClusterInfo cancellation)
+  getSystemInfo := fun cancellation =>
+    invoke interceptors .getSystemInfo clientReject
+      (service.getSystemInfo cancellation)
+  getSearchAttributes := fun cancellation =>
+    invoke interceptors .getSearchAttributes clientReject
+      (service.getSearchAttributes cancellation)
   describe := fun request =>
     invoke interceptors .describeWorkflow clientReject (service.describe request)
   requestCancel := fun request =>

@@ -123,6 +123,9 @@ service surface.
 Namespace administration exposes generated Register, name/ID Describe,
 Update, legacy Deprecate, and bounded opaque-token List operations without
 copying configuration, replication, archival, or filter schemas.
+Cluster discovery exposes generated cluster/storage metadata, system
+capabilities, and the Search Attribute type catalog through cancellable,
+intercepted reads.
 Task Queue management exposes generated Describe diagnostics, partition
 ownership, and queue/fairness rate-limit configuration updates with Client
 namespace and identity ownership.

@@ -347,6 +347,10 @@ replication records for Register and Update, supports consistent Describe by
 name or immutable ID, and exposes the server's legacy Deprecate operation.
 Filtered listing is cancellation-aware, bounded, and opaque-token preserving;
 all namespace lifecycle calls participate in Client interception.
+Cluster discovery preserves canonical cluster/version/storage metadata, system
+capability flags, and the Search Attribute name/type catalog. These
+cancellation-aware, intercepted reads support feature negotiation and
+server-specific visibility validation without a duplicated registry schema.
 Task Queue discovery uses canonical Describe responses for pollers, backlog
 statistics, deployment routing, and effective configuration, and exposes
 partition ownership without reconstructing the API schema. Configuration

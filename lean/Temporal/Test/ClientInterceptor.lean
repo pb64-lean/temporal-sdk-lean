@@ -300,6 +300,9 @@ private def testStandaloneActivityCoverage : IO Unit := do
     updateWorkerDeploymentVersionMetadata := fun _ _ => pure (.ok {})
     updateWorkerDeploymentVersionComputeConfig := fun _ _ => pure (.ok ())
     validateWorkerDeploymentVersionComputeConfig := fun _ _ => pure (.ok ())
+    getClusterInfo := fun _ => pure (.ok {})
+    getSystemInfo := fun _ => pure (.ok {})
+    getSearchAttributes := fun _ => pure (.ok {})
   } #[recording "trace" events]
   let cancellation ← Temporal.Cancellation.create
   expect (← service.startActivityExecution cancellation {}).isOk
@@ -396,8 +399,14 @@ private def testStandaloneActivityCoverage : IO Unit := do
     "intercepted Worker Deployment compute update lost success"
   expect (← service.validateWorkerDeploymentVersionComputeConfig cancellation {}).isOk
     "intercepted Worker Deployment compute validation lost success"
+  expect (← service.getClusterInfo cancellation).isOk
+    "intercepted Cluster Info lost success"
+  expect (← service.getSystemInfo cancellation).isOk
+    "intercepted System Info lost success"
+  expect (← service.getSearchAttributes cancellation).isOk
+    "intercepted Search Attribute catalog lost success"
   let observed ← events.get
-  expect (observed.size == 94)
+  expect (observed.size == 100)
     "standalone execution calls did not all traverse both interceptor phases"
   for operation in #[
       "startActivityExecution", "describeActivityExecution",
@@ -420,7 +429,8 @@ private def testStandaloneActivityCoverage : IO Unit := do
       "updateWorkerConfig", "setWorkerDeploymentManager",
       "updateWorkerDeploymentVersionMetadata",
       "updateWorkerDeploymentVersionComputeConfig",
-      "validateWorkerDeploymentVersionComputeConfig"] do
+      "validateWorkerDeploymentVersionComputeConfig", "getClusterInfo",
+      "getSystemInfo", "getSearchAttributes"] do
     expect (observed.contains
       s!"trace:before:Temporal.ClientInterceptor.Operation.{operation}")
       s!"standalone Activity operation {operation} bypassed interception"

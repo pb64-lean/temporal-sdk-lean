@@ -35,6 +35,12 @@ abbrev updateNamespaceMethod : Grpc.MethodName :=
 abbrev deprecateNamespaceMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.DeprecateNamespaceMethod
 
+abbrev getClusterInfoMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.GetClusterInfoMethod
+
+abbrev getSearchAttributesMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.GetSearchAttributesMethod
+
 abbrev describeWorkflowExecutionMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.DescribeWorkflowExecutionMethod
 

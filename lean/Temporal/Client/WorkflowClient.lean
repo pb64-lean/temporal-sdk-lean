@@ -35,6 +35,12 @@ abbrev UpdateNamespaceResponse :=
   _root_.temporal.api.workflowservice.v1.UpdateNamespaceResponse
 abbrev DeprecateNamespaceRequest :=
   _root_.temporal.api.workflowservice.v1.DeprecateNamespaceRequest
+abbrev GetClusterInfoResponse :=
+  _root_.temporal.api.workflowservice.v1.GetClusterInfoResponse
+abbrev GetSystemInfoResponse :=
+  _root_.temporal.api.workflowservice.v1.GetSystemInfoResponse
+abbrev GetSearchAttributesResponse :=
+  _root_.temporal.api.workflowservice.v1.GetSearchAttributesResponse
 abbrev DescribeRequest :=
   _root_.temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest
 abbrev DescribeResponse :=
@@ -918,6 +924,30 @@ def deprecateNamespace
       none (some cancellation) request with
   | .ok _ => pure (.ok ())
   | .error error => pure (.error error)
+
+def getClusterInfo
+    (client : Client) (cancellation : Temporal.Cancellation) :
+    IO (Except Error GetClusterInfoResponse) :=
+  invoke client Temporal.Proto.getClusterInfoMethod
+    _root_.temporal.api.workflowservice.v1.GetClusterInfoRequest.encode
+    _root_.temporal.api.workflowservice.v1.GetClusterInfoResponse.decode
+    none (some cancellation) {}
+
+def getSystemInfo
+    (client : Client) (cancellation : Temporal.Cancellation) :
+    IO (Except Error GetSystemInfoResponse) :=
+  invoke client Temporal.Proto.getSystemInfoMethod
+    _root_.temporal.api.workflowservice.v1.GetSystemInfoRequest.encode
+    _root_.temporal.api.workflowservice.v1.GetSystemInfoResponse.decode
+    none (some cancellation) {}
+
+def getSearchAttributes
+    (client : Client) (cancellation : Temporal.Cancellation) :
+    IO (Except Error GetSearchAttributesResponse) :=
+  invoke client Temporal.Proto.getSearchAttributesMethod
+    _root_.temporal.api.workflowservice.v1.GetSearchAttributesRequest.encode
+    _root_.temporal.api.workflowservice.v1.GetSearchAttributesResponse.decode
+    none (some cancellation) {}
 
 def describe
     (client : Client) (request : DescribeRequest) :
@@ -2714,6 +2744,15 @@ structure Service where
   deprecateNamespace :
     Temporal.Cancellation → DeprecateNamespaceRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  getClusterInfo :
+    Temporal.Cancellation → IO (Except Error GetClusterInfoResponse) :=
+      fun _ => pure (.error (.transport .channelClosed))
+  getSystemInfo :
+    Temporal.Cancellation → IO (Except Error GetSystemInfoResponse) :=
+      fun _ => pure (.error (.transport .channelClosed))
+  getSearchAttributes :
+    Temporal.Cancellation → IO (Except Error GetSearchAttributesResponse) :=
+      fun _ => pure (.error (.transport .channelClosed))
   describe : DescribeRequest → IO (Except Error Execution)
   requestCancel : CancelRequest → IO (Except Error Unit)
   describeDetailed :
@@ -3044,6 +3083,9 @@ def Client.service (client : Client) : Service := {
   listNamespaces := WorkflowClient.listNamespaces client
   updateNamespace := WorkflowClient.updateNamespace client
   deprecateNamespace := WorkflowClient.deprecateNamespace client
+  getClusterInfo := WorkflowClient.getClusterInfo client
+  getSystemInfo := WorkflowClient.getSystemInfo client
+  getSearchAttributes := WorkflowClient.getSearchAttributes client
   describe := WorkflowClient.describe client
   requestCancel := WorkflowClient.requestCancel client
   describeDetailed := WorkflowClient.describeDetailed client

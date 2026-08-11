@@ -3626,6 +3626,40 @@ private def testWorkerDeploymentManagementMethodsUseCanonicalTransport : IO Unit
     #["manager:payments", "metadata:client", "compute:request-1", "validate:client"]
     "Worker Deployment management methods did not use canonical RPC bindings"
 
+private def testClusterMetadataMethodsUseCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect cancellation.isSome "cluster metadata RPC lost caller cancellation"
+      let _ ← match encode request with
+        | .ok bytes => pure bytes | .error _ => return .error .requestEncoding
+      let response ←
+        if method == Temporal.Proto.getClusterInfoMethod then
+          calls.modify (·.push "cluster")
+          pure (_root_.temporal.api.workflowservice.v1.GetClusterInfoResponse.encode {
+            server_version := "1.31.1", cluster_id := "cluster-id" })
+        else if method == Temporal.Proto.getSystemInfoMethod then
+          calls.modify (·.push "system")
+          pure (_root_.temporal.api.workflowservice.v1.GetSystemInfoResponse.encode {
+            server_version := "1.31.1", capabilities := some { nexus := true } })
+        else if method == Temporal.Proto.getSearchAttributesMethod then
+          calls.modify (·.push "search-attributes")
+          pure (_root_.temporal.api.workflowservice.v1.GetSearchAttributesResponse.encode {})
+        else return .error .requestEncoding
+      match response with
+      | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+      | .error _ => pure (.error .responseDecoding)
+  }
+  let cancellation ← Temporal.Cancellation.create
+  expectClientOk "Cluster Info transport failed" <|
+    WorkflowClient.getClusterInfo client cancellation
+  expectClientOk "System Info transport failed" <|
+    WorkflowClient.getSystemInfo client cancellation
+  expectClientOk "Search Attribute catalog transport failed" <|
+    WorkflowClient.getSearchAttributes client cancellation
+  expectEq (← calls.get) #["cluster", "system", "search-attributes"]
+    "cluster metadata methods did not use canonical RPC bindings"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3660,6 +3694,7 @@ def run : IO Unit := do
   testTaskQueueMethodsUseCanonicalTransport
   testWorkerConfigMethodsUseCanonicalTransport
   testWorkerDeploymentManagementMethodsUseCanonicalTransport
+  testClusterMetadataMethodsUseCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

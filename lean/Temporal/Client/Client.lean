@@ -134,6 +134,9 @@ abbrev WorkerDeploymentVersionComputeConfigValidation :=
   Temporal.WorkflowClient.ValidateWorkerDeploymentVersionComputeConfigRequest
 abbrev WorkerDeploymentVersionMetadata :=
   _root_.temporal.api.deployment.v1.VersionMetadata
+abbrev ClusterInfo := Temporal.WorkflowClient.GetClusterInfoResponse
+abbrev SystemInfo := Temporal.WorkflowClient.GetSystemInfoResponse
+abbrev SearchAttributeCatalog := Temporal.WorkflowClient.GetSearchAttributesResponse
 
 inductive Field where
   | temporalNamespace
@@ -260,6 +263,7 @@ inductive Error where
   | namespaceManagement (error : ClientError)
   | taskQueue (error : ClientError)
   | workerConfig (error : ClientError)
+  | clusterMetadata (error : ClientError)
   | exactStart (error : ClientError)
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
@@ -3516,6 +3520,27 @@ def deprecateNamespace
     } with
   | .ok () => pure (.ok ())
   | .error error => pure (.error (.namespaceManagement error))
+
+def getClusterInfo
+    (client : Client) (cancellation : Temporal.Cancellation) :
+    IO (Except Error ClusterInfo) := do
+  match ← client.service.getClusterInfo cancellation with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.clusterMetadata error))
+
+def getSystemInfo
+    (client : Client) (cancellation : Temporal.Cancellation) :
+    IO (Except Error SystemInfo) := do
+  match ← client.service.getSystemInfo cancellation with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.clusterMetadata error))
+
+def getSearchAttributes
+    (client : Client) (cancellation : Temporal.Cancellation) :
+    IO (Except Error SearchAttributeCatalog) := do
+  match ← client.service.getSearchAttributes cancellation with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.clusterMetadata error))
 
 def describeTaskQueue
     (client : Client) (cancellation : Temporal.Cancellation)

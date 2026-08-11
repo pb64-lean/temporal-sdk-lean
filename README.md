@@ -182,6 +182,11 @@ or weakly consistent Describe by name, Describe by immutable ID, Update, and
 the server's legacy Deprecate operation are available with caller-owned
 cancellation. Namespace listing supports one-page access and bounded
 collection while preserving opaque continuation tokens.
+Cluster discovery exposes the generated cluster identity, server/storage
+metadata, system capability flags, and Search Attribute name/type catalog.
+These read-only calls retain caller cancellation and traverse the same Client
+interceptor chain, allowing applications to negotiate optional features and
+validate visibility configuration against the connected server.
 Task Queue operations expose canonical Describe diagnostics for Workflow,
 Activity, and Nexus queues, including optional backlog/rate statistics and
 effective configuration. Partition listing retains server ownership metadata,

@@ -3202,6 +3202,56 @@ private def testWorkerDeploymentAdvancedManagement : IO Unit := do
   expect ((← ids.calls.get) == 1)
     "compute validation consumed an ID or update did not consume exactly one"
 
+private def testClusterMetadataDiscovery : IO Unit := do
+  let h ← harness [started "unused"]
+  let calls ← IO.mkRef (#[] : Array String)
+  let service : Service := {
+    h.service with
+    getClusterInfo := fun _ => do
+      calls.modify (·.push "cluster")
+      pure (.ok {
+        server_version := "1.31.1"
+        cluster_id := "cluster-id"
+        cluster_name := "primary"
+        persistence_store := "postgres"
+      })
+    getSystemInfo := fun _ => do
+      calls.modify (·.push "system")
+      pure (.ok {
+        server_version := "1.31.1"
+        capabilities := some { nexus := true, server_scaled_deployments := true }
+      })
+    getSearchAttributes := fun _ => do
+      calls.modify (·.push "search-attributes")
+      pure (.ok { keys := Std.HashMap.ofList [
+        ("Tenant", .INDEXED_VALUE_TYPE_KEYWORD)
+      ] })
+  }
+  let ids ← generator []
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error => fail s!"cluster metadata client failed: {repr error}"
+  let cancellation ← Temporal.Cancellation.create
+  match ← client.getClusterInfo cancellation with
+  | .ok info => do
+      expect (info.cluster_id == "cluster-id" && info.persistence_store == "postgres")
+        "Cluster Info changed generated fields"
+  | .error error => fail s!"Cluster Info failed: {repr error}"
+  match ← client.getSystemInfo cancellation with
+  | .ok info => do
+      expect (info.capabilities.any fun capabilities =>
+        capabilities.nexus && capabilities.server_scaled_deployments)
+        "System Info changed capability flags"
+  | .error error => fail s!"System Info failed: {repr error}"
+  match ← client.getSearchAttributes cancellation with
+  | .ok catalog => do
+      expect (catalog.keys.contains "Tenant")
+        "Search Attribute catalog changed generated keys"
+  | .error error => fail s!"Search Attribute catalog failed: {repr error}"
+  expect ((← calls.get) == #["cluster", "system", "search-attributes"] &&
+      (← ids.calls.get) == 0)
+    "cluster metadata discovery changed call order or consumed a request ID"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -3226,6 +3276,7 @@ def run : IO Unit := do
   testTaskQueueManagement
   testWorkerConfigManagement
   testWorkerDeploymentAdvancedManagement
+  testClusterMetadataDiscovery
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade
