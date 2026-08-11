@@ -311,6 +311,30 @@ private def testConcurrentCapacityBound : IO Unit := do
     "concurrent admission did not settle every exact owner"
   closeAndDrain admission
 
+private def testWorkerLocalActivityRateSpacesAdmission : IO Unit := do
+  let now ← IO.mkRef (0 : Nat)
+  let slept ← IO.mkRef (0 : Nat)
+  let effects : Temporal.Worker.ActivityRateLimiter.Effects := {
+    nowNanos := now.get
+    sleepMilliseconds := fun milliseconds => do
+      slept.modify (· + milliseconds)
+      now.modify (· + milliseconds * 1000000)
+  }
+  let some limiter ←
+      Temporal.Worker.ActivityRateLimiter.Limiter.create 4.0 effects
+    | fail "valid Local Activity rate was rejected"
+  let admission ← match ← Admission.create 2 (some limiter) with
+    | .ok admission => pure admission
+    | .error error => fail s!"rate-limited admission creation failed: {repr error}"
+  let shutdown ← freshCancellation
+  let first ← acquire admission shutdown
+  release first
+  let second ← acquire admission shutdown
+  expectEq (← slept.get) 250
+    "Local Activity rate changed its configured spacing"
+  release second
+  closeAndDrain admission
+
 def run : IO Unit := do
   testCapacityIdentityAndPreCancellation
   testFifoCapacityAndStaleRelease
@@ -319,6 +343,7 @@ def run : IO Unit := do
   testCapacityWaitRetainsBoundedSelectors
   testCloseWakesRejectsAndDrains
   testConcurrentCapacityBound
+  testWorkerLocalActivityRateSpacesAdmission
   IO.println "Temporal Local Activity admission tests passed"
 
 end Temporal.Test.LocalActivityAdmission

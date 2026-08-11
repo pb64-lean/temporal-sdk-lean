@@ -37,8 +37,8 @@ def Limiter.create (ratePerSecond : Float) (effects : Effects := {}) :
 
 private partial def Limiter.awaitTarget
     (limiter : Limiter) (target : Nat)
-    (cancellation : Temporal.Cancellation) : IO Bool := do
-  if ← cancellation.isCancelled then
+    (cancelled : IO Bool) : IO Bool := do
+  if ← cancelled then
     return false
   let now ← limiter.effects.nowNanos
   if now >= target then
@@ -46,17 +46,21 @@ private partial def Limiter.awaitTarget
   let remaining := target - now
   let milliseconds := max 1 ((remaining + 999999) / 1000000)
   limiter.effects.sleepMilliseconds (min milliseconds 10)
-  limiter.awaitTarget target cancellation
+  limiter.awaitTarget target cancelled
 
-/-- Reserve the next start instant and wait for it, or stop on cancellation. -/
-def Limiter.wait
-    (limiter : Limiter) (cancellation : Temporal.Cancellation) : IO Bool := do
+/-- Reserve the next start instant and wait while the caller remains live. -/
+def Limiter.waitUntil (limiter : Limiter) (cancelled : IO Bool) : IO Bool := do
   let now ← limiter.effects.nowNanos
   let target ← limiter.state.atomically do
     let state ← get
     let target := max now state.nextStartNanos
     set ({ nextStartNanos := target + limiter.intervalNanos } : State)
     pure target
-  limiter.awaitTarget target cancellation
+  limiter.awaitTarget target cancelled
+
+/-- Reserve the next start instant and wait for it, or stop on cancellation. -/
+def Limiter.wait
+    (limiter : Limiter) (cancellation : Temporal.Cancellation) : IO Bool := do
+  limiter.waitUntil cancellation.isCancelled
 
 end Temporal.Worker.ActivityRateLimiter

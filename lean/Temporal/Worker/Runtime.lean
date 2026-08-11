@@ -1133,6 +1133,8 @@ structure Runtime where
   maxEagerActivityReservationsPerWorkflowTask : Nat := 3
   /-- Maximum Local Activity attempts executing across all Workflow Tasks. -/
   maxConcurrentLocalActivities : Nat := 100
+  /-- Optional start-rate limit for Local Activity attempts in this Worker. -/
+  workerLocalActivitiesPerSecond : Option Float := none
   /-- Number of Activity long polls owned concurrently by this Worker. -/
   maxConcurrentActivityPollers : Nat := 1
   /-- Optional server-managed dispatch limit for this Activity task queue. -/
@@ -1226,7 +1228,8 @@ def Runtime.ofConnection
     (activityPollerScalingMinimum : Option Nat := none)
     (taskQueueActivitiesPerSecond : Option Float := none)
     (workerActivitiesPerSecond : Option Float := none)
-    (nexusPollerScalingMinimum : Option Nat := none) : Runtime := {
+    (nexusPollerScalingMinimum : Option Nat := none)
+    (workerLocalActivitiesPerSecond : Option Float := none) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -1240,6 +1243,7 @@ def Runtime.ofConnection
   maxConcurrentActivities
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
+  workerLocalActivitiesPerSecond
   maxConcurrentActivityPollers
   taskQueueActivitiesPerSecond
   workerActivitiesPerSecond
@@ -1284,7 +1288,8 @@ def Runtime.createForTest
     (activityPollerScalingMinimum : Option Nat := none)
     (taskQueueActivitiesPerSecond : Option Float := none)
     (workerActivitiesPerSecond : Option Float := none)
-    (nexusPollerScalingMinimum : Option Nat := none) : Runtime := {
+    (nexusPollerScalingMinimum : Option Nat := none)
+    (workerLocalActivitiesPerSecond : Option Float := none) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -1301,6 +1306,7 @@ def Runtime.createForTest
   maxConcurrentActivities
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
+  workerLocalActivitiesPerSecond
   maxConcurrentActivityPollers
   taskQueueActivitiesPerSecond
   workerActivitiesPerSecond
@@ -5183,6 +5189,9 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       (match runtime.workerActivitiesPerSecond with
         | none => false
         | some rate => !rate.isFinite || rate <= 0.0) ||
+      (match runtime.workerLocalActivitiesPerSecond with
+        | none => false
+        | some rate => !rate.isFinite || rate <= 0.0) ||
       (runtime.handlers.nexus.isSome &&
         runtime.maxConcurrentNexusPollers == 0) ||
       runtime.defaultActivityHeartbeatThrottleMilliseconds == 0 ||
@@ -5201,11 +5210,14 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         | .error error =>
             return .error (.localFailure .supervisor
               s!"could not allocate the Workflow session cache: {repr error}")
+  let localActivityRateLimiter ← match runtime.workerLocalActivitiesPerSecond with
+    | none => pure none
+    | some rate => Temporal.Worker.ActivityRateLimiter.Limiter.create rate
   let admissionResult : Except IO.Error
       (Except Temporal.Worker.LocalActivityAdmission.Error
         Temporal.Worker.LocalActivityAdmission.Admission) ← try
     pure (Except.ok (← Temporal.Worker.LocalActivityAdmission.Admission.create
-      runtime.maxConcurrentLocalActivities))
+      runtime.maxConcurrentLocalActivities localActivityRateLimiter))
   catch error =>
     pure (Except.error error)
   let localActivityAdmission ← match admissionResult with

@@ -1,6 +1,7 @@
 import Std.Async
 import Std.Sync.Mutex
 import Temporal.Cancellation
+import Temporal.Worker.ActivityRateLimiter
 
 /-!
 # Local Activity admission
@@ -97,6 +98,7 @@ structure Admission where
   private state : Std.Mutex State
   private identity : IO.Ref Unit
   private drained : IO.Promise Unit
+  private rateLimiter : Option Temporal.Worker.ActivityRateLimiter.Limiter
 
 /-- Exact authority for one counted Local Activity execution slot. -/
 structure Lease where
@@ -215,7 +217,10 @@ private def releaseLease (lease : Lease) : IO (Except Error Unit) := do
 namespace Admission
 
 /-- Allocate a fresh open FIFO admission owner with positive capacity. -/
-def create (capacity : Nat) : IO (Except Error Admission) := do
+def create
+    (capacity : Nat)
+    (rateLimiter : Option Temporal.Worker.ActivityRateLimiter.Limiter := none) :
+    IO (Except Error Admission) := do
   if capacity == 0 then
     pure (.error .invalidCapacity)
   else
@@ -224,7 +229,7 @@ def create (capacity : Nat) : IO (Except Error Admission) := do
       pure (.error (.invariantViolation "admission creation"))
     else
       pure (.ok (.mk capacity
-        (← Std.Mutex.new state) (← IO.mkRef ()) (← IO.Promise.new)))
+        (← Std.Mutex.new state) (← IO.mkRef ()) (← IO.Promise.new) rateLimiter))
 
 /-- Capability identity without exposing the mutex or rendering local state. -/
 def same (left right : Admission) : BaseIO Bool :=
@@ -385,27 +390,39 @@ def acquire
   if (← IO.checkCanceled) ||
       (← cancellationRequested shutdown abort requestCancel) then
     return .error .cancelled
-  match ← admission.begin with
-  | .failed error => pure (.error error)
-  | .closed => pure (.error .closed)
+  let acquired ← match ← admission.begin with
+  | .failed error => return .error error
+  | .closed => return .error .closed
   | .acquired leaseId =>
       let lease := Lease.mk admission leaseId
       if (← IO.checkCanceled) ||
           (← cancellationRequested shutdown abort requestCancel) then
         match ← releaseLease lease with
-        | .ok () => pure (.error .cancelled)
-        | .error error => pure (.error error)
+        | .ok () => return .error .cancelled
+        | .error error => return .error error
       else
-        pure (.ok lease)
+        pure lease
   | .queued waiter =>
       let result ← admission.awaitTicket shutdown abort requestCancel waiter.ticket
       match result with
-      | .acquired lease => pure (.ok lease)
-      | .failed error false => pure (.error error)
+      | .acquired lease => pure lease
+      | .failed error false => return .error error
       | .failed error true =>
           match ← admission.withdraw waiter.ticket with
-          | .ok () => pure (.error error)
-          | .error cleanup => pure (.error cleanup)
+          | .ok () => return .error error
+          | .error cleanup => return .error cleanup
+  match admission.rateLimiter with
+  | none => pure (.ok acquired)
+  | some limiter =>
+      let live ← limiter.waitUntil do
+        pure ((← IO.checkCanceled) ||
+          (← cancellationRequested shutdown abort requestCancel))
+      if live then
+        pure (.ok acquired)
+      else
+        match ← releaseLease acquired with
+        | .ok () => pure (.error .cancelled)
+        | .error error => pure (.error error)
 
 /--
 Stop new admission and wake every queued caller. Existing leases retain exact
