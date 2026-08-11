@@ -140,6 +140,7 @@ inductive Program (Shared : Type := Unit) where
       (resume : Scheduler.PromiseId →
         Scheduler.FiberExit ResultEnvelope → Program Shared)
   | allocateCancellationScope (resume : Nat → Program Shared)
+  | currentUpdateId (resume : Option String → Program Shared)
   | allocateMutex (resume : Scheduler.MutexId → Program Shared)
   | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | tryLockMutex
@@ -406,6 +407,7 @@ def statefulDriver
     | .waitFirstPromise promiseIds resume =>
         .waitFirstPromise promiseIds resume
     | .allocateCancellationScope resume => .allocateCancellationScope resume
+    | .currentUpdateId resume => .currentUpdateId resume
     | .allocateMutex resume => .allocateMutex resume
     | .lockMutex mutexId next => .lockMutex mutexId next
     | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
@@ -547,6 +549,19 @@ Side Effect, or fiber identity.
 -/
 def context : StatefulWorkflow Shared Temporal.Workflow.Context :=
   ⟨fun next => .context next⟩
+
+/-- Canonical identity of the Update handler currently running in this fiber. -/
+structure UpdateInfo where
+  id : String
+deriving BEq, Repr
+
+/--
+Return the validated Update identity inside a retained asynchronous Update
+handler or any child fiber it spawns. Ordinary Workflow code returns `none`.
+-/
+def currentUpdateInfo : StatefulWorkflow Shared (Option UpdateInfo) :=
+  ⟨fun next => .currentUpdateId fun updateId? =>
+    next (updateId?.map fun id => { id })⟩
 
 def yieldNow : StatefulWorkflow Shared Unit :=
   ⟨fun next => .yieldNow (next ())⟩

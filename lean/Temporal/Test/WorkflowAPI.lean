@@ -1365,6 +1365,69 @@ private def replayTypedAsyncRegistration : Registered Unit Unit := {
     (fun _ _ => pure (.reject (Payloads.failureOf "live validation ran")))
 }
 
+private def updateInfoRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    if (← Workflow.currentUpdateInfo).isSome then
+      Workflow.failMessage "ordinary Workflow fiber inherited Update context"
+    Workflow.quiesce
+  asyncUpdate := some {
+    handle := fun _ update => do
+      let some input := update.request.input
+        | throw "Workflow update input is missing"
+      unless input.name == "update-info" do
+        throw s!"unsupported Workflow update '{input.name}'"
+      pure <| AsyncUpdateHandler.resultWith stringCodec do
+        let some info ← Workflow.currentUpdateInfo
+          | Workflow.failMessage "Update handler omitted current Update info"
+        let child ← Fiber.spawn stringCodec do
+          let some childInfo ← Workflow.currentUpdateInfo
+            | Workflow.failMessage "Update child omitted inherited Update info"
+          pure childInfo.id
+        let childId ← Fiber.joinOrFail child
+        pure s!"{info.id}:{childId}"
+  }
+}
+
+private def testCurrentUpdateInfo : IO Unit := do
+  let activation ← updateActivation "update-info"
+  let frontend := updateInfoRegistration.frontend
+  let turn ← match frontend.activate frontend.initial Machine.Store.empty
+      activation with
+    | .ok turn => pure turn
+    | .error error => fail s!"current Update info activation failed: {repr error}"
+  let some completion := turn.updateResults[1]?
+    | fail "current Update info omitted completion"
+  match completion.response with
+  | .completeSuccess payloads =>
+      match stringCodec.decode payloads with
+      | .ok value =>
+          expect (value == "update-1:update-1")
+            s!"current Update info returned {value}"
+      | .error error => fail s!"current Update info result failed: {repr error}"
+  | _ => fail "current Update info did not complete successfully"
+  let some scheduler := turn.state.scheduler
+    | fail "current Update info completion lost scheduler state"
+  expect scheduler.updateContexts.isEmpty
+    "completed Update handler leaked fiber-local Update context"
+  let replayActivation ← updateActivation "update-info" true
+  let replay ← match frontend.activate frontend.initial Machine.Store.empty
+      replayActivation with
+    | .ok turn => pure turn
+    | .error error => fail s!"replayed current Update info failed: {repr error}"
+  let some replayCompletion := replay.updateResults[1]?
+    | fail "replayed current Update info omitted completion"
+  match replayCompletion.response with
+  | .completeSuccess payloads =>
+      match stringCodec.decode payloads with
+      | .ok value =>
+          expect (value == "update-1:update-1")
+            "replayed current Update info changed identity"
+      | .error error =>
+          fail s!"replayed current Update info result failed: {repr error}"
+  | _ => fail "replayed current Update info did not complete successfully"
+
 private def testTypedAsyncUpdateReplayValidation : IO Unit := do
   let liveActivation ← updateActivation replayTypedAsyncUpdate.name
   let frontend := replayTypedAsyncRegistration.frontend
@@ -7303,6 +7366,7 @@ def runTests : IO Unit := do
   testDeterministicRandomLanguageAPI
   testSynchronousWorkflowUpdate
   testTypedUpdateConversionFailures
+  testCurrentUpdateInfo
   testAsynchronousWorkflowUpdate
   testWorkflowHandlerDrain
   testTypedAsyncUpdateReplayValidation

@@ -481,6 +481,9 @@ deterministic instructions.
 asynchronous handlers, while `Workflow.waitAllHandlersFinished` parks the root
 until those accepted handler lineages finish across later Workflow Tasks. This
 lets a Workflow deliberately drain concurrent Update work before returning.
+Retained asynchronous Update handlers can read their validated canonical ID
+through `Workflow.currentUpdateInfo`; this fiber-local context follows child
+fibers, remains stable on replay, and is absent from ordinary Workflow code.
 
 Persisted `WorkflowTaskCompleted` SDK metadata is preflighted before any
 Workflow frontend runs or opaque handler is dispatched. Full-history,

@@ -484,6 +484,7 @@ private def stageAcceptedUpdate
   let result : Activation.UpdateResult := { update, response := .accept }
   let store ← reserveUpdateResultCommand state.store result
   let (scheduler, fiberId) := state.scheduler.enqueueRetained accepted.program
+    (some update.protocolInstanceId)
   pure {
     state with
     scheduler
