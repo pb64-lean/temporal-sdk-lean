@@ -1,0 +1,9 @@
+load("@rules_lean//lean:defs.bzl", "lean_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+lean_binary(
+    name = "quickstart",
+    srcs = ["Main.lean"],
+    deps = ["//lean:temporal"],
+)

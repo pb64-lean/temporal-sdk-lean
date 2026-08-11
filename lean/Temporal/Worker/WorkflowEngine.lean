@@ -86,6 +86,7 @@ private def workflowReply
     result.completion.forceCreateNewWorkflowTask
   versioningBehavior := config.versioningBehavior
   warnings := config.warnings result.finalState
+  logs := result.completion.logs
 }
 
 private def localActivityFailure

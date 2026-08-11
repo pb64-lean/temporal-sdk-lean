@@ -1497,6 +1497,12 @@ private def testValidationBeforeEffects : IO Unit := do
 private def unavailable : ClientError :=
   .transport (.rpc (Grpc.Status.error .unavailable "retry"))
 
+private def alreadyExists : ClientError :=
+  .transport (.rpc (Grpc.Status.error .alreadyExists "existing"))
+
+private def notFound : ClientError :=
+  .transport (.rpc (Grpc.Status.error .notFound "not found"))
+
 private def invalidArgument : ClientError :=
   .transport (.rpc (Grpc.Status.error .invalidArgument "definitive"))
 
@@ -2000,18 +2006,120 @@ private def testUncertainStartPropagation : IO Unit := do
     | .ok (.uncertainStart request) => pure request
     | .ok (.finished _) => fail "ambiguous Start fabricated a Workflow result"
     | .error error => fail s!"ambiguous Start escaped as {repr error}"
-  expect (retained.request_id == "stable-request" &&
-      retained.workflow_id == "workflow-uncertain")
+  expect (retained.requestId == "stable-request" &&
+      retained.workflowId == "workflow-uncertain")
     "uncertain Start did not return immutable replay custody"
   let captured ← h.captured.get
   expect (captured.starts.size == 3 && captured.closeRequests.isEmpty)
     "uncertain execute polled a result or changed its retry bound"
-  let expectedBytes ← encodeStart retained
+  let expectedBytes ← encodeStart captured.starts[0]!
   for request in captured.starts do
     expect ((← encodeStart request) == expectedBytes)
       "exact Start retry changed the immutable request"
   expect ((← ids.calls.get) == 1 && (← sleeps.get) == 2)
     "exact Start ambiguity regenerated the request ID or changed retry delays"
+
+private def testReplayWorkflowStart : IO Unit := do
+  let h ← harness [
+    .error unavailable,
+    .error unavailable,
+    started "run-replayed" "workflow-replayed" "run-replayed"
+  ] [{
+    event := some (.completed {
+      result := resultCodec.encode { summary := "replayed-result" }
+      workflowTaskCompletedEventId := 0
+      newExecutionRunId := ""
+    })
+    nextPageToken := ByteArray.empty
+  }]
+  let ids ← generator ["replay-request"]
+  let sleeps ← IO.mkRef 0
+  let client ← makeClient h ids (effects sleeps 1)
+  let retained ← match ← client.startWorkflow workflow
+      { name := "replay", count := 7 }
+      { configuredWorkflowOptions with
+        workflowId := "workflow-replayed" } with
+    | .ok (.uncertain request) => pure request
+    | .ok (.confirmed _) => fail "ambiguous Start fabricated a confirmation"
+    | .error error => fail s!"ambiguous Start escaped as {repr error}"
+
+  expect (retained.requestId == "replay-request" &&
+      retained.workflowId == "workflow-replayed")
+    "uncertain Start lost its correlation identity"
+  expect ((← h.captured.get).starts.size == 1)
+    "uncertain Start changed its initial call count"
+
+  match ← retained.replay with
+  | .error (.exactStart (.transport (.rpc status _))) =>
+      expect (status.code == .unavailable)
+        "unresolved replay changed its transport status"
+  | .error error => fail s!"unresolved replay returned {repr error}"
+  | .ok _ => fail "unresolved replay fabricated a terminal observation"
+
+  let handle ← match ← retained.replay with
+    | .ok (.confirmed handle) => pure handle
+    | .ok .notRecoverableNow =>
+        fail "successful replay fabricated non-recoverability"
+    | .error error => fail s!"successful replay failed: {repr error}"
+  expect (handle.identity.temporalNamespace == "payments" &&
+      handle.identity.workflowId == "workflow-replayed" &&
+      handle.identity.runId == "run-replayed")
+    "replayed Start constructed the wrong typed handle identity"
+  match ← handle.result (← Temporal.Cancellation.create) with
+  | .ok (.completed { summary := "replayed-result" }) => pure ()
+  | .ok _ => fail "replayed handle returned the wrong typed close outcome"
+  | .error error => fail s!"replayed handle result failed: {repr error}"
+
+  let captured ← h.captured.get
+  expect (captured.starts.size == 3 && captured.descriptions.isEmpty &&
+      captured.closeRequests.size == 1)
+    "successful replay changed reconciliation or result-poll call counts"
+  let initialBytes ← encodeStart captured.starts[0]!
+  expect (captured.starts.all fun request =>
+      match
+          _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encode
+            request with
+      | .ok bytes => bytes == initialBytes
+      | .error _ => false)
+    "replay did not reuse the immutable retained Start request"
+  match ← retained.replay with
+  | .error .workflowStartReconciliationComplete => pure ()
+  | .error error => fail s!"terminal replay returned {repr error}"
+  | .ok _ => fail "terminal reconciliation capability was reusable"
+  expect ((← h.captured.get).starts.size == 3)
+    "terminal replay crossed the Start transport boundary"
+  expect ((← ids.calls.get) == 1 && (← sleeps.get) == 0)
+    "replay regenerated request identity or entered ordinary retry backoff"
+
+private def testReplayWorkflowStartNotRecoverable : IO Unit := do
+  let h ← harness [.error unavailable, .error alreadyExists]
+    (descriptionResults := [.error notFound])
+  let ids ← generator ["not-recoverable-request"]
+  let sleeps ← IO.mkRef 0
+  let client ← makeClient h ids (effects sleeps 1)
+  let retained ← match ← client.startWorkflow workflow
+      { name := "not-recoverable", count := 1 }
+      { configuredWorkflowOptions with
+        workflowId := "workflow-not-recoverable" } with
+    | .ok (.uncertain evidence) => pure evidence
+    | .ok (.confirmed _) => fail "ambiguous Start fabricated a confirmation"
+    | .error error => fail s!"ambiguous Start escaped as {repr error}"
+  match ← retained.replay with
+  | .ok .notRecoverableNow => pure ()
+  | .ok (.confirmed _) => fail "NOT_FOUND fabricated a confirmed handle"
+  | .error error => fail s!"fenced NOT_FOUND returned {repr error}"
+  match ← retained.replay with
+  | .error .workflowStartReconciliationComplete => pure ()
+  | .error error => fail s!"consumed non-recoverability returned {repr error}"
+  | .ok _ => fail "non-recoverability left a mutating replay capability"
+  let captured ← h.captured.get
+  expect (captured.starts.size == 2 && captured.descriptions.size == 1)
+    "fenced non-recoverability changed Start or Describe call counts"
+  let firstBytes ← encodeStart captured.starts[0]!
+  expect ((← encodeStart captured.starts[1]!) == firstBytes)
+    "non-recoverability replay changed the retained Start request"
+  expect ((← ids.calls.get) == 1 && (← sleeps.get) == 0)
+    "non-recoverability regenerated identity or entered retry backoff"
 
 private def testSignalWithStartErrorCustody : IO Unit := do
   let h ← harness [] (signalWithStartResults := [
@@ -3558,6 +3666,8 @@ def run : IO Unit := do
   testUpdateWithStartConstructionAndHandles
   testUpdateWithStartUncertaintyAndErrors
   testUncertainStartPropagation
+  testReplayWorkflowStart
+  testReplayWorkflowStartNotRecoverable
   testSignalWithStartErrorCustody
   testExistingHandle
   testCurrentWorkflowHandle

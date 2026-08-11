@@ -1,6 +1,7 @@
 import Temporal.Proto.WorkerWire
 import Temporal.Cancellation
 import Temporal.Identifiers
+import Temporal.Logging
 import Temporal.Nexus
 
 /-!
@@ -32,6 +33,8 @@ structure StartContext where
   workerIdentity : String := ""
   /-- Worker shutdown signal when dispatched by the owned runtime. -/
   shutdown : Option Temporal.Cancellation := none
+  /-- Nexus-operation-scoped structured logger, when configured. -/
+  logger : Option Temporal.Logging.Logger := none
 
 structure CancelContext where
   envelope : Request
@@ -41,6 +44,34 @@ structure CancelContext where
   workerIdentity : String := ""
   /-- Worker shutdown signal when dispatched by the owned runtime. -/
   shutdown : Option Temporal.Cancellation := none
+  /-- Nexus-operation-scoped structured logger, when configured. -/
+  logger : Option Temporal.Logging.Logger := none
+
+namespace StartContext
+
+def log
+    (context : StartContext)
+    (level : Temporal.Logging.Level)
+    (messageText : String)
+    (fields : Array Temporal.Logging.Field := #[]) : IO Unit :=
+  match context.logger with
+  | none => pure ()
+  | some logger => logger.log level messageText fields
+
+end StartContext
+
+namespace CancelContext
+
+def log
+    (context : CancelContext)
+    (level : Temporal.Logging.Level)
+    (messageText : String)
+    (fields : Array Temporal.Logging.Field := #[]) : IO Unit :=
+  match context.logger with
+  | none => pure ()
+  | some logger => logger.log level messageText fields
+
+end CancelContext
 
 /-- One Nexus operation handler. Cancellation is optional but explicit. -/
 structure Handler where
@@ -192,7 +223,8 @@ def dispatch
     (registry : Registry) (request : Request)
     (shutdown : Option Temporal.Cancellation := none)
     (temporalNamespace : String := "") (taskQueue : String := "")
-    (workerIdentity : String := "") :
+    (workerIdentity : String := "")
+    (logger : Option Temporal.Logging.Logger := none) :
     IO (Except DispatchError Response) := do
   match request.variant with
   | none => pure (.error .missingVariant)
@@ -206,6 +238,14 @@ def dispatch
           taskQueue
           workerIdentity
           shutdown
+          logger := logger.map fun logger => logger.withContext .nexus {
+            temporalNamespace
+            taskQueue
+            workerIdentity
+            nexusService := start.service
+            nexusOperation := start.operation
+            operation := "start"
+          }
         } with
       | .ok response => pure (.ok {
           variant := some (.start_operation response)
@@ -223,6 +263,14 @@ def dispatch
           taskQueue
           workerIdentity
           shutdown
+          logger := logger.map fun logger => logger.withContext .nexus {
+            temporalNamespace
+            taskQueue
+            workerIdentity
+            nexusService := cancel.service
+            nexusOperation := cancel.operation
+            operation := "cancel"
+          }
         } with
       | .ok response => pure (.ok {
           variant := some (.cancel_operation response)

@@ -10,6 +10,7 @@ import Temporal.Workflow.SemanticHistory
 import Temporal.Workflow.SideEffect
 import Temporal.Workflow.TaskChunk
 import Temporal.Workflow.UpdateBoundary
+import Temporal.Logging
 
 /-!
 # Pure Workflow engine
@@ -45,6 +46,8 @@ abbrev WireWorkflowType := _root_.temporal.api.common.v1.WorkflowType
 structure FrontendTurn (State : Type) where
   state : State
   store : MachineStore
+  /-- Non-durable observations produced while interpreting this activation. -/
+  logs : Array Temporal.Logging.Event := #[]
   queryResults : Array Activation.QueryResult := #[]
   updateResults : Array Activation.UpdateResult := #[]
   /-- Request an immediate follow-up task for current execution only. -/
@@ -84,6 +87,8 @@ structure ValidatedCompletion where
   coreUsedFlags : Array UInt32 := #[]
   /-- SDK metadata observed before this completion in the current run. -/
   sdkMetadata : SdkMetadata.Ledger := SdkMetadata.Ledger.empty
+  /-- Non-durable records kept outside the Workflow completion protobuf. -/
+  logs : Array Temporal.Logging.Event := #[]
 
 /-- Pure replay result.  A non-sticky Worker normally discards the final state. -/
 structure Result (State : Type) where
@@ -174,6 +179,8 @@ private structure Cursor (State : Type) where
   activationCount : Nat := 0
   currentQueryResults : Option (Array Activation.QueryResult) := none
   currentMessages : Option (Array Command.ProtocolMessage) := none
+  /-- Observations accumulated only for the current engine invocation. -/
+  currentLogs : Array Temporal.Logging.Event := #[]
   forceCreateNewWorkflowTask : Bool := false
   nextRecordedSideEffectSequence : Nat := 1
   sdkMetadata : SdkMetadata.Ledger := SdkMetadata.Ledger.empty
@@ -376,6 +383,7 @@ private def Cursor.beginIncremental (cursor : Cursor State) : Cursor State := {
   activationCount := 0
   currentQueryResults := none
   currentMessages := none
+  currentLogs := #[]
   forceCreateNewWorkflowTask := false
   currentPatchBaseIds := none
   currentIntroducesPatchUpsertFlag := false
@@ -739,6 +747,7 @@ private structure ChunkProgress (State : Type) where
   store : MachineStore
   queryResults : Array Activation.QueryResult
   updateResults : Array Activation.UpdateResult
+  logs : Array Temporal.Logging.Event := #[]
   forceCreateNewWorkflowTask : Bool
   workflowTime : Activation.WorkflowTimestamp
 
@@ -829,6 +838,7 @@ private def settleChunk
       else cursor.currentQueryResults
     currentMessages :=
       if progress.current then some finalized.messages else cursor.currentMessages
+    currentLogs := cursor.currentLogs ++ progress.logs
     nextRecordedSideEffectSequence
     patchIds
     currentPatchBaseIds :=
@@ -926,6 +936,7 @@ private partial def driveChunk
           store := turn.store
           workflowTime
           updateResults := progress.updateResults ++ turn.updateResults
+          logs := progress.logs ++ turn.logs
           forceCreateNewWorkflowTask :=
             progress.forceCreateNewWorkflowTask ||
               turn.forceCreateNewWorkflowTask
@@ -1063,6 +1074,7 @@ private def applyChunk
           store := turn.store
           queryResults := #[]
           updateResults := turn.updateResults
+          logs := turn.logs
           forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
           workflowTime := continuedActivation.metadata.timestamp
         }
@@ -1085,6 +1097,7 @@ private def applyChunk
           store := turn.store
           queryResults := turn.queryResults
           updateResults := turn.updateResults
+          logs := turn.logs
           forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
           workflowTime := activation.metadata.timestamp
         }
@@ -1106,6 +1119,7 @@ private def applyChunk
         store := turn.store
         queryResults := turn.queryResults
         updateResults := turn.updateResults
+        logs := turn.logs
         forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
         workflowTime := activation.metadata.timestamp
       }
@@ -1338,6 +1352,7 @@ private def finishCurrent
       forceCreateNewWorkflowTask := cursor.forceCreateNewWorkflowTask
       coreUsedFlags
       sdkMetadata := cursor.sdkMetadata
+      logs := cursor.currentLogs
     }
     activationCount := cursor.activationCount
     matchedCommands := cursor.matchedCommands
@@ -1556,6 +1571,7 @@ private def answerQuerySnapshot
       queryResults := encodedQueries.queryResults
       legacyQueryResult := encodedQueries.legacyResult
       forceCreateNewWorkflowTask := false
+      logs := cursor.currentLogs ++ turn.logs
     }
     activationCount := cursor.activationCount + 1
     matchedCommands := cursor.matchedCommands

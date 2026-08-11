@@ -285,6 +285,9 @@ later command/machine layer can place its language-neutral actions.
 -/
 inductive StatefulStep (Program Action Result Shared : Type) where
   | emit (action : Action) (next : Program)
+  /-- Record a non-durable action without yielding this fiber to its siblings. -/
+  | observe
+      (action : Option UpdateInfo → Action) (next : Program)
   /-- Allocate and declare a future before emitting its machine action. -/
   | allocateOperation
       (family : OperationFamily) (resume : OperationSeq → Program)
@@ -442,6 +445,8 @@ inductive StatefulStep (Program Action Result Shared : Type) where
 /-- The original stateless instruction boundary. -/
 inductive Step (Program Action Result : Type) where
   | emit (action : Action) (next : Program)
+  | observe
+      (action : Option UpdateInfo → Action) (next : Program)
   | allocateOperation
       (family : OperationFamily) (resume : OperationSeq → Program)
   | allocateSideEffect (resume : Nat → Program)
@@ -585,6 +590,7 @@ def toStateful
     StatefulStep Program Action Result Shared :=
   match step with
   | .emit action next => .emit action next
+  | .observe action next => .observe action next
   | .allocateOperation family resume => .allocateOperation family resume
   | .allocateSideEffect resume => .allocateSideEffect resume
   | .resolveMutableSideEffect id replaying markers validateRecorded resolveLive
@@ -680,6 +686,7 @@ namespace StatefulStep
 def toStateless :
     StatefulStep Program Action Result Unit → Step Program Action Result
   | .emit action next => .emit action next
+  | .observe action next => .observe action next
   | .allocateOperation family resume => .allocateOperation family resume
   | .allocateSideEffect resume => .allocateSideEffect resume
   | .resolveMutableSideEffect id replaying markers validateRecorded resolveLive
@@ -2652,6 +2659,11 @@ private def applyStatefulStep
   | .emit action next =>
       pure (enqueue scheduler { fiber with program := next }, shared,
         actions.push action)
+  | .observe action next =>
+      let updateInfo? := (scheduler.updateContexts.find?
+        (fun context => context.1 == fiber.id)).map (·.2)
+      pure (enqueueFront scheduler { fiber with program := next }, shared,
+        actions.push (action updateInfo?))
   | .allocateOperation family resume => do
       let seq := Activation.OperationSeq.ofNat scheduler.nextOperationValue
       let scheduler := {

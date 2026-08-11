@@ -110,6 +110,7 @@ private def eventId (value : Int64) : Activation.EventId :=
 /-! A tiny declarative frontend used only to exercise the generic boundary. -/
 private inductive Program where
   | emit (action : String) (next : Program)
+  | observe (action : String) (next : Program)
   | allocate
       (family : OperationFamily)
       (resume : Activation.OperationSeq → Program)
@@ -150,6 +151,7 @@ private def driver
     (_ : FiberId) (_ : Option Activation.WorkflowTimestamp) :
   Program → Step Program String String
   | .emit action next => .emit action next
+  | .observe action next => .observe (fun _ => action) next
   | .allocate family resume => .allocateOperation family resume
   | .randomUInt64 resume => .randomUInt64 resume
   | .track kind operationSeq next =>
@@ -175,6 +177,7 @@ private def qualifiedStatelessConstructor : Step Program String String :=
 
 private def isStatelessCompletion : Step Program String String → Bool
   | .emit _ _
+  | .observe _ _
   | .allocateOperation _ _
   | .allocateSideEffect _
   | .resolveMutableSideEffect _ _ _ _ _ _ _ _
@@ -325,6 +328,32 @@ private def testFifoFibersAndJoin : IO Unit := do
   expect (second.actions == first.actions && second.steps == first.steps)
     "repeating the same interleaving changed the schedule"
   expectCompleted first "root" "FIFO run"
+
+private def observationProgram (observed : Bool) : Program :=
+  let firstChild := .emit "first-1" <|
+    if observed then
+      .observe "diagnostic" (.emit "first-2" (.complete "first"))
+    else
+      .emit "first-2" (.complete "first")
+  let secondChild :=
+    .emit "second-1" (.emit "second-2" (.complete "second"))
+  .spawn firstChild fun firstId =>
+    .spawn secondChild fun secondId =>
+      .join firstId fun _ =>
+        .join secondId fun _ =>
+          .complete "root"
+
+private def testObservationDoesNotYield : IO Unit := do
+  let plain ← runOk "plain observation-control run failed" <|
+    Scheduler.create (observationProgram false)
+  let observed ← runOk "observed run failed" <|
+    Scheduler.create (observationProgram true)
+  expectCompleted plain "root" "plain observation-control run"
+  expectCompleted observed "root" "observed run"
+  expect (observed.actions.filter (· != "diagnostic") == plain.actions)
+    "an observation yielded its fiber and changed durable action order"
+  expect (observed.steps == plain.steps + 1)
+    "an observation did not consume exactly one bounded scheduler step"
 
 private def randomPairProgram : Program :=
   .randomUInt64 fun first =>
@@ -1574,6 +1603,7 @@ private def testTypedRejections : IO Unit := do
 
 def run : IO Unit := do
   testFifoFibersAndJoin
+  testObservationDoesNotYield
   testDeterministicRandomSteps
   testActivationRandomSeedReplacement
   testAtomicFifoState

@@ -72,6 +72,11 @@ structure Driver where
   name : String
   /-- Stable implementation type published through Worker visibility. -/
   type : String
+  /--
+  Store one exact batch. Until prepared-wire Start custody is implemented,
+  exact-Start reconciliation can submit the same logical payload more than
+  once; implementations must make such duplicate stores harmless.
+  -/
   store : StoreContext → Array Payload → IO (Except String (Array Claim))
   retrieve : Array Claim → IO (Except String (Array Payload))
 

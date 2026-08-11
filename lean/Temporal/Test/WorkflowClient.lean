@@ -3875,6 +3875,474 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
   | .ok client => exerciseDriverless client
   | .error error => fail s!"driverless Client wrapper failed: {repr error}"
 
+private def testExternalStoragePreCancellation : IO Unit := do
+  let storeCalls ← IO.mkRef (0 : Nat)
+  let retrieveCalls ← IO.mkRef (0 : Nat)
+  let transportCalls ← IO.mkRef (0 : Nat)
+  let driver : Temporal.ExternalStorage.Driver := {
+    name := "acme:pre-cancelled"
+    type := "PreCancelledDriver"
+    store := fun _ payloads => do
+      storeCalls.modify (· + 1)
+      pure (.ok <| payloads.map fun _ =>
+        ({} : Std.HashMap String String).insert "key" "unexpected")
+    retrieve := fun _ => do
+      retrieveCalls.modify (· + 1)
+      pure (.error "unexpected retrieval")
+  }
+  let storage ← match Temporal.ExternalStorage.Config.create #[driver]
+      (payloadSizeThreshold := 1) with
+    | .ok storage => pure storage
+    | .error error => fail s!"pre-cancelled storage config failed: {repr error}"
+  let raw : Temporal.WorkflowClient.Client := Client.ofTrustedInvoker {
+    invoke := fun _ _ _ _ _ _ => do
+      transportCalls.modify (· + 1)
+      pure (.error .actionFailed)
+  }
+  let wrapped := raw.withExternalStorage storage {
+      target := some (.workflow {
+        temporalNamespace := "default"
+        workflowId := "workflow-7"
+      })
+    }
+  let exercise (client : Temporal.WorkflowClient.Client) : IO Unit := do
+    let cancellation ← Temporal.Cancellation.create
+    Temporal.Cancellation.cancel cancellation
+    match ← WorkflowClient.query client cancellation queryRequest with
+    | .error (.transport .ownerCancelled) => pure ()
+    | .error error =>
+        fail s!"pre-cancelled storage Query changed error: {repr error}"
+    | .ok _ => fail "pre-cancelled storage Query unexpectedly succeeded"
+  match wrapped with
+  | .ok client => exercise client
+  | .error error => fail s!"pre-cancelled storage wrapper failed: {repr error}"
+  expect ((← storeCalls.get) == 0 && (← retrieveCalls.get) == 0 &&
+      (← transportCalls.get) == 0)
+    "pre-cancelled payload-bearing Query entered storage or transport"
+
+private def deterministicRetryEffects
+    (clock : IO.Ref Nat) (sleeps : IO.Ref (Array Nat)) : RpcRetryEffects := {
+  nowMilliseconds := clock.get
+  sleepMilliseconds := fun milliseconds _ => do
+    sleeps.modify (·.push milliseconds)
+    clock.modify (· + milliseconds)
+    pure true
+  jitterMilliseconds := pure
+}
+
+private def testSelectiveRpcRetry : IO Unit := do
+  expectEq (rpcRetryDisposition Temporal.Proto.describeNamespaceMethod)
+    .safeRead "DescribeNamespace was not classified as a safe read"
+  expectEq (rpcRetryDisposition Temporal.Proto.requestCancelWorkflowExecutionMethod)
+    .deduplicatedMutation "request-ID cancellation was not retryable"
+  expectEq (rpcRetryDisposition Temporal.Proto.signalWithStartWorkflowExecutionMethod)
+    .ambiguous "Signal-With-Start crossed its lifecycle ambiguity boundary"
+  expectEq (rpcRetryDisposition Temporal.Proto.executeMultiOperationMethod)
+    .ambiguous "Update-With-Start crossed its lifecycle ambiguity boundary"
+  expectEq (rpcRetryDisposition Temporal.Proto.startActivityExecutionMethod)
+    .ambiguous "standalone Activity Start crossed its lifecycle ambiguity boundary"
+  expectEq (rpcRetryDisposition Temporal.Proto.terminateWorkflowExecutionMethod)
+    .ambiguous "unfenced Terminate was made transparently retryable"
+  expectEq (rpcRetryDisposition {
+      service := Temporal.Proto.workflowServiceName
+      method := "GetAndMutateFutureState"
+    }) .ambiguous "an unreviewed Get-prefixed method was made retryable"
+  expectEq (rpcRetryDisposition {
+      service := "example.MutatingService"
+      method := "DescribeNamespace"
+    }) .ambiguous "a foreign Describe method was made retryable"
+  expect ((RpcRetryPolicy.create? 0).isNone)
+    "zero-attempt RPC retry policy was accepted"
+  expect ((RpcRetryPolicy.create? 2 1500 1000).isNone)
+    "descending RPC retry backoff bounds were accepted"
+  let some policy := RpcRetryPolicy.create? 2 1500 1500
+    | fail "valid RPC retry policy was rejected"
+  let clock ← IO.mkRef 1000
+  let sleeps ← IO.mkRef (#[] : Array Nat)
+  let calls ← IO.mkRef (0 : Nat)
+  let requests ← IO.mkRef (#[] : Array ByteArray)
+  let deadlines ← IO.mkRef (#[] : Array Nat)
+  let raw := Client.ofTrustedInvoker {
+    invoke := fun method encode decode deadline _ request => do
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes
+        | .error _ => return .error .requestEncoding
+      requests.modify (·.push bytes)
+      deadlines.modify (·.push (deadline.map (·.seconds) |>.getD 0))
+      let attempt ← calls.modifyGet fun count => (count, count + 1)
+      if attempt == 0 then
+        return .error (.rpc (Grpc.Status.error .unavailable "transient"))
+      if method != Temporal.Proto.describeNamespaceMethod then
+        return .error .actionFailed
+      let response ← match
+          _root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode {
+            namespace_info := some { name := "default", id := "namespace-id" }
+          } with
+        | .ok response => pure response
+        | .error _ => return .error .responseDecoding
+      pure <| (decode response).mapError fun _ => .responseDecoding
+  }
+  let client := raw.withRpcRetryPolicyUsing policy
+    ((Temporal.Transport.RpcDeadline.ofSeconds? 10).getD .default)
+    (deterministicRetryEffects clock sleeps)
+  match ← WorkflowClient.namespaceIdentity client "default" with
+  | .ok "namespace-id" => pure ()
+  | .ok other => fail s!"retried read returned namespace '{other}'"
+  | .error error => fail s!"safe read did not recover: {repr error}"
+  expectEq (← calls.get) 2 "safe read did not make exactly two attempts"
+  expectEq (← sleeps.get) #[1500] "safe read changed its retry backoff"
+  let observedRequests ← requests.get
+  expect (observedRequests.size == 2 &&
+      observedRequests[0]! == observedRequests[1]!)
+    "safe read did not replay byte-identical request data"
+  expectEq (← deadlines.get) #[10, 8]
+    "safe read extended its absolute RPC deadline by rounding up"
+
+  let mutationCalls ← IO.mkRef (0 : Nat)
+  let mutationRaw := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ _ request => do
+      match encode request with
+      | .ok _ => pure ()
+      | .error _ => return .error .requestEncoding
+      let attempt ← mutationCalls.modifyGet fun count => (count, count + 1)
+      if attempt == 0 then
+        return .error (.rpc (Grpc.Status.error .resourceExhausted "busy"))
+      if method != Temporal.Proto.requestCancelWorkflowExecutionMethod then
+        return .error .actionFailed
+      let response ← match
+          _root_.temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionResponse.encode
+            {} with
+        | .ok response => pure response
+        | .error _ => return .error .responseDecoding
+      pure <| (decode response).mapError fun _ => .responseDecoding
+  }
+  let mutationClock ← IO.mkRef 0
+  let mutationSleeps ← IO.mkRef (#[] : Array Nat)
+  let mutationClient := mutationRaw.withRpcRetryPolicyUsing policy .default
+    (deterministicRetryEffects mutationClock mutationSleeps)
+  match ← WorkflowClient.requestCancel mutationClient {
+      «namespace» := "default"
+      workflow_execution := some { workflow_id := "workflow-1", run_id := "run-1" }
+      identity := "client-1"
+      request_id := "cancel-request-1"
+      first_execution_run_id := "run-1"
+    } with
+  | .ok () => pure ()
+  | .error error => fail s!"deduplicated mutation did not recover: {repr error}"
+  expectEq (← mutationCalls.get) 2
+    "deduplicated mutation did not make exactly two attempts"
+
+  let unsafeCalls ← IO.mkRef (0 : Nat)
+  let unsafeRaw := Client.ofTrustedInvoker {
+    invoke := fun _ encode _ _ _ request => do
+      unsafeCalls.modify (· + 1)
+      match encode request with
+      | .ok _ => pure (.error
+          (.rpc (Grpc.Status.error .unavailable "ambiguous mutation")))
+      | .error _ => pure (.error .requestEncoding)
+  }
+  let unsafeClient := unsafeRaw.withRpcRetryPolicyUsing policy .default
+    (deterministicRetryEffects (← IO.mkRef 0) (← IO.mkRef #[]))
+  match ← WorkflowClient.terminate unsafeClient {
+      «namespace» := "default"
+      workflow_execution := some { workflow_id := "workflow-1", run_id := "run-1" }
+      identity := "client-1"
+      first_execution_run_id := "run-1"
+    } with
+  | .error (.transport (.rpc status _)) =>
+      expectEq status.code .unavailable
+        "unsafe mutation changed its ambiguous status"
+  | .error error => fail s!"unsafe mutation changed error: {repr error}"
+  | .ok () => fail "unsafe mutation unexpectedly succeeded"
+  expectEq (← unsafeCalls.get) 1
+    "unsafe mutation was transparently replayed"
+
+private def testRpcRetryBoundaries : IO Unit := do
+  let some policy := RpcRetryPolicy.create? 2 200 200
+    | fail "valid boundary retry policy was rejected"
+
+  let unfencedCalls ← IO.mkRef (0 : Nat)
+  let unfencedSleeps ← IO.mkRef (#[] : Array Nat)
+  let unfencedRaw := Client.ofTrustedInvoker {
+    invoke := fun _ encode _ _ _ request => do
+      unfencedCalls.modify (· + 1)
+      match encode request with
+      | .ok _ => pure (.error
+          (.rpc (Grpc.Status.error .unavailable "unfenced mutation")))
+      | .error _ => pure (.error .requestEncoding)
+  }
+  let unfencedClient := unfencedRaw.withRpcRetryPolicyUsing policy .default
+    (deterministicRetryEffects (← IO.mkRef 0) unfencedSleeps)
+  let unfencedRequests : Array CancelRequest := #[
+    {
+      «namespace» := "default"
+      workflow_execution := some {
+        workflow_id := "workflow-1", run_id := "run-1" }
+      identity := "client-1"
+      request_id := ""
+      first_execution_run_id := "run-1"
+    },
+    {
+      «namespace» := "default"
+      workflow_execution := some { workflow_id := "workflow-1" }
+      identity := "client-1"
+      request_id := "cancel-request-1"
+    }
+  ]
+  for request in unfencedRequests do
+    match ← WorkflowClient.requestCancel unfencedClient request with
+    | .error (.transport (.rpc status _)) =>
+        expectEq status.code .unavailable
+          "unfenced mutation changed its first status"
+    | .error error => fail s!"unfenced mutation changed error: {repr error}"
+    | .ok () => fail "unfenced mutation unexpectedly succeeded"
+  expectEq (← unfencedCalls.get) 2
+    "blank-ID or unfenced mutations were transparently replayed"
+  expect (← unfencedSleeps.get).isEmpty
+    "blank-ID or unfenced mutations entered retry backoff"
+
+  let deniedCalls ← IO.mkRef (0 : Nat)
+  let deniedSleeps ← IO.mkRef (#[] : Array Nat)
+  let deniedRaw := Client.ofTrustedInvoker {
+    invoke := fun _ encode _ _ _ request => do
+      deniedCalls.modify (· + 1)
+      match encode request with
+      | .ok _ => pure (.error
+          (.rpc (Grpc.Status.error .permissionDenied "denied")))
+      | .error _ => pure (.error .requestEncoding)
+  }
+  let deniedClient := deniedRaw.withRpcRetryPolicyUsing policy .default
+    (deterministicRetryEffects (← IO.mkRef 0) deniedSleeps)
+  match ← WorkflowClient.namespaceIdentity deniedClient "default" with
+  | .error (.transport (.rpc status _)) =>
+      expectEq status.code .permissionDenied
+        "non-retryable status changed"
+  | .error error => fail s!"non-retryable status changed error: {repr error}"
+  | .ok _ => fail "non-retryable status unexpectedly succeeded"
+  expectEq (← deniedCalls.get) 1 "non-retryable status was replayed"
+  expect (← deniedSleeps.get).isEmpty
+    "non-retryable status entered backoff"
+
+  let oneSecondCalls ← IO.mkRef (0 : Nat)
+  let oneSecondDeadlines ← IO.mkRef (#[] : Array Nat)
+  let oneSecondSleeps ← IO.mkRef (#[] : Array Nat)
+  let oneSecondRaw := Client.ofTrustedInvoker {
+    invoke := fun _ encode _ deadline _ request => do
+      oneSecondCalls.modify (· + 1)
+      oneSecondDeadlines.modify
+        (·.push (deadline.map (·.seconds) |>.getD 0))
+      match encode request with
+      | .ok _ => pure (.error
+          (.rpc (Grpc.Status.error .unavailable "one-second boundary")))
+      | .error _ => pure (.error .requestEncoding)
+  }
+  let oneSecondClock ← IO.mkRef 0
+  let oneSecondClient := oneSecondRaw.withRpcRetryPolicyUsing policy
+    ((Temporal.Transport.RpcDeadline.ofSeconds? 1).getD .default)
+    (deterministicRetryEffects oneSecondClock oneSecondSleeps)
+  match ← WorkflowClient.namespaceIdentity oneSecondClient "default" with
+  | .error (.transport (.rpc status _)) =>
+      expectEq status.code .unavailable
+        "one-second boundary changed its first status"
+  | .error error => fail s!"one-second boundary changed error: {repr error}"
+  | .ok _ => fail "one-second boundary unexpectedly succeeded"
+  expectEq (← oneSecondCalls.get) 1
+    "one-second deadline skipped its first physical attempt"
+  expectEq (← oneSecondDeadlines.get) #[1]
+    "one-second deadline changed its first attempt budget"
+  expect (← oneSecondSleeps.get).isEmpty
+    "one-second deadline slept without room for another attempt"
+
+  let exhaustedCalls ← IO.mkRef (0 : Nat)
+  let exhaustedClock ← IO.mkRef 0
+  let exhaustedSleeps ← IO.mkRef (#[] : Array Nat)
+  let exhaustedRaw := Client.ofTrustedInvoker {
+    invoke := fun _ encode _ _ _ request => do
+      exhaustedCalls.modify (· + 1)
+      match encode request with
+      | .error _ => return .error .requestEncoding
+      | .ok _ => pure ()
+      exhaustedClock.set 2000
+      pure (.error (.rpc (Grpc.Status.error .unavailable "late failure")))
+  }
+  let exhaustedClient := exhaustedRaw.withRpcRetryPolicyUsing policy
+    ((Temporal.Transport.RpcDeadline.ofSeconds? 2).getD .default) {
+      nowMilliseconds := exhaustedClock.get
+      sleepMilliseconds := fun milliseconds _ => do
+        exhaustedSleeps.modify (·.push milliseconds)
+        pure true
+      jitterMilliseconds := pure
+    }
+  match ← WorkflowClient.namespaceIdentity exhaustedClient "default" with
+  | .error (.transport .localDeadlineExceeded) => pure ()
+  | .error error => fail s!"exhausted retry deadline changed error: {repr error}"
+  | .ok _ => fail "exhausted retry deadline unexpectedly succeeded"
+  expectEq (← exhaustedCalls.get) 1
+    "exhausted absolute deadline admitted another attempt"
+  expect (← exhaustedSleeps.get).isEmpty
+    "exhausted absolute deadline entered backoff"
+
+  let cancelledCalls ← IO.mkRef (0 : Nat)
+  let cancelledRaw := Client.ofTrustedInvoker {
+    invoke := fun _ _ _ _ _ _ => do
+      cancelledCalls.modify (· + 1)
+      pure (.error .actionFailed)
+  }
+  let cancelledClient := cancelledRaw.withRpcRetryPolicyUsing policy .default
+    (deterministicRetryEffects (← IO.mkRef 0) (← IO.mkRef #[]))
+  let alreadyCancelled ← Temporal.Cancellation.create
+  Temporal.Cancellation.cancel alreadyCancelled
+  match ← WorkflowClient.listWorkflowExecutions cancelledClient
+      alreadyCancelled { «namespace» := "default" } with
+  | .error (.transport .ownerCancelled) => pure ()
+  | .error error => fail s!"pre-cancelled retry changed error: {repr error}"
+  | .ok _ => fail "pre-cancelled retry unexpectedly succeeded"
+  expectEq (← cancelledCalls.get) 0
+    "pre-cancelled retry reached the transport"
+
+  let backoffCancellation ← Temporal.Cancellation.create
+  let backoffCalls ← IO.mkRef (0 : Nat)
+  let backoffSleeps ← IO.mkRef (#[] : Array Nat)
+  let backoffRaw := Client.ofTrustedInvoker {
+    invoke := fun _ encode _ _ _ request => do
+      backoffCalls.modify (· + 1)
+      match encode request with
+      | .ok _ => pure (.error
+          (.rpc (Grpc.Status.error .unavailable "cancel backoff")))
+      | .error _ => pure (.error .requestEncoding)
+  }
+  let backoffClient := backoffRaw.withRpcRetryPolicyUsing policy .default {
+    nowMilliseconds := pure 0
+    sleepMilliseconds := fun milliseconds cancellation => do
+      backoffSleeps.modify (·.push milliseconds)
+      match cancellation with
+      | some cancellation => Temporal.Cancellation.cancel cancellation
+      | none => pure ()
+      pure false
+    jitterMilliseconds := pure
+  }
+  match ← WorkflowClient.listWorkflowExecutions backoffClient
+      backoffCancellation { «namespace» := "default" } with
+  | .error (.transport .ownerCancelled) => pure ()
+  | .error error => fail s!"backoff cancellation changed error: {repr error}"
+  | .ok _ => fail "backoff cancellation unexpectedly succeeded"
+  expectEq (← backoffCalls.get) 1
+    "backoff cancellation admitted another transport attempt"
+  expectEq (← backoffSleeps.get) #[200]
+    "backoff cancellation changed the selected delay"
+
+private def testRpcRetryGenerationScope : IO Unit := do
+  let some policy := RpcRetryPolicy.create? 3 200 200
+    | fail "valid generation retry policy was rejected"
+  let calls ← IO.mkRef (0 : Nat)
+  let sleeps ← IO.mkRef (#[] : Array Nat)
+  let raw := Client.ofTrustedInvoker {
+    invoke := fun _ encode _ _ _ request => do
+      calls.modify (· + 1)
+      match encode request with
+      | .ok _ => pure (.error
+          (.rpc (Grpc.Status.error .unavailable "retained generation")))
+      | .error _ => pure (.error .requestEncoding)
+  }
+  let client := raw.withRpcRetryPolicyUsing policy .default
+    (deterministicRetryEffects (← IO.mkRef 0) sleeps)
+  match ← client.withServiceGeneration fun service =>
+      service.namespaceIdentity "default" with
+  | .ok (.error (.transport (.rpc status _))) =>
+      expectEq status.code .unavailable
+        "generation-scoped call changed its first status"
+  | .ok (.error error) =>
+      fail s!"generation-scoped call changed error: {repr error}"
+  | .ok (.ok _) => fail "generation-scoped call unexpectedly succeeded"
+  | .error error => fail s!"generation scope acquisition failed: {repr error}"
+  expectEq (← calls.get) 1
+    "generation-scoped call was transparently replayed"
+  expect (← sleeps.get).isEmpty
+    "generation-scoped call entered retry backoff"
+
+private def testRpcRetryExternalStorageOrdering : IO Unit := do
+  let original := Temporal.Payloads.stringPayload "retry-storage-payload"
+  let storeCalls ← IO.mkRef (0 : Nat)
+  let stored ← IO.mkRef (#[] : Array Temporal.Payloads.Payload)
+  let driver : Temporal.ExternalStorage.Driver := {
+    name := "acme:retry-memory"
+    type := "RetryMemoryDriver"
+    store := fun _ payloads => do
+      storeCalls.modify (· + 1)
+      stored.modify (· ++ payloads)
+      pure (.ok <| payloads.map fun _ =>
+        ({} : Std.HashMap String String).insert "key" "retry")
+    retrieve := fun _ => pure (.error "retry response carried no references")
+  }
+  let storage ← match Temporal.ExternalStorage.Config.create #[driver]
+      (payloadSizeThreshold := 1) with
+    | .ok storage => pure storage
+    | .error error => fail s!"retry storage config failed: {repr error}"
+  let some policy := RpcRetryPolicy.create? 2 200 200
+    | fail "valid storage retry policy was rejected"
+  let calls ← IO.mkRef (0 : Nat)
+  let requests ← IO.mkRef (#[] : Array ByteArray)
+  let raw := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ _ request => do
+      if method != Temporal.Proto.signalWorkflowExecutionMethod then
+        return .error .actionFailed
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes
+        | .error _ => return .error .requestEncoding
+      requests.modify (·.push bytes)
+      let signal ← match
+          _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.decode
+            bytes with
+        | .ok signal => pure signal
+        | .error _ => return .error .requestEncoding
+      let some payload := signal.input.bind (·.payloads[0]?)
+        | return .error .requestEncoding
+      unless Temporal.ExternalStorage.isReference payload do
+        return .error .requestEncoding
+      let attempt ← calls.modifyGet fun count => (count, count + 1)
+      if attempt == 0 then
+        return .error (.rpc (Grpc.Status.error .unavailable "retry stored signal"))
+      let response ← match
+          _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse.encode
+            {} with
+        | .ok response => pure response
+        | .error _ => return .error .responseDecoding
+      pure <| (decode response).mapError fun _ => .responseDecoding
+  }
+  let retrying := raw.withRpcRetryPolicyUsing policy .default
+    (deterministicRetryEffects (← IO.mkRef 0) (← IO.mkRef #[]))
+  let wrapped := retrying.withExternalStorage storage {
+    target := some (.workflow {
+      temporalNamespace := "default"
+      workflowId := "workflow-storage-retry"
+    })
+  }
+  let exercise (client : Temporal.WorkflowClient.Client) : IO Unit := do
+    match ← WorkflowClient.signal client {
+        «namespace» := "default"
+        workflow_execution := some {
+          workflow_id := "workflow-storage-retry", run_id := "run-1" }
+        signal_name := "stored-signal"
+        input := some { payloads := #[original] }
+        identity := "client-1"
+        request_id := "signal-request-1"
+      } with
+    | .ok () => pure ()
+    | .error error => fail s!"stored signal retry failed: {repr error}"
+  match wrapped with
+  | .ok client => exercise client
+  | .error error => fail s!"retry storage wrapper failed: {repr error}"
+  expectEq (← calls.get) 2
+    "stored signal did not make exactly two physical attempts"
+  expectEq (← storeCalls.get) 1
+    "external storage was re-entered for a physical retry"
+  expectEq (← stored.get).size 1
+    "external storage changed logical payload cardinality"
+  let observedRequests ← requests.get
+  expect (observedRequests.size == 2 &&
+      observedRequests[0]! == observedRequests[1]!)
+    "external-storage references were not frozen across retry"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3913,6 +4381,11 @@ def run : IO Unit := do
   testTimeSkippingPollUsesCanonicalTransport
   testArchivedVisibilityUsesCanonicalTransport
   testExternalStorageUnaryBoundary
+  testExternalStoragePreCancellation
+  testSelectiveRpcRetry
+  testRpcRetryBoundaries
+  testRpcRetryGenerationScope
+  testRpcRetryExternalStorageOrdering
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

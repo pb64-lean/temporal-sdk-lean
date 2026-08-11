@@ -1,0 +1,96 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@630ae543ea3a38a9a4166f03376c02c50f408342
+
+      - name: Install Bazelisk
+        uses: bazelbuild/setup-bazelisk@b39c379c82683a5f25d34f0d062761f62693e0b2
+
+      - name: Check repository hygiene
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          tracked_protos=$(git ls-files -- '*.proto')
+          if [[ -n "$tracked_protos" ]]; then
+            echo "Repository-owned protobuf schemas are not allowed:" >&2
+            printf '%s\n' "$tracked_protos" >&2
+            exit 1
+          fi
+
+          copied_output=$(git ls-files | grep -E '(^|/)(proto|generated)(/|$)' || true)
+          if [[ -n "$copied_output" ]]; then
+            echo "Copied proto/generated output directories are not allowed:" >&2
+            printf '%s\n' "$copied_output" >&2
+            exit 1
+          fi
+
+          module_version=$(
+            sed -n '/^module(/,/^)/s/^[[:space:]]*version = "\([^"]*\)",/\1/p' \
+              MODULE.bazel
+          )
+          sdk_version=$(
+            sed -n 's/^def sdkVersion := "\([^"]*\)"/\1/p' \
+              lean/Temporal/Workflow/SdkMetadata.lean
+          )
+          if [[ -z "$module_version" || "$module_version" != "$sdk_version" ]]; then
+            echo "MODULE.bazel and Workflow SDK metadata versions differ" >&2
+            exit 1
+          fi
+
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            git diff --check "$PR_BASE_SHA" "$PR_HEAD_SHA"
+          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            git diff --check HEAD^ HEAD
+          else
+            empty_tree=$(git hash-object -t tree /dev/null)
+            git diff --check "$empty_tree" HEAD
+          fi
+
+      - name: Build public SDK and quickstart
+        run: bazel build //lean:temporal //examples/quickstart --jobs=4
+
+      - name: Replay saved histories
+        run: >-
+          bazel test
+          //lean/Temporal/Test:saved_history_replay_test
+          --nocache_test_results
+          --jobs=4
+          --test_timeout=180
+
+      - name: Test repository
+        run: >-
+          bazel test //...
+          --nocache_test_results
+          --jobs=4
+          --test_timeout=180
+
+      - name: Verify immutable lockfile
+        run: git diff --exit-code -- MODULE.bazel.lock

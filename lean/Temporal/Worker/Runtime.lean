@@ -1,6 +1,7 @@
 import Temporal.Activity
 import Temporal.Client.Client
 import Temporal.Identifiers
+import Temporal.Logging
 import Temporal.Payloads
 import Temporal.ExternalStorage
 import Temporal.ProtoPayloadVisitor
@@ -144,6 +145,8 @@ structure WorkflowReply where
     .VERSIONING_BEHAVIOR_UNSPECIFIED
   /-- Non-durable worker diagnostics produced by deterministic execution. -/
   warnings : Array String := #[]
+  /-- Structured Workflow records which are never sent to Temporal. -/
+  logs : Array Temporal.Logging.Event := #[]
 
 /--
 The two failure forms accepted at the live workflow-handler seam. String
@@ -183,6 +186,8 @@ structure WorkflowTaskContext where
     Option Temporal.Worker.LocalActivityAdmission.Admission := none
   /-- Modern build ID configured for the Worker handling this task. -/
   workerBuildId : String := ""
+  /-- Worker-scoped logger enriched for this Workflow execution, when configured. -/
+  logger : Option Temporal.Logging.Logger := none
 
 /--
 One candidate retained execution produced by an immutable Workflow Engine
@@ -258,6 +263,8 @@ structure ActivityContext where
   heartbeat :
     Option Payloads →
       IO (Except Error Unit)
+  /-- Activity-scoped structured logger, when configured. -/
+  logger : Option Temporal.Logging.Logger := none
 
 namespace ActivityContext
 
@@ -278,6 +285,16 @@ def recordHeartbeat
     (context : ActivityContext) (codec : Temporal.Payloads.Codec α) (value : α) :
     IO (Except Error Unit) :=
   context.heartbeat (some (codec.encode value))
+
+/-- Emit one Activity record without allowing a sink failure to fail the body. -/
+def log
+    (context : ActivityContext)
+    (level : Temporal.Logging.Level)
+    (messageText : String)
+    (fields : Array Temporal.Logging.Field := #[]) : IO Unit :=
+  match context.logger with
+  | none => pure ()
+  | some logger => logger.log level messageText fields
 
 end ActivityContext
 
@@ -511,6 +528,7 @@ private def superviseActivity
     (shutdown : Temporal.Cancellation)
     (serverCancellation : Temporal.Cancellation)
     (sendHeartbeat : HeartbeatSender)
+    (logger : Option Temporal.Logging.Logger)
     (body : ActivityContext → IO (Except String ActivityReply))
     (effects : Temporal.Worker.Liveness.Effects := {})
     (defaultThrottleMilliseconds : Nat :=
@@ -530,6 +548,7 @@ private def superviseActivity
         shutdown
         cancellation
         cancellationInfo
+        logger
         heartbeat := fun details => do
           if ← record details then
             pure (.ok ())
@@ -1238,6 +1257,8 @@ structure Runtime where
   deployment : Option WorkerDeploymentConfig := none
   handlers : Handlers
   effects : Effects := {}
+  /-- Structured logger shared by Worker, Workflow, Activity, and Nexus paths. -/
+  logger : Option Temporal.Logging.Logger := none
   plugins : Array Plugin := #[]
   /-- External payload storage applied at Worker task transport boundaries. -/
   externalStorage : Option Temporal.ExternalStorage.Config := none
@@ -1340,6 +1361,44 @@ structure Runtime where
   private workerStartTime : Option _root_.google.protobuf.Timestamp := none
 
 /--
+Structured production Worker configuration.  Defaults describe a small,
+correct Worker; callers override only the controls they need.  Runtime startup
+applies the same cross-field validation as the compatibility constructor.
+-/
+structure WorkerOptions where
+  effects : Effects := {}
+  expectedNamespaceIdentity : Option String := none
+  maxConcurrentWorkflowTasks : Nat := 1
+  maxConcurrentActivities : Nat := 512
+  maxConcurrentLocalActivities : Nat := 100
+  maxConcurrentActivityPollers : Nat := 1
+  maxConcurrentNexusPollers : Nat := 1
+  sticky : Option StickyConfig := none
+  defaultActivityHeartbeatThrottleMilliseconds : Nat :=
+    Temporal.Worker.Liveness.defaultHeartbeatThrottleMilliseconds
+  maximumActivityHeartbeatThrottleMilliseconds : Nat :=
+    Temporal.Worker.Liveness.maximumHeartbeatThrottleMilliseconds
+  localActivityTimeoutBufferMilliseconds : Nat :=
+    Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds
+  maxEagerActivityReservationsPerWorkflowTask : Nat := 3
+  deployment : Option WorkerDeploymentConfig := none
+  workflowPollerScalingMinimum : Option Nat := none
+  activityPollerScalingMinimum : Option Nat := none
+  nexusPollerScalingMinimum : Option Nat := none
+  taskQueueActivitiesPerSecond : Option Float := none
+  workerActivitiesPerSecond : Option Float := none
+  workerLocalActivitiesPerSecond : Option Float := none
+  workerHeartbeatIntervalMilliseconds : Nat := 30000
+  activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none
+  nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none
+  localActivitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none
+  workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none
+  tuner : Option Temporal.Worker.SlotSupplier.Tuner := none
+  plugins : Array Plugin := #[]
+  externalStorage : Option Temporal.ExternalStorage.Config := none
+  logger : Option Temporal.Logging.Logger := none
+
+/--
 Build a production runtime over one connection owner.  The immutable server
 namespace ID is resolved internally from the first connection generation's
 DescribeNamespace and pinned; pass `expectedNamespaceIdentity` only to pin an
@@ -1379,7 +1438,8 @@ def Runtime.ofConnection
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
     (plugins : Array Plugin := #[])
-    (externalStorage : Option Temporal.ExternalStorage.Config := none) :
+    (externalStorage : Option Temporal.ExternalStorage.Config := none)
+    (logger : Option Temporal.Logging.Logger := none) :
     Runtime := {
   service := connection.workerService
   connection := some connection
@@ -1394,6 +1454,7 @@ def Runtime.ofConnection
   deployment
   handlers
   effects
+  logger
   plugins
   externalStorage
   tuner
@@ -1418,6 +1479,50 @@ def Runtime.ofConnection
   localActivityTimeoutBufferMilliseconds
   sticky
 }
+
+/--
+Build a production runtime from one structured option value.  This is the
+preferred application-facing constructor; `ofConnection` remains available
+for source compatibility with its original named-argument API.
+-/
+def Runtime.ofConnectionWithOptions
+    (connection : Temporal.Worker.Connection.Owner)
+    (handlers : Handlers)
+    (options : WorkerOptions := {}) : Runtime :=
+  Runtime.ofConnection connection handlers
+    (effects := options.effects)
+    (maxConcurrentActivities := options.maxConcurrentActivities)
+    (expectedNamespaceIdentity := options.expectedNamespaceIdentity)
+    (maxConcurrentWorkflowTasks := options.maxConcurrentWorkflowTasks)
+    (sticky := options.sticky)
+    (maxConcurrentActivityPollers := options.maxConcurrentActivityPollers)
+    (maxConcurrentNexusPollers := options.maxConcurrentNexusPollers)
+    (maxConcurrentLocalActivities := options.maxConcurrentLocalActivities)
+    (defaultActivityHeartbeatThrottleMilliseconds :=
+      options.defaultActivityHeartbeatThrottleMilliseconds)
+    (maximumActivityHeartbeatThrottleMilliseconds :=
+      options.maximumActivityHeartbeatThrottleMilliseconds)
+    (localActivityTimeoutBufferMilliseconds :=
+      options.localActivityTimeoutBufferMilliseconds)
+    (maxEagerActivityReservationsPerWorkflowTask :=
+      options.maxEagerActivityReservationsPerWorkflowTask)
+    (deployment := options.deployment)
+    (workflowPollerScalingMinimum := options.workflowPollerScalingMinimum)
+    (activityPollerScalingMinimum := options.activityPollerScalingMinimum)
+    (taskQueueActivitiesPerSecond := options.taskQueueActivitiesPerSecond)
+    (workerActivitiesPerSecond := options.workerActivitiesPerSecond)
+    (nexusPollerScalingMinimum := options.nexusPollerScalingMinimum)
+    (workerLocalActivitiesPerSecond := options.workerLocalActivitiesPerSecond)
+    (workerHeartbeatIntervalMilliseconds :=
+      options.workerHeartbeatIntervalMilliseconds)
+    (activitySlotSupplier := options.activitySlotSupplier)
+    (nexusSlotSupplier := options.nexusSlotSupplier)
+    (localActivitySlotSupplier := options.localActivitySlotSupplier)
+    (workflowSlotSupplier := options.workflowSlotSupplier)
+    (tuner := options.tuner)
+    (plugins := options.plugins)
+    (externalStorage := options.externalStorage)
+    (logger := options.logger)
 
 def Runtime.createForTest
     (service : Service)
@@ -1465,7 +1570,8 @@ def Runtime.createForTest
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
     (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
     (plugins : Array Plugin := #[])
-    (externalStorage : Option Temporal.ExternalStorage.Config := none) :
+    (externalStorage : Option Temporal.ExternalStorage.Config := none)
+    (logger : Option Temporal.Logging.Logger := none) :
     Runtime := {
   service
   namespaceIdentity
@@ -1487,6 +1593,7 @@ def Runtime.createForTest
   deployment
   handlers
   effects
+  logger
   plugins
   externalStorage
   tuner
@@ -1511,6 +1618,44 @@ def Runtime.createForTest
   localActivityTimeoutBufferMilliseconds
   sticky
 }
+
+private def workflowLogMetadata
+    (runtime : Runtime) (task : WorkflowTask) : Temporal.Logging.Metadata := {
+  temporalNamespace := runtime.temporalNamespace
+  taskQueue := runtime.taskQueue
+  workerIdentity := runtime.identity
+  workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
+  runId := task.workflow_execution.map (·.run_id) |>.getD ""
+  workflowType := task.workflow_type.map (·.name) |>.getD ""
+  workflowTaskAttempt := task.attempt.toNatClampNeg
+}
+
+private def workflowLogger
+    (runtime : Runtime) (task : WorkflowTask) : Option Temporal.Logging.Logger :=
+  runtime.logger.map fun logger =>
+    logger.withContext .workflow (workflowLogMetadata runtime task)
+
+private def activityLogger
+    (runtime : Runtime) (task : ActivityTask) : Option Temporal.Logging.Logger :=
+  runtime.logger.map fun logger => logger.withContext .activity {
+    temporalNamespace := runtime.temporalNamespace
+    taskQueue := runtime.taskQueue
+    workerIdentity := runtime.identity
+    workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
+    runId := task.workflow_execution.map (·.run_id) |>.getD ""
+    workflowType := task.workflow_type.map (·.name) |>.getD ""
+    activityId := task.activity_id
+    activityType := task.activity_type.map (·.name) |>.getD ""
+    activityRunId := task.activity_run_id
+    activityAttempt := task.attempt.toNatClampNeg
+  }
+
+private def workerLogger (runtime : Runtime) : Option Temporal.Logging.Logger :=
+  runtime.logger.map fun logger => logger.withContext .worker {
+    temporalNamespace := runtime.temporalNamespace
+    taskQueue := runtime.taskQueue
+    workerIdentity := runtime.identity
+  }
 
 private def safeOptionalDeploymentIdentifier (value : String) : Bool :=
   value.isEmpty || Temporal.Identifiers.isSafeNonBlank value
@@ -4062,7 +4207,7 @@ private def handleActivityTask
   let settlement ← try
     superviseActivity task runtime.temporalNamespace
       runtime.taskQueue runtime.identity signals.shutdown serverCancellation
-      sendHeartbeat
+      sendHeartbeat (activityLogger runtime task)
       (fun context => do
         try runtime.handlers.activity context
         catch _ => pure (.error "activity handler threw unexpectedly"))
@@ -4652,6 +4797,7 @@ private def rawWorkflowAttempt
         ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
         workerBuildId := runtime.deployment.map (·.options.build_id) |>.getD ""
+        logger := workflowLogger runtime task
       }
     | none => runtime.handlers.workflow task
   catch _ => pure (.error "workflow handler threw unexpectedly")
@@ -4673,6 +4819,7 @@ private def retainedStart
         ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
         workerBuildId := runtime.deployment.map (·.options.build_id) |>.getD ""
+        logger := workflowLogger runtime task
       }
     | none =>
         match runtime.handlers.startRetained? with
@@ -4701,6 +4848,7 @@ private def retainedAdvance
         ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
         workerBuildId := runtime.deployment.map (·.options.build_id) |>.getD ""
+        logger := workflowLogger runtime task
       }
     | none => retained.advance task
     catch _ => pure (.error "retained Workflow handler threw unexpectedly")
@@ -5103,6 +5251,9 @@ private def workflowLoopAdmitted
         | .ok () =>
             return ← continuePoll .clear
         | .error cleanup => return .error cleanup
+      if let some logger := workflowLogger runtime task then
+        for event in reply.logs do
+          logger.emitEvent event
       if legacyQuery then
         if !validLegacyQueryReply reply then
           let detail :=
@@ -5768,6 +5919,7 @@ private partial def nexusLoop
               Temporal.Worker.Nexus.dispatch registry request
                 (some signals.shutdown)
                 runtime.temporalNamespace runtime.taskQueue runtime.identity
+                runtime.logger
             catch _ =>
               pure (.error (.handlerFailure (nexusHandlerFailure "internal"
                 "Nexus handler threw unexpectedly"
@@ -7496,7 +7648,7 @@ Start a Worker and then acquire its plugins in declaration order. Invalid
 plugin names fail before Worker effects; partial acquisition closes the Worker
 and unwinds acquired instances in reverse order.
 -/
-def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
+private def Runtime.startUnlogged (runtime : Runtime) : IO (Except Error Owner) := do
   let names := runtime.plugins.map (fun plugin => plugin.name)
   if names.any (fun name => !Temporal.Identifiers.isSafeNonBlank name) ||
       runtime.plugins.any (fun plugin => !plugin.version.isEmpty &&
@@ -7584,6 +7736,24 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
     taskQueue := runtime.taskQueue
     workerIdentity := runtime.identity
   } runtime.plugins
+
+/-- Start one Worker owner and publish failure-isolated startup records. -/
+def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
+  let runtime := match runtime.connection with
+    | some connection => runtime.withConnectionAuthority connection
+    | none => runtime
+  let logger := workerLogger runtime
+  if let some logger := logger then
+    logger.info "Temporal Worker starting"
+  let result ← runtime.startUnlogged
+  if let some logger := logger then
+    match result with
+    | .ok _ => logger.info "Temporal Worker started"
+    | .error error => logger.error "Temporal Worker failed to start" #[{
+        key := "error"
+        value := reprStr error
+      }]
+  pure result
 
 private def eagerHandoffFailure (detail : String) : String :=
   s!"Temporal eager Workflow Task handoff failed: {detail}"
@@ -7700,3 +7870,10 @@ def Runtime.eagerWorkflowTaskHandoff
   }
 
 end Temporal.Worker.Runtime
+
+namespace Temporal.Worker
+
+/-- Application-facing spelling for structured Worker runtime configuration. -/
+abbrev WorkerOptions := Runtime.WorkerOptions
+
+end Temporal.Worker

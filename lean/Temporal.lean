@@ -1,4 +1,6 @@
 import Temporal.Json
+import Temporal.Logging
+import Temporal.Logging.Interceptors
 import Temporal.Memo
 import Temporal.Nexus
 import Temporal.Activity
@@ -19,6 +21,7 @@ import Temporal.Transport.Channel
 import Temporal.Proto.Wire
 import Temporal.Proto.WorkerWire
 import Temporal.Payloads
+import Temporal.Payloads.Default
 import Temporal.PayloadCodec
 import Temporal.ProtoPayloadVisitor
 import Temporal.SearchAttributes
@@ -85,7 +88,7 @@ import Temporal.Workflow.UpdateBoundary
 Root module for the Temporal SDK for Lean.  The current surface is the
 service-client transport foundation — strict JSON parsing, bounded
 cancellation utilities, endpoint refinement, DNS resolution and trust-anchor
-loading, and the certified shared gRPC channel with typed unary calls —
+loading, and the invariant-checked shared gRPC channel with typed unary calls —
 together with generated canonical Temporal WorkflowService bindings, Worker
 runtime, and the language-neutral full-history and retained-session Workflow
 replay foundation. The Worker supports bounded sticky execution with

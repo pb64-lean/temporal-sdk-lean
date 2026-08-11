@@ -270,6 +270,8 @@ inductive Error where
   | workerConfig (error : ClientError)
   | clusterMetadata (error : ClientError)
   | exactStart (error : ClientError)
+  | workflowStartReconciliationInProgress
+  | workflowStartReconciliationComplete
   | signalWithStart (error : ClientError)
   | updateWithStart (error : UpdateWithStartError)
   | handle (error : Temporal.WorkflowHandle.Error)
@@ -958,10 +960,102 @@ deriving BEq, Repr
 /-- Largest positive page size representable by the canonical API request. -/
 def maximumWorkflowListPageSize : Nat := 2_147_483_647
 
+private inductive WorkflowStartReplayState where
+  | available
+  | replaying
+  | terminal
+
+/--
+Opaque in-memory custody for one high-level Workflow Start whose server outcome
+remains ambiguous. Its private replay action closes over the exact validated
+request, originating service owner, and result converter, so callers cannot
+substitute a record-updated generated request or reinterpret a confirmation
+with another Workflow definition. The originating connection must remain open.
+-/
+structure WorkflowStartUncertainty (Result : Type) where
+  private mk ::
+  private request : StartRequest
+  private replayStart : IO Temporal.ExactStart.ReplayFence
+  private replayState : IO.Ref WorkflowStartReplayState
+  private service : Service
+  private temporalNamespace : String
+  private clientIdentity : String
+  private resultConverter : Temporal.PayloadCodec.DataConverter Result
+
+namespace WorkflowStartUncertainty
+
+/-- Terminal observation from one admitted reconciliation replay. -/
+inductive ReconciliationResult (Result : Type) where
+  | confirmed (handle : Temporal.WorkflowHandle.Handle Result)
+  /--
+  Exact replay observed `ALREADY_EXISTS`, but no execution was recoverable by
+  the immediately following Describe. This does not prove that the original
+  Start never committed and does not authorize starting the Workflow again.
+  -/
+  | notRecoverableNow
+
+/-- Workflow ID retained for diagnostics and operational correlation. -/
+def workflowId (evidence : WorkflowStartUncertainty Result) : String :=
+  evidence.request.workflow_id
+
+/-- Stable Start request ID retained for diagnostics and correlation. -/
+def requestId (evidence : WorkflowStartUncertainty Result) : String :=
+  evidence.request.request_id
+
+/--
+Replay the privately retained request and reconcile it to a terminal
+observation. A confirmed or `notRecoverableNow` result consumes this capability;
+an unresolved error rearms it for prompt retry. Concurrent replay is rejected.
+
+Replay is deliberately uncancelled because cancellation cannot prove whether
+the original Start committed. It is an in-memory, origin-connection recovery
+mechanism, not durable crash-recovery custody. The caller must reconcile before
+the execution can close and be deleted: a request ID is not a durable fence
+across deletion and Workflow-ID reuse.
+-/
+def replay
+    (evidence : WorkflowStartUncertainty Result) :
+    IO (Except Error (ReconciliationResult Result)) := do
+  let prior ← evidence.replayState.modifyGet fun state =>
+    match state with
+    | .available => (state, .replaying)
+    | .replaying | .terminal => (state, state)
+  match prior with
+  | .replaying => return .error .workflowStartReconciliationInProgress
+  | .terminal => return .error .workflowStartReconciliationComplete
+  | .available => pure ()
+  let replayed : Except IO.Error Temporal.ExactStart.ReplayFence ← try
+    pure (Except.ok (← evidence.replayStart))
+  catch error =>
+    pure (Except.error error)
+  match replayed with
+  | .error _ =>
+      evidence.replayState.set .available
+      pure (.error (.exactStart (.transport .actionFailed)))
+  | .ok .absent =>
+      evidence.replayState.set .terminal
+      pure (.ok .notRecoverableNow)
+  | .ok (.unresolved error) =>
+      evidence.replayState.set .available
+      pure (.error (.exactStart error))
+  | .ok (.confirmed chain) =>
+      evidence.replayState.set .terminal
+      let identity ← match Temporal.WorkflowHandle.Identity.ofExecution
+          evidence.temporalNamespace chain.current with
+        | .ok identity => pure identity
+        | .error error => return .error (.handle error)
+      match Temporal.WorkflowHandle.Handle.ofServiceForChainWithConverter
+          evidence.service identity chain.firstRunId evidence.resultConverter
+          evidence.clientIdentity with
+      | .ok handle => pure (.ok (.confirmed handle))
+      | .error error => pure (.error (.handle error))
+
+end WorkflowStartUncertainty
+
 inductive StartResult (Result : Type) where
   | confirmed (handle : Temporal.WorkflowHandle.Handle Result)
-  /-- The exact immutable request remains the caller's replay custody. -/
-  | uncertain (request : StartRequest)
+  /-- Opaque replay custody for the exact validated Start. -/
+  | uncertain (evidence : WorkflowStartUncertainty Result)
 
 abbrev EagerWorkflowTask :=
   _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse
@@ -1081,7 +1175,7 @@ inductive UpdateWithStartResult (WorkflowResult UpdateResult : Type) where
 inductive ExecuteResult (Result : Type) where
   | finished (outcome : Temporal.WorkflowHandle.Outcome Result)
   /-- Result polling never starts when Start ownership remains uncertain. -/
-  | uncertainStart (request : StartRequest)
+  | uncertainStart (evidence : WorkflowStartUncertainty Result)
 
 /-- Canonical values required to create one durable Schedule. -/
 structure ScheduleCreateOptions where
@@ -1256,6 +1350,8 @@ structure Client where
   private startOwnerWith :
     Temporal.ExactStart.StartMode → (Service → Service) → StartRequest →
       IO (Except ClientError Temporal.ExactStart.StartOwnership)
+  private replayStart :
+    StartRequest → IO Temporal.ExactStart.ReplayFence
   private requestIds : RequestIdGenerator
 
 private def trustedScope
@@ -1376,6 +1472,7 @@ def ofService
       }
       Temporal.ExactStart.startWithOwnershipMode mode decorated
         startEffects .plain request)
+    (Temporal.ExactStart.replayUncertainStart scope)
     requestIds)
 
 /--
@@ -1416,6 +1513,7 @@ def createWithNamespaceProbe
         }
         Temporal.ExactStart.startWithOwnershipMode mode decorated
           startEffects .plain request)
+      (Temporal.ExactStart.replayUncertainStart scope)
       requestIds
   let storage : Except Temporal.ExternalStorage.Error
       Temporal.ExternalStorage.Config := match config.externalStorage with
@@ -2767,7 +2865,17 @@ def startWorkflow
     | .error error => return .error error
   match ← client.startOwner request with
   | .error error => pure (.error (.exactStart error))
-  | .ok (.uncertain retained) => pure (.ok (.uncertain retained))
+  | .ok (.uncertain retained) =>
+      let replayState ← IO.mkRef WorkflowStartReplayState.available
+      pure (.ok (.uncertain {
+        request := retained
+        replayStart := client.replayStart retained
+        replayState
+        service := client.service
+        temporalNamespace := client.config.temporalNamespace
+        clientIdentity := client.config.identity
+        resultConverter := workflow.resultConverter
+      }))
   | .ok (.confirmed chain) =>
       match Temporal.WorkflowHandle.Identity.ofExecution
           client.config.temporalNamespace chain.current with

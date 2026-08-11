@@ -7,6 +7,10 @@ Temporal language SDK that does not use Temporal SDK Core. In this design, the
 SDK is **an independent Temporal Worker implementation plus a language SDK**,
 not merely a language binding around generated Temporal APIs.
 
+Tier names and references to production paths classify architectural scope and
+distinguish real transport/runtime code from test seams. They do not assert
+that an implementation has reached production readiness.
+
 “Temporal SDK Core” (or “Core” below) refers to the shared Rust implementation
 used by several Temporal language SDKs. Excluding Core means that this SDK must
 implement the Worker protocol, Workflow replay, deterministic execution, and

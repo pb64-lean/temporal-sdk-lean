@@ -32,6 +32,10 @@ structure Access where
   identity : String
   credentials : Temporal.Transport.CallCredentials := .anonymous
   deadline : Temporal.Transport.RpcDeadline := .default
+  /-- Bounded replay policy for safe or canonically deduplicated service RPCs. -/
+  rpcRetryPolicy : Temporal.WorkflowClient.RpcRetryPolicy := .default
+  /-- Optional claim-check storage used by the high-level Client data path. -/
+  externalStorage : Option Temporal.ExternalStorage.Config := none
   /-- Maximum uncompressed bytes accepted for one outbound request message. -/
   maxSendMessageBytes : Nat := Temporal.Transport.defaultMaxMessageBytes
   /-- Maximum bytes accepted for one inbound response message. -/
@@ -43,6 +47,7 @@ def clientConfig (access : Access) : Temporal.Client.Config := {
   temporalNamespace := access.temporalNamespace
   defaultTaskQueue := access.defaultTaskQueue
   identity := access.identity
+  externalStorage := access.externalStorage
 }
 
 end Access
@@ -311,7 +316,8 @@ def createWithHooks
     | Except.error _ =>
         return .error (.initialization .channelCreation)
   let workflowClient :=
-    Temporal.WorkflowClient.Client.ofSharedChannel channel
+    (Temporal.WorkflowClient.Client.ofSharedChannel channel).withRpcRetryPolicy
+      access.rpcRetryPolicy access.deadline
   let initialized : Except IO.Error
       (Except Temporal.Client.Error Temporal.Client.Client) ← try
     let interceptors := plugins.flatMap (fun plugin => plugin.interceptors)

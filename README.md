@@ -4,6 +4,13 @@ A native [Temporal](https://temporal.io/) SDK for Lean 4. The project is in
 early development; its initial architecture is described in
 [SDK_CONCEPTS.md](SDK_CONCEPTS.md).
 
+> [!WARNING]
+> Version 0.1.0 is an experimental release line. Its APIs, persisted
+> compatibility surface, and support policy may change before 1.0. Do not
+> treat it as production-supported software.
+> References below to a production path distinguish real transport/runtime
+> code from test seams; they are not claims of production readiness.
+
 ## Build
 
 Bazel is the canonical build system:
@@ -17,17 +24,40 @@ Lake provides a project model for Lean language servers and editor tooling.
 ### Development prerequisites
 
 The Bazel build provisions its Lean toolchain through the build rules' Nix
-integration, so `nix` must be available on the host.  Dependencies
-`rules_lean` and `tls13-lean` are currently resolved from local source
-checkouts via `local_path_override` in `MODULE.bazel`; this is a development
-configuration, and a standalone clone will not build until those modules are
-published or vendored.  grpc-lean, its protobuf runtime, and the canonical
-Temporal API schema are pinned as integrity-checked archives.
+integration, so Bazel 8.5 (normally through Bazelisk) and Nix must be available
+on the host. All non-registry source dependencies, including the canonical
+Temporal API schema, are immutable integrity-checked archives. A standalone
+checkout contains the complete dependency declaration and lockfile needed by
+the build.
+
+Run the complete local verification suite with:
+
+```console
+bazel test //... --nocache_test_results --jobs=8 --test_timeout=180
+```
+
+Dependency updates are deliberate: update the relevant archive revision and
+integrity in `MODULE.bazel`, then regenerate `MODULE.bazel.lock` explicitly
+with `bazel mod deps --lockfile_mode=update`. Ordinary builds treat lockfile
+drift as an error.
+
+## Quickstart
+
+The compiled [Worker and Client quickstart](examples/quickstart/README.md)
+registers a typed Workflow and Activity, then exercises a durable Timer,
+Query, Update, Signal, and typed result against an existing Temporal server:
+
+```console
+TEMPORAL_ADDRESS=http://localhost:7233 bazel run //examples/quickstart
+```
+
+Its README documents the optional namespace, Task Queue, and Workflow ID
+environment variables.
 
 ## Implemented so far
 
 The layers present today are the transport stack (endpoint refinement, DNS
-resolution, trust anchors, and the certified shared gRPC channel with typed
+resolution, trust anchors, and the invariant-checked shared gRPC channel with typed
 unary calls), generated canonical WorkflowService bindings, payload and
 recursive Failure conversion, and typed clients with exact-start ownership. The
 high-level Client and Workflow handles cover start, result polling across
@@ -88,7 +118,9 @@ restores original payload order and cardinality. Placement policy receives the
 available Workflow or standalone-Activity identity. References fail closed when
 their driver is absent, including on Workers configured without storage, and
 settlement maps failures to the corresponding Workflow Task, Activity, or Nexus
-failure boundary.
+failure boundary. During this experimental release, exact-Start reconciliation
+can submit the same logical payload to storage more than once, so Start-facing
+drivers must make duplicate stores harmless; prepared-wire custody is deferred.
 `Temporal.Client.Connection` acquires and exactly owns the
 single reconnecting transport beneath an ordinary high-level Client, including
 the initial namespace-identity probe and compensating cleanup if that probe
@@ -105,6 +137,27 @@ the result-anchored handle. `Runtime.eagerWorkflowTaskHandoff` runs transferred
 work through the ordinary supervised Workflow engine and settlement path.
 Supplied Retry Policies require a positive maximum-attempt count so event-1
 reconciliation cannot depend on a cluster-level default.
+`Connection.Access.rpcRetryPolicy` separately controls bounded host-side RPC
+retry. It retries only an explicit allow-list of reviewed safe reads and
+mutations whose frozen canonical request contains a validated deduplication key
+and, where identifier reuse could retarget the operation, an exact-run or
+first-run fence. Unknown methods, unfenced mutations, and exact-generation
+operations remain single-attempt even when their names look read-only. This
+is an intentional ambiguity boundary: a transport failure can leave the
+server outcome unknown, so operation-specific reconciliation APIs retain
+frozen typed evidence where available instead of expanding retry eligibility
+heuristically.
+An uncertain ordinary Workflow Start returns opaque `WorkflowStartUncertainty`
+custody. Its `replay` method closes over the exact validated request, originating
+service owner, and result converter; the result is an exact typed handle, a
+current observation that no execution is recoverable, or an unresolved error
+that rearms the same evidence for prompt retry. A terminal observation consumes
+the capability. Custody is in-memory and bound to the originating open
+connection; it is not serializable crash-recovery state. Reconcile before the
+execution can close and be deleted, because request IDs do not fence a later
+Workflow-ID reuse.
+RPC retry is distinct from Temporal's durable Workflow and Activity Retry
+Policy.
 `Temporal.SearchAttributes` supplies typed Text, Keyword, Bool, signed Int,
 finite Double, ISO-8601 Datetime, and KeywordList keys. Values encode directly
 to Temporal's generated `SearchAttributes` message with canonical JSON and
@@ -242,6 +295,17 @@ input and stage output is bounded by configurable payload-count, individual
 protobuf-wire-size, and aggregate-wire-size limits. `PayloadCodec.DataConverter`
 lifts an existing typed `Payloads.Codec` into this fallible pipeline without
 changing identity behavior when the chain is empty.
+`Payloads.Default` supplies the intentionally small interoperable baseline:
+one canonical `json/plain` Payload for JSON-backed strings, booleans, bounded
+integer types, options, lists, arrays, and pairs; exact empty `binary/null` for
+JSON null; and zero Payloads for top-level `Unit`. Raw Payload and Payloads
+identity codecs remain available when the application owns the envelope.
+Full-width `Int64` values use exact JSON integer tokens, but peer languages may
+have a narrower lossless numeric range; string-backed application codecs are
+recommended across such boundaries. Nexus success requires one Payload, so
+the zero-Payload `Unit` codec is not a Nexus result codec.
+Arbitrary automatic derivation and integer types that cannot be range-checked
+by the pure encoder are deliberately outside this default vocabulary.
 Shared `Workflow.Definition` and `Activity.Definition` values can select that
 chain once for both arguments and successful results. Workflow selection is
 honored by Client Start, Schedule actions, atomic starting operations, result
@@ -274,6 +338,12 @@ Workflow code can likewise wait on a shared `SignalDefinition`; buffered and
 future deliveries decode through its complete converter while retaining
 headers, sender identity, and external-execution metadata. Malformed Signal
 payloads fail deterministic task processing before user code observes a value.
+`Workflow.ApplicationFailure` constructs canonical generated Failures with an
+application type, explicit non-retryable flag, recursive typed cause, optional
+next-retry delay, and already-encoded details. `withDetails` applies a complete
+`PayloadCodec.DataConverter` and preserves codec-stage errors; `toFailure` and
+`Workflow.failApplication` retain validation errors rather than silently
+falling back to a message-only failure.
 
 Workflow registrations may select an ordered array of pure deterministic
 interceptors. The chain transforms inbound starts, Signal delivery, Queries,
@@ -292,6 +362,19 @@ Worker execution operations, with typed operation scope, start/completion
 phase, and terminal success or failure. Sink exceptions are isolated from SDK
 results. Deterministic Workflow instrumentation stays in the pure interceptor
 chain so replay never performs an external telemetry side effect.
+
+`Logging.Logger` emits severity-filtered structured records with stable
+namespace, task queue, worker, Workflow, Activity, Nexus, and Update metadata;
+all sink exceptions are isolated. Client and Worker interceptor adapters cover
+their complete operation capabilities, while runtime Activity and Nexus
+contexts expose execution-scoped loggers. `Workflow.log` and its severity
+helpers produce pure non-durable observations: records are carried separately
+from commands and protocol messages and are not themselves persisted to
+History. Each call is one deterministic, non-yielding scheduler observation
+and consumes one step from the registration's per-turn budget.
+Workflow replay records are suppressed by default. Set a registration's
+`enableReplayLogging` only for an explicit diagnostic session; emitted replay
+records remain tagged with `replaying := true` and deterministic Workflow time.
 
 Standalone Client connections accept ordered, uniquely named plugins. Each
 plugin immutably refines the acquired endpoint and Client options before any
@@ -316,6 +399,12 @@ registration and dispatch, graceful shutdown, and reconnect supervision. The
 same worker accepts canonical standalone Activity tasks, which intentionally
 omit Workflow execution/type fields, and routes heartbeats and terminal
 settlement by Activity resource ID without fabricating Workflow identity. The
+preferred application constructor is `Runtime.ofConnectionWithOptions`.
+Its single `WorkerOptions` value groups concurrency and poller bounds, sticky
+execution, heartbeat and Local Activity timing, rate and slot controls,
+deployment, plugins, external storage, and structured logging; startup applies
+the existing cross-field validation. The original named-argument
+`Runtime.ofConnection` remains available for source compatibility. The
 public `Worker.Interceptor.intercept` decorator wraps Workflow Tasks, retained
 sticky-session starts and advancements, direct Queries, Activities, and Nexus
 start/cancellation handlers. Its
@@ -799,3 +888,9 @@ with `Temporal.Payloads.ActivityError`, and the heartbeat supervisor reports
 its resource/provenance checks report `Temporal.Failure.Error`; individual
 Workflow history, replay, command, activation, query, and operation-machine
 boundaries retain their own typed error channels.
+
+## Support and license
+
+The initial release line has a deliberately narrow experimental support
+boundary; see [SUPPORT.md](SUPPORT.md) and [SECURITY.md](SECURITY.md). The
+project is licensed under the [Apache License 2.0](LICENSE).

@@ -4,11 +4,13 @@ import Temporal.Client.WorkflowClient
 # Exact Temporal workflow Start ownership
 
 This module owns the protocol proof behind exactly-once workflow starts.  A
-local timeout or cancellation never proves that Start did not commit.  Every
-retry replays the byte-equivalent immutable request through plain
-`StartWorkflowExecution`; only an exact `ALREADY_EXISTS` replay permits a
-Describe `NOT_FOUND` to prove absence, and a described chain is accepted only
-after request-ID event-1 and immutable Start-event evidence both match.
+local timeout or cancellation never proves that Start did not commit. Every
+retry replays the same immutable generated request through plain
+`StartWorkflowExecution`; without external claim-check transformation this is
+byte-equivalent on the wire. An exact `ALREADY_EXISTS` replay followed by
+Describe `NOT_FOUND` establishes only that no execution is recoverable at that
+observation, and a described chain is accepted only after request-ID event-1
+and immutable Start-event evidence both match.
 
 The caller supplies a higher-rank service scope.  Production uses it to probe
 the immutable namespace identity and retain one exact connection generation
@@ -97,6 +99,7 @@ inductive StartOwnership where
 
 inductive ReplayFence where
   | confirmed (chain : WorkflowChain)
+  /-- No execution was recoverable at the fenced Describe observation. -/
   | absent
   | unresolved (error : ClientError)
 
@@ -554,8 +557,9 @@ private def certifyFencedChain
   pure (.ok chain)
 
 /--
-Only an exact replay's `ALREADY_EXISTS` result creates this fence.  Therefore a
-following Describe `NOT_FOUND` is meaningful; a bare post-timeout Describe is
+Only an exact replay's `ALREADY_EXISTS` result creates this fence. Therefore a
+following Describe `NOT_FOUND` is a meaningful current observation; it does not
+prove that the original Start never committed. A bare post-timeout Describe is
 never consulted as absence evidence.
 -/
 private def describeAfterReplayFence

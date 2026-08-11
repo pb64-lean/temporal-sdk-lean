@@ -1,8 +1,11 @@
 import Temporal.Activity
+import Temporal.Failure
 import Temporal.Identifiers
+import Temporal.Logging
 import Temporal.Memo
 import Temporal.Nexus
 import Temporal.Payloads
+import Temporal.PayloadCodec
 import Temporal.SearchAttributes
 import Temporal.Workflow.CancellationScope
 import Temporal.Workflow.Deterministic
@@ -131,6 +134,10 @@ inductive Program (Shared : Type := Unit) where
   | randomUInt64 (resume : UInt64 → Program Shared)
   | context
       (resume : Temporal.Workflow.Context → Program Shared)
+  | log
+      (event : Temporal.Workflow.Context → Option Scheduler.UpdateInfo →
+        Activation.WorkflowTimestamp → Temporal.Logging.Event)
+      (next : Program Shared)
   | now (resume : Activation.WorkflowTimestamp → Program Shared)
   | yieldNow (next : Program Shared)
   | quiesce (next : Program Shared)
@@ -299,6 +306,8 @@ structure Context where
   workflowTaskQueue : String := ""
   workflowContext : Option Temporal.Workflow.Context := none
   interceptors : Array Interceptor := #[]
+  /-- Explicit diagnostic override; ordinary replay logs are suppressed. -/
+  emitReplayLogs : Bool := false
 
 private def inheritActivityTaskQueue
     (workflowTaskQueue : String) : Action.Action → Action.Action
@@ -501,6 +510,14 @@ def statefulDriver
         match context.workflowContext with
         | some value => .yieldNow (resume value)
         | none => .fail unavailableContextFailure
+    | .log event next =>
+        match context.workflowContext, timestamp with
+        | some workflowContext, some timestamp =>
+            .observe (fun update =>
+              .log (event workflowContext update timestamp)
+                context.emitReplayLogs) next
+        | none, _ => .fail unavailableContextFailure
+        | _, none => .fail unavailableTimeFailure
     | .now resume =>
         match timestamp with
         | some value => .yieldNow (resume value)
@@ -627,6 +644,80 @@ structure ReceivedSignal (Input : Type) where
   identity : String
   externalExecution : Option Activation.WorkflowExecution
 
+/-!
+## Structured application failures
+-/
+
+/--
+Language-facing application failure specification. `details` already carries
+the complete positional payload envelope; `withDetails` applies a fallible
+Data Converter when a typed value is more convenient.
+-/
+structure ApplicationFailure where
+  typeName : String
+  «message» : String := ""
+  nonRetryable : Bool := false
+  details : Option Activation.Payloads := none
+  cause : Option Temporal.Failure.View := none
+  nextRetryDelay : Option _root_.google.protobuf.Duration := none
+  category : Temporal.Failure.ApplicationErrorCategory :=
+    .APPLICATION_ERROR_CATEGORY_UNSPECIFIED
+  source : String := "temporal-sdk-lean"
+  stackTrace : String := ""
+  limits : Temporal.Failure.Limits := Temporal.Failure.defaultLimits
+
+namespace ApplicationFailure
+
+/-- Construction failures remain distinct from payload-codec failures. -/
+inductive Error where
+  | payloadCodec (error : Temporal.PayloadCodec.Error)
+  | invalidNextRetryDelay (seconds : Int64) (nanos : Int32)
+  | invalidFailure (error : Temporal.Failure.Error)
+deriving BEq, Repr
+
+private def validNextRetryDelay
+    (delay : _root_.google.protobuf.Duration) : Bool :=
+  delay.seconds >= 0 && delay.seconds <= 315_576_000_000 &&
+    delay.nanos >= 0 && delay.nanos < 1_000_000_000
+
+private partial def validateCauseRetryDelays
+    (failure : Temporal.Failure.View) : Except Error Unit := do
+  match failure.info with
+  | .application application =>
+      if let some delay := application.nextRetryDelay then
+        unless validNextRetryDelay delay do
+          throw (.invalidNextRetryDelay delay.seconds delay.nanos)
+  | _ => pure ()
+  if let some cause := failure.cause then
+    validateCauseRetryDelays cause
+
+/-- Encode and attach one typed details value through the complete converter. -/
+def withDetails
+    (failure : ApplicationFailure)
+    (converter : Temporal.PayloadCodec.DataConverter Details)
+    (details : Details) : Except Error ApplicationFailure := do
+  let encoded ← converter.encode details |>.mapError Error.payloadCodec
+  pure { failure with details := some encoded }
+
+/--
+Validate the specification and construct the canonical generated protobuf
+Failure, including its application-info oneof and recursive cause field.
+-/
+def toFailure
+    (failure : ApplicationFailure) : Except Error Activation.Failure := do
+  let view ← Temporal.Failure.application
+      failure.«message» failure.typeName failure.cause failure.source
+      failure.stackTrace none failure.details failure.nonRetryable
+      failure.nextRetryDelay failure.category failure.limits
+    |>.mapError Error.invalidFailure
+  -- `Failure.application` establishes the configured cause-depth and aggregate
+  -- bounds before this recursive semantic check walks caller-supplied causes.
+  validateCauseRetryDelays view
+  Temporal.Failure.toWire view failure.limits
+    |>.mapError Error.invalidFailure
+
+end ApplicationFailure
+
 namespace Workflow
 
 /-- Compatibility spelling for the original stateless program projection. -/
@@ -705,6 +796,63 @@ handler or any child fiber it spawns. Ordinary Workflow code returns `none`.
 -/
 def currentUpdateInfo : StatefulWorkflow Shared (Option UpdateInfo) :=
   ⟨fun next => .currentUpdateInfo next⟩
+
+private def logMetadata
+    (workflowContext : Temporal.Workflow.Context)
+    (update : Option UpdateInfo) : Temporal.Logging.Metadata := {
+  temporalNamespace := workflowContext.temporalNamespace
+  taskQueue := workflowContext.taskQueue
+  workflowId := workflowContext.workflowId
+  runId := workflowContext.runId
+  workflowType := workflowContext.workflowType
+  workflowAttempt := workflowContext.attempt
+  updateId := update.map (·.id) |>.getD ""
+  updateName := update.map (·.name) |>.getD ""
+}
+
+private def logTimestamp
+    (timestamp : Activation.WorkflowTimestamp) : Temporal.Logging.Timestamp := {
+  seconds := timestamp.seconds
+  nanos := timestamp.nanos
+}
+
+/--
+Emit one structured, non-durable Workflow record. The scheduler preserves the
+call's deterministic position without yielding to another fiber, and the
+record is returned separately from commands and protocol messages rather than
+serialized into History. The observation consumes one per-turn scheduler step.
+Replay records are suppressed unless the registration explicitly enables them.
+-/
+def log
+    (level : Temporal.Logging.Level)
+    (messageText : String)
+    (fields : Array Temporal.Logging.Field := #[]) :
+    StatefulWorkflow Shared Unit :=
+  ⟨fun next => .log
+    (fun workflowContext update timestamp => {
+      level
+      source := .workflow
+      «message» := messageText
+      fields
+      metadata := logMetadata workflowContext update
+      timestamp := some (logTimestamp timestamp)
+      replaying := workflowContext.isReplaying
+    }) (next ())⟩
+
+def logTrace (messageText : String) (fields : Array Temporal.Logging.Field := #[]) :
+    StatefulWorkflow Shared Unit := log .trace messageText fields
+
+def logDebug (messageText : String) (fields : Array Temporal.Logging.Field := #[]) :
+    StatefulWorkflow Shared Unit := log .debug messageText fields
+
+def logInfo (messageText : String) (fields : Array Temporal.Logging.Field := #[]) :
+    StatefulWorkflow Shared Unit := log .info messageText fields
+
+def logWarn (messageText : String) (fields : Array Temporal.Logging.Field := #[]) :
+    StatefulWorkflow Shared Unit := log .warn messageText fields
+
+def logError (messageText : String) (fields : Array Temporal.Logging.Field := #[]) :
+    StatefulWorkflow Shared Unit := log .error messageText fields
 
 /-- Return the latest UI details set by this Workflow, or the empty string. -/
 def currentDetails : StatefulWorkflow Shared String :=
@@ -832,6 +980,24 @@ def fail (failure : Activation.Failure) : StatefulWorkflow Shared α :=
 
 def failMessage (detail : String) : StatefulWorkflow Shared α :=
   fail { «message» := detail }
+
+/-- Validate and select one structured application failure as the root exit. -/
+def failApplication
+    (failure : ApplicationFailure) :
+    Except ApplicationFailure.Error (StatefulWorkflow Shared α) :=
+  match failure.toFailure with
+  | .ok wireFailure => .ok (fail wireFailure)
+  | .error error => .error error
+
+/-- Encode typed details, validate, and select one application failure. -/
+def failApplicationWithDetails
+    (failure : ApplicationFailure)
+    (converter : Temporal.PayloadCodec.DataConverter Details)
+    (details : Details) :
+    Except ApplicationFailure.Error (StatefulWorkflow Shared α) :=
+  match failure.withDetails converter details with
+  | .ok failure => failApplication failure
+  | .error error => .error error
 
 /-- Cancel this Workflow execution. This terminal operation never resumes. -/
 def cancel
@@ -4109,6 +4275,8 @@ structure StatefulRegistered (Input Shared Result : Type) where
     MutableSideEffect.Provider.pure
   schedulerConfig : Scheduler.Config := {}
   maxLocalTurns : Nat := 100
+  /-- Emit replay-tagged Workflow records for explicit diagnostic sessions. -/
+  enableReplayLogging : Bool := false
   /-- Override the worker's default Worker Deployment behavior for this type. -/
   versioningBehavior : VersioningBehavior :=
     .VERSIONING_BEHAVIOR_UNSPECIFIED
@@ -4139,6 +4307,8 @@ structure Registered (Input Result : Type) where
     MutableSideEffect.Provider.pure
   schedulerConfig : Scheduler.Config := {}
   maxLocalTurns : Nat := 100
+  /-- Emit replay-tagged Workflow records for explicit diagnostic sessions. -/
+  enableReplayLogging : Bool := false
   /-- Override the worker's default Worker Deployment behavior for this type. -/
   versioningBehavior : VersioningBehavior :=
     .VERSIONING_BEHAVIOR_UNSPECIFIED
@@ -4184,6 +4354,7 @@ def definition
     provider := registered.sideEffectProvider
     mutableProvider := registered.mutableSideEffectProvider
     interceptors := registered.interceptors
+    emitReplayLogs := registered.enableReplayLogging
   }
   driverForActivation := some fun activation => Internal.driver {
     replaying := activation.metadata.replaying
@@ -4194,6 +4365,7 @@ def definition
     workflowTaskQueue := activation.metadata.workflowTaskQueue
     workflowContext := some activation.metadata.workflowContext
     interceptors := registered.interceptors
+    emitReplayLogs := registered.enableReplayLogging
   }
   terminal := fun result => do
     let intent ← match result with
@@ -4395,6 +4567,7 @@ def definition
     provider := registered.sideEffectProvider
     mutableProvider := registered.mutableSideEffectProvider
     interceptors := registered.interceptors
+    emitReplayLogs := registered.enableReplayLogging
   }
   driverForActivation := some fun activation => Internal.statefulDriver {
     replaying := activation.metadata.replaying
@@ -4405,6 +4578,7 @@ def definition
     workflowTaskQueue := activation.metadata.workflowTaskQueue
     workflowContext := some activation.metadata.workflowContext
     interceptors := registered.interceptors
+    emitReplayLogs := registered.enableReplayLogging
   }
   terminal := fun result => do
     let intent ← match result with

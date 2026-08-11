@@ -307,19 +307,22 @@ private structure Settled (Program Result Shared : Type) where
   shared : Shared
   store : Store
   outcome : Scheduler.Outcome Result
+  logs : Array Temporal.Logging.Event := #[]
 
 private def settleLoop
     (definition : StatefulDefinition Program Result Shared DefinitionError)
     (driver : Scheduler.StatefulDriver Program Action.Action Result Shared)
     (limit : Nat) :
     Nat → Scheduler.Scheduler Program Result → Shared → Store →
+      Array Temporal.Logging.Event →
       Except (Error DefinitionError) (Settled Program Result Shared)
-  | 0, _, _, _ => throw (.localTurnLimitExceeded limit)
-  | remaining + 1, scheduler, shared, store => do
+  | 0, _, _, _, _ => throw (.localTurnLimitExceeded limit)
+  | remaining + 1, scheduler, shared, store, logs => do
       let run ← match scheduler.runStateful shared driver
           definition.schedulerConfig with
         | .ok run => pure run
         | .error error => throw (.scheduler error)
+      let logs := logs ++ Action.logs run.actions
       let store ← match Action.applyAll store run.actions with
         | .ok store => pure store
         | .error error => throw (.action error)
@@ -330,6 +333,7 @@ private def settleLoop
           shared := run.shared
           store := drained.store
           outcome := run.outcome
+          logs
         }
       else
         match run.outcome with
@@ -342,6 +346,7 @@ private def settleLoop
               shared := run.shared
               store := drained.store
               outcome := run.outcome
+              logs
             }
         | .blocked | .quiescent =>
             let scheduler ← match run.scheduler.ingestActivationJobs
@@ -349,7 +354,7 @@ private def settleLoop
               | .ok scheduler => pure scheduler
               | .error error => throw (.scheduler error)
             settleLoop definition driver limit remaining scheduler run.shared
-              drained.store
+              drained.store logs
 
 private def settle
     (definition : StatefulDefinition Program Result Shared DefinitionError)
@@ -359,7 +364,7 @@ private def settle
     (store : Store) :
     Except (Error DefinitionError) (Settled Program Result Shared) :=
   settleLoop definition driver definition.maxLocalTurns
-    definition.maxLocalTurns scheduler shared store
+    definition.maxLocalTurns scheduler shared store #[]
 
 private def sortedInteractionDefinitions
     (definitions : Array
@@ -558,6 +563,7 @@ private structure ProcessingState (Program Result Shared : Type) where
   results : Array Activation.UpdateResult := #[]
   synchronousCompletions : Array Activation.UpdateResult := #[]
   outcome : Scheduler.Outcome Result := .blocked
+  logs : Array Temporal.Logging.Event := #[]
 
 private def reserveUpdateAcceptance
     (store : Store) (update : Activation.WorkflowUpdate) :
@@ -606,6 +612,7 @@ private def settleProcessing
     pendingSignals
     results := state.results ++ completed
     outcome := settled.outcome
+    logs := state.logs ++ settled.logs
   }
 
 private def stageAcceptedUpdate
@@ -911,6 +918,7 @@ private def activate
     store
     queryResults
     updateResults := settled.results
+    logs := settled.logs
     forceCreateNewWorkflowTask
   }
 
@@ -964,6 +972,7 @@ private def resumeLocal
     }
     store
     updateResults := settled.results
+    logs := settled.logs
     forceCreateNewWorkflowTask
   }
 
@@ -1041,6 +1050,7 @@ def Definition.frontend
       store := turn.store
       queryResults := turn.queryResults
       updateResults := turn.updateResults
+      logs := turn.logs
       forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
     }
   resumeLocal := some fun state store activation jobs => do
@@ -1064,6 +1074,7 @@ def Definition.frontend
       store := turn.store
       queryResults := turn.queryResults
       updateResults := turn.updateResults
+      logs := turn.logs
       forceCreateNewWorkflowTask := turn.forceCreateNewWorkflowTask
     }
 }

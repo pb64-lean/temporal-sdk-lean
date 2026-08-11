@@ -76,10 +76,14 @@ private def testSuccessfulAcquisitionAndClose : IO Unit := do
   let some credential := Temporal.Transport.CredentialEntry.of?
       "authorization" "Bearer test-client-token"
     | fail "test credential was unexpectedly invalid"
+  let externalStorage ← match Temporal.ExternalStorage.Config.create #[] with
+    | .ok config => pure config
+    | .error error => fail s!"empty external-storage config failed: {repr error}"
   let access : Connection.Access := {
     validAccess with
     credentials := Temporal.Transport.CallCredentials.ofEntries #[credential]
     deadline := configuredDeadline
+    externalStorage := some externalStorage
     maxSendMessageBytes := configuredSend
     maxReceiveMessageBytes := configuredReceive
   }
@@ -119,6 +123,7 @@ private def testSuccessfulAcquisitionAndClose : IO Unit := do
         temporalNamespace := access.temporalNamespace
         defaultTaskQueue := access.defaultTaskQueue
         identity := access.identity
+        externalStorage := access.externalStorage
       }
       "owner changed the provider-assigned high-level Client configuration"
     expectEq owner.client.config owner.config

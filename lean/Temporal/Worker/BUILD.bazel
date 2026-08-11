@@ -177,6 +177,7 @@ lean_library(
     deps = [
         "//lean/Temporal:cancellation",
         "//lean/Temporal:identifiers",
+        "//lean/Temporal:logging",
         "//lean/Temporal:nexus",
         "//lean/Temporal/Proto:worker_wire",
     ],
@@ -203,6 +204,7 @@ lean_library(
         "//lean/Temporal:activity",
         "//lean/Temporal:external_storage",
         "//lean/Temporal:identifiers",
+        "//lean/Temporal:logging",
         "//lean/Temporal:payloads",
         "//lean/Temporal:proto_payload_visitor",
         "//lean/Temporal/Client:client",

@@ -5,6 +5,7 @@ import Temporal.Proto.WorkerWire
 import Temporal.ExternalStorage
 import Temporal.ProtoPayloadVisitor
 import Temporal.Transport.Channel
+import Std.Async
 
 /-!
 # Typed Temporal WorkflowService client
@@ -729,7 +730,383 @@ structure Client where
   private invoker : TrustedUnaryInvoker
   private generationInvoker : TrustedGenerationInvoker
 
+/-- Whether a WorkflowService operation may be replayed after an ambiguous
+transport failure. The conservative default is deliberately explicit: an
+unknown or unfenced mutation is never replayed. -/
+inductive RpcRetryDisposition where
+  | safeRead
+  | deduplicatedMutation
+  | ambiguous
+deriving BEq, DecidableEq, Repr
+
+private def safeReadMethods : List Grpc.MethodName := [
+  Temporal.Proto.describeNamespaceMethod,
+  Temporal.Proto.listNamespacesMethod,
+  Temporal.Proto.getClusterInfoMethod,
+  Temporal.Proto.getSystemInfoMethod,
+  Temporal.Proto.getSearchAttributesMethod,
+  Temporal.Proto.pollWorkflowExecutionTimeSkippingMethod,
+  Temporal.Proto.describeWorkflowExecutionMethod,
+  Temporal.Proto.describeActivityExecutionMethod,
+  Temporal.Proto.pollActivityExecutionMethod,
+  Temporal.Proto.listActivityExecutionsMethod,
+  Temporal.Proto.countActivityExecutionsMethod,
+  Temporal.Proto.describeNexusOperationExecutionMethod,
+  Temporal.Proto.pollNexusOperationExecutionMethod,
+  Temporal.Proto.listNexusOperationExecutionsMethod,
+  Temporal.Proto.countNexusOperationExecutionsMethod,
+  Temporal.Proto.describeBatchOperationMethod,
+  Temporal.Proto.listBatchOperationsMethod,
+  Temporal.Proto.describeWorkflowRuleMethod,
+  Temporal.Proto.listWorkflowRulesMethod,
+  Temporal.Proto.listWorkersMethod,
+  Temporal.Proto.describeWorkerMethod,
+  Temporal.Proto.countWorkersMethod,
+  Temporal.Proto.describeTaskQueueMethod,
+  Temporal.Proto.listTaskQueuePartitionsMethod,
+  Temporal.Proto.fetchWorkerConfigMethod,
+  Temporal.Proto.queryWorkflowMethod,
+  Temporal.Proto.pollWorkflowExecutionUpdateMethod,
+  Temporal.Proto.getWorkflowExecutionHistoryMethod,
+  Temporal.Proto.getWorkflowExecutionHistoryReverseMethod,
+  Temporal.Proto.listWorkflowExecutionsMethod,
+  Temporal.Proto.listArchivedWorkflowExecutionsMethod,
+  Temporal.Proto.countWorkflowExecutionsMethod,
+  Temporal.Proto.describeScheduleMethod,
+  Temporal.Proto.listSchedulesMethod,
+  Temporal.Proto.listScheduleMatchingTimesMethod,
+  Temporal.Proto.countSchedulesMethod,
+  Temporal.Proto.describeWorkerDeploymentMethod,
+  Temporal.Proto.listWorkerDeploymentsMethod,
+  Temporal.Proto.describeWorkerDeploymentVersionMethod,
+  Temporal.Proto.validateWorkerDeploymentVersionComputeConfigMethod
+]
+
+/--
+Mutation candidates whose generated request has a server-defined idempotency
+key. Start-like operations are deliberately absent even when they carry a
+request ID: that ID is not a durable fence across closure and identifier reuse.
+-/
+private def deduplicatedMutationMethods : List Grpc.MethodName := [
+  Temporal.Proto.requestCancelWorkflowExecutionMethod,
+  Temporal.Proto.signalWorkflowExecutionMethod,
+  Temporal.Proto.resetWorkflowExecutionMethod,
+  Temporal.Proto.pauseWorkflowExecutionMethod,
+  Temporal.Proto.unpauseWorkflowExecutionMethod,
+  Temporal.Proto.pauseActivityExecutionMethod,
+  Temporal.Proto.unpauseActivityExecutionMethod,
+  Temporal.Proto.resetActivityExecutionMethod,
+  Temporal.Proto.createScheduleMethod,
+  Temporal.Proto.updateScheduleMethod,
+  Temporal.Proto.patchScheduleMethod,
+  Temporal.Proto.updateWorkflowExecutionMethod
+]
+
+/--
+Classify the operations whose exact encoded request may be replayed safely.
+Both allow-lists name canonical generated methods exactly, so a future method
+whose English name begins with `Get`, `List`, or `Describe` remains ambiguous
+until reviewed. A deduplicated-mutation classification is only a candidate:
+the retry adapter also decodes the frozen request and verifies its ID and
+any lifecycle fence required to keep replay on the same resource.
+-/
+def rpcRetryDisposition (method : Grpc.MethodName) : RpcRetryDisposition :=
+  if safeReadMethods.contains method then
+    .safeRead
+  else if deduplicatedMutationMethods.contains method then
+    .deduplicatedMutation
+  else
+    .ambiguous
+
+/--
+Bounded service retry configuration. Construction is validated because these
+values control host timers rather than durable Workflow retry policy.
+-/
+structure RpcRetryPolicy where
+  private mk ::
+  maximumAttempts : Nat
+  initialBackoffMilliseconds : Nat
+  maximumBackoffMilliseconds : Nat
+deriving BEq, DecidableEq, Repr
+
+namespace RpcRetryPolicy
+
+/-- Construct a bounded retry policy. One attempt disables replay. -/
+def create?
+    (maximumAttempts : Nat := 3)
+    (initialBackoffMilliseconds : Nat := 200)
+    (maximumBackoffMilliseconds : Nat := 2000) : Option RpcRetryPolicy :=
+  if maximumAttempts == 0 || maximumAttempts > 100 ||
+      initialBackoffMilliseconds == 0 ||
+      maximumBackoffMilliseconds < initialBackoffMilliseconds ||
+      maximumBackoffMilliseconds > 60000 then
+    none
+  else
+    some (.mk maximumAttempts initialBackoffMilliseconds
+      maximumBackoffMilliseconds)
+
+/-- Production default: at most three attempts with 200 ms–2 s backoff. -/
+def default : RpcRetryPolicy :=
+  .mk 3 200 2000
+
+/-- A policy which performs exactly one physical attempt. -/
+def disabled : RpcRetryPolicy :=
+  .mk 1 200 2000
+
+end RpcRetryPolicy
+
+private def productionRetrySleep
+    (milliseconds : Nat)
+    (cancellation : Option Temporal.Cancellation) : IO Bool := do
+  match cancellation with
+  | none =>
+      IO.sleep (UInt32.ofNat milliseconds)
+      pure true
+  | some cancellation =>
+      let sleeper ← (Std.Async.Sleep.mk
+        (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
+      (Std.Async.Selectable.one #[
+        Std.Async.Selectable.case sleeper.selector fun _ => pure true,
+        Std.Async.Selectable.case cancellation.selector fun _ => pure false
+      ]).block
+
+private def productionRetryJitter (baseMilliseconds : Nat) : IO Nat := do
+  if baseMilliseconds < 5 then return baseMilliseconds
+  let spread := max 1 (baseMilliseconds / 5)
+  let ticket ← try
+      let bytes ← IO.getRandomBytes 8
+      pure <| bytes.foldl (fun value byte => value * 256 + byte.toNat) 0
+    catch _ =>
+      IO.monoMsNow
+  pure (baseMilliseconds - spread + ticket % (2 * spread + 1))
+
+/-- Replaceable host effects for deterministic retry tests. -/
+structure RpcRetryEffects where
+  nowMilliseconds : IO Nat := IO.monoMsNow
+  sleepMilliseconds : Nat → Option Temporal.Cancellation → IO Bool :=
+    productionRetrySleep
+  jitterMilliseconds : Nat → IO Nat := productionRetryJitter
+
 namespace Client
+
+private def decodedRequestSatisfies
+    (decode : ByteArray → Except DecodeError Request)
+    (predicate : Request → Bool) (bytes : ByteArray) : Bool :=
+  match decode bytes with
+  | .ok request => predicate request
+  | .error _ => false
+
+private def requestHasStableDeduplicationKey
+    (method : Grpc.MethodName) (bytes : ByteArray) : Bool :=
+  if method == Temporal.Proto.requestCancelWorkflowExecutionMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest.decode
+      (fun request =>
+        !request.request_id.isEmpty &&
+          request.workflow_execution.any fun execution =>
+            !execution.workflow_id.isEmpty &&
+              (!execution.run_id.isEmpty ||
+                !request.first_execution_run_id.isEmpty)) bytes
+  else if method == Temporal.Proto.signalWorkflowExecutionMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.decode
+      (fun request =>
+        !request.request_id.isEmpty &&
+          request.workflow_execution.any fun execution =>
+            !execution.workflow_id.isEmpty && !execution.run_id.isEmpty) bytes
+  else if method == Temporal.Proto.resetWorkflowExecutionMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest.decode
+      (fun request =>
+        !request.request_id.isEmpty &&
+          request.workflow_execution.any fun execution =>
+            !execution.workflow_id.isEmpty && !execution.run_id.isEmpty) bytes
+  else if method == Temporal.Proto.pauseWorkflowExecutionMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.PauseWorkflowExecutionRequest.decode
+      (fun request =>
+        !request.request_id.isEmpty && !request.workflow_id.isEmpty &&
+          !request.run_id.isEmpty) bytes
+  else if method == Temporal.Proto.unpauseWorkflowExecutionMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.UnpauseWorkflowExecutionRequest.decode
+      (fun request =>
+        !request.request_id.isEmpty && !request.workflow_id.isEmpty &&
+          !request.run_id.isEmpty) bytes
+  else if method == Temporal.Proto.pauseActivityExecutionMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.PauseActivityExecutionRequest.decode
+      (fun request =>
+        !request.request_id.isEmpty && !request.activity_id.isEmpty &&
+          !request.run_id.isEmpty) bytes
+  else if method == Temporal.Proto.unpauseActivityExecutionMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.UnpauseActivityExecutionRequest.decode
+      (fun request =>
+        !request.request_id.isEmpty && !request.activity_id.isEmpty &&
+          !request.run_id.isEmpty) bytes
+  else if method == Temporal.Proto.resetActivityExecutionMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.ResetActivityExecutionRequest.decode
+      (fun request =>
+        !request.request_id.isEmpty && !request.activity_id.isEmpty &&
+          !request.run_id.isEmpty) bytes
+  else if method == Temporal.Proto.createScheduleMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.CreateScheduleRequest.decode
+      (fun request =>
+        !request.request_id.isEmpty && !request.schedule_id.isEmpty) bytes
+  else if method == Temporal.Proto.updateScheduleMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.UpdateScheduleRequest.decode
+      (fun request =>
+        !request.request_id.isEmpty && !request.schedule_id.isEmpty) bytes
+  else if method == Temporal.Proto.patchScheduleMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.PatchScheduleRequest.decode
+      (fun request =>
+        !request.request_id.isEmpty && !request.schedule_id.isEmpty) bytes
+  else if method == Temporal.Proto.updateWorkflowExecutionMethod then
+    decodedRequestSatisfies
+      _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest.decode
+      (fun request =>
+        request.workflow_execution.any (fun execution =>
+          !execution.workflow_id.isEmpty &&
+            (!execution.run_id.isEmpty ||
+              !request.first_execution_run_id.isEmpty)) &&
+          request.request.any (fun update =>
+            update.meta.any fun metadata => !metadata.update_id.isEmpty)) bytes
+  else
+    false
+
+private def retryableRpcFailure : Temporal.Transport.CallError → Bool
+  | .rpc status _ =>
+      status.code == .aborted ||
+        status.code == .resourceExhausted ||
+        status.code == .unavailable ||
+        status.code == .unknown ||
+        status.code == .internal
+  | _ => false
+
+private def cancellationRequested
+    (cancellation : Option Temporal.Cancellation) : IO Bool :=
+  match cancellation with
+  | none => pure false
+  | some cancellation => cancellation.isCancelled
+
+private def remainingRpcDeadline?
+    (absoluteDeadlineMilliseconds nowMilliseconds : Nat) :
+    Option Temporal.Transport.RpcDeadline :=
+  if absoluteDeadlineMilliseconds <= nowMilliseconds then
+    none
+  else
+    let remaining := absoluteDeadlineMilliseconds - nowMilliseconds
+    -- `RpcDeadline` is whole-second granularity. Rounding down may leave a
+    -- sub-second tail unused, but never lets an attempt's local timer extend
+    -- past the logical call's absolute budget.
+    Temporal.Transport.RpcDeadline.ofSeconds? (remaining / 1000)
+
+private def retryingInvoker
+    (inner : TrustedUnaryInvoker)
+    (policy : RpcRetryPolicy)
+    (defaultDeadline : Temporal.Transport.RpcDeadline)
+    (effects : RpcRetryEffects) : TrustedUnaryInvoker := {
+  invoke := fun method encode decode deadline cancellation request => do
+    let disposition := rpcRetryDisposition method
+    if disposition == .ambiguous then
+      return ← inner.invoke method encode decode deadline cancellation request
+    try
+      -- Encode exactly once. Besides proving byte-stable replay, this ensures an
+      -- outer external-storage decorator performs its store traversal once.
+      let requestBytes ← match encode request with
+        | .ok bytes => pure bytes
+        | .error _ => return .error .requestEncoding
+      let maximumAttempts := match disposition with
+        | .safeRead => policy.maximumAttempts
+        | .deduplicatedMutation =>
+            if requestHasStableDeduplicationKey method requestBytes then
+              policy.maximumAttempts
+            else
+              1
+        | .ambiguous => 1
+      let effectiveDeadline := deadline.getD defaultDeadline
+      let startedAt ← effects.nowMilliseconds
+      let absoluteDeadline :=
+        startedAt + effectiveDeadline.seconds * 1000
+      let rec run
+          (remainingAttempts backoffMilliseconds attemptStartedAt : Nat) :
+          IO (Except Temporal.Transport.CallError ByteArray) := do
+        match remainingAttempts with
+        | 0 => pure (.error .callActionFailed)
+        | remainingAttempts + 1 =>
+            if ← cancellationRequested cancellation then
+              return .error .ownerCancelled
+            let some remainingDeadline :=
+                remainingRpcDeadline? absoluteDeadline attemptStartedAt
+              | return .error .localDeadlineExceeded
+            let result ← inner.invoke method
+              (fun bytes => (Except.ok bytes : Except Unit ByteArray))
+              (fun bytes => (Except.ok bytes : Except Unit ByteArray))
+              (some remainingDeadline) cancellation requestBytes
+            match result with
+            | .ok response => pure (.ok response)
+            | .error error =>
+                if remainingAttempts == 0 ||
+                    !retryableRpcFailure error then
+                  pure (.error error)
+                else
+                  let now ← effects.nowMilliseconds
+                  if absoluteDeadline <= now then
+                    pure (.error .localDeadlineExceeded)
+                  else
+                    let jittered ← effects.jitterMilliseconds backoffMilliseconds
+                    let remaining := absoluteDeadline - now
+                    -- A retry needs its backoff plus at least one whole second,
+                    -- the smallest deadline representable by `RpcDeadline`.
+                    if jittered + 1000 > remaining then
+                      pure (.error error)
+                    else
+                      let slept ← effects.sleepMilliseconds jittered cancellation
+                      if !slept || (← cancellationRequested cancellation) then
+                        pure (.error .ownerCancelled)
+                      else
+                        let nextAttemptStartedAt ← effects.nowMilliseconds
+                        run remainingAttempts
+                          (min policy.maximumBackoffMilliseconds
+                            (backoffMilliseconds * 2))
+                          nextAttemptStartedAt
+      match ← run maximumAttempts policy.initialBackoffMilliseconds startedAt with
+      | .error error => pure (.error error)
+      | .ok bytes =>
+          match decode bytes with
+          | .ok response => pure (.ok response)
+          | .error _ => pure (.error .responseDecoding)
+    catch _ =>
+      pure (.error .callActionFailed)
+}
+
+/--
+Decorate reconnecting, non-generation-scoped calls with bounded selective
+retry. Exact-generation callbacks stay single-attempt: retrying them could not
+reconnect and could let a task-token capability cross its retained scope.
+
+Place external payload storage outside this decorator so one logical request is
+stored once and the resulting frozen reference bytes are replayed physically.
+-/
+def withRpcRetryPolicyUsing
+    (client : Client)
+    (policy : RpcRetryPolicy := .default)
+    (defaultDeadline : Temporal.Transport.RpcDeadline := .default)
+    (effects : RpcRetryEffects := {}) : Client :=
+  .mk (retryingInvoker client.invoker policy defaultDeadline effects)
+    client.generationInvoker
+
+/-- Production selective WorkflowService retry policy. -/
+def withRpcRetryPolicy
+    (client : Client)
+    (policy : RpcRetryPolicy := .default)
+    (defaultDeadline : Temporal.Transport.RpcDeadline := .default) : Client :=
+  client.withRpcRetryPolicyUsing policy defaultDeadline {}
 
 private def externalStorageSchema :
     Except Temporal.ProtoPayloadVisitor.Error
@@ -917,6 +1294,9 @@ private def externalStorageInvoker
     (storage : Temporal.ExternalStorage.Config)
     (context : Temporal.ExternalStorage.StoreContext) : TrustedUnaryInvoker := {
   invoke := fun method encode decode deadline cancellation request => do
+    if let some cancellation := cancellation then
+      if ← cancellation.isCancelled then
+        return .error .ownerCancelled
     let some (inputType, outputType) :=
         schema.methodTypes? method.service method.method
       | inner.invoke method encode decode deadline cancellation request

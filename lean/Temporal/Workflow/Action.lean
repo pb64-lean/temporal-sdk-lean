@@ -1,6 +1,7 @@
 import Temporal.Workflow.Machine.Store
 import Temporal.Workflow.CancellationScope
 import Temporal.Workflow.Scheduler
+import Temporal.Logging
 
 /-!
 # Deterministic Workflow machine actions
@@ -22,6 +23,14 @@ abbrev Store := Machine.Store.Store
 
 /-- One synchronous mutation requested by deterministic Workflow code. -/
 inductive Action where
+  /--
+  Non-durable observation emitted by Workflow code. `emitDuringReplay` is
+  decided by registration policy, not by application branching. The machine
+  interpreter intentionally treats this action as a no-op.
+  -/
+  | log
+      (event : Temporal.Logging.Event)
+      (emitDuringReplay : Bool)
   | createActivity
       (seq : OperationSeq)
       (policy : Machine.Activity.CancellationPolicy)
@@ -123,6 +132,7 @@ private def acceptAllocation
 
 /-- Interpret one action without performing I/O or finalizing commands. -/
 def apply (store : Store) : Action → Except Error Store
+  | .log _ _ => pure store
   | .createActivity seq policy attributes cancellationScope =>
       acceptAllocation .activity seq
         (Machine.Store.createActivity store policy attributes cancellationScope)
@@ -199,5 +209,12 @@ private def applyList (store : Store) : List Action → Except Error Store
 /-- Interpret one scheduler turn in its exact FIFO action order. -/
 def applyAll (store : Store) (actions : Array Action) : Except Error Store :=
   applyList store actions.toList
+
+/-- Extract observable records without exposing them to the machine store. -/
+def logs (actions : Array Action) : Array Temporal.Logging.Event :=
+  actions.filterMap fun
+    | .log event emitDuringReplay =>
+        if event.replaying && !emitDuringReplay then none else some event
+    | _ => none
 
 end Temporal.Workflow.Action

@@ -335,7 +335,8 @@ private def runtime
       none)
     (tuner : Option Temporal.Worker.SlotSupplier.Tuner := none)
     (plugins : Array Temporal.Worker.Runtime.Plugin := #[])
-    (externalStorage : Option Temporal.ExternalStorage.Config := none) :
+    (externalStorage : Option Temporal.ExternalStorage.Config := none)
+    (logger : Option Temporal.Logging.Logger := none) :
     WorkerRuntime :=
   Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "queue-1" "worker-1" handlers effects maxConcurrentActivities
@@ -354,6 +355,7 @@ private def runtime
     (tuner := tuner)
     (plugins := plugins)
     (externalStorage := externalStorage)
+    (logger := logger)
 
 private partial def waitForActivityOwnership
     (owner : Temporal.Worker.Runtime.Owner)
@@ -722,6 +724,11 @@ private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
   let delivered ← IO.mkRef false
   let legacyCalls ← IO.mkRef (0 : Nat)
   let contextCalls ← IO.mkRef (0 : Nat)
+  let logEvents ← IO.mkRef (#[] : Array Temporal.Logging.Event)
+  let logger : Temporal.Logging.Logger := {
+    sink := { emit := fun event => logEvents.modify (·.push event) }
+  }
+  let deliveredTask := { workflowTask with attempt := 7 }
   let observedShutdown ← IO.mkRef
     (none : Option Temporal.Cancellation)
   let completed : IO.Promise (Option Unit) ← IO.Promise.new
@@ -729,7 +736,7 @@ private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
   let pollWorkflow := fun cancellation _ => do
     if !(← delivered.get) then
       delivered.set true
-      pure (.ok (some workflowTask))
+      pure (.ok (some deliveredTask))
     else
       repolled.resolve (some ())
       Temporal.Cancellation.wait cancellation
@@ -752,8 +759,11 @@ private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
           context.taskQueue == "queue-1" &&
           context.workerIdentity == "worker-1")
         "Workflow context lost its Worker routing identity"
-      expect (context.task.task_token == workflowTask.task_token)
+      expect (context.task.task_token == deliveredTask.task_token)
         "Workflow context changed the polled task"
+      let some contextLogger := context.logger
+        | fail "Workflow context lost its configured logger"
+      contextLogger.info "Workflow Task context"
       expect (!(← context.shutdown.isCancelled))
         "Workflow context received an already-canceled shutdown signal"
       observedShutdown.set (some context.shutdown)
@@ -775,7 +785,8 @@ private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
 
   expect withActivities.startRetainedWithContext?.isSome
     "Workflow-and-Activity assembly dropped the contextual retained-start callback"
-  let owner ← match ← (runtime workerService workflowOnly).start with
+  let owner ← match ← (runtime workerService workflowOnly
+      (logger := some logger)).start with
     | .ok owner => pure owner
     | .error error =>
         fail s!"contextual Workflow worker start failed: {repr error}"
@@ -793,6 +804,12 @@ private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
     | fail "contextual Workflow callback lost its shutdown signal"
   expect (← shutdown.isCancelled)
     "worker close did not cancel the Workflow Task context"
+  let taskEvents := (← logEvents.get).filter
+    (·.«message» == "Workflow Task context")
+  expect (taskEvents.size == 1 &&
+      taskEvents[0]!.metadata.workflowTaskAttempt == 7 &&
+      taskEvents[0]!.metadata.workflowAttempt == 0)
+    "Workflow Task logging confused task attempts with execution attempts"
 
 private def testTransferredEagerWorkflowTaskUsesWorkerRuntime : IO Unit := do
   let completions ← IO.mkRef (#[] : Array WorkflowCompletionRequest)
@@ -857,6 +874,35 @@ private def testZeroWorkflowTaskCapacityFailsBeforePolling : IO Unit := do
     "zero Local Activity capacity was rejected after Workflow polling"
   expectEq (← activityPolls.get) 0
     "zero Local Activity capacity reached Activity polling"
+
+private def testWorkerStartupLogging : IO Unit := do
+  let events ← IO.mkRef (#[] : Array Temporal.Logging.Event)
+  let logger : Temporal.Logging.Logger := {
+    sink := { emit := fun event => events.modify (·.push event) }
+  }
+  let service := baseService
+    (fun _ _ => fail "invalid Worker configuration reached Workflow polling")
+    (fun _ _ => fail "invalid Worker configuration reached Activity polling")
+  let workflowOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .workflowOnly
+  }
+  match ← (runtime service workflowOnly
+      (maxConcurrentWorkflowTasks := 0) (logger := some logger)).start with
+  | .ok owner =>
+      owner.requestClose
+      discard <| owner.close
+      fail "Worker lifecycle logging changed invalid startup"
+  | .error _ => pure ()
+  let captured ← events.get
+  expect (captured.size == 2 &&
+      captured[0]!.source == .worker && captured[0]!.level == .info &&
+      captured[0]!.«message» == "Temporal Worker starting" &&
+      captured[1]!.source == .worker && captured[1]!.level == .error &&
+      captured[1]!.«message» == "Temporal Worker failed to start" &&
+      captured[1]!.metadata.temporalNamespace == "default" &&
+      captured[1]!.metadata.taskQueue == "queue-1" &&
+      captured[1]!.metadata.workerIdentity == "worker-1")
+    "Worker startup logger lost severity, ordering, or stable metadata"
 
 private def testRequiredRetentionConfigurationFailsBeforePolling : IO Unit := do
   let workflowPolls ← IO.mkRef (0 : Nat)
@@ -7484,8 +7530,57 @@ private def testConnectionAuthorityRebindsQueueAndIdentity : IO Unit := do
     | .error error =>
         fail s!"authority connection acquisition failed: {repr error}"
   try
-    let base := Temporal.Worker.Runtime.Runtime.ofConnection connection
-      handlers
+    let options : Temporal.Worker.WorkerOptions := {
+      expectedNamespaceIdentity := some "authority-namespace-id"
+      maxConcurrentWorkflowTasks := 3
+      maxConcurrentActivities := 7
+      maxConcurrentLocalActivities := 5
+      maxConcurrentActivityPollers := 2
+      maxConcurrentNexusPollers := 4
+      sticky := some {
+        taskQueue := "authority-sticky"
+        maxCachedWorkflows := 13
+        scheduleToStartTimeoutSeconds := 17
+        pollerCount := 1
+      }
+      defaultActivityHeartbeatThrottleMilliseconds := 111
+      maximumActivityHeartbeatThrottleMilliseconds := 222
+      localActivityTimeoutBufferMilliseconds := 333
+      maxEagerActivityReservationsPerWorkflowTask := 6
+      workflowPollerScalingMinimum := some 1
+      activityPollerScalingMinimum := some 2
+      nexusPollerScalingMinimum := some 3
+      taskQueueActivitiesPerSecond := some 1.5
+      workerActivitiesPerSecond := some 2.5
+      workerLocalActivitiesPerSecond := some 3.5
+      workerHeartbeatIntervalMilliseconds := 1234
+    }
+    let base := Temporal.Worker.Runtime.Runtime.ofConnectionWithOptions
+      connection handlers options
+    expectEq base.namespaceIdentity "authority-namespace-id"
+      "structured Worker options lost the expected namespace identity"
+    expect (base.maxConcurrentWorkflowTasks == 3 &&
+        base.maxConcurrentActivities == 7 &&
+        base.maxConcurrentLocalActivities == 5 &&
+        base.maxConcurrentActivityPollers == 2 &&
+        base.maxConcurrentNexusPollers == 4 &&
+        base.sticky.any (fun sticky =>
+          sticky.taskQueue == "authority-sticky" &&
+            sticky.maxCachedWorkflows == 13 &&
+            sticky.scheduleToStartTimeoutSeconds == 17 &&
+            sticky.pollerCount == 1) &&
+        base.defaultActivityHeartbeatThrottleMilliseconds == 111 &&
+        base.maximumActivityHeartbeatThrottleMilliseconds == 222 &&
+        base.localActivityTimeoutBufferMilliseconds == 333 &&
+        base.maxEagerActivityReservationsPerWorkflowTask == 6 &&
+        base.workflowPollerScalingMinimum == some 1 &&
+        base.activityPollerScalingMinimum == some 2 &&
+        base.nexusPollerScalingMinimum == some 3 &&
+        base.taskQueueActivitiesPerSecond == some 1.5 &&
+        base.workerActivitiesPerSecond == some 2.5 &&
+        base.workerLocalActivitiesPerSecond == some 3.5 &&
+        base.workerHeartbeatIntervalMilliseconds == 1234)
+      "structured Worker options changed configured production fields"
     expectEq base.workflowTaskCompletionMaximumRequestBytes 65536
       "production Runtime lost the connection's outbound request ceiling"
     let hijacked := {
@@ -10022,6 +10117,7 @@ def main : IO Unit := do
   testWorkflowContextCallbackPreferenceAndPropagation
   testTransferredEagerWorkflowTaskUsesWorkerRuntime
   testZeroWorkflowTaskCapacityFailsBeforePolling
+  testWorkerStartupLogging
   testRequiredRetentionConfigurationFailsBeforePolling
   testPartialWorkflowPollerAllocationDoesNotPoll
   testAllWorkflowPollersReachReadinessAndJoin
