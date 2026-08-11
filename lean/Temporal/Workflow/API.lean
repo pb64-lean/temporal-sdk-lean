@@ -2168,6 +2168,13 @@ structure SignalOptions where
   childWorkflowOnly : Bool := false
   cancellationScope : CancellationScope := .inherit
 
+/-- Validated routing for one external Workflow cancellation request. -/
+structure CancellationOptions where
+  execution : WorkflowExecution
+  temporalNamespace : String := ""
+  childWorkflowOnly : Bool := false
+  reason : String := ""
+
 def signal
     (attributes : Command.SignalExternalWorkflowAttributes)
     (cancellationScope : CancellationScope := .inherit) :
@@ -2215,6 +2222,22 @@ def requestCancellation
   ⟨fun next =>
     .allocateOperation .externalCancellation fun seq =>
       .emit (.createExternalCancellation seq attributes) (next ⟨seq⟩)⟩
+
+/-- Request cancellation without constructing generated command attributes. -/
+def requestCancellationFor
+    (options : CancellationOptions) :
+    StatefulWorkflow Shared CancellationHandle :=
+  let attributes : Command.RequestCancelExternalWorkflowAttributes := {
+    «namespace» := options.temporalNamespace
+    workflow_id := options.execution.workflow_id
+    run_id := options.execution.run_id
+    child_workflow_only := options.childWorkflowOnly
+    reason := options.reason
+  }
+  match Command.validate (.requestCancelExternalWorkflow attributes) with
+  | .error error => ⟨fun _ => .abort (.handlerFailure
+      s!"External cancellation options are invalid: {repr error}")⟩
+  | .ok () => requestCancellation attributes
 
 def awaitCancellation
     (handle : CancellationHandle) :

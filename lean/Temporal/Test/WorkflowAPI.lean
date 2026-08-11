@@ -3790,6 +3790,24 @@ private def typedExternalSignalRegistration : Registered Unit Unit := {
   workflow := typedExternalSignalWorkflow
 }
 
+private def typedExternalCancellationWorkflow (_ : Unit) : Workflow Unit := do
+  let _ ← External.requestCancellationFor {
+    execution := {
+      workflow_id := "external-cancel-typed"
+      run_id := "external-cancel-run"
+    }
+    temporalNamespace := "payments"
+    childWorkflowOnly := true
+    reason := "typed cancellation"
+  }
+  Workflow.quiesce
+
+private def typedExternalCancellationRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := typedExternalCancellationWorkflow
+}
+
 private def typedChildSignalWorkflow (_ : Unit) : Workflow Unit := do
   let handle ← Child.startTyped typedChildDefinition "request"
     defaultTypedChildOptions
@@ -3854,6 +3872,23 @@ private def testTypedOutboundSignals : IO Unit := do
         "typed external Signal lost its cancellation scope"
   | none => fail "typed external Signal omitted its operation machine"
 
+  let cancellation ← getOk "typed external cancellation failed" <|
+    Engine.run "payments" typedExternalCancellationRegistration.frontend
+      firstTask
+  let some cancellationIntent := cancellation.completion.intents[0]?
+    | fail "typed external cancellation omitted its command"
+  match cancellationIntent with
+  | .requestCancelExternalWorkflow attributes =>
+      expect (attributes.«namespace» == "payments" &&
+          attributes.workflow_id == "external-cancel-typed" &&
+          attributes.run_id == "external-cancel-run" &&
+          attributes.child_workflow_only &&
+          attributes.reason == "typed cancellation")
+        "typed external cancellation changed its routing or reason"
+  | _ => fail "typed external cancellation changed command family"
+  expect (cancellation.finalStore.externalCancels.size == 1)
+    "typed external cancellation omitted its operation machine"
+
   let child ← getOk "typed Child Signal failed" <|
     Engine.run "payments" typedChildSignalRegistration.frontend
       typedChildStartedTask
@@ -3904,6 +3939,22 @@ private def testTypedOutboundSignals : IO Unit := do
       (.scheduler (.driverAbort (.handlerFailure _)))) => pure ()
   | .error error => fail s!"invalid typed Signal error changed: {repr error}"
   | .ok _ => fail "invalid typed Signal allocated an external operation"
+
+  let invalidCancellation : Registered Unit Unit := {
+    inputCodec := unitCodec
+    resultCodec := unitCodec
+    workflow := fun _ => do
+      let _ ← External.requestCancellationFor {
+        execution := { workflow_id := " " }
+      }
+      Workflow.quiesce
+  }
+  match Engine.run "payments" invalidCancellation.frontend firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.driverAbort (.handlerFailure _)))) => pure ()
+  | .error error =>
+      fail s!"invalid typed cancellation error changed: {repr error}"
+  | .ok _ => fail "invalid typed cancellation allocated an external operation"
 
 private def typedChildOptionsWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← Child.startTyped typedChildDefinition "configured-input" {

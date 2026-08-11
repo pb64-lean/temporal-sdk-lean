@@ -160,6 +160,8 @@ Typed Signal contracts span Client calls, inbound waits, external Workflow
 commands, and exact-run signaling of successfully started Child Workflows.
 Typed Child handles can await start and Signal in one operation without
 allocating external work after start failure or cancellation.
+External Workflow cancellation exposes validated execution, namespace,
+child-only, and reason options above the generated command escape hatch.
 They can long-poll configured time-skipping fast-forward outcomes against the
 exact result run with caller cancellation and strict response correlation.
 Exact-run History can be paged or boundedly collected in forward or
