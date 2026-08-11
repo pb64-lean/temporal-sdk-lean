@@ -126,6 +126,13 @@ future deliveries decode through its complete converter while retaining
 headers, sender identity, and external-execution metadata. Malformed Signal
 payloads fail deterministic task processing before user code observes a value.
 
+Workflow registrations may select an ordered array of pure deterministic
+interceptors. The chain transforms inbound starts, Signal delivery, Queries,
+Update validation and handling, outbound machine actions, and terminal
+commands. The same chain
+runs during replay; a rejection becomes an attributed Query/Update failure or
+fails Workflow Task processing before a rejected outbound action is emitted.
+
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,
 registration and dispatch, graceful shutdown, and reconnect supervision. The

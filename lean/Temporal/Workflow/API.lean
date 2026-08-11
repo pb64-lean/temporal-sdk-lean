@@ -17,6 +17,39 @@ which is diagnostic only, these values are replay-stable inputs.
 -/
 abbrev Context := Activation.WorkflowContext
 
+/--
+One replay-safe Workflow-language interceptor. Every callback is pure; the
+same ordered chain therefore runs during live execution and replay.
+-/
+structure Interceptor where
+  start : Activation.WorkflowStart → Except String Activation.WorkflowStart := pure
+  signal : Activation.WorkflowSignal → Except String Activation.WorkflowSignal := pure
+  query : Activation.WorkflowQuery → Except String Activation.WorkflowQuery := pure
+  validateUpdate : Activation.WorkflowUpdate →
+    Except String Activation.WorkflowUpdate := pure
+  handleUpdate : Activation.WorkflowUpdate →
+    Except String Activation.WorkflowUpdate := pure
+  outbound : Action.Action → Except String Action.Action := pure
+  terminal : Command.Intent → Except String Command.Intent := pure
+
+namespace Interceptor
+
+private def apply
+    (select : Interceptor → α → Except String α)
+    (interceptors : Array Interceptor) (value : α) : Except String α :=
+  interceptors.foldlM (fun value interceptor => select interceptor value) value
+
+def interceptStart := apply (fun interceptor => interceptor.start)
+def interceptSignal := apply (fun interceptor => interceptor.signal)
+def interceptQuery := apply (fun interceptor => interceptor.query)
+def interceptUpdateValidation :=
+  apply (fun interceptor => interceptor.validateUpdate)
+def interceptUpdateHandling := apply (fun interceptor => interceptor.handleUpdate)
+def interceptOutbound := apply (fun interceptor => interceptor.outbound)
+def interceptTerminal := apply (fun interceptor => interceptor.terminal)
+
+end Interceptor
+
 namespace Internal
 
 /-!
@@ -121,6 +154,7 @@ structure Context where
   provider : SideEffect.Provider := SideEffect.Provider.pure
   workflowTaskQueue : String := ""
   workflowContext : Option Temporal.Workflow.Context := none
+  interceptors : Array Interceptor := #[]
 
 private def inheritActivityTaskQueue
     (workflowTaskQueue : String) : Action.Action → Action.Action
@@ -221,10 +255,18 @@ def statefulDriver
     | .modifyState transition => .modifyState transition
     | .allocateOperation family resume => .allocateOperation family resume
     | .emit action next =>
-        .emit (inheritActivityTaskQueue context.workflowTaskQueue action) next
+        match Interceptor.interceptOutbound context.interceptors
+            (inheritActivityTaskQueue context.workflowTaskQueue action) with
+        | .ok action => .emit action next
+        | .error detail => .abort (.handlerFailure
+            s!"Workflow outbound interceptor rejected action: {detail}")
     | .spawn child resume => .spawn child resume
     | .join fiberId resume => .join fiberId resume
-    | .waitSignal name resume => .waitSignal name resume
+    | .waitSignal name resume => .waitSignal name fun signal =>
+        match Interceptor.interceptSignal context.interceptors signal with
+        | .ok signal => resume signal
+        | .error detail => .abort (.handlerFailure
+            s!"Workflow Signal interceptor rejected delivery: {detail}")
     | .waitCancellation resume => .waitCancellation resume
     | .waitActivity seq resume => .waitActivity seq resume
     | .waitLocalActivity seq resume => .waitLocalActivity seq resume
@@ -1852,6 +1894,7 @@ inductive RegistrationError where
   | resultEncode (payloadCount : Nat)
   | query (detail : String)
   | update (detail : String)
+  | interceptor (detail : String)
 deriving Repr
 
 private def registrationDecodeError :
@@ -2133,6 +2176,7 @@ structure StatefulRegistered (Input Shared Result : Type) where
   inputCodec : Payloads.Codec Input
   resultCodec : Payloads.Codec Result
   payloadCodecs : _root_.Temporal.PayloadCodec.Chain := .empty
+  interceptors : Array Interceptor := #[]
   workflow : Input → StatefulWorkflowStart Shared Result
   /-- Optional start-aware entry point for replay-safe Header extraction. -/
   workflowWithStart? : Option
@@ -2155,6 +2199,7 @@ structure Registered (Input Result : Type) where
   inputCodec : Payloads.Codec Input
   resultCodec : Payloads.Codec Result
   payloadCodecs : _root_.Temporal.PayloadCodec.Chain := .empty
+  interceptors : Array Interceptor := #[]
   workflow : Input → Workflow Result
   /-- Optional start-aware entry point for replay-safe Header extraction. -/
   workflowWithStart? : Option
@@ -2189,6 +2234,8 @@ def definition
     Deterministic.Definition
       Internal.Program Internal.ResultEnvelope RegistrationError := {
   start := fun start => do
+    let start ← Interceptor.interceptStart registered.interceptors start
+      |>.mapError RegistrationError.interceptor
     let arguments := start.arguments.getD { payloads := #[] }
     let inputConverter := _root_.Temporal.PayloadCodec.DataConverter.withPayloadCodecs
       registered.inputCodec registered.payloadCodecs
@@ -2204,34 +2251,48 @@ def definition
       | .ok encoded => .done (.value encoded)
       | .error error => .abort (.handlerFailure
           s!"Workflow result payload-codec encoding failed: {repr error}"))
-  driver := Internal.driver { provider := registered.sideEffectProvider }
+  driver := Internal.driver {
+    provider := registered.sideEffectProvider
+    interceptors := registered.interceptors
+  }
   driverForActivation := some fun activation => Internal.driver {
     replaying := activation.metadata.replaying
     markers := activation.sideEffects
     provider := registered.sideEffectProvider
     workflowTaskQueue := activation.metadata.workflowTaskQueue
     workflowContext := some activation.metadata.workflowContext
+    interceptors := registered.interceptors
   }
-  terminal := fun
-    | .value payloads => do
-        let result ← workflowResultPayloads payloads
-        pure (.completeWorkflow { result })
-    | .terminal (.cancel attributes) =>
-        pure (.cancelWorkflow attributes)
-    | .terminal (.continueAsNew attributes) =>
-        pure (.continueAsNew attributes)
-    | .terminal (.continueAsNewRequest request) =>
-        pure (.continueAsNewRequest request)
-  query := registered.query.map fun handler scheduler query =>
+  terminal := fun result => do
+    let intent ← match result with
+      | .value payloads => do
+          let result ← workflowResultPayloads payloads
+          pure (.completeWorkflow { result })
+      | .terminal (.cancel attributes) => pure (.cancelWorkflow attributes)
+      | .terminal (.continueAsNew attributes) =>
+          pure (.continueAsNew attributes)
+      | .terminal (.continueAsNewRequest request) =>
+          pure (.continueAsNewRequest request)
+    Interceptor.interceptTerminal registered.interceptors intent
+      |>.mapError RegistrationError.interceptor
+  query := registered.query.map fun handler scheduler query => do
+    let query ← Interceptor.interceptQuery registered.interceptors query
+      |>.mapError RegistrationError.interceptor
     handler scheduler query |>.mapError RegistrationError.query
-  update := registered.update.map fun handler scheduler update =>
+  update := registered.update.map fun handler scheduler update => do
+    let update ← Interceptor.interceptUpdateHandling
+      registered.interceptors update |>.mapError RegistrationError.interceptor
     handler scheduler update
       |>.mapError RegistrationError.update
   asyncUpdate := registered.asyncUpdate.map fun handler => {
-    validate := fun scheduler update =>
+    validate := fun scheduler update => do
+      let update ← Interceptor.interceptUpdateValidation
+        registered.interceptors update |>.mapError RegistrationError.interceptor
       handler.validate scheduler update
         |>.mapError RegistrationError.update
     start := fun scheduler update => do
+      let update ← Interceptor.interceptUpdateHandling
+        registered.interceptors update |>.mapError RegistrationError.interceptor
       let workflow ← handler.handle scheduler update
         |>.mapError RegistrationError.update
       pure {
@@ -2243,6 +2304,7 @@ def definition
       }
   }
   queryFailure := fun
+    | .interceptor detail => Payloads.failureOf detail
     | .query detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow query failed: {repr error}"
@@ -2253,6 +2315,7 @@ def definition
           s!"Workflow result codec produced {count} payloads; expected at most one"
     | .update detail => Payloads.failureOf detail
   updateFailure := fun
+    | .interceptor detail => Payloads.failureOf detail
     | .update detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow update failed: {repr error}"
@@ -2357,6 +2420,8 @@ def definition
       (Internal.StatefulProgram Shared) Internal.ResultEnvelope Shared
       RegistrationError := {
   start := fun start => do
+    let start ← Interceptor.interceptStart registered.interceptors start
+      |>.mapError RegistrationError.interceptor
     let arguments := start.arguments.getD { payloads := #[] }
     let inputConverter := _root_.Temporal.PayloadCodec.DataConverter.withPayloadCodecs
       registered.inputCodec registered.payloadCodecs
@@ -2377,6 +2442,7 @@ def definition
     }
   driver := Internal.statefulDriver {
     provider := registered.sideEffectProvider
+    interceptors := registered.interceptors
   }
   driverForActivation := some fun activation => Internal.statefulDriver {
     replaying := activation.metadata.replaying
@@ -2384,26 +2450,37 @@ def definition
     provider := registered.sideEffectProvider
     workflowTaskQueue := activation.metadata.workflowTaskQueue
     workflowContext := some activation.metadata.workflowContext
+    interceptors := registered.interceptors
   }
-  terminal := fun
-    | .value payloads => do
-        let result ← workflowResultPayloads payloads
-        pure (.completeWorkflow { result })
-    | .terminal (.cancel attributes) =>
-        pure (.cancelWorkflow attributes)
-    | .terminal (.continueAsNew attributes) =>
-        pure (.continueAsNew attributes)
-    | .terminal (.continueAsNewRequest request) =>
-        pure (.continueAsNewRequest request)
-  query := registered.query.map fun handler scheduler shared query =>
+  terminal := fun result => do
+    let intent ← match result with
+      | .value payloads => do
+          let result ← workflowResultPayloads payloads
+          pure (.completeWorkflow { result })
+      | .terminal (.cancel attributes) => pure (.cancelWorkflow attributes)
+      | .terminal (.continueAsNew attributes) =>
+          pure (.continueAsNew attributes)
+      | .terminal (.continueAsNewRequest request) =>
+          pure (.continueAsNewRequest request)
+    Interceptor.interceptTerminal registered.interceptors intent
+      |>.mapError RegistrationError.interceptor
+  query := registered.query.map fun handler scheduler shared query => do
+    let query ← Interceptor.interceptQuery registered.interceptors query
+      |>.mapError RegistrationError.interceptor
     handler scheduler shared query |>.mapError RegistrationError.query
-  update := registered.update.map fun handler scheduler shared update =>
+  update := registered.update.map fun handler scheduler shared update => do
+    let update ← Interceptor.interceptUpdateHandling
+      registered.interceptors update |>.mapError RegistrationError.interceptor
     handler scheduler shared update |>.mapError RegistrationError.update
   asyncUpdate := registered.asyncUpdate.map fun handler => {
-    validate := fun scheduler shared update =>
+    validate := fun scheduler shared update => do
+      let update ← Interceptor.interceptUpdateValidation
+        registered.interceptors update |>.mapError RegistrationError.interceptor
       handler.validate scheduler shared update
         |>.mapError RegistrationError.update
     start := fun scheduler shared update => do
+      let update ← Interceptor.interceptUpdateHandling
+        registered.interceptors update |>.mapError RegistrationError.interceptor
       let workflow ← handler.handle scheduler shared update
         |>.mapError RegistrationError.update
       pure {
@@ -2415,6 +2492,7 @@ def definition
       }
   }
   queryFailure := fun
+    | .interceptor detail => Payloads.failureOf detail
     | .query detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow query failed: {repr error}"
@@ -2425,6 +2503,7 @@ def definition
           s!"Workflow result codec produced {count} payloads; expected at most one"
     | .update detail => Payloads.failureOf detail
   updateFailure := fun
+    | .interceptor detail => Payloads.failureOf detail
     | .update detail => Payloads.failureOf detail
     | .inputDecode error =>
         Payloads.failureOf s!"Workflow update failed: {repr error}"

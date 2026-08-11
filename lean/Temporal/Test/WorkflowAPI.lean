@@ -729,6 +729,109 @@ private def testTypedSignalWait : IO Unit := do
   | .error error => fail s!"typed Signal decode failure changed: {repr error}"
   | .ok _ => fail "malformed typed Signal reached Workflow code"
 
+private def deterministicInterceptor (suffix : String) : Interceptor := {
+  start := fun start => pure { start with attempt := start.attempt + 1 }
+  signal := fun signal => pure {
+    signal with identity := signal.identity ++ suffix
+  }
+  query := fun query => pure { query with name := query.name ++ suffix }
+  outbound := fun
+    | .createTimer seq attributes scope => pure (.createTimer seq {
+        attributes with timer_id := attributes.timer_id ++ suffix
+      } scope)
+    | action => pure action
+}
+
+private def interceptedWorkflow (_ : Unit) : Workflow Unit := do
+  let signal ← Workflow.waitSignal "ready"
+  let _ ← Timer.start {
+    timer_id := signal.identity
+    start_to_fire_timeout := some { seconds := 1 }
+  }
+  Workflow.quiesce
+
+private def interceptedRegistration
+    (interceptors : Array Interceptor) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  interceptors
+  workflow := interceptedWorkflow
+  workflowWithStart? := some fun start input =>
+    if start.attempt == 3 then interceptedWorkflow input
+    else Workflow.failMessage "start interceptors did not run"
+}
+
+private def interceptedTask : Engine.WorkflowTask :=
+  task #[
+    workflowStarted,
+    workflowSignaled,
+    workflowTaskScheduled 3,
+    workflowTaskStarted 4 3 1_700_000_000 7
+  ] 4
+
+private def testDeterministicInterceptors : IO Unit := do
+  let interceptors := #[deterministicInterceptor ":one",
+    deterministicInterceptor ":two"]
+  let start ← match Interceptor.interceptStart interceptors {
+      originalExecutionRunId := "run-1"
+      firstExecutionRunId := "run-1"
+      attempt := 1
+    } with
+    | .ok start => pure start
+    | .error detail => fail s!"start interception failed: {detail}"
+  expect (start.attempt == 3)
+    "deterministic start interceptors did not run in declaration order"
+  let query ← match Interceptor.interceptQuery interceptors {
+      id := .request "query"
+      name := "state"
+    } with
+    | .ok query => pure query
+    | .error detail => fail s!"query interception failed: {detail}"
+  expect (query.name == "state:one:two")
+    "deterministic Query interceptors did not compose in declaration order"
+
+  let result ← getOk "intercepted Workflow failed" <|
+    Engine.run "payments" (interceptedRegistration interceptors).frontend
+      interceptedTask
+  let some intent := result.completion.intents[0]?
+    | fail "intercepted Workflow omitted Timer command"
+  match intent with
+  | .startTimer attributes =>
+      expect (attributes.timer_id == "sender:one:two:one:two")
+        "Signal or outbound interceptors changed nesting order"
+  | _ => fail "intercepted Workflow emitted the wrong command"
+
+  let rejecting : Interceptor := {
+    outbound := fun _ => throw "policy denied Timer"
+  }
+  match Engine.run "payments"
+      (interceptedRegistration (interceptors.push rejecting)).frontend
+      interceptedTask with
+  | .error (.frontendFailure 4
+      (.scheduler (.driverAbort (.handlerFailure detail)))) =>
+      expect (detail.contains "outbound interceptor" &&
+          detail.contains "policy denied Timer")
+        "outbound interceptor rejection lost typed task failure provenance"
+  | .error error => fail s!"outbound interceptor rejection changed: {repr error}"
+  | .ok _ => fail "outbound interceptor rejection emitted a Timer"
+
+  let terminalInterceptor : Interceptor := {
+    terminal := fun _ => pure (.cancelWorkflow {})
+  }
+  let terminalRegistration : Registered Unit Unit := {
+    inputCodec := unitCodec
+    resultCodec := unitCodec
+    interceptors := #[terminalInterceptor]
+    workflow := fun _ => pure ()
+  }
+  let terminal ← getOk "terminal interceptor failed" <|
+    Engine.run "payments" terminalRegistration.frontend firstTask
+  let some terminalIntent := terminal.completion.intents[0]?
+    | fail "terminal interceptor omitted its command"
+  match terminalIntent with
+  | .cancelWorkflow _ => pure ()
+  | _ => fail "terminal interceptor did not transform Workflow completion"
+
 private def timeQueryDefinition : QueryDefinition Unit String := {
   name := "logical-time"
   inputCodec := unitCodec
@@ -818,6 +921,18 @@ private def workflowUpdateRequest
     args := some (stringCodec.encode "ready")
   }
   request_id := requestId
+}
+
+private def replaceUpdateInput
+    (value : String) (update : Activation.WorkflowUpdate) :
+    Activation.WorkflowUpdate := {
+  update with
+  request := {
+    update.request with
+    input := update.request.input.map fun input => {
+      input with args := some (stringCodec.encode value)
+    }
+  }
 }
 
 private def updateActivation
@@ -1074,6 +1189,12 @@ private def replayTypedAsyncUpdate : UpdateDefinition String String := {
 private def replayTypedAsyncRegistration : Registered Unit Unit := {
   inputCodec := unitCodec
   resultCodec := unitCodec
+  interceptors := #[{
+    validateUpdate := fun update =>
+      pure (replaceUpdateInput "intercepted" update)
+    handleUpdate := fun update =>
+      pure (replaceUpdateInput "intercepted" update)
+  }]
   workflow := fun _ => Workflow.quiesce
   asyncUpdate := some <| AsyncUpdateHandler.typed replayTypedAsyncUpdate
     (fun _ input => pure (pure s!"replayed:{input}"))
@@ -1105,7 +1226,7 @@ private def testTypedAsyncUpdateReplayValidation : IO Unit := do
   match completion.response with
   | .completeSuccess payloads =>
       match replayTypedAsyncUpdate.outputConverter.decode payloads with
-      | .ok "replayed:ready" => pure ()
+      | .ok "replayed:intercepted" => pure ()
       | .ok value => fail s!"replayed typed Update returned {value}"
       | .error error => fail s!"replayed typed Update result failed: {repr error}"
   | _ => fail "replayed typed Update reran live validation"
@@ -1926,10 +2047,16 @@ private def asyncCounterUpdate : UpdateDefinition String String := {
   outputCodec := stringCodec
 }
 
+private def asyncCounterInterceptor : Interceptor := {
+  validateUpdate := fun update => pure (replaceUpdateInput "intercepted" update)
+  handleUpdate := fun update => pure (replaceUpdateInput "intercepted" update)
+}
+
 private def asyncCounterRegistration :
     StatefulRegistered String CounterState Unit := {
   inputCodec := stringCodec
   resultCodec := unitCodec
+  interceptors := #[asyncCounterInterceptor]
   workflow := fun input => {
     state := { value := input.length, trace := [s!"initial:{input}"] }
     workflow := do
@@ -1941,7 +2068,7 @@ private def asyncCounterRegistration :
     (fun _ state input => do
       unless state.value == 4 do
         throw "asynchronous handler observed the wrong admission snapshot"
-      unless input == "ready" do
+      unless input == "intercepted" do
         throw "asynchronous handler decoded the wrong typed input"
       pure (do
         incrementCounter "async-before-timer" 20
@@ -1952,7 +2079,7 @@ private def asyncCounterRegistration :
         let settled ← WorkflowState.get
         pure s!"async:{settled.value}"))
     (fun _ state input =>
-      if state.value == 4 && input == "ready" then pure .accept
+      if state.value == 4 && input == "intercepted" then pure .accept
       else pure (.reject (Payloads.failureOf "unexpected typed admission")))
 }
 
@@ -5090,6 +5217,7 @@ def runTests : IO Unit := do
   testStatefulNonStickyReplay
   testStatefulAsyncUpdateAcrossSuspension
   testTypedSignalWait
+  testDeterministicInterceptors
   testCodecsTimeAndEventWaits
   testTypedQueryConversionFailures
   testWorkflowContextProjectionAndRefresh
