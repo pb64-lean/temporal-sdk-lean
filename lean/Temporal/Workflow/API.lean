@@ -674,6 +674,15 @@ Side Effect, or fiber identity.
 def context : StatefulWorkflow Shared Temporal.Workflow.Context :=
   ⟨fun next => .context next⟩
 
+/--
+Return whether the current continuation is reconstructing recorded History.
+This is diagnostic state only: durable Workflow decisions must not branch on
+the result because original execution and replay intentionally observe
+different values.
+-/
+def isReplaying : StatefulWorkflow Shared Bool := do
+  pure (← context).isReplaying
+
 /-- Canonical identity of the Update handler currently running in this fiber. -/
 abbrev UpdateInfo := Scheduler.UpdateInfo
 

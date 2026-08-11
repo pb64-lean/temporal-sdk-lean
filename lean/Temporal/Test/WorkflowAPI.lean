@@ -4068,14 +4068,14 @@ private def contextReplayObservationWorkflow
     (_ : Unit) : StatefulWorkflowStart ContextReplayObservation Unit := {
   state := {}
   workflow := do
-    let initial ← Workflow.context
+    let initial ← Workflow.isReplaying
     WorkflowState.modify fun state => {
-      state with initial := some initial.isReplaying
+      state with initial := some initial
     }
     let _ ← Timer.sleep timerAttributes
-    let resumed ← Workflow.context
+    let resumed ← Workflow.isReplaying
     WorkflowState.modify fun state => {
-      state with resumed := some resumed.isReplaying
+      state with resumed := some resumed
     }
 }
 
@@ -4088,7 +4088,7 @@ private def contextReplayObservationRegistration :
 
 private def contextDoesNotAllocateWorkflow (_ : Unit) : Workflow Unit := do
   let _ ← Workflow.context
-  let _ ← Workflow.context
+  let _ ← Workflow.isReplaying
   let _ ← Timer.start timerAttributes
   Workflow.quiesce
 
