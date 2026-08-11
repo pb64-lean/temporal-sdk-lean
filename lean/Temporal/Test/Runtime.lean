@@ -8774,6 +8774,7 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
   let published : IO.Promise (Option Unit) ← IO.Promise.new
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let activityPolls ← IO.mkRef (0 : Nat)
+  let activityHandlers ← IO.mkRef (0 : Nat)
   let cpuReads ← IO.mkRef (0 : Nat)
   let reports ← IO.mkRef (#[] : Array String)
   let shutdownRequest ← IO.mkRef
@@ -8785,7 +8786,12 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       (fun cancellation _ => do
         let poll ← activityPolls.modifyGet fun count => (count, count + 1)
         if poll == 0 then
-          pure (.ok none)
+          pure (.ok (some activityTask))
+        else if poll == 1 then
+          pure (.ok (some { activityTask with
+            task_token := ByteArray.mk #[3, 0, 5]
+            activity_id := "activity-2"
+          }))
         else
           activityEntered.resolve (some ())
           Temporal.Cancellation.wait cancellation
@@ -8796,7 +8802,9 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       if count >= 2 && request.worker_heartbeat.any fun heartbeat =>
           heartbeat.activity_poller_info.any
             (·.last_successful_poll_time.isSome) &&
-          heartbeat.host_info.any (·.current_host_cpu_usage == 0.7) then
+          heartbeat.host_info.any (·.current_host_cpu_usage == 0.7) &&
+          heartbeat.activity_task_slots_info.any fun slots =>
+            slots.total_processed_tasks == 2 && slots.total_failed_tasks == 1 then
         published.resolve (some ())
       if count == 1 then pure (.error unavailable)
       else pure (.ok ())
@@ -8805,7 +8813,12 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       pure (.ok ())
   }
   let activityOnly : Temporal.Worker.Runtime.Handlers := {
-    handlers with pollerMode := .activityOnly
+    handlers with
+      pollerMode := .activityOnly
+      activity := fun _ => do
+        let call ← activityHandlers.modifyGet fun count => (count, count + 1)
+        if call == 0 then pure (.ok (.completed none))
+        else pure (.ok (.failed { «message» := "expected failure" }))
   }
   let configured := Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "queue-1" "worker-1" activityOnly
@@ -8823,7 +8836,9 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       workerCPUInfo := do
         let read ← cpuReads.modifyGet fun count => (count, count + 1)
         if read == 0 then return #[]
-        let (user, idle) := if read == 1 then (60, 40) else (130, 70)
+        let sample := read - 1
+        let user := 60 + 70 * sample
+        let idle := 40 + 30 * sample
         pure #[{
           model := "test-cpu"
           speed := 1000
@@ -8868,7 +8883,9 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       request.worker_heartbeat.find? fun heartbeat =>
         heartbeat.activity_poller_info.any
           (·.last_successful_poll_time.isSome) &&
-        heartbeat.host_info.any (·.current_host_cpu_usage == 0.7)
+        heartbeat.host_info.any (·.current_host_cpu_usage == 0.7) &&
+        heartbeat.activity_task_slots_info.any fun slots =>
+          slots.total_processed_tasks == 2 && slots.total_failed_tasks == 1
     | fail "Worker heartbeat never published Activity poll success"
   expect (heartbeat.worker_instance_key == "instance-1" &&
       heartbeat.worker_identity == "worker-1" &&
@@ -8913,8 +8930,16 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
   expect (heartbeat.activity_task_slots_info.any fun slots =>
       slots.current_available_slots + slots.current_used_slots == 512 &&
         slots.current_used_slots >= 0 &&
-        slots.slot_supplier_kind == "Fixed")
+        slots.slot_supplier_kind == "Fixed" &&
+        slots.total_processed_tasks == 2 && slots.total_failed_tasks == 1)
     "Worker heartbeat omitted Activity slot ownership"
+  let activityIntervals := requests.flatMap fun request =>
+    request.worker_heartbeat.filterMap (·.activity_task_slots_info)
+  expect (activityIntervals.foldl (init := 0)
+        (fun total slots => total + slots.last_interval_processed_tasks) == 2 &&
+      activityIntervals.foldl (init := 0)
+        (fun total slots => total + slots.last_interval_failure_tasks) == 1)
+    "Worker heartbeat omitted Activity interval throughput"
   expect (heartbeat.local_activity_slots_info.any fun slots =>
       slots.current_available_slots == 100 && slots.current_used_slots == 0)
     "Worker heartbeat omitted Local Activity slot ownership"

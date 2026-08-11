@@ -1150,6 +1150,27 @@ private structure CpuSnapshot where
   total : Nat
   idle : Nat
 
+private structure TaskMetricsSnapshot where
+  totalProcessed : Nat := 0
+  totalFailed : Nat := 0
+  intervalProcessed : Nat := 0
+  intervalFailed : Nat := 0
+
+private structure TaskMetrics where
+  state : IO.Ref TaskMetricsSnapshot
+
+private def TaskMetrics.record (metrics : TaskMetrics) (failed : Bool) : IO Unit :=
+  metrics.state.modify fun snapshot => {
+    totalProcessed := snapshot.totalProcessed + 1
+    totalFailed := snapshot.totalFailed + if failed then 1 else 0
+    intervalProcessed := snapshot.intervalProcessed + 1
+    intervalFailed := snapshot.intervalFailed + if failed then 1 else 0
+  }
+
+private def TaskMetrics.heartbeat (metrics : TaskMetrics) : IO TaskMetricsSnapshot :=
+  metrics.state.modifyGet fun snapshot =>
+    (snapshot, { snapshot with intervalProcessed := 0, intervalFailed := 0 })
+
 structure Runtime where
   service : Service
   /-- Production owner whose exact connection generation encloses the worker. -/
@@ -1274,6 +1295,8 @@ structure Runtime where
   private pollSuccessMetrics : Option PollSuccessMetrics := none
   /-- Process-lifetime CPU baseline shared across connection generations. -/
   private cpuSample : Option (IO.Ref (Option CpuSnapshot)) := none
+  /-- Process-lifetime Activity throughput shared across connection generations. -/
+  private activityTaskMetrics : Option TaskMetrics := none
   /-- One admission owner shared by every Workflow poller in this generation. -/
   private localActivityAdmission : Option
     Temporal.Worker.LocalActivityAdmission.Admission := none
@@ -3623,7 +3646,7 @@ private def handleActivityTask
     (runtime : Runtime)
     (signals : StopSignals)
     (task : ActivityTask) :
-    IO (Except Error Unit) := do
+    IO (Except Error Bool) := do
   let task := canonicalizeActivityInput task
   if task.task_token.isEmpty then
     return .error (.localFailure .activityPoll
@@ -3694,7 +3717,9 @@ private def handleActivityTask
   unless settlement.suppressSettlement do
     settleActivityOrAbandon runtime task resourceId settlement.reply
       settlement.lastHeartbeatDetails
-  pure (.ok ())
+  pure (.ok <| match settlement.reply with
+    | .failed _ => true
+    | _ => false)
 
 private def settleUnstartedActivity
     (runtime : Runtime) (task : ActivityTask) (detail : String) :
@@ -3708,6 +3733,9 @@ private def settleUnstartedActivity
       "Temporal returned an activity task without a resource ID"
     settleActivityOrAbandon runtime task (resourceId?.getD "")
       (.failed { «message» := settlementDetail })
+    match runtime.activityTaskMetrics with
+    | some metrics => metrics.record true
+    | none => pure ()
     pure (.ok ())
 
 private def ActivitySupervisor.submitReserved
@@ -3771,6 +3799,13 @@ private def ActivitySupervisor.submitReserved
         catch _ =>
           pure (.error (.localFailure .supervisor
             "Temporal activity owner failed unexpectedly"))
+        let failed := match result with
+          | .ok failed => failed
+          | .error _ => true
+        match supervisor.runtime.activityTaskMetrics with
+        | some metrics => metrics.record failed
+        | none => pure ()
+        let result := result.map fun _ => ()
         match ← supervisor.finishRunning slot result with
         | .ok () => pure result
         | .error error => pure (.error error)
@@ -5507,6 +5542,9 @@ private def workerHeartbeat
     | some metrics => pure (← metrics.workflow.get,
         ← metrics.stickyWorkflow.get, ← metrics.activity.get,
         ← metrics.nexus.get)
+  let activityTaskMetrics ← match runtime.activityTaskMetrics with
+    | none => pure {}
+    | some metrics => metrics.heartbeat
   let workflowPollers ← pollerCount (normalWorkflowPollerCount runtime)
     runtime.workflowPollerScaling
   let workflowUsed ← match runtime.workflowSlotsIssued with
@@ -5568,6 +5606,11 @@ private def workerHeartbeat
       current_used_slots := boundedInt32 activity.owned
       slot_supplier_kind := runtime.activitySlotSupplier.map (·.kind) |>.getD
         "Fixed"
+      total_processed_tasks := boundedInt32 activityTaskMetrics.totalProcessed
+      total_failed_tasks := boundedInt32 activityTaskMetrics.totalFailed
+      last_interval_processed_tasks :=
+        boundedInt32 activityTaskMetrics.intervalProcessed
+      last_interval_failure_tasks := boundedInt32 activityTaskMetrics.intervalFailed
     }
     workflow_task_slots_info := some {
       current_available_slots := workflowAvailable
@@ -7040,6 +7083,16 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
         catch _ =>
           return .error (.localFailure .supervisor
             "could not allocate Temporal Worker CPU metrics")
+  let runtime ← match runtime.activityTaskMetrics with
+    | some _ => pure runtime
+    | none =>
+        try
+          pure { runtime with activityTaskMetrics := some {
+            state := ← IO.mkRef {}
+          } }
+        catch _ =>
+          return .error (.localFailure .supervisor
+            "could not allocate Temporal Activity task metrics")
   let owner ← match ← runtime.startBase with
     | .ok owner => pure owner
     | .error error => return .error error
