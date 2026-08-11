@@ -1566,6 +1566,7 @@ private def testWorkflowExternalStorageBoundaries : IO Unit := do
   let delivered ← IO.mkRef false
   let settled : IO.Promise (Option Unit) ← IO.Promise.new
   let stored ← IO.mkRef (#[] : Array Temporal.Payloads.Payload)
+  let storeContexts ← IO.mkRef (#[] : Array Temporal.ExternalStorage.StoreContext)
   let inputPayload := Temporal.Payloads.stringPayload "external-input"
   let reference ← match Temporal.ExternalStorage.encodeReference {
       driver_name := "acme:worker-memory"
@@ -1606,7 +1607,8 @@ private def testWorkflowExternalStorageBoundaries : IO Unit := do
   let driver : Temporal.ExternalStorage.Driver := {
     name := "acme:worker-memory"
     type := "MemoryDriver"
-    store := fun _ payloads => do
+    store := fun context payloads => do
+      storeContexts.modify (·.push context)
       stored.modify (· ++ payloads)
       pure (.ok <| payloads.mapIdx fun index _ =>
         ({} : Std.HashMap String String).insert "key" s!"output-{index}")
@@ -1631,14 +1633,26 @@ private def testWorkflowExternalStorageBoundaries : IO Unit := do
       expect (restored.any fun value => value.data == inputPayload.data &&
           !Temporal.ExternalStorage.isReference value)
         "Worker handler received an unresolved external payload reference"
-      pure (.ok { commands := #[{
-        command_type := Temporal.Proto.commandCompleteWorkflowExecution
-        attributes := some (.complete_workflow_execution_command_attributes {
-          result := some {
-            payloads := #[Temporal.Payloads.stringPayload "external-output"]
-          }
-        })
-      }] })
+      pure (.ok { commands := #[
+        {
+          command_type := Temporal.Proto.commandCompleteWorkflowExecution
+          attributes := some (.complete_workflow_execution_command_attributes {
+            result := some {
+              payloads := #[Temporal.Payloads.stringPayload "external-output"]
+            }
+          })
+        },
+        {
+          command_type := Temporal.Proto.commandStartChildWorkflowExecution
+          attributes := some (.start_child_workflow_execution_command_attributes {
+            workflow_id := "external-child"
+            workflow_type := some { name := "ExternalChildWorkflow" }
+            input := some {
+              payloads := #[Temporal.Payloads.stringPayload "external-child-input"]
+            }
+          })
+        }
+      ] })
   }
   let owner ← match ← (runtime service externalHandlers
       (externalStorage := some storage)).start with
@@ -1662,6 +1676,23 @@ private def testWorkflowExternalStorageBoundaries : IO Unit := do
   expect ((← stored.get).any fun value =>
       value.data == (Temporal.Payloads.stringPayload "external-output").data)
     "Worker storage driver did not receive the encoded Workflow result"
+  expect ((← storeContexts.get).contains {
+      target := some (.workflow {
+        temporalNamespace := "default"
+        workflowType := exampleWorkflowType
+        workflowId := workflowResourceId
+        runId := "run-1"
+      })
+    })
+    "Workflow storage driver lost its complete execution target"
+  expect ((← storeContexts.get).contains {
+      target := some (.workflow {
+        temporalNamespace := "default"
+        workflowType := "ExternalChildWorkflow"
+        workflowId := "external-child"
+      })
+    })
+    "Child Workflow payload storage used the parent execution target"
 
 private def testWorkflowExternalStorageFailureClassification : IO Unit := do
   let activityEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -1730,6 +1761,7 @@ private def testActivityExternalStorageBoundaries : IO Unit := do
   let repolled : IO.Promise (Option Unit) ← IO.Promise.new
   let settled : IO.Promise (Option Unit) ← IO.Promise.new
   let stored ← IO.mkRef (#[] : Array Temporal.Payloads.Payload)
+  let storeContexts ← IO.mkRef (#[] : Array Temporal.ExternalStorage.StoreContext)
   let inputPayload := Temporal.Payloads.stringPayload "activity-external-input"
   let reference ← match Temporal.ExternalStorage.encodeReference {
       driver_name := "acme:activity-memory"
@@ -1737,7 +1769,13 @@ private def testActivityExternalStorageBoundaries : IO Unit := do
     } 64 with
     | .ok reference => pure reference
     | .error error => fail s!"Activity external reference failed: {repr error}"
-  let task := { activityTask with input := some { payloads := #[reference] } }
+  let task := {
+    activityTask with
+    workflow_type := none
+    workflow_execution := none
+    activity_run_id := "activity-run-1"
+    input := some { payloads := #[reference] }
+  }
   let completed ← IO.mkRef
     (#[] : Array
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
@@ -1760,7 +1798,8 @@ private def testActivityExternalStorageBoundaries : IO Unit := do
   let driver : Temporal.ExternalStorage.Driver := {
     name := "acme:activity-memory"
     type := "MemoryDriver"
-    store := fun _ payloads => do
+    store := fun context payloads => do
+      storeContexts.modify (·.push context)
       stored.modify (· ++ payloads)
       pure (.ok <| payloads.map fun _ =>
         ({} : Std.HashMap String String).insert "key" "output")
@@ -1803,6 +1842,15 @@ private def testActivityExternalStorageBoundaries : IO Unit := do
       value.data == (Temporal.Payloads.stringPayload
         "activity-external-output").data)
     "Activity storage driver did not receive the encoded result"
+  expect ((← storeContexts.get).contains {
+      target := some (.activity {
+        temporalNamespace := "default"
+        activityType := exampleActivityType
+        activityId := "activity-1"
+        runId := "activity-run-1"
+      })
+    })
+    "standalone Activity storage driver lost its execution target"
 
 private def testNexusExternalStorageBoundaries : IO Unit := do
   let delivered ← IO.mkRef false

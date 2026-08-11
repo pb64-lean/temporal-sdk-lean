@@ -756,6 +756,161 @@ private def visitExternalPayloadBytes
   | .ok visited => pure (.ok visited)
   | .error _ => pure (.error <| if store then .requestEncoding else .responseDecoding)
 
+private def workflowStoreContext
+    (temporalNamespace workflowType workflowId runId : String) :
+    Temporal.ExternalStorage.StoreContext := {
+  target := some (.workflow {
+    temporalNamespace, workflowType, workflowId, runId
+  })
+}
+
+private def activityStoreContext
+    (temporalNamespace activityType activityId runId : String) :
+    Temporal.ExternalStorage.StoreContext := {
+  target := some (.activity {
+    temporalNamespace, activityType, activityId, runId
+  })
+}
+
+private def workflowExecutionContext
+    (temporalNamespace : String)
+    (execution : Option _root_.temporal.api.common.v1.WorkflowExecution) :
+    Temporal.ExternalStorage.StoreContext :=
+  workflowStoreContext temporalNamespace ""
+    (execution.map (·.workflow_id) |>.getD "")
+    (execution.map (·.run_id) |>.getD "")
+
+private def activityByIdContext
+    (temporalNamespace workflowId runId activityId : String) :
+    Temporal.ExternalStorage.StoreContext :=
+  if workflowId.isEmpty then
+    activityStoreContext temporalNamespace "" activityId runId
+  else
+    workflowStoreContext temporalNamespace "" workflowId runId
+
+private def routedActivityContext
+    (temporalNamespace resourceId : String)
+    (fallback : Temporal.ExternalStorage.StoreContext) :
+    Temporal.ExternalStorage.StoreContext :=
+  if resourceId.startsWith "workflow:" then
+    workflowStoreContext temporalNamespace ""
+      (resourceId.drop "workflow:".length).toString ""
+  else if resourceId.startsWith "activity:" then
+    activityStoreContext temporalNamespace ""
+      (resourceId.drop "activity:".length).toString ""
+  else fallback
+
+private def scheduleStoreContext
+    (temporalNamespace : String)
+    (schedule : Option _root_.temporal.api.schedule.v1.Schedule)
+    (fallback : Temporal.ExternalStorage.StoreContext) :
+    Temporal.ExternalStorage.StoreContext :=
+  match schedule.bind (·.action) with
+  | some action =>
+      match action.action with
+      | some (.start_workflow start) => workflowStoreContext temporalNamespace
+          (start.workflow_type.map (·.name) |>.getD "") start.workflow_id ""
+      | none => fallback
+  | none => fallback
+
+private def requestStoreContext
+    (method : Grpc.MethodName) (bytes : ByteArray)
+    (fallback : Temporal.ExternalStorage.StoreContext) :
+    Temporal.ExternalStorage.StoreContext :=
+  match method.method with
+  | "StartWorkflowExecution" =>
+      match _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode bytes with
+      | .ok request => workflowStoreContext request.«namespace»
+          (request.workflow_type.map (·.name) |>.getD "") request.workflow_id ""
+      | .error _ => fallback
+  | "SignalWithStartWorkflowExecution" =>
+      match _root_.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.decode bytes with
+      | .ok request => workflowStoreContext request.«namespace»
+          (request.workflow_type.map (·.name) |>.getD "") request.workflow_id ""
+      | .error _ => fallback
+  | "SignalWorkflowExecution" =>
+      match _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.decode bytes with
+      | .ok request => workflowExecutionContext request.«namespace»
+          request.workflow_execution
+      | .error _ => fallback
+  | "QueryWorkflow" =>
+      match _root_.temporal.api.workflowservice.v1.QueryWorkflowRequest.decode bytes with
+      | .ok request => workflowExecutionContext request.«namespace» request.execution
+      | .error _ => fallback
+  | "UpdateWorkflowExecution" =>
+      match _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest.decode bytes with
+      | .ok request => workflowExecutionContext request.«namespace»
+          request.workflow_execution
+      | .error _ => fallback
+  | "TerminateWorkflowExecution" =>
+      match _root_.temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest.decode bytes with
+      | .ok request => workflowExecutionContext request.«namespace»
+          request.workflow_execution
+      | .error _ => fallback
+  | "ExecuteMultiOperation" =>
+      match _root_.temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.decode bytes with
+      | .ok request =>
+          match request.operations[0]? with
+          | some operation =>
+              match operation.operation with
+              | some (.start_workflow start) =>
+                  workflowStoreContext request.«namespace»
+                    (start.workflow_type.map (·.name) |>.getD "")
+                    start.workflow_id ""
+              | _ => fallback
+          | none => fallback
+      | .error _ => fallback
+  | "StartActivityExecution" =>
+      match _root_.temporal.api.workflowservice.v1.StartActivityExecutionRequest.decode bytes with
+      | .ok request => activityStoreContext request.«namespace»
+          (request.activity_type.map (·.name) |>.getD "") request.activity_id ""
+      | .error _ => fallback
+  | "RecordActivityTaskHeartbeatById" =>
+      match _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest.decode bytes with
+      | .ok request => activityByIdContext request.«namespace» request.workflow_id
+          request.run_id request.activity_id
+      | .error _ => fallback
+  | "RespondActivityTaskCompletedById" =>
+      match _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.decode bytes with
+      | .ok request => activityByIdContext request.«namespace» request.workflow_id
+          request.run_id request.activity_id
+      | .error _ => fallback
+  | "RecordActivityTaskHeartbeat" =>
+      match _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.decode bytes with
+      | .ok request => routedActivityContext request.«namespace» request.resource_id fallback
+      | .error _ => fallback
+  | "RespondActivityTaskCompleted" =>
+      match _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.decode bytes with
+      | .ok request => routedActivityContext request.«namespace» request.resource_id fallback
+      | .error _ => fallback
+  | "RespondActivityTaskFailed" =>
+      match _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode bytes with
+      | .ok request => routedActivityContext request.«namespace» request.resource_id fallback
+      | .error _ => fallback
+  | "RespondActivityTaskCanceled" =>
+      match _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.decode bytes with
+      | .ok request => routedActivityContext request.«namespace» request.resource_id fallback
+      | .error _ => fallback
+  | "RespondActivityTaskFailedById" =>
+      match _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdRequest.decode bytes with
+      | .ok request => activityByIdContext request.«namespace» request.workflow_id
+          request.run_id request.activity_id
+      | .error _ => fallback
+  | "RespondActivityTaskCanceledById" =>
+      match _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdRequest.decode bytes with
+      | .ok request => activityByIdContext request.«namespace» request.workflow_id
+          request.run_id request.activity_id
+      | .error _ => fallback
+  | "CreateSchedule" =>
+      match _root_.temporal.api.workflowservice.v1.CreateScheduleRequest.decode bytes with
+      | .ok request => scheduleStoreContext request.«namespace» request.schedule fallback
+      | .error _ => fallback
+  | "UpdateSchedule" =>
+      match _root_.temporal.api.workflowservice.v1.UpdateScheduleRequest.decode bytes with
+      | .ok request => scheduleStoreContext request.«namespace» request.schedule fallback
+      | .error _ => fallback
+  | _ => fallback
+
 private def externalStorageInvoker
     (inner : TrustedUnaryInvoker)
     (schema : Temporal.ProtoPayloadVisitor.Schema)
@@ -768,7 +923,8 @@ private def externalStorageInvoker
     let requestBytes ← match encode request with
       | .ok bytes => pure bytes
       | .error _ => return .error .requestEncoding
-    let requestBytes ← match ← visitExternalPayloadBytes schema storage context
+    let requestContext := requestStoreContext method requestBytes context
+    let requestBytes ← match ← visitExternalPayloadBytes schema storage requestContext
         true inputType requestBytes with
       | .ok bytes => pure bytes
       | .error error => return .error error

@@ -39,13 +39,30 @@ inductive Error where
   | invalidPayload (index : Nat)
 deriving BEq, Repr
 
-/-- Serialization identity available to storage placement policy and drivers. -/
-structure StoreContext where
-  temporalNamespace : String := ""
+/-- Workflow identity on whose behalf a payload is stored. -/
+structure WorkflowTarget where
+  temporalNamespace : String
+  workflowType : String := ""
   workflowId : String := ""
   runId : String := ""
+deriving BEq, Inhabited, Repr
+
+/-- Standalone Activity identity on whose behalf a payload is stored. -/
+structure ActivityTarget where
+  temporalNamespace : String
+  activityType : String := ""
   activityId : String := ""
-  operation : String := ""
+  runId : String := ""
+deriving BEq, Inhabited, Repr
+
+inductive StoreTarget where
+  | workflow (target : WorkflowTarget)
+  | activity (target : ActivityTarget)
+deriving BEq, Inhabited, Repr
+
+/-- Typed execution identity available to storage placement policy and drivers. -/
+structure StoreContext where
+  target : Option StoreTarget := none
 deriving BEq, Inhabited, Repr
 
 abbrev Claim := Std.HashMap String String

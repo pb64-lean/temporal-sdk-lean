@@ -3735,11 +3735,13 @@ private def testArchivedVisibilityUsesCanonicalTransport : IO Unit := do
 
 private def testExternalStorageUnaryBoundary : IO Unit := do
   let stored ← IO.mkRef (#[] : Array Temporal.Payloads.Payload)
+  let storeContexts ← IO.mkRef (#[] : Array Temporal.ExternalStorage.StoreContext)
   let original := Temporal.Payloads.stringPayload "client-external-payload"
   let driver : Temporal.ExternalStorage.Driver := {
     name := "acme:client-memory"
     type := "MemoryDriver"
-    store := fun _ payloads => do
+    store := fun context payloads => do
+      storeContexts.modify (·.push context)
       stored.modify (· ++ payloads)
       pure (.ok <| payloads.map fun _ =>
         ({} : Std.HashMap String String).insert "key" "client")
@@ -3785,8 +3787,10 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
       pure <| (decode response).mapError fun _ => .responseDecoding
   }
   let wrapped := Client.withExternalStorage raw storage {
-      temporalNamespace := "default"
-      workflowId := "workflow-client-storage"
+      target := some (.workflow {
+        temporalNamespace := "default"
+        workflowId := "workflow-client-storage"
+      })
     }
   let exercise (client : Temporal.WorkflowClient.Client) : IO Unit := do
     let outcome ← match ← WorkflowClient.start client {
@@ -3808,6 +3812,14 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
       "Client did not retrieve an external payload from the Start response"
     expect ((← stored.get).any fun payload => payload.data == original.data)
       "Client did not store the outbound Start payload"
+    expect ((← storeContexts.get).contains {
+        target := some (.workflow {
+          temporalNamespace := "default"
+          workflowType := "ExampleWorkflow"
+          workflowId := "workflow-client-storage"
+        })
+      })
+      "Client storage driver lost its Start Workflow target"
   match wrapped with
   | .ok client => exercise client
   | .error error => fail s!"Client external storage wrapper failed: {repr error}"

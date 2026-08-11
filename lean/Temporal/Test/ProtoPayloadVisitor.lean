@@ -136,6 +136,65 @@ def run : IO Unit := do
   expect ((← calls.get).isEmpty)
     "visitor interpreted an unknown Any payload as a Temporal Payload"
 
+  let scopedVisitor (scope : String) : Temporal.ProtoPayloadVisitor.Visitor :=
+    fun payloads => pure (.ok {
+      payloads := payloads.payloads.map fun value => {
+        value with metadata := value.metadata.insert "scope" scope.toUTF8
+      }
+    })
+  let completion :
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest := {
+    task_token := ByteArray.mk #[1]
+    commands := #[
+      {
+        command_type := .COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION
+        attributes := some (.start_child_workflow_execution_command_attributes {
+          workflow_id := "child-1"
+          workflow_type := some { name := "ChildWorkflow" }
+          input := some { payloads := #[payload "child-input"] }
+        })
+      },
+      {
+        command_type := .COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION
+        attributes := some (.complete_workflow_execution_command_attributes {
+          result := some { payloads := #[payload "root-result"] }
+        })
+      }
+    ]
+  }
+  let completionBytes ← match
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode
+        completion with
+    | .ok bytes => pure bytes
+    | .error error => fail s!"scoped completion encode failed: {error}"
+  let scopedBytes ← match ← Temporal.ProtoPayloadVisitor.visitWithContextHook
+      schema "temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest"
+      completionBytes (scopedVisitor "root")
+      (fun messageName _ inherited =>
+        if messageName ==
+            "temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes" then
+          scopedVisitor "child"
+        else inherited) with
+    | .ok bytes => pure bytes
+    | .error error => fail s!"scoped completion visit failed: {repr error}"
+  let scopedCompletion ← match
+      _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode
+        scopedBytes with
+    | .ok completion => pure completion
+    | .error error => fail s!"scoped completion decode failed: {error}"
+  let childScope := scopedCompletion.commands[0]?.bind fun command =>
+    match command.attributes with
+    | some (.start_child_workflow_execution_command_attributes attributes) =>
+        attributes.input.bind (·.payloads[0]?) |>.bind (·.metadata.get? "scope")
+    | _ => none
+  let rootScope := scopedCompletion.commands[1]?.bind fun command =>
+    match command.attributes with
+    | some (.complete_workflow_execution_command_attributes attributes) =>
+        attributes.result.bind (·.payloads[0]?) |>.bind (·.metadata.get? "scope")
+    | _ => none
+  expect (childScope == some "child".toUTF8 && rootScope == some "root".toUTF8)
+    "payload traversal leaked a subtree context into its sibling"
+
 end Temporal.Test.ProtoPayloadVisitor
 
 def main : IO Unit := Temporal.Test.ProtoPayloadVisitor.run

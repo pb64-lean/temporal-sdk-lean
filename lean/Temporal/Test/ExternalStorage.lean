@@ -52,11 +52,13 @@ def run : IO Unit := do
         "legacy storage reference changed claim data"
   | .error error => fail s!"legacy reference decoding failed: {repr error}"
   let stored ← IO.mkRef ({} : Std.HashMap String Temporal.ExternalStorage.Payload)
+  let storeContexts ← IO.mkRef (#[] : Array Temporal.ExternalStorage.StoreContext)
   let next ← IO.mkRef (0 : Nat)
   let driver : Temporal.ExternalStorage.Driver := {
     name := "acme:memory"
     type := "MemoryDriver"
-    store := fun _ payloads => do
+    store := fun context payloads => do
+      storeContexts.modify (·.push context)
       let mut claims := #[]
       for payload in payloads do
         let id ← next.modifyGet fun value => (toString value, value + 1)
@@ -83,8 +85,10 @@ def run : IO Unit := do
     { data := ByteArray.mk #[4, 5] }
   ] }
   let references ← match ← Temporal.ExternalStorage.store config {
-      temporalNamespace := "default"
-      workflowId := "workflow-1"
+      target := some (.workflow {
+        temporalNamespace := "default"
+        workflowId := "workflow-1"
+      })
     } originals with
     | .ok references => pure references
     | .error error => fail s!"external store failed: {repr error}"
@@ -92,6 +96,13 @@ def run : IO Unit := do
       references.payloads.all Temporal.ExternalStorage.isReference &&
       Temporal.ExternalStorage.Config.driverTypes config == #["MemoryDriver"])
     "external store changed cardinality or omitted driver visibility"
+  expect ((← storeContexts.get)[0]? == some {
+      target := some (.workflow {
+        temporalNamespace := "default"
+        workflowId := "workflow-1"
+      })
+    })
+    "external storage driver lost its typed Workflow target"
   let restored ← match ← Temporal.ExternalStorage.retrieve config references with
     | .ok restored => pure restored
     | .error error => fail s!"external retrieval failed: {repr error}"
@@ -106,8 +117,10 @@ def run : IO Unit := do
     externalStorage := config
   }
   let converted ← match ← converter.encode {
-      temporalNamespace := "default"
-      workflowId := "workflow-1"
+      target := some (.workflow {
+        temporalNamespace := "default"
+        workflowId := "workflow-1"
+      })
     } "stored-value" with
     | .ok converted => pure converted
     | .error error => fail s!"stored converter encode failed: {repr error}"

@@ -1421,7 +1421,9 @@ def createWithNamespaceProbe
   | none => pure (.ok (finish client))
   | some storage =>
       match Temporal.WorkflowClient.Client.withExternalStorage client storage {
-          temporalNamespace := config.temporalNamespace
+          target := some (.workflow {
+            temporalNamespace := config.temporalNamespace
+          })
         } with
       | .ok client => pure (.ok (finish client))
       | .error error =>

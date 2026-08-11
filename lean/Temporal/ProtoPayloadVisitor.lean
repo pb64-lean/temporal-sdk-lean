@@ -86,6 +86,7 @@ def Schema.methodTypes?
   schema.methods.get? (methodKey service method)
 
 abbrev Visitor := Payloads → IO (Except String Payloads)
+abbrev ContextHook := String → ByteArray → Visitor → Visitor
 
 private def decodeWire
     (messageName : String) (bytes : ByteArray) : Except Error Protobuf.Encoding.Message := do
@@ -136,12 +137,14 @@ private def anyTypeName? (wireMessage : Protobuf.Encoding.Message) : Option Stri
 
 private partial def visitMessage
     (schema : Schema) (messageName : String) (bytes : ByteArray)
-    (visitor : Visitor) (depth : Nat) : IO (Except Error ByteArray) := do
+    (visitor : Visitor) (hook : ContextHook) (depth : Nat) :
+    IO (Except Error ByteArray) := do
   if depth > 100 then return .error (.recursionLimit messageName)
   if messageName == "temporal.api.common.v1.Payloads" then
     return ← visitPayloads messageName bytes visitor
   if messageName == "temporal.api.common.v1.Payload" then
     return ← visitPayload messageName bytes visitor
+  let visitor := hook messageName bytes visitor
   let descriptor ← match schema.messages.get? messageName with
     | some descriptor => pure descriptor
     | none => return .error (.unknownMessage messageName)
@@ -159,7 +162,7 @@ private partial def visitMessage
     match childType, record.value with
     | some childType, .LEN childBytes =>
         let visited ← match ← visitMessage schema (normalizeName childType)
-            childBytes visitor (depth + 1) with
+            childBytes visitor hook (depth + 1) with
           | .ok visited => pure visited
           | .error error => return .error error
         records := records.push { record with value := .LEN visited }
@@ -173,6 +176,17 @@ message. The result can be decoded back into the same generated message type.
 def visit
     (schema : Schema) (rootMessage : String) (bytes : ByteArray)
     (visitor : Visitor) : IO (Except Error ByteArray) :=
-  visitMessage schema (normalizeName rootMessage) bytes visitor 0
+  visitMessage schema (normalizeName rootMessage) bytes visitor
+    (fun _ _ visitor => visitor) 0
+
+/--
+Visit payloads while allowing an enclosing message to replace the visitor for
+its own protobuf subtree. The replacement is scoped to that subtree, so sibling
+messages retain their inherited visitor.
+-/
+def visitWithContextHook
+    (schema : Schema) (rootMessage : String) (bytes : ByteArray)
+    (visitor : Visitor) (hook : ContextHook) : IO (Except Error ByteArray) :=
+  visitMessage schema (normalizeName rootMessage) bytes visitor hook 0
 
 end Temporal.ProtoPayloadVisitor

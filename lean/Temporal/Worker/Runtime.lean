@@ -3229,12 +3229,17 @@ private def workflowPayloadSchema :
 
 private def visitApiPayloadBytes
     (rootMessage : String) (bytes : ByteArray)
-    (visitor : Temporal.ProtoPayloadVisitor.Visitor) :
+    (visitor : Temporal.ProtoPayloadVisitor.Visitor)
+    (hook : Option Temporal.ProtoPayloadVisitor.ContextHook := none) :
     IO (Except String ByteArray) := do
   let schema ← match workflowPayloadSchema with
     | .ok schema => pure schema
     | .error detail => return .error detail
-  match ← Temporal.ProtoPayloadVisitor.visit schema rootMessage bytes visitor with
+  let visited ← match hook with
+    | none => Temporal.ProtoPayloadVisitor.visit schema rootMessage bytes visitor
+    | some hook => (Temporal.ProtoPayloadVisitor.visitWithContextHook schema
+        rootMessage bytes visitor hook)
+  match visited with
   | .ok visited => pure (.ok visited)
   | .error error => pure (.error s!"Temporal payload traversal failed: {repr error}")
 
@@ -3270,18 +3275,65 @@ private def storeWorkflowCompletionPayloads
     | .ok encoded => pure encoded
     | .error error => return .error s!"could not encode Workflow completion for external storage: {error}"
   let context : Temporal.ExternalStorage.StoreContext := {
-    temporalNamespace := runtime.temporalNamespace
-    workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
-    runId := task.workflow_execution.map (·.run_id) |>.getD ""
-    operation := "workflow-task-completion"
+    target := some (.workflow {
+      temporalNamespace := runtime.temporalNamespace
+      workflowType := task.workflow_type.map (·.name) |>.getD ""
+      workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
+      runId := task.workflow_execution.map (·.run_id) |>.getD ""
+    })
   }
-  let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
+  let visitorForContext
+      (context : Temporal.ExternalStorage.StoreContext) :
+      Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
     match ← Temporal.ExternalStorage.store storage context payloads with
     | .ok stored => pure (.ok stored)
     | .error error => pure (.error s!"external payload storage failed: {repr error}")
+  let hook : Temporal.ProtoPayloadVisitor.ContextHook :=
+    fun messageName bytes inherited =>
+      let childContext? : Option Temporal.ExternalStorage.StoreContext :=
+        if messageName ==
+            "temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes" then
+          match _root_.temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes.decode bytes with
+          | .ok attributes => some {
+              target := some (.workflow {
+                temporalNamespace := if attributes.«namespace».isEmpty then
+                    runtime.temporalNamespace
+                  else attributes.«namespace»
+                workflowType := attributes.workflow_type.map (·.name) |>.getD ""
+                workflowId := attributes.workflow_id
+              })
+            }
+          | .error _ => none
+        else if messageName ==
+            "temporal.api.command.v1.SignalExternalWorkflowExecutionCommandAttributes" then
+          match _root_.temporal.api.command.v1.SignalExternalWorkflowExecutionCommandAttributes.decode bytes with
+          | .ok attributes => some {
+              target := some (.workflow {
+                temporalNamespace := if attributes.«namespace».isEmpty then
+                    runtime.temporalNamespace
+                  else attributes.«namespace»
+                workflowId := attributes.execution.map (·.workflow_id) |>.getD ""
+                runId := attributes.execution.map (·.run_id) |>.getD ""
+              })
+            }
+          | .error _ => none
+        else if messageName ==
+            "temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes" then
+          match _root_.temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes.decode bytes with
+          | .ok attributes => some {
+              target := some (.workflow {
+                temporalNamespace := runtime.temporalNamespace
+                workflowType := attributes.workflow_type.map (·.name) |>.getD <|
+                  task.workflow_type.map (·.name) |>.getD ""
+                workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
+              })
+            }
+          | .error _ => none
+        else none
+      childContext?.map visitorForContext |>.getD inherited
   let visited ← match ← visitApiPayloadBytes
       "temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest"
-      encoded visitor with
+      encoded (visitorForContext context) (some hook) with
     | .ok visited => pure visited
     | .error detail => return .error detail
   pure <|
@@ -3291,15 +3343,24 @@ private def storeWorkflowCompletionPayloads
 
 private def activityStoreContext
     (runtime : Runtime) (task : ActivityTask) :
-    Temporal.ExternalStorage.StoreContext := {
-  temporalNamespace := runtime.temporalNamespace
-  workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
-  runId := if task.activity_run_id.isEmpty then
-      task.workflow_execution.map (·.run_id) |>.getD ""
-    else task.activity_run_id
-  activityId := task.activity_id
-  operation := task.activity_type.map (·.name) |>.getD "activity"
-}
+    Temporal.ExternalStorage.StoreContext :=
+  match task.workflow_execution with
+  | some execution => {
+      target := some (.workflow {
+        temporalNamespace := runtime.temporalNamespace
+        workflowType := task.workflow_type.map (·.name) |>.getD ""
+        workflowId := execution.workflow_id
+        runId := execution.run_id
+      })
+    }
+  | none => {
+      target := some (.activity {
+        temporalNamespace := runtime.temporalNamespace
+        activityType := task.activity_type.map (·.name) |>.getD ""
+        activityId := task.activity_id
+        runId := task.activity_run_id
+      })
+    }
 
 private def visitStoredApiMessage
     (runtime : Runtime) (context : Temporal.ExternalStorage.StoreContext)
@@ -3342,18 +3403,7 @@ private def retrieveActivityTaskPayloads
     visited |>.mapError fun error =>
       s!"could not decode externally restored Activity Task: {error}"
 
-private def nexusStoreContext
-    (runtime : Runtime) (task : NexusTask) :
-    Temporal.ExternalStorage.StoreContext :=
-  let operation := task.request.bind fun request =>
-    match request.variant with
-    | some (.start_operation start) => some start.operation
-    | some (.cancel_operation cancel) => some cancel.operation
-    | none => none
-  {
-    temporalNamespace := runtime.temporalNamespace
-    operation := operation.getD "nexus"
-  }
+private def nexusStoreContext : Temporal.ExternalStorage.StoreContext := {}
 
 private def retrieveNexusTaskPayloads
     (runtime : Runtime) (task : NexusTask) :
@@ -5496,7 +5546,7 @@ private def completeNexusWithStorage
     poller_group_id := task.poller_group_id
   }
   let request ← match ← visitStoredApiMessage runtime
-      (nexusStoreContext runtime task)
+      nexusStoreContext
       "temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest"
       _root_.temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest.encode
       _root_.temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest.decode
@@ -5517,7 +5567,7 @@ private def failNexusWithStorage
     poller_group_id := task.poller_group_id
   }
   let request ← match ← visitStoredApiMessage runtime
-      (nexusStoreContext runtime task)
+      nexusStoreContext
       "temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest"
       _root_.temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest.encode
       _root_.temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest.decode
