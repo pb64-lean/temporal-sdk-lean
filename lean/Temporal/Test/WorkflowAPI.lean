@@ -5906,6 +5906,85 @@ private def testFiberJoinFirst : IO Unit := do
   expectCompletedString "Fiber.joinFirst failure race"
     "selected child failure:right" failedFirstFiberRegistration
 
+private def mutexOrderWorkflow : StatefulWorkflowStart (List String) String := {
+  state := []
+  workflow := do
+    let mutex ← Mutex.create
+    Mutex.lock mutex
+    let first ← Fiber.spawn unitCodec do
+      Mutex.lock mutex
+      WorkflowState.modify (· ++ ["first"])
+      Mutex.unlock mutex
+    let second ← Fiber.spawn unitCodec do
+      Mutex.lock mutex
+      WorkflowState.modify (· ++ ["second"])
+      Mutex.unlock mutex
+    let busy ← Mutex.tryLock mutex
+    Mutex.unlock mutex
+    let _ ← Fiber.joinOrFail first
+    let _ ← Fiber.joinOrFail second
+    let free ← Mutex.tryLock mutex
+    Mutex.unlock mutex
+    let order ← WorkflowState.get
+    pure s!"{busy}:{free}:{String.intercalate ":" order}"
+}
+
+private def mutexOwnerFailureWorkflow : StatefulWorkflowStart Bool String := {
+  state := false
+  workflow := do
+    let mutex ← Mutex.create
+    let owner ← Fiber.spawn stringCodec do
+      Mutex.lock mutex
+      WorkflowState.await id
+      Workflow.failMessage "owner failed"
+    let waiter ← Fiber.spawn stringCodec do
+      Mutex.lock mutex
+      Mutex.unlock mutex
+      pure "waiter acquired"
+    WorkflowState.set true
+    let failure ← match ← Fiber.join owner with
+      | .failed failure => pure failure.«message»
+      | .completed _ => Workflow.failMessage "mutex owner unexpectedly completed"
+    let acquired ← Fiber.joinOrFail waiter
+    pure s!"{failure}:{acquired}"
+}
+
+private def mutexOrderRegistration :
+    StatefulRegistered Unit (List String) String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fun _ => mutexOrderWorkflow
+}
+
+private def mutexOwnerFailureRegistration :
+    StatefulRegistered Unit Bool String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fun _ => mutexOwnerFailureWorkflow
+}
+
+private def expectStatefulCompletedString {State : Type}
+    (label expected : String)
+    (frontend : Engine.Frontend State
+      (Deterministic.Error RegistrationError)) : IO Unit := do
+  let result ← getOk label <| Engine.run "payments" frontend firstTask
+  let some terminal := result.completion.intents.back?
+    | fail s!"{label} omitted root completion"
+  match terminal with
+  | .completeWorkflow attributes =>
+      let some payloads := attributes.result
+        | fail s!"{label} omitted its result"
+      match stringCodec.decode payloads with
+      | .ok value => expect (value == expected) s!"{label} returned {value}"
+      | .error error => fail s!"{label} result was invalid: {repr error}"
+  | _ => fail s!"{label} selected the wrong root terminal"
+
+private def testDeterministicMutex : IO Unit := do
+  expectStatefulCompletedString "deterministic mutex FIFO"
+    "false:true:first:second" mutexOrderRegistration.frontend
+  expectStatefulCompletedString "mutex owner failure handoff"
+    "owner failed:waiter acquired" mutexOwnerFailureRegistration.frontend
+
 private def testTypedFibers : IO Unit := do
   let result ← getOk "typed deterministic fibers failed" <|
     Engine.run "payments" fiberRegistration.frontend firstTask
@@ -6030,6 +6109,29 @@ private def expectRootOnlyChildAbort
   | .error error => fail s!"{label}: task-processing error changed: {repr error}"
   | .ok _ => fail s!"{label}: child selected a root terminal command"
 
+private def reentrantMutexWorkflow (_ : Unit) : Workflow Unit := do
+  let mutex ← Mutex.create
+  Mutex.lock mutex
+  Mutex.lock mutex
+
+private def nonOwnerMutexWorkflow (_ : Unit) : Workflow Unit := do
+  let mutex ← Mutex.create
+  Mutex.lock mutex
+  let child ← Fiber.spawn unitCodec (Mutex.unlock mutex)
+  Fiber.joinOrFail child
+
+private def reentrantMutexRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := reentrantMutexWorkflow
+}
+
+private def nonOwnerMutexRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := nonOwnerMutexWorkflow
+}
+
 private def testFiberTaskProcessingErrors : IO Unit := do
   match Engine.run "payments" malformedFiberRegistration.frontend firstTask with
   | .error (.frontendFailure 3
@@ -6041,6 +6143,16 @@ private def testFiberTaskProcessingErrors : IO Unit := do
   | .ok _ => fail "malformed child result became a Workflow application result"
   expectRootOnlyChildAbort false "Workflow.cancel in child"
   expectRootOnlyChildAbort true "Workflow.continueAsNew in child"
+  match Engine.run "payments" reentrantMutexRegistration.frontend firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.reentrantMutexLock _ _))) => pure ()
+  | .error error => fail s!"reentrant mutex error changed: {repr error}"
+  | .ok _ => fail "reentrant mutex acquisition did not fail task processing"
+  match Engine.run "payments" nonOwnerMutexRegistration.frontend firstTask with
+  | .error (.frontendFailure 3
+      (.scheduler (.mutexUnlockByNonOwner _ _))) => pure ()
+  | .error error => fail s!"non-owner mutex error changed: {repr error}"
+  | .ok _ => fail "non-owner mutex release did not fail task processing"
 
 def runTests : IO Unit := do
   testOperationOrdering
@@ -6102,6 +6214,7 @@ def runTests : IO Unit := do
   testTypedContinueAsNewImmediateSearchAttributeUpsert
   testTypedFibers
   testFiberJoinFirst
+  testDeterministicMutex
   testFiberFailureValues
   testFiberTaskProcessingErrors
   IO.println "Temporal public deterministic Workflow API tests passed"

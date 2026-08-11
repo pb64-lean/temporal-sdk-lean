@@ -100,6 +100,8 @@ evidence.
 Deterministic Workflow concurrency includes typed child fibers and pairwise
 first-completion selection with stable tie breaking and independently joinable
 losers.
+Scheduler-owned Workflow mutexes provide FIFO acquisition, nonblocking probes,
+owner validation, and failure-safe handoff without host synchronization.
 It also exposes exact-run and opaque-task-token asynchronous Activity handles
 for out-of-band typed heartbeats and terminal completion, failure, or
 cancellation reporting.

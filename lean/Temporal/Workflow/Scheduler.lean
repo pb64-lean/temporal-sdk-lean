@@ -29,6 +29,11 @@ def root : FiberId :=
 
 end FiberId
 
+/-- A scheduler-owned deterministic mutex identifier. -/
+structure MutexId where
+  value : Nat
+deriving BEq, DecidableEq, Repr
+
 /-- The durable result of a root or child fiber. -/
 inductive FiberExit (Result : Type) where
   | completed (result : Result)
@@ -176,6 +181,9 @@ inductive Error where
   | unknownFiber (fiberId : FiberId)
   | emptyJoinRace
   | duplicateJoinRaceTarget (fiberId : FiberId)
+  | unknownMutex (mutexId : MutexId)
+  | reentrantMutexLock (mutexId : MutexId) (fiberId : FiberId)
+  | mutexUnlockByNonOwner (mutexId : MutexId) (fiberId : FiberId)
   | stepLimitExceeded (limit : Nat)
   | driverAbort (abort : DriverAbort)
 deriving BEq, DecidableEq, Repr
@@ -222,6 +230,10 @@ inductive StatefulStep (Program Action Result Shared : Type) where
   | trackOperation
       (kind : OperationKind) (seq : OperationSeq) (next : Program)
   | spawn (child : Program) (resume : FiberId → Program)
+  | allocateMutex (resume : MutexId → Program)
+  | lockMutex (mutexId : MutexId) (next : Program)
+  | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
+  | unlockMutex (mutexId : MutexId) (next : Program)
   | yieldNow (next : Program)
   /-- Atomically transform typed Workflow state and resume with its result. -/
   | modifyState (transition : Shared → Shared × Program)
@@ -302,6 +314,10 @@ inductive Step (Program Action Result : Type) where
   | trackOperation
       (kind : OperationKind) (seq : OperationSeq) (next : Program)
   | spawn (child : Program) (resume : FiberId → Program)
+  | allocateMutex (resume : MutexId → Program)
+  | lockMutex (mutexId : MutexId) (next : Program)
+  | tryLockMutex (mutexId : MutexId) (resume : Bool → Program)
+  | unlockMutex (mutexId : MutexId) (next : Program)
   | yieldNow (next : Program)
   | waitCondition
       (predicate : Unit → Bool) (retry next : Program)
@@ -364,6 +380,10 @@ def toStateful
   | .resolvePatch id candidate resume => .resolvePatch id candidate resume
   | .trackOperation kind seq next => .trackOperation kind seq next
   | .spawn child resume => .spawn child resume
+  | .allocateMutex resume => .allocateMutex resume
+  | .lockMutex mutexId next => .lockMutex mutexId next
+  | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
+  | .unlockMutex mutexId next => .unlockMutex mutexId next
   | .yieldNow next => .yieldNow next
   | .waitCondition predicate retry next =>
       .waitStaticCondition predicate retry next
@@ -403,6 +423,10 @@ def toStateless :
   | .resolvePatch id candidate resume => .resolvePatch id candidate resume
   | .trackOperation kind seq next => .trackOperation kind seq next
   | .spawn child resume => .spawn child resume
+  | .allocateMutex resume => .allocateMutex resume
+  | .lockMutex mutexId next => .lockMutex mutexId next
+  | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
+  | .unlockMutex mutexId next => .unlockMutex mutexId next
   | .yieldNow next => .yieldNow next
   | .modifyState transition =>
       let (_, next) := transition ()
@@ -594,6 +618,16 @@ structure FinishedFiber (Result : Type) where
   fiberId : FiberId
   exit : FiberExit Result
 
+structure MutexWaiter (Program : Type) where
+  fiberId : FiberId
+  resume : Program
+
+/-- One deterministic mutex and its FIFO acquisition queue. -/
+structure MutexState (Program : Type) where
+  id : MutexId
+  owner : Option FiberId := none
+  waiters : List (MutexWaiter Program) := []
+
 /-- A retained fiber result owned by an activation-level protocol handler. -/
 abbrev RetainedFiberExit := FinishedFiber
 
@@ -631,6 +665,8 @@ structure Scheduler (Program Result : Type) where
   quiescent : List (Fiber Program)
   conditionWaiters : List (Fiber Program)
   nextFiberValue : Nat
+  nextMutexValue : Nat
+  mutexes : List (MutexState Program)
   nextOperationValue : Nat
   nextSideEffectValue : Nat
   mutableSideEffectDecisions : List MutableSideEffectDecision
@@ -685,6 +721,8 @@ def create
     quiescent := []
     conditionWaiters := []
     nextFiberValue := 1
+    nextMutexValue := 1
+    mutexes := []
     nextOperationValue := 1
     nextSideEffectValue := 1
     mutableSideEffectDecisions := []
@@ -1351,6 +1389,87 @@ private def finishChildFiber
       finishedFibers := scheduler.finishedFibers ++ [{ fiberId, exit }]
     }
 
+private def mutexState?
+    (scheduler : Scheduler Program Result) (mutexId : MutexId) :
+    Option (MutexState Program) :=
+  findWhere (fun mutex : MutexState Program => mutex.id == mutexId)
+    scheduler.mutexes
+
+private def replaceMutex
+    (scheduler : Scheduler Program Result) (replacement : MutexState Program) :
+    Scheduler Program Result := {
+  scheduler with
+  mutexes := scheduler.mutexes.map fun mutex =>
+    if mutex.id == replacement.id then replacement else mutex
+}
+
+private def lockMutex
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (mutexId : MutexId) (next : Program) :
+    Except Error (Scheduler Program Result) := do
+  let some mutex := mutexState? scheduler mutexId
+    | throw (.unknownMutex mutexId)
+  match mutex.owner with
+  | none =>
+      pure <| enqueue (replaceMutex scheduler { mutex with
+        owner := some fiber.id
+      }) { fiber with program := next }
+  | some owner =>
+      if owner == fiber.id then throw (.reentrantMutexLock mutexId fiber.id)
+      pure <| replaceMutex scheduler { mutex with
+        waiters := mutex.waiters ++ [{ fiberId := fiber.id, resume := next }]
+      }
+
+private def tryLockMutex
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (mutexId : MutexId) (resume : Bool → Program) :
+    Except Error (Scheduler Program Result) := do
+  let some mutex := mutexState? scheduler mutexId
+    | throw (.unknownMutex mutexId)
+  match mutex.owner with
+  | none =>
+      pure <| enqueue (replaceMutex scheduler { mutex with
+        owner := some fiber.id
+      }) { fiber with program := resume true }
+  | some _ =>
+      pure <| enqueue scheduler { fiber with program := resume false }
+
+private def unlockMutex
+    (scheduler : Scheduler Program Result) (fiber : Fiber Program)
+    (mutexId : MutexId) (next : Program) :
+    Except Error (Scheduler Program Result) := do
+  let some mutex := mutexState? scheduler mutexId
+    | throw (.unknownMutex mutexId)
+  unless mutex.owner == some fiber.id do
+    throw (.mutexUnlockByNonOwner mutexId fiber.id)
+  match mutex.waiters with
+  | [] =>
+      pure <| enqueue (replaceMutex scheduler { mutex with owner := none })
+        { fiber with program := next }
+  | waiter :: remaining =>
+      let scheduler := replaceMutex scheduler { mutex with
+        owner := some waiter.fiberId
+        waiters := remaining
+      }
+      pure <| enqueue (enqueue scheduler { fiber with program := next }) {
+        id := waiter.fiberId
+        program := waiter.resume
+      }
+
+private def releaseOwnedMutexes
+    (scheduler : Scheduler Program Result) (fiberId : FiberId) :
+    Scheduler Program Result :=
+  scheduler.mutexes.foldl (fun scheduler original =>
+    if original.owner != some fiberId then scheduler else
+      match original.waiters with
+      | [] => replaceMutex scheduler { original with owner := none }
+      | waiter :: remaining =>
+          enqueue (replaceMutex scheduler { original with
+            owner := some waiter.fiberId
+            waiters := remaining
+          }) { id := waiter.fiberId, program := waiter.resume }
+  ) scheduler
+
 /--
 Publish a retained root only after every descendant it spawned has exited.
 This gives Update handlers structured-concurrency semantics: an unjoined child
@@ -1396,11 +1515,13 @@ private def finishFiber
     (scheduler : Scheduler Program Result)
     (fiberId : FiberId)
     (exit : FiberExit Result) : Scheduler Program Result :=
+  let scheduler := releaseOwnedMutexes scheduler fiberId
   if fiberId == FiberId.root then
     { scheduler with
       ready := []
       quiescent := []
       conditionWaiters := []
+      mutexes := []
       signalWaiters := []
       signalBuffer := []
       cancellationWaiters := []
@@ -1556,6 +1677,24 @@ private def applyStatefulStep
           { id := fiber.id, program := resume childId }
         ]
       }
+      pure (scheduler, shared, actions)
+  | .allocateMutex resume =>
+      let mutexId : MutexId := { value := scheduler.nextMutexValue }
+      let scheduler := {
+        scheduler with
+        nextMutexValue := scheduler.nextMutexValue + 1
+        mutexes := scheduler.mutexes ++ [{ id := mutexId }]
+      }
+      pure (enqueue scheduler { fiber with program := resume mutexId }, shared,
+        actions)
+  | .lockMutex mutexId next => do
+      let scheduler ← lockMutex scheduler fiber mutexId next
+      pure (scheduler, shared, actions)
+  | .tryLockMutex mutexId resume => do
+      let scheduler ← tryLockMutex scheduler fiber mutexId resume
+      pure (scheduler, shared, actions)
+  | .unlockMutex mutexId next => do
+      let scheduler ← unlockMutex scheduler fiber mutexId next
       pure (scheduler, shared, actions)
   | .yieldNow next =>
       let yieldedFibers := match retainedOwner? scheduler fiber.id with

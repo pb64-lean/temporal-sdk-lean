@@ -428,6 +428,10 @@ Typed child fibers can be spawned and joined individually or raced in pairs.
 `Fiber.joinFirst` selects the first completed child, uses left-argument order
 when both are already complete, preserves failures as typed exit values, and
 leaves the unselected handle independently joinable.
+Scheduler-owned `Mutex` values provide Workflow-safe mutual exclusion without
+host threads or locks. Acquisitions queue FIFO, `tryLock` never parks, misuse
+fails deterministic task processing, and a terminating owner hands the mutex
+to its oldest waiter so failed child fibers cannot orphan it.
 Queries and Update validators receive read-only snapshots; accepted Update
 handlers and ordinary Workflow code can change the live state through
 deterministic instructions.

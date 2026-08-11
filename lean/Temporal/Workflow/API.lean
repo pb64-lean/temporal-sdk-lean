@@ -121,6 +121,11 @@ inductive Program (Shared : Type := Unit) where
   | spawn
       (child : Program Shared)
       (resume : Scheduler.FiberId → Program Shared)
+  | allocateMutex (resume : Scheduler.MutexId → Program Shared)
+  | lockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
+  | tryLockMutex
+      (mutexId : Scheduler.MutexId) (resume : Bool → Program Shared)
+  | unlockMutex (mutexId : Scheduler.MutexId) (next : Program Shared)
   | join
       (fiberId : Scheduler.FiberId)
       (resume : Scheduler.FiberExit ResultEnvelope → Program Shared)
@@ -320,6 +325,10 @@ def statefulDriver
         | .error detail => .abort (.handlerFailure
             s!"Workflow outbound interceptor rejected action: {detail}")
     | .spawn child resume => .spawn child resume
+    | .allocateMutex resume => .allocateMutex resume
+    | .lockMutex mutexId next => .lockMutex mutexId next
+    | .tryLockMutex mutexId resume => .tryLockMutex mutexId resume
+    | .unlockMutex mutexId next => .unlockMutex mutexId next
     | .join fiberId resume => .join fiberId resume
     | .joinFirst fiberIds resume => .joinFirst fiberIds resume
     | .waitSignal name resume => .waitSignal name fun signal =>
@@ -831,6 +840,41 @@ def joinFirst
         | .completed (.terminal _) => invalidTerminalResult right.id⟩
 
 end Fiber
+
+namespace Mutex
+
+/-- A scheduler-owned deterministic mutual-exclusion capability. -/
+structure Handle where
+  private mk ::
+  id : Scheduler.MutexId
+deriving BEq, Repr
+
+/-- Allocate an initially unlocked deterministic mutex. -/
+def create : StatefulWorkflow Shared Handle :=
+  ⟨fun next => .allocateMutex fun id => next ⟨id⟩⟩
+
+/-- Acquire the mutex, waiting in deterministic FIFO order when it is held. -/
+def lock (handle : Handle) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .lockMutex handle.id (next ())⟩
+
+/-- Acquire the mutex without waiting, returning whether acquisition succeeded. -/
+def tryLock (handle : Handle) : StatefulWorkflow Shared Bool :=
+  ⟨fun next => .tryLockMutex handle.id next⟩
+
+/-- Release a mutex owned by the current fiber. -/
+def unlock (handle : Handle) : StatefulWorkflow Shared Unit :=
+  ⟨fun next => .unlockMutex handle.id (next ())⟩
+
+/-- Run one deterministic computation while holding the mutex. -/
+def withLock
+    (handle : Handle) (body : StatefulWorkflow Shared α) :
+    StatefulWorkflow Shared α := do
+  lock handle
+  let value ← body
+  unlock handle
+  pure value
+
+end Mutex
 
 namespace Timer
 
