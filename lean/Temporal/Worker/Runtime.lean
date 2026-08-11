@@ -1,4 +1,5 @@
 import Temporal.Activity
+import Temporal.Client.Client
 import Temporal.Identifiers
 import Temporal.Payloads
 import Temporal.Worker.Capabilities
@@ -5564,5 +5565,119 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
       match runtime.runWorkerGenerationForTest with
       | none => runtime.startPinned
       | some runGeneration => runtime.startOnGeneration runGeneration
+
+private def eagerHandoffFailure (detail : String) : String :=
+  s!"Temporal eager Workflow Task handoff failed: {detail}"
+
+private def Runtime.runTransferredWorkflowTask
+    (runtime : Runtime) (task : WorkflowTask) : IO (Except String Unit) := do
+  let delivered ← Std.Mutex.new false
+  let settled : IO.Promise (Except String Unit) ← IO.Promise.new
+  let baseService := runtime.service
+  let oneShotService : Service := {
+    baseService with
+    pollWorkflowTask := fun cancellation _ => do
+      let ownsTask : Bool ← delivered.atomically do
+        if ← get then pure false else set true; pure true
+      if ownsTask then
+        pure (.ok (some task))
+      else
+        cancellation.wait
+        pure (.error (.transport .ownerCancelled))
+    completeWorkflowTask := fun request => do
+      let result ← baseService.completeWorkflowTask request
+      if !request.intermediate_page then
+        match result with
+        | .ok _ => settled.resolve (Except.ok ())
+        | .error _ => pure ()
+      pure result
+    failWorkflowTask := fun request => do
+      let result ← baseService.failWorkflowTask request
+      match result with
+      | .ok () => settled.resolve (Except.ok ())
+      | .error _ => pure ()
+      pure result
+    shutdownWorker := fun _ => pure (.ok ())
+  }
+  let oneShotHandlers : Handlers := {
+    runtime.handlers with
+    pollerMode := .workflowOnly
+    nexus := none
+  }
+  let oneShot : Runtime := {
+    runtime with
+    service := oneShotService
+    connection := none
+    runWorkerGenerationForTest := none
+    handlers := oneShotHandlers
+    exactGeneration := false
+    initialPollerGroupsInfo := none
+    initialLegacyPollerGroups := #[]
+    normalWorkflowPollerGroups := none
+    stickyWorkflowPollerGroups := none
+    activityPollerGroups := none
+    nexusPollerGroups := none
+  }
+  let owner ← match ← oneShot.start with
+    | .ok owner => pure owner
+    | .error error =>
+        return (Except.error (eagerHandoffFailure
+          s!"one-shot Worker could not start: {repr error}"))
+  match ← owner.awaitPollingStarted with
+  | .error error =>
+      owner.requestClose
+      discard <| owner.await
+      return .error (eagerHandoffFailure
+        s!"one-shot Worker did not reach polling: {repr error}")
+  | .ok () => pure ()
+  let monitor ← IO.asTask (do
+    match ← owner.await with
+    | .ok () => settled.resolve (Except.error
+        (eagerHandoffFailure "one-shot Worker stopped before settlement"))
+    | .error error => settled.resolve (Except.error
+        (eagerHandoffFailure s!"one-shot Worker failed: {repr error}")))
+    Task.Priority.dedicated
+  let result ← IO.wait settled.result?
+  owner.requestClose
+  let closed ← owner.await
+  discard <| IO.wait monitor
+  match result with
+  | none => pure (.error (eagerHandoffFailure
+      "settlement evidence was dropped"))
+  | some (.error error) => pure (.error error)
+  | some (.ok ()) =>
+      match closed with
+      | .ok () => pure (.ok ())
+      | .error error =>
+          try
+            runtime.effects.reportWorkerShutdownFailure
+              s!"one-shot eager Worker cleanup failed after terminal settlement: {repr error}"
+          catch _ =>
+            pure ()
+          pure (.ok ())
+
+/--
+Build the exact Client capability required by `startWorkflowEager`. A returned
+task runs through the same Workflow engine, history recovery, completion
+pagination, eager-Activity settlement, and failure containment as polled work.
+The one-shot owner accepts exactly one transferred task and joins before the
+Client publishes its exact-run handle.
+-/
+def Runtime.eagerWorkflowTaskHandoff
+    (runtime : Runtime) : IO Temporal.Client.EagerWorkflowTaskHandoff := do
+  let gate ← Std.Mutex.new ()
+  pure {
+    temporalNamespace := runtime.temporalNamespace
+    taskQueue := runtime.taskQueue
+    accept := fun task => gate.atomically do
+      runtime.runTransferredWorkflowTask task
+    contain := fun task detail => do
+      let resourceId := (workflowResourceId? task.workflow_execution).getD ""
+      match ← failGenericWorkflowLease runtime task resourceId
+          s!"eager Workflow Task could not enter its Worker: {detail}" with
+      | .ok () => pure (.ok ())
+      | .error error => pure (.error
+          (eagerHandoffFailure s!"containment failed: {repr error}"))
+  }
 
 end Temporal.Worker.Runtime

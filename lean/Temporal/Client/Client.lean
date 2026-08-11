@@ -184,10 +184,10 @@ persistence bound. A supplied Retry Policy must use a positive maximum-attempt
 count because a zero value can be replaced by cluster policy before event-1
 evidence is persisted.
 
-Workflow-ID reuse is fixed to `REJECT_DUPLICATE`, conflict handling is fixed to
-`FAIL`, and eager Workflow Start is disabled. `USE_EXISTING` and eager Start
-return different ownership capabilities and cannot safely be represented by
-the result-anchored handle returned from this operation.
+Workflow-ID reuse is fixed to `REJECT_DUPLICATE` and conflict handling to
+`FAIL`. Ordinary `startWorkflow` keeps eager execution disabled;
+`startWorkflowEager` requires an explicit Worker handoff capability before it
+can request and publish custody of a returned Workflow Task.
 -/
 structure WorkflowOptions where
   workflowId : String
@@ -505,6 +505,32 @@ inductive StartResult (Result : Type) where
   /-- The exact immutable request remains the caller's replay custody. -/
   | uncertain (request : StartRequest)
 
+abbrev EagerWorkflowTask :=
+  _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse
+
+/--
+Two-stage custody transfer for a Workflow Task returned by eager Start.
+`accept` owns the token on success. On rejection or exception the Client calls
+`contain`; `contain` must terminally settle or enqueue the exact token before
+returning success. This makes every callback outcome explicit ownership rather
+than a best-effort notification.
+-/
+structure EagerWorkflowTaskHandoff where
+  temporalNamespace : String
+  taskQueue : String
+  accept : EagerWorkflowTask → IO (Except String Unit)
+  contain : EagerWorkflowTask → String → IO (Except String Unit)
+
+structure EagerStartConfirmation (Result : Type) where
+  handle : Temporal.WorkflowHandle.Handle Result
+  taskTransferred : Bool
+  link : Option Link
+
+inductive EagerStartResult (Result : Type) where
+  | confirmed (confirmation : EagerStartConfirmation Result)
+  /-- The immutable eager request remains caller custody after ambiguity. -/
+  | uncertain (request : StartRequest)
+
 /-- A successful atomic signal together with an exact-run typed handle. -/
 structure SignalWithStartConfirmation (Result : Type) where
   handle : Temporal.WorkflowHandle.Handle Result
@@ -769,6 +795,9 @@ structure Client where
   private startOwner :
     StartRequest →
       IO (Except ClientError Temporal.ExactStart.StartOwnership)
+  private startOwnerWith :
+    Temporal.ExactStart.StartMode → (Service → Service) → StartRequest →
+      IO (Except ClientError Temporal.ExactStart.StartOwnership)
   private requestIds : RequestIdGenerator
 
 private def trustedScope
@@ -881,6 +910,14 @@ def ofService
   pure (.mk config service
     (fun request => Temporal.ExactStart.startWithOwnership
       scope startEffects .plain request)
+    (fun mode decorate request =>
+      let decorated : Temporal.ExactStart.Scope := {
+        temporalNamespace := scope.temporalNamespace
+        run := fun action => scope.run fun scopedService =>
+          action (decorate scopedService)
+      }
+      Temporal.ExactStart.startWithOwnershipMode mode decorated
+        startEffects .plain request)
     requestIds)
 
 /--
@@ -912,6 +949,14 @@ def createWithNamespaceProbe
   pure (.ok (.mk config service
     (fun request => Temporal.ExactStart.startWithOwnership
       scope startEffects .plain request)
+    (fun mode decorate request =>
+      let decorated : Temporal.ExactStart.Scope := {
+        temporalNamespace := scope.temporalNamespace
+        run := fun action => scope.run fun scopedService =>
+          action (decorate scopedService)
+      }
+      Temporal.ExactStart.startWithOwnershipMode mode decorated
+        startEffects .plain request)
     requestIds))
 
 /--
@@ -1086,7 +1131,8 @@ private def startRequest
     (workflow : WorkflowDefinition Input Result)
     (options : WorkflowOptions)
     (taskQueue requestId : String)
-    (input : Input) : Except Error StartRequest := do
+    (input : Input)
+    (requestEagerExecution : Bool := false) : Except Error StartRequest := do
   let encodedInput ← workflow.inputConverter.encode input
     |>.mapError Error.payloadCodec
   let callbacks := requestCallbacks options.completionCallbacks
@@ -1112,9 +1158,7 @@ private def startRequest
   memo := requestMemo options.memo
   search_attributes := requestSearchAttributes options.searchAttributes
   header := some (options.header.getD {})
-  -- Eager Start transfers a Workflow Task lease in the Start response. Keep
-  -- it disabled until that lease is handed directly to the Worker runtime.
-  request_eager_execution := false
+  request_eager_execution := requestEagerExecution
   workflow_start_delay :=
     if options.cronSchedule.isEmpty then
       some (options.workflowStartDelay.getD zeroDuration)
@@ -1362,6 +1406,137 @@ def startWorkflow
               client.config.identity with
           | .error error => pure (.error (.handle error))
           | .ok handle => pure (.ok (.confirmed handle))
+
+private def consumeEagerStartOutcome
+    (handoff : EagerWorkflowTaskHandoff)
+    (observed : IO.Ref (Bool × Option Link))
+    (outcome : Temporal.WorkflowClient.StartOutcome) :
+    IO (Except ClientError Temporal.WorkflowClient.StartOutcome) := do
+  let some task := outcome.eagerWorkflowTask
+    | let (transferred, priorLink) ← observed.get
+      observed.set (transferred, outcome.link.or priorLink)
+      return .ok outcome
+  if task.task_token.isEmpty then
+    return .error (.interceptor
+      "eager Start returned a Workflow Task without a task token")
+  if !(task.workflow_execution.any fun execution =>
+        execution.workflow_id == outcome.workflowId &&
+          execution.run_id == outcome.runId) then
+    let detail := "eager Start returned a Workflow Task for another execution"
+    let contained ← try handoff.contain task detail catch exception =>
+      pure (.error s!"eager Workflow Task containment threw: {exception}")
+    match contained with
+    | .ok () =>
+        return .error (.interceptor detail)
+    | .error containment =>
+        return .error (.interceptor
+          s!"{detail}; containment was rejected: {containment}")
+  let accepted : Except String Unit ← try
+    handoff.accept task
+  catch exception =>
+    pure (.error s!"eager Workflow Task acceptance threw: {exception}")
+  match accepted with
+  | .ok () =>
+      let (_, priorLink) ← observed.get
+      observed.set (true, outcome.link.or priorLink)
+      pure (.ok { outcome with eagerWorkflowTask := none })
+  | .error detail =>
+      let contained : Except String Unit ← try
+        handoff.contain task detail
+      catch exception =>
+        pure (.error s!"eager Workflow Task containment threw: {exception}")
+      match contained with
+      | .ok () =>
+          let (_, priorLink) ← observed.get
+          observed.set (true, outcome.link.or priorLink)
+          pure (.ok { outcome with eagerWorkflowTask := none })
+      | .error containment =>
+          pure (.error (.interceptor
+            s!"eager Workflow Task handoff failed and containment was rejected: {containment}"))
+
+private def eagerServiceDecorator
+    (handoff : EagerWorkflowTaskHandoff)
+    (observed : IO.Ref (Bool × Option Link)) : Service → Service :=
+  fun service =>
+    let consume := fun request => do
+      match ← service.start request with
+      | .error error => pure (.error error)
+      | .ok outcome => consumeEagerStartOutcome handoff observed outcome
+    { service with
+      start := consume
+      startWithCancellation := fun _ request => consume request
+    }
+
+private def eagerStartResult
+    (client : Client)
+    (workflow : WorkflowDefinition Input Result)
+    (observed : IO.Ref (Bool × Option Link))
+    (ownership : Temporal.ExactStart.StartOwnership) :
+    IO (Except Error (EagerStartResult Result)) := do
+  match ownership with
+  | .uncertain retained => pure (.ok (.uncertain retained))
+  | .confirmed chain =>
+      let identity ← match Temporal.WorkflowHandle.Identity.ofExecution
+          client.config.temporalNamespace chain.current with
+        | .ok identity => pure identity
+        | .error error => return .error (.handle error)
+      let handle ← match
+          Temporal.WorkflowHandle.Handle.ofServiceForChainWithConverter
+            client.service identity chain.firstRunId workflow.resultConverter
+            client.config.identity with
+        | .ok handle => pure handle
+        | .error error => return .error (.handle error)
+      let (taskTransferred, link) ← observed.get
+      pure (.ok (.confirmed { handle, taskTransferred, link }))
+
+/--
+Start a Workflow with eager execution requested only after a compatible
+handoff capability is supplied. Any returned Workflow Task is synchronously
+transferred or contained before exact Start ownership can be published.
+-/
+def startWorkflowEager
+    (client : Client)
+    (workflow : WorkflowDefinition Input Result)
+    (input : Input)
+    (options : WorkflowOptions)
+    (handoff : EagerWorkflowTaskHandoff) :
+    IO (Except Error (EagerStartResult Result)) := do
+  let taskQueue ← match client.validateStart workflow options with
+    | .ok value => pure value
+    | .error error => return .error error
+  unless handoff.temporalNamespace == client.config.temporalNamespace &&
+      handoff.taskQueue == taskQueue do
+    return .error (.exactStart .invalidStartResponse)
+  let requestId ← match ← client.nextRequestId with
+    | .ok value => pure value
+    | .error error => return .error error
+  let request ← match client.startRequest workflow options taskQueue requestId input true with
+    | .ok request => pure request
+    | .error error => return .error error
+  let observed ← IO.mkRef (false, none)
+  match ← client.startOwnerWith .eagerTransferred
+      (eagerServiceDecorator handoff observed) request with
+  | .error error => pure (.error (.exactStart error))
+  | .ok ownership => eagerStartResult client workflow observed ownership
+
+/-- Replay the exact immutable request retained by an uncertain eager Start. -/
+def replayWorkflowEager
+    (client : Client)
+    (workflow : WorkflowDefinition Input Result)
+    (request : StartRequest)
+    (handoff : EagerWorkflowTaskHandoff) :
+    IO (Except Error (EagerStartResult Result)) := do
+  unless request.request_eager_execution &&
+      request.«namespace» == client.config.temporalNamespace &&
+      handoff.temporalNamespace == client.config.temporalNamespace &&
+      request.workflow_type.any (·.name == workflow.name) &&
+      request.task_queue.any (·.name == handoff.taskQueue) do
+    return .error (.exactStart .invalidStartResponse)
+  let observed ← IO.mkRef (false, none)
+  match ← client.startOwnerWith .eagerTransferred
+      (eagerServiceDecorator handoff observed) request with
+  | .error error => pure (.error (.exactStart error))
+  | .ok ownership => eagerStartResult client workflow observed ownership
 
 /--
 Atomically signal an existing Workflow or start and signal a new one. Exactly

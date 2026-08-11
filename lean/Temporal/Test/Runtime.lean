@@ -613,6 +613,7 @@ private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
     "Workflow-only assembly dropped the contextual retained-start callback"
   expect withActivities.workflowWithContext?.isSome
     "Workflow-and-Activity assembly dropped the contextual callback"
+
   expect withActivities.startRetainedWithContext?.isSome
     "Workflow-and-Activity assembly dropped the contextual retained-start callback"
   let owner ← match ← (runtime workerService workflowOnly).start with
@@ -633,6 +634,30 @@ private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
     | fail "contextual Workflow callback lost its shutdown signal"
   expect (← shutdown.isCancelled)
     "worker close did not cancel the Workflow Task context"
+
+private def testTransferredEagerWorkflowTaskUsesWorkerRuntime : IO Unit := do
+  let completions ← IO.mkRef (#[] : Array WorkflowCompletionRequest)
+  let base := baseService
+    (fun _ _ => fail "eager handoff used the base Workflow poll")
+    (fun _ _ => fail "eager handoff polled Activities")
+  let service : Service := {
+    base with
+    completeWorkflowTask := fun request => do
+      completions.modify (·.push request)
+      pure (.ok {})
+  }
+  let eagerHandlers : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .workflowOnly
+  }
+  let handoff ← (runtime service eagerHandlers).eagerWorkflowTaskHandoff
+  match ← handoff.accept workflowTask with
+  | .ok () => pure ()
+  | .error error => fail error
+  let requests ← completions.get
+  expect (requests.size == 1 &&
+      requests[0]!.task_token == workflowTask.task_token &&
+      requests[0]!.commands.size == 1)
+    "transferred eager Workflow Task bypassed ordinary Worker settlement"
 
 private def testZeroWorkflowTaskCapacityFailsBeforePolling : IO Unit := do
   let workflowPolls ← IO.mkRef (0 : Nat)
@@ -8231,6 +8256,7 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
 def main : IO Unit := do
   testActivitySupervisorSnapshotRejectsInvalidOwnership
   testWorkflowContextCallbackPreferenceAndPropagation
+  testTransferredEagerWorkflowTaskUsesWorkerRuntime
   testZeroWorkflowTaskCapacityFailsBeforePolling
   testRequiredRetentionConfigurationFailsBeforePolling
   testPartialWorkflowPollerAllocationDoesNotPoll

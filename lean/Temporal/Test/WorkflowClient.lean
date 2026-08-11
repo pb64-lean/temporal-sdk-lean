@@ -1842,6 +1842,41 @@ private def testNonDefinitiveMultiOperationFailures : IO Unit := do
   expectNonDefinitiveMultiOperationFailure bothAbortedRichStatus
     "two collateral aborts became a definitive rejection" .aborted
 
+private def testEagerStartResponseCustody : IO Unit := do
+  let h ← harness
+  let eagerTask : _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse := {
+    task_token := "eager-token".toUTF8
+    workflow_execution := some { workflow_id := "workflow-7", run_id := "run-7" }
+  }
+  let link : _root_.temporal.api.common.v1.Link := {
+    variant := some (.workflow_event {
+      «namespace» := "default"
+      workflow_id := "workflow-7"
+      run_id := "run-7"
+      reference := some (.event_ref { event_id := 1 })
+    })
+  }
+  h.startResponse.set {
+    run_id := "run-7"
+    first_execution_run_id := "run-7"
+    started := true
+    status := Temporal.Proto.workflowExecutionStatusRunning
+    eager_workflow_task := some eagerTask
+    link := some link
+  }
+  let eagerRequest := { startRequest with request_eager_execution := true }
+  match ← WorkflowClient.start (Harness.client h) eagerRequest with
+  | .ok outcome =>
+      expect (outcome.eagerWorkflowTask.any fun task =>
+          task.task_token == "eager-token".toUTF8)
+        "eager Start response dropped its transferred Workflow Task"
+      expect outcome.link.isSome "eager Start response dropped its canonical link"
+  | .error error => fail s!"eager Start response failed: {repr error}"
+  match ← WorkflowClient.start (Harness.client h) startRequest with
+  | .error .invalidStartResponse => pure ()
+  | .error error => fail s!"unexpected non-eager Start error: {repr error}"
+  | .ok _ => fail "non-eager Start accepted an unexpected eager task lease"
+
 private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   let h ← harness
   let client := Harness.client h
@@ -2897,6 +2932,7 @@ private def testScheduleMethodsUseCanonicalTransport : IO Unit := do
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
+  testEagerStartResponseCustody
   testStartOwnershipEvidence
   testCancellableStartCapability
   testFullHistoryPageNormalization

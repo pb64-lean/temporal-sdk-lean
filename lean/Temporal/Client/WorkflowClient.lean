@@ -332,7 +332,37 @@ structure StartOutcome extends Execution where
   firstExecutionRunId : String := ""
   disposition : StartDisposition := .freshlyStarted
   status : Int32 := Temporal.Proto.workflowExecutionStatusRunning.toInt32
-deriving BEq, Repr
+  /-- Exact Workflow Task lease transferred by an eager Start response. -/
+  eagerWorkflowTask : Option
+    _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse := none
+  /-- Canonical Start backlink, when supplied by the server. -/
+  link : Option _root_.temporal.api.common.v1.Link := none
+
+private def optionalEncodedEqual
+    (encode : Value → Except EncodeError ByteArray)
+    (left right : Option Value) : Bool :=
+  match left, right with
+  | none, none => true
+  | some left, some right =>
+      match encode left, encode right with
+      | .ok left, .ok right => left == right
+      | _, _ => false
+  | _, _ => false
+
+instance : BEq StartOutcome where
+  beq left right :=
+    left.workflowId == right.workflowId && left.runId == right.runId &&
+      left.firstExecutionRunId == right.firstExecutionRunId &&
+      left.disposition == right.disposition && left.status == right.status &&
+      optionalEncodedEqual
+        _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode
+        left.eagerWorkflowTask right.eagerWorkflowTask &&
+      optionalEncodedEqual _root_.temporal.api.common.v1.Link.encode
+        left.link right.link
+
+instance : Repr StartOutcome where
+  reprPrec outcome _ :=
+    s!"StartOutcome(workflowId := {repr outcome.workflowId}, runId := {repr outcome.runId}, firstExecutionRunId := {repr outcome.firstExecutionRunId}, disposition := {repr outcome.disposition}, status := {outcome.status}, eagerWorkflowTask := {outcome.eagerWorkflowTask.isSome}, link := {outcome.link.isSome})"
 
 /--
 Validated result of one atomic Signal-With-Start request. The optional first
@@ -591,7 +621,9 @@ private def startOutcomeOf
     Except Error StartOutcome :=
   if request.workflow_id.isEmpty || response.run_id.isEmpty ||
       (response.started && !response.first_execution_run_id.isEmpty &&
-        response.first_execution_run_id != response.run_id) then
+        response.first_execution_run_id != response.run_id) ||
+      (response.eager_workflow_task.isSome &&
+        (!request.request_eager_execution || !response.started)) then
     .error .invalidStartResponse
   else
     .ok {
@@ -603,6 +635,8 @@ private def startOutcomeOf
       else
         .existingOrDeduplicated
       status := response.status.toInt32
+      eagerWorkflowTask := response.eager_workflow_task
+      link := response.link
     }
 
 private def startUsing

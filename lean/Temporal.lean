@@ -83,6 +83,9 @@ replay foundation. The Worker supports bounded sticky execution with
 incremental replay and full-history cache-miss recovery, plus capacity-reserved
 same-queue eager Activity execution with exact response correlation and
 capability-gated, exact-size Workflow Task completion pagination.
+Eager Workflow Start is gated by an explicit Client-to-Worker task-token
+handoff which joins ordinary supervised Workflow settlement before publishing
+the exact-run handle.
 Persisted Workflow Task SDK metadata is validated before Workflow code runs;
 the replay engine accumulates the Core behaviors it implements and fails closed
 when History requires an unsupported Core or language behavior.

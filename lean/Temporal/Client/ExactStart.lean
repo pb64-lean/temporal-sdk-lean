@@ -84,6 +84,12 @@ inductive InitialCall where
   | withCancellation
       (cancellation : Temporal.Cancellation)
 
+/-- Whether an eager task has already been transferred out of each OK response. -/
+inductive StartMode where
+  | ordinary
+  | eagerTransferred
+deriving BEq, Repr
+
 inductive StartOwnership where
   | confirmed (chain : WorkflowChain)
   /-- The exact immutable request remains the only safe replay capability. -/
@@ -201,18 +207,22 @@ private def evidenceStableVersioningOverride
 
 /--
 An OK response is ownership evidence only with safe nonblank workflow and
-immutable request IDs plus reject/fail workflow-ID policy. Eager execution and
-server-internal or conflict-only payloads are outside this ownership
-capability; `USE_EXISTING` would make the same bare response insufficient.
+immutable request IDs plus reject/fail workflow-ID policy. Ordinary mode
+requires eager execution off; eager-transferred mode requires the request flag
+and proves that the response's task lease was removed by the scoped handoff
+before this proof boundary. Server-internal and conflict-only payloads remain
+outside this capability; `USE_EXISTING` would make the same bare response
+insufficient.
 -/
-private def successfulStartIsFenced (request : StartRequest) : Bool :=
+private def successfulStartIsFenced
+    (mode : StartMode) (request : StartRequest) : Bool :=
   validIdentifier request.workflow_id &&
     validIdentifier request.request_id &&
     request.workflow_id_reuse_policy ==
       Temporal.Proto.workflowIdReuseRejectDuplicate &&
     request.workflow_id_conflict_policy ==
       Temporal.Proto.workflowIdConflictFail &&
-    !request.request_eager_execution &&
+    (request.request_eager_execution == (mode == .eagerTransferred)) &&
     request.continued_failure.isNone &&
     request.last_completion_result.isNone &&
     request.on_conflict_options.isNone &&
@@ -222,16 +232,17 @@ private def successfulStartIsFenced (request : StartRequest) : Bool :=
     evidenceStableVersioningOverride request.versioning_override
 
 private def requestMatchesScope
-    (scope : Scope) (request : StartRequest) : Bool :=
+    (mode : StartMode) (scope : Scope) (request : StartRequest) : Bool :=
   validIdentifier scope.temporalNamespace &&
     request.«namespace» == scope.temporalNamespace &&
-    successfulStartIsFenced request
+    successfulStartIsFenced mode request
 
 private def chainFromStart
-    (request : StartRequest) (outcome : StartOutcome) :
+    (mode : StartMode) (request : StartRequest) (outcome : StartOutcome) :
     Except ClientError WorkflowChain :=
   if request.workflow_id.isEmpty ||
-      !successfulStartIsFenced request ||
+      !successfulStartIsFenced mode request ||
+      outcome.eagerWorkflowTask.isSome ||
       outcome.workflowId != request.workflow_id ||
       !validIdentifier outcome.runId ||
       !validIdentifier outcome.firstRunId ||
@@ -518,12 +529,12 @@ private def describeAfterReplayFence
 /-- Replay retained uncertain ownership.  This action is always uncancelled. -/
 def replayUncertainStart
     (scope : Scope) (request : StartRequest) : IO ReplayFence := do
-  unless requestMatchesScope scope request do
+  unless requestMatchesScope .ordinary scope request do
     return .unresolved .invalidStartResponse
   let result ← runScoped scope fun service => service.start request
   match result with
   | .ok outcome =>
-      match chainFromStart request outcome with
+      match chainFromStart .ordinary request outcome with
       | .ok chain => pure (.confirmed chain)
       | .error error => pure (.unresolved error)
   | .error error =>
@@ -531,6 +542,7 @@ def replayUncertainStart
       else pure (.unresolved error)
 
 private partial def startWithOwnershipFrom
+    (mode : StartMode)
     (scope : Scope)
     (effects : Effects)
     (initialCall : InitialCall)
@@ -548,7 +560,7 @@ private partial def startWithOwnershipFrom
       service.start request
   let checked : Except ClientError WorkflowChain :=
     match result with
-    | .ok outcome => chainFromStart request outcome
+    | .ok outcome => chainFromStart mode request outcome
     | .error error => .error error
   match checked with
   | .ok chain => pure (.ok (.confirmed chain))
@@ -565,7 +577,7 @@ private partial def startWithOwnershipFrom
             pure true
           catch _ => pure false
           if slept then
-            startWithOwnershipFrom scope effects initialCall request
+            startWithOwnershipFrom mode scope effects initialCall request
               (attempt + 1) true
           else
             pure (.ok (.uncertain request))
@@ -580,14 +592,24 @@ private partial def startWithOwnershipFrom
 Acquire exact Start ownership with bounded immutable replay.  `initialCall` is
 used once; every retry uses plain `Service.start` under a fresh exact scope.
 -/
-def startWithOwnership
+def startWithOwnershipMode
+    (mode : StartMode)
     (scope : Scope)
     (effects : Effects)
     (initialCall : InitialCall)
     (request : StartRequest) :
     IO (Except ClientError StartOwnership) := do
-  unless requestMatchesScope scope request do
+  unless requestMatchesScope mode scope request do
     return .error .invalidStartResponse
-  startWithOwnershipFrom scope effects initialCall request 0 false
+  startWithOwnershipFrom mode scope effects initialCall request 0 false
+
+/-- Acquire ordinary non-eager exact Start ownership. -/
+def startWithOwnership
+    (scope : Scope)
+    (effects : Effects)
+    (initialCall : InitialCall)
+    (request : StartRequest) :
+    IO (Except ClientError StartOwnership) :=
+  startWithOwnershipMode .ordinary scope effects initialCall request
 
 end Temporal.ExactStart

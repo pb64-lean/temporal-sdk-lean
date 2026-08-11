@@ -2178,6 +2178,108 @@ private def testWorkerDeploymentManagement : IO Unit := do
   expect ((← h.captured.get).rampingVersions.size == 1)
     "invalid ramp percentage reached the service"
 
+private def testEagerWorkflowStartHandoff : IO Unit := do
+  let eagerTask : EagerWorkflowTask := {
+    task_token := "eager-workflow-token".toUTF8
+    workflow_execution := some {
+      workflow_id := "workflow-1"
+      run_id := "run-eager"
+    }
+  }
+  let outcome : Temporal.WorkflowClient.StartOutcome := {
+    workflowId := "workflow-1"
+    runId := "run-eager"
+    firstExecutionRunId := "run-eager"
+    eagerWorkflowTask := some eagerTask
+  }
+  let h ← harness [.ok outcome]
+  let ids ← generator ["eager-request"]
+  let client ← makeClient h ids (effects (← IO.mkRef 0))
+  let accepted ← IO.mkRef (#[] : Array ByteArray)
+  let contained ← IO.mkRef (#[] : Array ByteArray)
+  let handoff : EagerWorkflowTaskHandoff := {
+    temporalNamespace := "payments"
+    taskQueue := "payments-default"
+    accept := fun task => do
+      accepted.modify (·.push task.task_token)
+      pure (.ok ())
+    contain := fun task _ => do
+      contained.modify (·.push task.task_token)
+      pure (.ok ())
+  }
+  match ← client.startWorkflowEager workflow { name := "eager", count := 1 }
+      { workflowId := "workflow-1" } handoff with
+  | .ok (.confirmed confirmation) =>
+      expect (confirmation.handle.identity.runId == "run-eager" &&
+          confirmation.taskTransferred)
+        "eager Start lost its exact handle or transfer evidence"
+  | .ok (.uncertain _) => fail "successful eager Start became uncertain"
+  | .error error => fail s!"eager Start failed: {repr error}"
+  expect ((← accepted.get) == #["eager-workflow-token".toUTF8] &&
+      (← contained.get).isEmpty)
+    "eager Start did not transfer its exact task token once"
+  let captured ← h.captured.get
+  expect (captured.starts[0]?.any fun request =>
+      request.request_eager_execution && request.request_id == "eager-request")
+    "eager Start did not freeze its request flag and idempotency key"
+
+  let rejectedHarness ← harness [.ok outcome]
+  let rejectedClient ← makeClient rejectedHarness (← generator ["contained-request"])
+    (effects (← IO.mkRef 0))
+  let rejectedAccepted ← IO.mkRef 0
+  let rejectedContained ← IO.mkRef 0
+  let rejecting : EagerWorkflowTaskHandoff := {
+    temporalNamespace := "payments"
+    taskQueue := "payments-default"
+    accept := fun _ => do
+      rejectedAccepted.modify (· + 1)
+      pure (.error "capacity disappeared")
+    contain := fun task detail => do
+      expect (task.task_token == "eager-workflow-token".toUTF8 &&
+          detail == "capacity disappeared")
+        "eager containment lost token or rejection provenance"
+      rejectedContained.modify (· + 1)
+      pure (.ok ())
+  }
+  match ← rejectedClient.startWorkflowEager workflow
+      { name := "contained", count := 1 }
+      { workflowId := "workflow-1" } rejecting with
+  | .ok (.confirmed confirmation) =>
+      expect confirmation.taskTransferred
+        "contained eager task was not reported as transferred custody"
+  | .ok (.uncertain _) => fail "contained eager Start became uncertain"
+  | .error error => fail s!"contained eager Start failed: {repr error}"
+  expect ((← rejectedAccepted.get) == 1 && (← rejectedContained.get) == 1)
+    "rejected eager task did not run its containment path exactly once"
+
+  let ambiguous : Except ClientError Temporal.WorkflowClient.StartOutcome :=
+    .error (.transport .localDeadlineExceeded)
+  let replayHarness ← harness [ambiguous, ambiguous, ambiguous, .ok outcome]
+  let replayClient ← makeClient replayHarness (← generator ["replay-request"])
+    (effects (← IO.mkRef 0))
+  let replayedTokens ← IO.mkRef (#[] : Array ByteArray)
+  let replayHandoff : EagerWorkflowTaskHandoff := {
+    handoff with
+    accept := fun task => do
+      replayedTokens.modify (·.push task.task_token)
+      pure (.ok ())
+  }
+  let retained ← match ← replayClient.startWorkflowEager workflow
+      { name := "replay", count := 1 }
+      { workflowId := "workflow-1" } replayHandoff with
+    | .ok (.uncertain request) => pure request
+    | .ok (.confirmed _) => fail "ambiguous eager Start was falsely confirmed"
+    | .error error => fail s!"ambiguous eager Start escaped custody: {repr error}"
+  match ← replayClient.replayWorkflowEager workflow retained replayHandoff with
+  | .ok (.confirmed confirmation) =>
+      expect (confirmation.handle.identity.runId == "run-eager" &&
+          confirmation.taskTransferred)
+        "eager replay lost its exact handle or task transfer"
+  | .ok (.uncertain _) => fail "successful eager replay remained uncertain"
+  | .error error => fail s!"eager replay failed: {repr error}"
+  expect ((← replayedTokens.get) == #["eager-workflow-token".toUTF8])
+    "eager replay did not transfer the returned token exactly once"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -2192,6 +2294,7 @@ def run : IO Unit := do
   testExistingHandle
   testCurrentWorkflowHandle
   testWorkerDeploymentManagement
+  testEagerWorkflowStartHandoff
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

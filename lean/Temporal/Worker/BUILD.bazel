@@ -149,6 +149,7 @@ lean_library(
         "//lean/Temporal:activity",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:payloads",
+        "//lean/Temporal/Client:client",
         "//lean/Temporal/Workflow:query_boundary",
         "//lean/Temporal/Workflow:sdk_metadata",
         "//lean/Temporal/Workflow:task_failure",

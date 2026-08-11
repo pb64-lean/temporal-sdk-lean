@@ -72,7 +72,13 @@ fails. Typed Start options carry execution/run/task timeouts, retry
 policy, cron or start delay, Header, Memo, Search Attributes, completion
 callbacks, user metadata, Links, versioning override, and Priority into the
 immutable exact-start request. Exact ownership deliberately pins Workflow-ID
-reuse to `REJECT_DUPLICATE`, conflicts to `FAIL`, and eager Start off.
+reuse to `REJECT_DUPLICATE` and conflicts to `FAIL`. Ordinary Start keeps eager
+execution off; `startWorkflowEager` requires a namespace/task-queue-matched
+Worker handoff before setting the flag. The canonical response retains its
+link and exact Workflow Task token, validates the acknowledged run, and
+synchronously transfers or terminally contains that token before publishing
+the result-anchored handle. `Runtime.eagerWorkflowTaskHandoff` runs transferred
+work through the ordinary supervised Workflow engine and settlement path.
 Supplied Retry Policies require a positive maximum-attempt count so event-1
 reconciliation cannot depend on a cluster-level default.
 Typed Signal-With-Start uses the canonical single RPC with independently
