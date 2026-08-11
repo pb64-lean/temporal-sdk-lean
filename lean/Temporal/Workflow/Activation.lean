@@ -464,6 +464,7 @@ structure WorkflowContext where
   rootWorkflowExecution : Option WorkflowExecution := none
   retryPolicy : Option RetryPolicy := none
   priority : Option Priority := none
+  currentBuildId : String := ""
   isReplaying : Bool
   /-- Event ID of the most recently processed History event. -/
   historyLength : Nat
@@ -500,6 +501,8 @@ structure Metadata where
   rootWorkflowExecution : Option WorkflowExecution := none
   retryPolicy : Option RetryPolicy := none
   priority : Option Priority := none
+  /-- Build ID of the Worker responsible for this logical Workflow Task. -/
+  currentBuildId : String := ""
   historyLength : Nat := 0
   historySizeBytes : UInt64 := 0
   continueAsNewSuggested : Bool := false
@@ -527,6 +530,7 @@ def Metadata.workflowContext (metadata : Metadata) : WorkflowContext := {
   rootWorkflowExecution := metadata.rootWorkflowExecution
   retryPolicy := metadata.retryPolicy
   priority := metadata.priority
+  currentBuildId := metadata.currentBuildId
   isReplaying := metadata.replaying
   historyLength := metadata.historyLength
   historySizeBytes := metadata.historySizeBytes

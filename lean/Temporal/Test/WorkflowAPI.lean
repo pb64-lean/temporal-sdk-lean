@@ -4113,6 +4113,80 @@ private def testWorkflowContextProjectionAndRefresh : IO Unit := do
       "Workflow.context replay projection") == expectedStableContextProjection)
     "Workflow.context stable projection changed between retained execution and replay"
 
+private def buildIdentityWorkflow (_ : Unit) : Workflow String := do
+  let initial ← Workflow.context
+  let _ ← Timer.sleep timerAttributes
+  let current ← Workflow.context
+  pure s!"{initial.currentBuildId}:{current.currentBuildId}"
+
+private def buildIdentityRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := buildIdentityWorkflow
+}
+
+private def buildIdentityCompleted : Event := {
+  workflowTaskCompleted 4 2 3 with
+  attributes := some (.workflow_task_completed_event_attributes {
+    scheduled_event_id := 2
+    started_event_id := 3
+    worker_version := some { build_id := "recorded-build" }
+    binary_checksum := "legacy-build"
+  })
+}
+
+private def legacyBuildIdentityCompleted : Event := {
+  workflowTaskCompleted 4 2 3 with
+  attributes := some (.workflow_task_completed_event_attributes {
+    scheduled_event_id := 2
+    started_event_id := 3
+    binary_checksum := "legacy-build"
+  })
+}
+
+private def testWorkflowCurrentBuildId : IO Unit := do
+  let live ← getOk "live Workflow build identity failed" <|
+    Engine.run "payments" buildIdentityRegistration.frontend firstTask
+      "recorded-build"
+  expect (live.completion.intents.map commandKind == #[.timer])
+    "live Workflow build identity changed the initial command"
+  let replayTask := task #[] 8
+  let replayTask := { replayTask with
+    history := some { events := #[
+      workflowStarted,
+      workflowTaskScheduled 2,
+      workflowTaskStarted 3 2 1_700_000_000 7,
+      buildIdentityCompleted,
+      timerStarted 5 4,
+      timerFired 6 5,
+      workflowTaskScheduled 7,
+      workflowTaskStarted 8 7 1_700_000_001 7
+    ] }
+    previous_started_event_id := 3
+  }
+  let replayed ← getOk "replayed Workflow build identity failed" <|
+    Engine.run "payments" buildIdentityRegistration.frontend replayTask
+      "current-build"
+  expect ((← terminalString replayed.completion.intents
+      "Workflow build identity") == "recorded-build:current-build")
+    "Workflow build identity did not distinguish replayed and live tasks"
+  let legacyTask := { replayTask with history := some { events := #[
+    workflowStarted,
+    workflowTaskScheduled 2,
+    workflowTaskStarted 3 2 1_700_000_000 7,
+    legacyBuildIdentityCompleted,
+    timerStarted 5 4,
+    timerFired 6 5,
+    workflowTaskScheduled 7,
+    workflowTaskStarted 8 7 1_700_000_001 7
+  ] } }
+  let legacy ← getOk "legacy Workflow build identity failed" <|
+    Engine.run "payments" buildIdentityRegistration.frontend legacyTask
+      "current-build"
+  expect ((← terminalString legacy.completion.intents
+      "legacy Workflow build identity") == "legacy-build:current-build")
+    "Workflow build identity did not retain legacy completion provenance"
+
 private def testWorkflowContextReplayDiagnostic : IO Unit := do
   let live ← getOk "live Workflow.context diagnostic failed" <|
     StatefulRegistered.startSession contextReplayObservationRegistration
@@ -8363,6 +8437,7 @@ def runTests : IO Unit := do
   testCodecsTimeAndEventWaits
   testTypedQueryConversionFailures
   testWorkflowContextProjectionAndRefresh
+  testWorkflowCurrentBuildId
   testWorkflowContextReplayDiagnostic
   testWorkflowContextDoesNotAllocate
   testTypedActivityOptions

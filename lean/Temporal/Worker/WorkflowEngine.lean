@@ -30,6 +30,8 @@ structure Config (State FrontendError : Type) where
     .VERSIONING_BEHAVIOR_UNSPECIFIED
   /-- Extract non-durable warnings from the final deterministic state. -/
   warnings : State → Array String := fun _ => #[]
+  /-- Fallback build ID for raw handler entry points without runtime context. -/
+  liveBuildId : String := ""
 
 private def maximumWorkflowTaskTimeoutSeconds : Int64 :=
   315_576_000_000
@@ -326,11 +328,12 @@ private def runWorkflow [Repr FrontendError]
     (admission :
       Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
-    (task : Temporal.Workflow.Engine.WorkflowTask) :
+    (task : Temporal.Workflow.Engine.WorkflowTask)
+    (liveBuildId : String := config.liveBuildId) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
       (Temporal.Workflow.Engine.Result State)) := do
   match Temporal.Workflow.Engine.runDriven config.temporalNamespace
-      config.frontend task with
+      config.frontend task liveBuildId with
   | .error error => pure (.error (.taskFailure (classify error)))
   | .ok driven => drive config.localActivities admission shutdown driven
 
@@ -339,11 +342,12 @@ private def startWorkflow [Repr FrontendError]
     (owner : RetainedLocalActivityOwner)
     (workflowTaskTimeout : Except String Nat)
     (ingestionTimeMilliseconds : Nat)
-    (task : Temporal.Workflow.Engine.WorkflowTask) :
+    (task : Temporal.Workflow.Engine.WorkflowTask)
+    (liveBuildId : String := config.liveBuildId) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
       (Temporal.Workflow.Engine.SessionResult State FrontendError)) := do
   match Temporal.Workflow.Engine.startSessionDriven config.temporalNamespace
-      config.frontend task with
+      config.frontend task liveBuildId with
   | .error error => closeAfterEngineFailure owner error
   | .ok driven =>
       driveRetained owner workflowTaskTimeout ingestionTimeMilliseconds driven
@@ -359,12 +363,13 @@ private def advanceRetained [Repr FrontendError]
     (owner : RetainedLocalActivityOwner)
     (workflowTaskTimeout : Except String Nat)
     (ingestionTimeMilliseconds : Nat)
-    (task : Temporal.Workflow.Engine.WorkflowTask) :
+    (task : Temporal.Workflow.Engine.WorkflowTask)
+    (liveBuildId : String := config.liveBuildId) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
       Temporal.Worker.Runtime.RetainedWorkflowAttempt) := do
   let current ← session.get
   let result ← match Temporal.Workflow.Engine.advanceSessionDriven
-      config.temporalNamespace current task with
+      config.temporalNamespace current task liveBuildId with
     | .error error => closeAfterEngineFailure owner error
     | .ok driven =>
         driveRetained owner workflowTaskTimeout ingestionTimeMilliseconds driven
@@ -386,7 +391,7 @@ private def retainedWorkflow [Repr FrontendError]
     advanceRetained config session owner workflowTaskTimeout 0 task
   advanceWithContext? := some fun context =>
     advanceRetained config session owner workflowTaskTimeout
-      context.ingestionTimeMilliseconds context.task
+      context.ingestionTimeMilliseconds context.task context.workerBuildId
   query := fun task => do
     let current ← session.get
     match Temporal.Workflow.Engine.querySession config.temporalNamespace
@@ -401,14 +406,15 @@ private def startRetainedWorkflow [Repr FrontendError]
     (admission : Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (ingestionTimeMilliseconds : Nat)
-    (task : Temporal.Workflow.Engine.WorkflowTask) :
+    (task : Temporal.Workflow.Engine.WorkflowTask)
+    (liveBuildId : String := config.liveBuildId) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
       Temporal.Worker.Runtime.RetainedWorkflowStart) := do
   let owner ← RetainedLocalActivityOwner.create config.localActivities
     admission shutdown
   let workflowTaskTimeout := workflowTaskTimeoutMilliseconds task
   match ← startWorkflow config owner workflowTaskTimeout
-      ingestionTimeMilliseconds task with
+      ingestionTimeMilliseconds task liveBuildId with
   | .error error => pure (.error error)
   | .ok result => do
       let session ← IO.mkRef result.session
@@ -426,7 +432,7 @@ def handler [Repr FrontendError]
     | .ok result => pure (.ok (workflowReply config result))
   handleWithContext? := some fun context => do
     match ← runWorkflow config context.localActivityAdmission
-        context.shutdown context.task with
+        context.shutdown context.task context.workerBuildId with
     | .error error => pure (.error error)
     | .ok result => pure (.ok (workflowReply config result))
   startRetained? := some fun task => withFreshShutdown fun shutdown => do
@@ -434,6 +440,7 @@ def handler [Repr FrontendError]
   startRetainedWithContext? := some fun context =>
     startRetainedWorkflow config context.localActivityAdmission
       context.shutdown context.ingestionTimeMilliseconds context.task
+      context.workerBuildId
   requiresRetainedWorkflowTasks := config.localActivities.isSome
 }
 

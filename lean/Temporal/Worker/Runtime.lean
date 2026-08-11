@@ -166,6 +166,8 @@ structure WorkflowTaskContext where
   /-- Worker-lifetime capacity shared by normal and sticky Workflow pollers. -/
   localActivityAdmission :
     Option Temporal.Worker.LocalActivityAdmission.Admission := none
+  /-- Modern build ID configured for the Worker handling this task. -/
+  workerBuildId : String := ""
 
 /--
 One candidate retained execution produced by an immutable Workflow Engine
@@ -3838,6 +3840,7 @@ private def rawWorkflowAttempt
         shutdown
         ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
+        workerBuildId := runtime.deployment.map (·.options.build_id) |>.getD ""
       }
     | none => runtime.handlers.workflow task
   catch _ => pure (.error "workflow handler threw unexpectedly")
@@ -3855,6 +3858,7 @@ private def retainedStart
         shutdown
         ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
+        workerBuildId := runtime.deployment.map (·.options.build_id) |>.getD ""
       }
     | none =>
         match runtime.handlers.startRetained? with
@@ -3879,6 +3883,7 @@ private def retainedAdvance
         shutdown
         ingestionTimeMilliseconds
         localActivityAdmission := runtime.localActivityAdmission
+        workerBuildId := runtime.deployment.map (·.options.build_id) |>.getD ""
       }
     | none => retained.advance task
     catch _ => pure (.error "retained Workflow handler threw unexpectedly")

@@ -113,6 +113,7 @@ private structure WorkflowCapture where
   completions : Array CompleteWorkflowRequest
   failures : Array FailWorkflowRequest
   queries : Array CompleteQueryRequest
+  observedBuildIds : Array String
 
 private def runWorkflow
     (deployment : Option DeploymentConfig)
@@ -124,6 +125,7 @@ private def runWorkflow
   let completions ← IO.mkRef (#[] : Array CompleteWorkflowRequest)
   let failures ← IO.mkRef (#[] : Array FailWorkflowRequest)
   let queries ← IO.mkRef (#[] : Array CompleteQueryRequest)
+  let observedBuildIds ← IO.mkRef (#[] : Array String)
   let settled : IO.Promise (Option Unit) ← IO.Promise.new
   let service : Service := {
     pollWorkflowTask := fun cancellation request => do
@@ -159,6 +161,9 @@ private def runWorkflow
     pollerMode := .workflowOnly
     supportedWorkflowTypes := some #["DeploymentWorkflow"]
     workflow := fun _ => pure outcome
+    workflowWithContext? := some fun context => do
+      observedBuildIds.modify (·.push context.workerBuildId)
+      pure outcome
     activity := fun _ =>
       pure (.error "a Workflow-only deployment test handled an Activity")
   }
@@ -179,6 +184,7 @@ private def runWorkflow
     completions := ← completions.get
     failures := ← failures.get
     queries := ← queries.get
+    observedBuildIds := ← observedBuildIds.get
   }
 
 private structure ActivityCapture where
@@ -308,6 +314,8 @@ private def testVersionedWorkflowSettlementsAndBehavior : IO Unit := do
     commands := #[]
   })
   expectVersionedWorkflowPolls inherited.polls
+  expectEq inherited.observedBuildIds #[versionedOptions.build_id]
+    "versioned Workflow handler did not receive its configured build ID"
   expectEq inherited.completions.size 1
     "defaulted versioned Workflow was not completed exactly once"
   expect inherited.failures.isEmpty

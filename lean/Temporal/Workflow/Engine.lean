@@ -196,6 +196,8 @@ private structure Cursor (State : Type) where
   /-- Initial Memo plus every deterministic language upsert or deletion. -/
   currentMemo :
     Std.HashMap String _root_.temporal.api.common.v1.Payload := {}
+  /-- Build ID visible at the latest accepted logical activation. -/
+  currentBuildId : String := ""
 
 /--
 Opaque deterministic state retained after an open Workflow Task. A session is
@@ -213,6 +215,8 @@ structure Session (State FrontendError : Type) where
   private queryBoundary : TaskChunk.Chunk
   /-- The exact deterministic language boundary that created `cursor`. -/
   private frontend : Frontend State FrontendError
+  /-- Configured live Worker build ID used by later incremental activations. -/
+  private liveBuildId : String := ""
 
 /--
 A current-task result paired with candidate state for its next incremental
@@ -932,6 +936,19 @@ private def isLocalActivityResumeJob (job : Activation.Job) : Bool :=
   | .advanceWorkflowTime _ | .resolveLocalActivity _ => true
   | _ => false
 
+/-- Build ID recorded by the completion of one replayed logical Workflow Task. -/
+private def completedBuildId
+    (startedEventId : Int64) (events : Array History.Event) : String :=
+  events.findSome? (fun event =>
+    if event.event_type != Temporal.Proto.eventWorkflowTaskCompleted then none
+    else match event.attributes with
+      | some (.workflow_task_completed_event_attributes attributes) =>
+          if attributes.started_event_id != startedEventId then none
+          else
+            let versioned := attributes.worker_version.map (·.build_id) |>.getD ""
+            some (if versioned.isEmpty then attributes.binary_checksum else versioned)
+      | _ => none) |>.getD ""
+
 private def applyChunk
     (temporalNamespace : String)
     (task : WorkflowTask)
@@ -943,6 +960,7 @@ private def applyChunk
     (sideEffects : Array Activation.SideEffectMarker)
     (patches : Array Activation.PatchMarker)
     (mutableSideEffects : Array Activation.MutableSideEffectMarker)
+    (currentBuildId : String)
     (localActivities : Array Workflow.LocalActivity.Recorded := #[])
     (checkLocalActivityIdentity : Bool := false) :
     Except (Error FrontendError) (Drive (Cursor State) FrontendError) := do
@@ -986,7 +1004,9 @@ private def applyChunk
       | none => throw (.activationBuilder .unorderedJobs)
   let cursor ← observeWorkflowStartLedger cursor activation.jobs
   let activation := activation.withMetadata
-    (activation.metadata.withWorkflowStart cursor.workflowStart)
+    { activation.metadata.withWorkflowStart cursor.workflowStart with
+      currentBuildId }
+  let cursor := { cursor with currentBuildId }
   let cursor :=
     if chunk.replayActivation && checkLocalActivityIdentity then
       { cursor with idAndTypeChecksEnabled := true }
@@ -1230,7 +1250,8 @@ private def applyChunks
     (temporalNamespace : String)
     (task : WorkflowTask)
     (delivery : QueryBoundary.Delivery)
-    (frontend : Frontend State FrontendError) :
+    (frontend : Frontend State FrontendError)
+    (liveBuildId : String) :
     List TaskChunk.Chunk → Cursor State →
       Except (Error FrontendError) (Drive (Cursor State) FrontendError)
   | [], cursor => pure (Drive.complete cursor)
@@ -1259,10 +1280,14 @@ private def applyChunks
           | .error error => throw (.updateDelivery error)
       let driven ← applyChunk temporalNamespace task delivery updateDelivery
         frontend cursor chunk indexed.markers patches mutableSideEffects
+          (if chunk.replayActivation then
+            completedBuildId (startedEventId chunk) following.head!.events
+          else liveBuildId)
           localActivities.recorded
           localActivities.checkIdentity
       Drive.bind driven fun cursor =>
-        applyChunks temporalNamespace task delivery frontend following cursor
+        applyChunks temporalNamespace task delivery frontend liveBuildId
+          following cursor
 
 private structure OpenExecution (State : Type) where
   result : Result State
@@ -1322,14 +1347,15 @@ private def executeTimeline
     (temporalNamespace : String)
     (frontend : Frontend State FrontendError)
     (task : WorkflowTask) (delivery : QueryBoundary.Delivery)
-    (initialCursor : Cursor State) (timeline : History.Timeline) :
+    (initialCursor : Cursor State) (timeline : History.Timeline)
+    (liveBuildId : String := "") :
     Except (Error FrontendError) (Drive (OpenExecution State) FrontendError) := do
   let chunks ← match TaskChunk.fromTimeline timeline with
     | .ok chunks => pure chunks
     | .error error => throw (.taskChunk error)
   validateChunks timeline chunks
   let driven ← applyChunks temporalNamespace task delivery frontend
-    chunks.toList initialCursor
+    liveBuildId chunks.toList initialCursor
   Drive.bind driven fun cursor => do
     let result ← finishCurrent delivery cursor
     let some queryBoundary := chunks.back?
@@ -1339,7 +1365,8 @@ private def executeTimeline
 private def executeOpen
     (temporalNamespace : String)
     (frontend : Frontend State FrontendError)
-    (task : WorkflowTask) (delivery : QueryBoundary.Delivery) :
+    (task : WorkflowTask) (delivery : QueryBoundary.Delivery)
+    (liveBuildId : String := "") :
     Except (Error FrontendError) (Drive (OpenExecution State) FrontendError) := do
   let timeline ← match History.normalize task with
     | .ok timeline => pure timeline
@@ -1347,7 +1374,7 @@ private def executeOpen
   executeTimeline temporalNamespace frontend task delivery {
     state := frontend.initial
     store := Machine.Store.empty
-  } timeline
+  } timeline liveBuildId
 
 private partial def applyQueryReplayChunks
     (temporalNamespace : String)
@@ -1376,6 +1403,7 @@ private partial def applyQueryReplayChunks
         | .error error => throw (.updateDelivery error)
       let driven ← applyChunk temporalNamespace task delivery updateDelivery
         frontend cursor chunk indexed.markers patches mutableSideEffects
+          (completedBuildId (startedEventId chunk) lookahead)
           localActivities.recorded
           localActivities.checkIdentity
       let cursor ← requireCompletedDrive driven
@@ -1493,7 +1521,8 @@ private def answerQuerySnapshot
   | .ok activation => pure activation
   | .error error => throw (.activationBuilder error)
   let activation := activation.withMetadata
-    (activation.metadata.withWorkflowStart cursor.workflowStart)
+    { activation.metadata.withWorkflowStart cursor.workflowStart with
+      currentBuildId := cursor.currentBuildId }
   let turn ← match frontend.activate cursor.state cursor.store activation with
   | .ok turn => pure turn
   | .error error => throw (.frontendFailure 0 error)
@@ -1636,13 +1665,14 @@ private def prepareFullTask
 def runDriven
     (temporalNamespace : String)
     (frontend : Frontend State FrontendError)
-    (task : WorkflowTask) :
+    (task : WorkflowTask) (liveBuildId : String := "") :
     Except (Error FrontendError) (Drive (Result State) FrontendError) := do
   let delivery ← prepareFullTask task
   if delivery.legacy then
     return Drive.complete
       (← runQuerySnapshot temporalNamespace frontend task delivery)
-  Drive.bind (← executeOpen temporalNamespace frontend task delivery) fun executed =>
+  Drive.bind (← executeOpen temporalNamespace frontend task delivery liveBuildId)
+      fun executed =>
     pure (Drive.complete executed.result)
 
 /--
@@ -1652,9 +1682,9 @@ Use `runDriven` when worker-owned execution is configured.
 def run
     (temporalNamespace : String)
     (frontend : Frontend State FrontendError)
-    (task : WorkflowTask) :
+    (task : WorkflowTask) (liveBuildId : String := "") :
     Except (Error FrontendError) (Result State) := do
-  requireCompletedDrive (← runDriven temporalNamespace frontend task)
+  requireCompletedDrive (← runDriven temporalNamespace frontend task liveBuildId)
 
 /--
 Execute a complete open History once and retain its deterministic state for a
@@ -1664,14 +1694,14 @@ outside the retained-session protocol.
 def startSessionDriven
     (temporalNamespace : String)
     (frontend : Frontend State FrontendError)
-    (task : WorkflowTask) :
+    (task : WorkflowTask) (liveBuildId : String := "") :
     Except (Error FrontendError)
       (Drive (SessionResult State FrontendError) FrontendError) := do
   let delivery ← prepareFullTask task
   if delivery.legacy then
     throw .retainedLegacyQuery
   let identity ← taskIdentity temporalNamespace task
-  let driven ← executeOpen temporalNamespace frontend task delivery
+  let driven ← executeOpen temporalNamespace frontend task delivery liveBuildId
   Drive.bind driven fun executed => do
     let some continuation := executed.timeline.continuation?
       | throw .missingSessionContinuation
@@ -1685,6 +1715,7 @@ def startSessionDriven
         cursor := executed.cursor
         queryBoundary := executed.queryBoundary
         frontend
+        liveBuildId
       }
     })
 
@@ -1692,10 +1723,10 @@ def startSessionDriven
 def startSession
     (temporalNamespace : String)
     (frontend : Frontend State FrontendError)
-    (task : WorkflowTask) :
+    (task : WorkflowTask) (liveBuildId : String := "") :
     Except (Error FrontendError) (SessionResult State FrontendError) := do
   requireCompletedDrive
-    (← startSessionDriven temporalNamespace frontend task)
+    (← startSessionDriven temporalNamespace frontend task liveBuildId)
 
 /--
 Answer one direct legacy Query from an exact retained session. The optional
@@ -1756,7 +1787,7 @@ before the new logical current activation runs.
 def advanceSessionDriven
     (temporalNamespace : String)
     (session : Session State FrontendError)
-    (task : WorkflowTask) :
+    (task : WorkflowTask) (liveBuildId : String := "") :
     Except (Error FrontendError)
       (Drive (SessionResult State FrontendError) FrontendError) := do
   unless task.next_page_token.isEmpty do
@@ -1779,7 +1810,7 @@ def advanceSessionDriven
     | .ok timeline => pure timeline
     | .error error => throw (.history error)
   let driven ← executeTimeline temporalNamespace session.frontend task delivery
-    session.cursor.beginIncremental timeline
+    session.cursor.beginIncremental timeline liveBuildId
   Drive.bind driven fun executed => do
     let some continuation := executed.timeline.continuation?
       | throw .missingSessionContinuation
@@ -1790,6 +1821,7 @@ def advanceSessionDriven
         continuation
         cursor := executed.cursor
         queryBoundary := executed.queryBoundary
+        liveBuildId
       }
     })
 
@@ -1797,9 +1829,9 @@ def advanceSessionDriven
 def advanceSession
     (temporalNamespace : String)
     (session : Session State FrontendError)
-    (task : WorkflowTask) :
+    (task : WorkflowTask) (liveBuildId : String := "") :
     Except (Error FrontendError) (SessionResult State FrontendError) := do
   requireCompletedDrive
-    (← advanceSessionDriven temporalNamespace session task)
+    (← advanceSessionDriven temporalNamespace session task liveBuildId)
 
 end Temporal.Workflow.Engine
