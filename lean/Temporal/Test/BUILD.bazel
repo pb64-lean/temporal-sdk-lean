@@ -128,6 +128,13 @@ lean_test(
 )
 
 lean_test(
+    name = "activity_rate_limiter_test",
+    srcs = ["ActivityRateLimiter.lean"],
+    deps = ["//lean/Temporal/Worker:activity_rate_limiter"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "runtime_test",
     srcs = ["Runtime.lean"],
     deps = ["//lean/Temporal/Worker:runtime"],

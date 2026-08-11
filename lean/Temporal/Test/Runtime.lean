@@ -8514,6 +8514,81 @@ private def testInvalidActivityTaskQueueRatesFailBeforePolling : IO Unit := do
     expectEq (← polls.get) 0
       "invalid Activity task-queue rate reached the service"
 
+private def testWorkerActivityRateSpacesHandlerStarts : IO Unit := do
+  let polls ← IO.mkRef (0 : Nat)
+  let starts ← IO.mkRef (#[] : Array Nat)
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let completions ← IO.mkRef (0 : Nat)
+  let pollActivity := fun cancellation _ => do
+    let call ← polls.modifyGet fun current => (current, current + 1)
+    if call < 2 then
+      pure (.ok (some {
+        activityTask with
+        task_token := ByteArray.mk #[0xb0 + call.toUInt8, 0x00, 0xc0]
+        activity_id := s!"rate-{call}"
+      }))
+    else
+      Temporal.Cancellation.wait cancellation
+      pure (.error cancelled)
+  let base := baseService
+    (fun _ _ => fail "worker Activity rate test unexpectedly polled Workflows")
+    pollActivity
+  let service : Service := {
+    base with
+    completeActivityTask := fun _ => do
+      let count ← completions.modifyGet fun current =>
+        let next := current + 1
+        (next, next)
+      if count == 2 then settled.resolve (some ())
+      pure (.ok ())
+  }
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    supportedWorkflowTypes := none
+    pollerMode := .activityOnly
+    workflow := fun _ => pure (.error "unexpected Workflow handler")
+    activity := fun _ => do
+      starts.modify (·.push (← IO.monoNanosNow))
+      pure (.ok (.completed none))
+  }
+  let configured := {
+    runtime service activityOnly with
+    workerActivitiesPerSecond := some 20.0
+  }
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"worker Activity rate test failed to start: {repr error}"
+  awaitSignal settled
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"worker Activity rate test failed to close: {repr error}"
+  let observed ← starts.get
+  expectEq observed.size 2
+    "worker Activity rate test did not execute both handlers"
+  expect (observed[1]! - observed[0]! >= 40000000)
+    "worker-local Activity rate did not space handler starts"
+
+private def testInvalidWorkerActivityRatesFailBeforePolling : IO Unit := do
+  for rate in #[0.0, -1.0, (1.0 / 0.0 : Float), (0.0 / 0.0 : Float)] do
+    let polls ← IO.mkRef (0 : Nat)
+    let service := baseService
+      (fun _ _ => fail "invalid worker Activity rate polled Workflows")
+      (fun _ _ => do polls.modify (· + 1); pure (.ok none))
+    let activityOnly : Temporal.Worker.Runtime.Handlers := {
+      handlers with pollerMode := .activityOnly
+    }
+    let configured := {
+      runtime service activityOnly with workerActivitiesPerSecond := some rate
+    }
+    match ← configured.start with
+    | .ok owner =>
+        discard <| owner.close
+        fail s!"invalid worker Activity rate was accepted: {repr rate}"
+    | .error error =>
+      expectEq error.phase .configuration
+        "invalid worker Activity rate changed its failure phase"
+    expectEq (← polls.get) 0
+      "invalid worker Activity rate reached the service"
+
 private def testServerAdvisedActivityPollerScaling : IO Unit := do
   let pollCalls ← IO.mkRef (0 : Nat)
   let blockedPolls ← IO.mkRef (0 : Nat)
@@ -8569,6 +8644,8 @@ def main : IO Unit := do
   testServerAdvisedActivityPollerScaling
   testActivityTaskQueueRateReachesPollMetadata
   testInvalidActivityTaskQueueRatesFailBeforePolling
+  testWorkerActivityRateSpacesHandlerStarts
+  testInvalidWorkerActivityRatesFailBeforePolling
   testWorkflowPollerStartFailureResolvesReadiness
   testConcurrentWorkflowCapacityAllowsPeerProgress
   testWorkflowCapacityOneBackpressuresPolling

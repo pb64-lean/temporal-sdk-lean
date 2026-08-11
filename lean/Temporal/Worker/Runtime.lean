@@ -3,6 +3,7 @@ import Temporal.Client.Client
 import Temporal.Identifiers
 import Temporal.Payloads
 import Temporal.Worker.Capabilities
+import Temporal.Worker.ActivityRateLimiter
 import Temporal.Worker.Connection
 import Temporal.Worker.Liveness
 import Temporal.Worker.LocalActivityAdmission
@@ -1136,6 +1137,8 @@ structure Runtime where
   maxConcurrentActivityPollers : Nat := 1
   /-- Optional server-managed dispatch limit for this Activity task queue. -/
   taskQueueActivitiesPerSecond : Option Float := none
+  /-- Optional start-rate limit for polled Activities in this Worker process. -/
+  workerActivitiesPerSecond : Option Float := none
   /-- Enable server-advised normal Workflow poll scaling from this minimum. -/
   workflowPollerScalingMinimum : Option Nat := none
   /-- Enable server-advised Activity poll scaling from this minimum. -/
@@ -1185,6 +1188,8 @@ structure Runtime where
     Temporal.Worker.PollerScaling.Controller := none
   private workflowPollerScalingIndex : Nat := 0
   private activityPollerScalingIndex : Nat := 0
+  private activityRateLimiter : Option
+    Temporal.Worker.ActivityRateLimiter.Limiter := none
 
 /--
 Build a production runtime over one connection owner.  The immutable server
@@ -1214,7 +1219,8 @@ def Runtime.ofConnection
     (deployment : Option WorkerDeploymentConfig := none)
     (workflowPollerScalingMinimum : Option Nat := none)
     (activityPollerScalingMinimum : Option Nat := none)
-    (taskQueueActivitiesPerSecond : Option Float := none) : Runtime := {
+    (taskQueueActivitiesPerSecond : Option Float := none)
+    (workerActivitiesPerSecond : Option Float := none) : Runtime := {
   service := connection.workerService
   connection := some connection
   namespaceIdentity := expectedNamespaceIdentity.getD ""
@@ -1230,6 +1236,7 @@ def Runtime.ofConnection
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
   taskQueueActivitiesPerSecond
+  workerActivitiesPerSecond
   workflowPollerScalingMinimum
   activityPollerScalingMinimum
   maxConcurrentNexusPollers
@@ -1268,7 +1275,8 @@ def Runtime.createForTest
     (deployment : Option WorkerDeploymentConfig := none)
     (workflowPollerScalingMinimum : Option Nat := none)
     (activityPollerScalingMinimum : Option Nat := none)
-    (taskQueueActivitiesPerSecond : Option Float := none) : Runtime := {
+    (taskQueueActivitiesPerSecond : Option Float := none)
+    (workerActivitiesPerSecond : Option Float := none) : Runtime := {
   service
   namespaceIdentity
   sdkMetadataSupported
@@ -1287,6 +1295,7 @@ def Runtime.createForTest
   maxConcurrentLocalActivities
   maxConcurrentActivityPollers
   taskQueueActivitiesPerSecond
+  workerActivitiesPerSecond
   workflowPollerScalingMinimum
   activityPollerScalingMinimum
   maxConcurrentNexusPollers
@@ -3445,6 +3454,8 @@ private def ActivitySupervisor.submitReserved
           | .ok (), .ok () => return .error error
       | .promoted => pure ()
       let action : IO (Except Error Unit) := do
+        if let some limiter := supervisor.runtime.activityRateLimiter then
+          discard <| limiter.wait supervisor.signals.shutdown
         let result ← try
           handleActivityTask supervisor.runtime supervisor.signals task
         catch _ =>
@@ -5146,6 +5157,9 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       (match runtime.taskQueueActivitiesPerSecond with
         | none => false
         | some rate => !rate.isFinite || rate <= 0.0) ||
+      (match runtime.workerActivitiesPerSecond with
+        | none => false
+        | some rate => !rate.isFinite || rate <= 0.0) ||
       (runtime.handlers.nexus.isSome &&
         runtime.maxConcurrentNexusPollers == 0) ||
       runtime.defaultActivityHeartbeatThrottleMilliseconds == 0 ||
@@ -5179,6 +5193,10 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
   let runtime := {
     runtime with localActivityAdmission := some localActivityAdmission
   }
+  let activityRateLimiter ← match runtime.workerActivitiesPerSecond with
+    | none => pure none
+    | some rate => Temporal.Worker.ActivityRateLimiter.Limiter.create rate
+  let runtime := { runtime with activityRateLimiter }
   let signalsResult : Except IO.Error StopSignals ← try
     let shutdown ← Temporal.Cancellation.create
     let workflowPoll ← Temporal.Cancellation.create

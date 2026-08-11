@@ -57,6 +57,13 @@ lean_library(
 )
 
 lean_library(
+    name = "activity_rate_limiter",
+    srcs = ["ActivityRateLimiter.lean"],
+    deps = ["//lean/Temporal:cancellation"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "liveness",
     srcs = ["Liveness.lean"],
     deps = [
@@ -146,6 +153,7 @@ lean_library(
     srcs = ["Runtime.lean"],
     deps = [
         ":capabilities",
+        ":activity_rate_limiter",
         ":connection",
         ":liveness",
         ":local_activity_admission",
