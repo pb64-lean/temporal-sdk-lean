@@ -112,6 +112,13 @@ lean_test(
 )
 
 lean_test(
+    name = "slot_supplier_test",
+    srcs = ["SlotSupplier.lean"],
+    deps = ["//lean/Temporal/Worker:slot_supplier"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "rpc_details_test",
     srcs = ["RpcDetails.lean"],
     deps = ["//lean/Temporal/Worker:rpc_details"],

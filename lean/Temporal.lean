@@ -37,6 +37,7 @@ import Temporal.Worker.Connection
 import Temporal.Worker.LocalActivity
 import Temporal.Worker.PollerGroups
 import Temporal.Worker.Runtime
+import Temporal.Worker.SlotSupplier
 import Temporal.Worker.WorkflowCache
 import Temporal.Worker.WorkflowEngine
 import Temporal.Worker.WorkflowTaskCompletion

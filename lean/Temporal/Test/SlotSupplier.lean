@@ -1,0 +1,107 @@
+import Temporal.Worker.SlotSupplier
+
+namespace Temporal.Test.SlotSupplier
+
+open Temporal.Worker.SlotSupplier
+
+private def fail (detail : String) : IO α := throw (IO.userError detail)
+
+private def expect (condition : Bool) (detail : String) : IO Unit :=
+  unless condition do fail detail
+
+private def context (kind : Kind := .activity) : ReservationContext := {
+  kind
+  taskQueue := "queue-1"
+  workerIdentity := "worker-1"
+}
+
+private def testFixedCapacityAndCancellation : IO Unit := do
+  let some supplier ← fixed 2 | fail "fixed supplier rejected positive capacity"
+  expect (supplier.kind == "Fixed") "fixed supplier changed its kind"
+  let some first ← supplier.tryReserve context
+    | fail "fixed supplier rejected its first slot"
+  let some second ← supplier.tryReserve context
+    | fail "fixed supplier rejected its second slot"
+  expect ((← supplier.tryReserve context).isNone)
+    "fixed supplier exceeded its capacity"
+  let cancellation ← Temporal.Cancellation.create
+  let blocked ← IO.asTask (supplier.reserve context cancellation)
+    Task.Priority.dedicated
+  IO.sleep 10
+  cancellation.cancel
+  match ← IO.wait blocked with
+  | .ok none => pure ()
+  | .ok (some _) => fail "canceled fixed reservation acquired a slot"
+  | .error _ => fail "canceled fixed reservation raised"
+  expect (← first.release) "fixed slot was not released"
+  expect (!(← first.release)) "fixed slot was released twice"
+  let some replacement ← supplier.tryReserve context
+    | fail "released fixed capacity was not reusable"
+  discard <| replacement.release
+  discard <| second.release
+
+private def testCustomLifecycleIsExactlyOnce : IO Unit := do
+  let marks ← IO.mkRef (#[] : Array SlotInfo)
+  let releases ← IO.mkRef (#[] : Array (Option SlotInfo))
+  let supplier := Supplier.custom "Custom" {
+    reserve := fun _ _ => pure (some { token := "custom".toUTF8 })
+    tryReserve := fun _ => pure (some { token := "custom".toUTF8 })
+    markUsed := fun _ info => marks.modify (·.push info)
+    release := fun _ info => releases.modify (·.push info)
+  }
+  let some lease ← supplier.tryReserve (context .workflow)
+    | fail "custom supplier rejected its permit"
+  let info : SlotInfo := { typeName := "ExampleWorkflow", runId := "run-1" }
+  expect (← lease.markUsed info) "custom permit was not marked used"
+  expect (!(← lease.markUsed { typeName := "other" }))
+    "custom permit was marked used twice"
+  expect (← lease.release) "custom permit was not released"
+  expect (!(← lease.release)) "custom permit was released twice"
+  expect ((← marks.get) == #[info])
+    "custom mark-used metadata changed"
+  expect ((← releases.get) == #[some info])
+    "custom release did not retain mark-used metadata"
+  expect (!(← lease.markUsed info)) "released custom permit was marked used"
+
+private def testResourceThresholdsAndMinimum : IO Unit := do
+  let cpu ← IO.mkRef 0.9
+  let memory ← IO.mkRef 0.9
+  let some supplier ← resourceBased {
+      minimumSlots := 1
+      maximumSlots := 3
+      targetCpuUsage := 0.5
+      targetMemoryUsage := 0.5
+    } {
+      cpuUsage := cpu.get
+      memoryUsage := memory.get
+    }
+    | fail "resource supplier rejected valid options"
+  expect (supplier.kind == "ResourceBased")
+    "resource supplier changed its kind"
+  let some minimum ← supplier.tryReserve context
+    | fail "resource supplier did not guarantee its minimum"
+  expect ((← supplier.tryReserve context).isNone)
+    "resource supplier ignored high utilization above its minimum"
+  cpu.set 0.2
+  memory.set 0.3
+  let some additional ← supplier.tryReserve context
+    | fail "resource supplier rejected capacity below its targets"
+  discard <| minimum.release
+  discard <| additional.release
+  let invalid ← resourceBased {
+    minimumSlots := 2
+    maximumSlots := 1
+    targetCpuUsage := 0.5
+    targetMemoryUsage := 0.5
+  } { cpuUsage := cpu.get, memoryUsage := memory.get }
+  expect invalid.isNone "resource supplier accepted inverted bounds"
+
+def run : IO Unit := do
+  testFixedCapacityAndCancellation
+  testCustomLifecycleIsExactlyOnce
+  testResourceThresholdsAndMinimum
+  IO.println "Temporal Worker slot supplier tests passed"
+
+end Temporal.Test.SlotSupplier
+
+def main : IO Unit := Temporal.Test.SlotSupplier.run

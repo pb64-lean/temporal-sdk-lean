@@ -130,6 +130,13 @@ lean_library(
 )
 
 lean_library(
+    name = "slot_supplier",
+    srcs = ["SlotSupplier.lean"],
+    deps = ["//lean/Temporal:cancellation"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "connection",
     srcs = ["Connection.lean"],
     deps = [
