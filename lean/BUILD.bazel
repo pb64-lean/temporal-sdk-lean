@@ -20,6 +20,7 @@ lean_library(
         "//lean/Temporal:payload_codec",
         "//lean/Temporal:search_attributes",
         "//lean/Temporal:telemetry",
+        "//lean/Temporal:telemetry_prometheus",
         "//lean/Temporal/Net:native",
         "//lean/Temporal/Net:posix",
         "//lean/Temporal/Net:resolver",

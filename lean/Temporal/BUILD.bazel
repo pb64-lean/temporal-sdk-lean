@@ -15,6 +15,13 @@ lean_library(
 )
 
 lean_library(
+    name = "telemetry_prometheus",
+    srcs = ["Telemetry/Prometheus.lean"],
+    deps = [":telemetry"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "context_propagation",
     srcs = ["ContextPropagation.lean"],
     deps = [

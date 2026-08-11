@@ -59,7 +59,10 @@ lean_test(
 lean_test(
     name = "telemetry_test",
     srcs = ["Telemetry.lean"],
-    deps = ["//lean/Temporal:telemetry"],
+    deps = [
+        "//lean/Temporal:telemetry",
+        "//lean/Temporal:telemetry_prometheus",
+    ],
     strip_module_prefix = "lean",
 )
 

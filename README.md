@@ -295,6 +295,11 @@ Worker heartbeat snapshots publish every active plugin through Temporal's
 canonical `PluginInfo` records in declaration order, so Worker visibility
 matches the extensions owned by the runtime.
 
+`Telemetry.Prometheus.Exporter` adapts the same sink into concurrency-safe,
+bounded-cardinality Client/Worker operation counters and renders Prometheus
+text exposition for an embedder's existing HTTP endpoint. It deliberately
+owns no listener, thread, or network shutdown lifecycle.
+
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,
 registration and dispatch, graceful shutdown, and reconnect supervision. The

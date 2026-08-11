@@ -21,6 +21,7 @@ import Temporal.Payloads
 import Temporal.PayloadCodec
 import Temporal.SearchAttributes
 import Temporal.Telemetry
+import Temporal.Telemetry.Prometheus
 import Temporal.Client.WorkflowClient
 import Temporal.Client.AsyncActivityHandle
 import Temporal.Client.WorkflowHandle
