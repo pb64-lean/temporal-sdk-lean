@@ -5463,6 +5463,8 @@ private def workerHeartbeat
     else if memoryUsage > 1.0 then 1.0 else memoryUsage
   let cpuUsage ← try
       let cpus ← runtime.effects.workerCPUInfo
+      if cpus.isEmpty then
+        throw (IO.userError "host CPU information was empty")
       let snapshot := cpus.foldl (init := { total := 0, idle := 0 }) fun result cpu =>
         let times := cpu.times
         let user := times.userTime.val.toNat

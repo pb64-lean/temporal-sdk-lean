@@ -8822,7 +8822,8 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
       workerHostMemoryUsage := pure 0.375
       workerCPUInfo := do
         let read ← cpuReads.modifyGet fun count => (count, count + 1)
-        let (user, idle) := if read == 0 then (60, 40) else (130, 70)
+        if read == 0 then return #[]
+        let (user, idle) := if read == 1 then (60, 40) else (130, 70)
         pure #[{
           model := "test-cpu"
           speed := 1000
