@@ -3387,6 +3387,10 @@ private def validOptionalDuration :
   | none => true
   | some timeout => positiveCanonicalDuration timeout
 
+private def validHeader (header : Std.HashMap String String) : Bool :=
+  header.toList.all fun (key, _) =>
+    Temporal.Identifiers.isSafeNonBlank key
+
 /-- Schedule a typed Nexus operation in deterministic Workflow order. -/
 def startTyped
     (definition : _root_.Temporal.Nexus.Definition Input Output)
@@ -3397,9 +3401,11 @@ def startTyped
       !Temporal.Identifiers.isSafeNonBlank definition.operation ||
       !positiveCanonicalDuration options.scheduleToCloseTimeout ||
       !validOptionalDuration options.scheduleToStartTimeout ||
-      !validOptionalDuration options.startToCloseTimeout then
+      !validOptionalDuration options.startToCloseTimeout ||
+      !validHeader options.header ||
+      !options.cancellationType.isKnown then
     ⟨fun _ => .abort (.handlerFailure
-      "typed Nexus identity or timeout settings are invalid")⟩
+      "typed Nexus identity, timeout, header, or cancellation settings are invalid")⟩
   else match definition.inputConverter.encode input with
   | .error error =>
       ⟨fun _ => .abort (.handlerFailure

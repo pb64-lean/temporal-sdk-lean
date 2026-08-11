@@ -4946,6 +4946,38 @@ private def metadataNexusRegistration : Registered Unit Unit := {
   workflow := metadataNexusWorkflow
 }
 
+private def invalidTypedNexusRegistration
+    (options : Nexus.Options) : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let _ ← Nexus.startTyped typedNexusDefinition "request" options
+    Workflow.quiesce
+}
+
+private def testInvalidTypedNexusOptions : IO Unit := do
+  let base : Nexus.Options := {
+    endpoint := "billing-endpoint"
+    scheduleToCloseTimeout := duration 30
+  }
+  let invalidHeader := (Std.HashMap.emptyWithCapacity 1).insert
+    "bad\nheader" "value"
+  let invalid : Array Nexus.Options := #[
+    { base with header := invalidHeader },
+    { base with cancellationType := .«Unknown.Value» 99 }
+  ]
+  for options in invalid do
+    match Engine.run "payments"
+        (invalidTypedNexusRegistration options).frontend firstTask with
+    | .error (.frontendFailure 3
+        (.scheduler (.driverAbort (.handlerFailure detail)))) =>
+        expect (detail.contains "Nexus" &&
+            (detail.contains "header" || detail.contains "cancellation"))
+          "invalid typed Nexus diagnostic lost its provenance"
+    | .error error =>
+        fail s!"invalid typed Nexus option error changed: {repr error}"
+    | .ok _ => fail "invalid typed Nexus options allocated an operation"
+
 private def nexusInitialHistory : Array Event := #[
   workflowStarted,
   workflowTaskScheduled 2,
@@ -8742,6 +8774,7 @@ def runTests : IO Unit := do
   testTypedOperationWaits
   testRawNexusAPI
   testTypedNexusAPI
+  testInvalidTypedNexusOptions
   testTypedChildOptions
   testTypedOutboundSignals
   testTypedChildResults
