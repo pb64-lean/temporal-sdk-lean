@@ -8578,6 +8578,71 @@ private def testUnsupportedWorkerHeartbeatsStaySilent : IO Unit := do
   expectEq (← calls.get) 0
     "Worker published heartbeats without namespace capability"
 
+private def testServerCompletesOutstandingPollsOnShutdown : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let serverCompleted : IO.Promise (Option Unit) ← IO.Promise.new
+  let shutdownCalls ← IO.mkRef (0 : Nat)
+  let pollCancellationObserved ← IO.mkRef false
+  let service : Service := {
+    baseService
+      (fun _ _ => fail "graceful Activity-only Worker polled Workflow Tasks")
+      (fun cancellation _ => do
+        entered.resolve (some ())
+        awaitSignal serverCompleted
+        pollCancellationObserved.set (← cancellation.isCancelled)
+        pure (.error cancelled)) with
+    shutdownWorker := fun _ => do
+      shutdownCalls.modify (· + 1)
+      serverCompleted.resolve (some ())
+      pure (.ok ())
+  }
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .activityOnly
+  }
+  let configured := Temporal.Worker.Runtime.Runtime.createForTest service
+    "default" "queue-1" "worker-1" activityOnly
+    (workerPollCompleteOnShutdownSupported := true)
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"graceful poll Worker failed to start: {repr error}"
+  awaitSignal entered
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"graceful poll Worker failed to close: {repr error}"
+  expectEq (← shutdownCalls.get) 1
+    "graceful poll shutdown notification was not exactly once"
+  expect (!(← pollCancellationObserved.get))
+    "graceful poll shutdown canceled the in-flight poll locally"
+
+private def testRejectedGracefulPollShutdownCancelsLocally : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let pollCancellationObserved ← IO.mkRef false
+  let service : Service := {
+    baseService
+      (fun _ _ => fail "graceful fallback Worker polled Workflow Tasks")
+      (fun cancellation _ => do
+        entered.resolve (some ())
+        Temporal.Cancellation.wait cancellation
+        pollCancellationObserved.set true
+        pure (.error cancelled)) with
+    shutdownWorker := fun _ => pure (.error unavailable)
+  }
+  let activityOnly : Temporal.Worker.Runtime.Handlers := {
+    handlers with pollerMode := .activityOnly
+  }
+  let configured := Temporal.Worker.Runtime.Runtime.createForTest service
+    "default" "queue-1" "worker-1" activityOnly
+    (workerPollCompleteOnShutdownSupported := true)
+  let owner ← match ← configured.start with
+    | .ok owner => pure owner
+    | .error error => fail s!"graceful fallback Worker failed to start: {repr error}"
+  awaitSignal entered
+  match ← owner.close with
+  | .ok () => pure ()
+  | .error error => fail s!"graceful fallback Worker failed to close: {repr error}"
+  expect (← pollCancellationObserved.get)
+    "rejected graceful shutdown left the in-flight poll uncanceled"
+
 private def testActivityTaskQueueRateReachesPollMetadata : IO Unit := do
   let observed : IO.Promise (Option Float) ← IO.Promise.new
   let pollActivity := fun cancellation request => do
@@ -8782,6 +8847,8 @@ def main : IO Unit := do
   testServerAdvisedWorkflowPollerScaling
   testCapabilityGatedWorkerHeartbeats
   testUnsupportedWorkerHeartbeatsStaySilent
+  testServerCompletesOutstandingPollsOnShutdown
+  testRejectedGracefulPollShutdownCancelsLocally
   testServerAdvisedActivityPollerScaling
   testActivityTaskQueueRateReachesPollMetadata
   testInvalidActivityTaskQueueRatesFailBeforePolling

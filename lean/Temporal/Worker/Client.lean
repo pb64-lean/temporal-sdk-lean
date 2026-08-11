@@ -91,6 +91,8 @@ structure NamespaceDescription where
   workflowTaskCompletionPaginationSupported : Bool := false
   /-- Whether this namespace accepts Worker heartbeat snapshots. -/
   workerHeartbeatsSupported : Bool := false
+  /-- Whether `ShutdownWorker` completes outstanding polls server-side. -/
+  workerPollCompleteOnShutdownSupported : Bool := false
   /--
   Maximum cumulative encoded size of standalone Commands Temporal buffers
   across intermediate Workflow Task completion pages. The pagination-capable
@@ -251,6 +253,8 @@ def namespaceDescription
             capabilities.workflow_task_completion_pagination)
       workerHeartbeatsSupported := info.capabilities.any
         (fun capabilities => capabilities.worker_heartbeats)
+      workerPollCompleteOnShutdownSupported := info.capabilities.any
+        (fun capabilities => capabilities.worker_poll_complete_on_shutdown)
       workflowTaskCompletionSizeLimitError :=
         info.limits.map
           (fun limits => normalizeWorkflowTaskCompletionSizeLimit

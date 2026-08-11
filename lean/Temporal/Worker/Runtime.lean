@@ -1115,6 +1115,8 @@ structure Runtime where
   workflowTaskCompletionSizeLimitError : Nat := 0
   /-- Generation-local namespace support for Worker heartbeat publication. -/
   workerHeartbeatsSupported : Bool := false
+  /-- Generation-local support for server-completed outstanding polls. -/
+  workerPollCompleteOnShutdownSupported : Bool := false
   /--
   Local transport ceiling for one encoded Workflow Task completion request.
   This stays stable across connection generations.
@@ -1303,6 +1305,7 @@ def Runtime.createForTest
     (nexusPollerScalingMinimum : Option Nat := none)
     (workerLocalActivitiesPerSecond : Option Float := none)
     (workerHeartbeatsSupported : Bool := false)
+    (workerPollCompleteOnShutdownSupported : Bool := false)
     (workerHeartbeatIntervalMilliseconds : Nat := 30000) : Runtime := {
   service
   namespaceIdentity
@@ -1310,6 +1313,7 @@ def Runtime.createForTest
   workflowTaskCompletionPaginationSupported
   workflowTaskCompletionSizeLimitError
   workerHeartbeatsSupported
+  workerPollCompleteOnShutdownSupported
   workflowTaskCompletionMaximumRequestBytes
   runWorkerGenerationForTest
   temporalNamespace
@@ -1510,11 +1514,17 @@ private structure StopSignals where
   activityPoll : Temporal.Cancellation
   nexusPoll : Temporal.Cancellation
 
-private def StopSignals.stop (signals : StopSignals) : IO Unit := do
+private def StopSignals.stopBodies (signals : StopSignals) : IO Unit :=
   Temporal.Cancellation.cancel signals.shutdown
+
+private def StopSignals.stopPolls (signals : StopSignals) : IO Unit := do
   Temporal.Cancellation.cancel signals.workflowPoll
   Temporal.Cancellation.cancel signals.activityPoll
   Temporal.Cancellation.cancel signals.nexusPoll
+
+private def StopSignals.stop (signals : StopSignals) : IO Unit := do
+  signals.stopBodies
+  signals.stopPolls
 
 private abbrev ActivityOwnedTask :=
   Task (Except IO.Error (Except Error Unit))
@@ -1874,7 +1884,10 @@ private def ActivitySupervisor.requestClose
     set (state.updateControl true nextWake admissionFailure)
     pure state.wake
   wake.resolve ()
-  supervisor.signals.stop
+  if supervisor.runtime.workerPollCompleteOnShutdownSupported then
+    supervisor.signals.stopBodies
+  else
+    supervisor.signals.stop
 
 private def ActivitySupervisor.recordFailure
     (supervisor : ActivitySupervisor) (error : Error) : IO Unit := do
@@ -4947,7 +4960,7 @@ private def workerHeartbeat
   }
 
 private def notifyWorkerShutdown
-    (runtime : Runtime) (activities : ActivitySupervisor) : IO Unit := do
+    (runtime : Runtime) (activities : ActivitySupervisor) : IO Bool := do
   let workflowTypes :=
     if runtime.handlers.pollerMode.pollsWorkflow then
       #[Temporal.Proto.taskQueueTypeWorkflow]
@@ -4983,22 +4996,44 @@ private def notifyWorkerShutdown
     }
   catch _ => pure (.error (.transport .actionFailed))
   match result with
-  | .ok () => pure ()
+  | .ok () => pure true
   | .error error =>
       match error.peerStatus? with
       | some status =>
           if status.code == .unimplemented then
-            pure ()
+            pure false
           else
             try
               runtime.effects.reportWorkerShutdownFailure
                 s!"Temporal rejected the worker shutdown notification: {repr error}"
             catch _ => pure ()
+            pure false
       | none =>
           try
             runtime.effects.reportWorkerShutdownFailure
               s!"Temporal rejected the worker shutdown notification: {repr error}"
           catch _ => pure ()
+          pure false
+
+private structure ShutdownNotifier where
+  state : Std.Mutex (Option Bool)
+  runtime : Runtime
+  activities : ActivitySupervisor
+
+private def ShutdownNotifier.create
+    (runtime : Runtime) (activities : ActivitySupervisor) :
+    IO ShutdownNotifier := do
+  pure { state := ← Std.Mutex.new none, runtime, activities }
+
+private def ShutdownNotifier.sendOnce
+    (notifier : ShutdownNotifier) : IO Bool :=
+  notifier.state.atomically do
+    match ← get with
+    | some delivered => pure delivered
+    | none =>
+        let delivered ← notifyWorkerShutdown notifier.runtime notifier.activities
+        set (some delivered)
+        pure delivered
 
 private partial def waitWorkerHeartbeatInterval
     (runtime : Runtime) (shutdown : Temporal.Cancellation)
@@ -5221,6 +5256,9 @@ private def cleanupBeforeWorkerPublication
     (reaper : PollTask) : IO (Option Error) := do
   startGate.resolve (some false)
   activities.requestClose
+  -- This worker was never published, so no server notification can own its
+  -- partially allocated polls even when graceful poll shutdown is supported.
+  activities.signals.stop
   let workflowResult ← joinTasks workflow "Temporal workflow poller"
   let activityResult ← joinTasks activity "Temporal activity poller"
   let nexusResult ← joinTasks nexus "Temporal Nexus poller"
@@ -5288,6 +5326,7 @@ private def joinOwned
 private def joinOwnedWithHeartbeat
     (runtime : Runtime) (signals : StopSignals)
     (activities : ActivitySupervisor)
+    (shutdownNotifier : ShutdownNotifier)
     (workflow activity nexus : Array PollTask)
     (reaper : PollTask) : IO (Except Error Unit) := do
   let heartbeatTask? : Option PollTask ←
@@ -5308,7 +5347,7 @@ private def joinOwnedWithHeartbeat
       match ← joinTask task "Temporal Worker heartbeat owner" with
       | .ok () => pure result
       | .error error => pure (.error error)
-  notifyWorkerShutdown runtime activities
+  discard <| shutdownNotifier.sendOnce
   pure result
 
 private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
@@ -5448,6 +5487,16 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         return .error error
     | Except.error _ => return .error (.localFailure .supervisor
         "could not allocate the Temporal activity supervisor")
+  let shutdownNotifierResult : Except IO.Error ShutdownNotifier ← try
+    pure (Except.ok (← ShutdownNotifier.create runtime activities))
+  catch error =>
+    pure (Except.error error)
+  let shutdownNotifier ← match shutdownNotifierResult with
+    | .ok notifier => pure notifier
+    | .error _ =>
+        activities.requestClose
+        return .error (.localFailure .supervisor
+          "could not allocate Temporal worker shutdown notification ownership")
   let readinessResult :
       Except IO.Error
         (PollerStartGate × Array PollReadiness × Array PollReadiness ×
@@ -5527,8 +5576,8 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
               "could not allocate a Temporal Nexus poller")
   let coordinatorResult : Except IO.Error PollTask ← try
     pure (Except.ok (← IO.asTask
-      (joinOwnedWithHeartbeat runtime signals activities workflow activity
-        nexus reaper)
+      (joinOwnedWithHeartbeat runtime signals activities shutdownNotifier
+        workflow activity nexus reaper)
       Task.Priority.dedicated))
   catch error =>
     pure (Except.error error)
@@ -5542,6 +5591,12 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         | none =>
             return .error (.localFailure .supervisor
               "could not allocate the Temporal worker coordinator")
+  let requestClose : IO Unit := do
+    if runtime.workerPollCompleteOnShutdownSupported then
+      signals.stopBodies
+      if !(← shutdownNotifier.sendOnce) then
+        signals.stopPolls
+    activities.requestClose
   let owner : Owner := {
     await := joinTask coordinator "Temporal worker coordinator"
     awaitPollingStarted := do
@@ -5555,9 +5610,9 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
           | .ok () =>
               pure (← awaitPollReadinesses nexusReadiness
                 "Temporal Nexus poller")
-    requestClose := activities.requestClose
+    requestClose
     close := do
-      activities.requestClose
+      requestClose
       joinTask coordinator "Temporal worker coordinator"
     activitySupervisorSnapshot := activities.snapshot
   }
@@ -5849,6 +5904,8 @@ private def Runtime.startOnGeneration
                     namespaceDescription.workflowTaskCompletionSizeLimitError
                   workerHeartbeatsSupported :=
                     namespaceDescription.workerHeartbeatsSupported
+                  workerPollCompleteOnShutdownSupported :=
+                    namespaceDescription.workerPollCompleteOnShutdownSupported
                   initialPollerGroupsInfo :=
                     namespaceDescription.pollerGroupsInfo
                   initialLegacyPollerGroups :=

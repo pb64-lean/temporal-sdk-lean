@@ -328,6 +328,13 @@ Workflow Task polling
 and execution support a configurable bounded set of task owners.  With multiple
 slots, one slow Workflow Task does not monopolize the worker; all accepted tasks
 are still joined before shutdown completes.
+When the namespace advertises server-assisted Worker poll completion, graceful
+close sends one canonical `ShutdownWorker` notification before joining
+outstanding Workflow, Activity, and Nexus long polls and does not cancel their
+client contexts. A rejected notification falls back to local poll cancellation;
+servers without the capability retain the legacy local-cancellation path. The
+notification includes the active Task Queue types and, when Worker heartbeats
+are supported, the final `SHUTTING_DOWN` snapshot.
 
 Nexus operations use `Temporal.Nexus.Definition` as the shared service,
 operation, input, output, and payload-codec contract. Register one with
