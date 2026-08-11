@@ -196,12 +196,22 @@ structure ResourceOptions where
   targetCpuUsage : Float
   targetMemoryUsage : Float
 
+private def cancellableSleepMilliseconds
+    (milliseconds : Nat) (cancellation : Temporal.Cancellation) : IO Unit := do
+  let sleeper ← (Std.Async.Sleep.mk
+    (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
+  discard <| (Std.Async.Selectable.one #[
+    Std.Async.Selectable.case sleeper.selector fun _ => pure (),
+    Std.Async.Selectable.case cancellation.selector fun _ => pure ()
+  ]).block
+
 structure ResourceEffects where
   cpuUsage : IO Float
   memoryUsage : IO Float
   nowMilliseconds : IO Nat := IO.monoMsNow
-  sleepMilliseconds : Nat → IO Unit := fun milliseconds =>
-    IO.sleep milliseconds.toUInt32
+  /-- Retry delay; custom implementations must return when canceled. -/
+  sleepMilliseconds : Nat → Temporal.Cancellation → IO Unit :=
+    cancellableSleepMilliseconds
 
 private structure ResourceState where
   nextId : Nat := 1
@@ -246,7 +256,7 @@ private partial def reserveResource
   if ← cancellation.isCancelled then return none
   let attempt ← tryResource options effects state
   if attempt.isSome then return attempt
-  effects.sleepMilliseconds 10
+  effects.sleepMilliseconds 10 cancellation
   reserveResource options effects state cancellation
 
 /--

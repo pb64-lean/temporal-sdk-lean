@@ -128,12 +128,38 @@ private def testFixedSizeTuner : IO Unit := do
   expect ((← fixedSizeTuner 1 0 1 1).isNone)
     "fixed-size tuner accepted an unusable work-kind capacity"
 
+private def testResourceReservationCancellation : IO Unit := do
+  let sleeping ← Temporal.Cancellation.create
+  let some supplier ← resourceBased {
+      minimumSlots := 0
+      maximumSlots := 1
+      targetCpuUsage := 0.5
+      targetMemoryUsage := 0.5
+    } {
+      cpuUsage := pure 0.9
+      memoryUsage := pure 0.9
+      sleepMilliseconds := fun _ cancellation => do
+        sleeping.cancel
+        Temporal.Cancellation.wait cancellation
+    }
+    | fail "resource supplier rejected cancellation test options"
+  let cancellation ← Temporal.Cancellation.create
+  let blocked ← IO.asTask (supplier.reserve context cancellation)
+    Task.Priority.dedicated
+  Temporal.Cancellation.wait sleeping
+  cancellation.cancel
+  match ← IO.wait blocked with
+  | .ok none => pure ()
+  | .ok (some _) => fail "canceled resource reservation acquired a slot"
+  | .error _ => fail "canceled resource reservation raised"
+
 def run : IO Unit := do
   testFixedCapacityAndCancellation
   testCustomLifecycleIsExactlyOnce
   testResourceThresholdsAndMinimum
   testResourceZeroMinimum
   testFixedSizeTuner
+  testResourceReservationCancellation
   IO.println "Temporal Worker slot supplier tests passed"
 
 end Temporal.Test.SlotSupplier
