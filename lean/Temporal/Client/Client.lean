@@ -34,6 +34,8 @@ abbrev UpdateWithStartError := Temporal.WorkflowClient.UpdateWithStartError
 abbrev WorkflowExecutionInfo := Temporal.WorkflowClient.WorkflowExecutionInfo
 abbrev ListWorkflowExecutionsResponse :=
   Temporal.WorkflowClient.ListResponse
+abbrev ListArchivedWorkflowExecutionsResponse :=
+  Temporal.WorkflowClient.ListArchivedResponse
 abbrev CountWorkflowExecutionsResponse :=
   Temporal.WorkflowClient.CountResponse
 abbrev Schedule := _root_.temporal.api.schedule.v1.Schedule
@@ -3162,6 +3164,62 @@ def listWorkflowExecutions
   | .error error => pure (.error error)
   | .ok _ =>
       collectWorkflowExecutionPages client cancellation options
+        ByteArray.empty 0 #[]
+
+/--
+List one page from a namespace's archived Workflow visibility store. Page
+tokens are opaque and must be returned unchanged to the Temporal service.
+-/
+def listArchivedWorkflowExecutionsPage
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : WorkflowListPageOptions := {})
+    (nextPageToken : ByteArray := ByteArray.empty) :
+    IO (Except Error ListArchivedWorkflowExecutionsResponse) := do
+  let pageSize ← match visibilityPageSize options.pageSize with
+    | .ok pageSize => pure pageSize
+    | .error error => return .error error
+  match ← client.service.listArchivedWorkflowExecutions cancellation {
+      «namespace» := client.config.temporalNamespace
+      page_size := pageSize
+      next_page_token := nextPageToken
+      query := options.query
+    } with
+  | .ok response => pure (.ok response)
+  | .error error => pure (.error (.visibility error))
+
+private partial def collectArchivedWorkflowExecutionPages
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : WorkflowListOptions) (nextPageToken : ByteArray)
+    (pagesFetched : Nat) (accumulated : Array WorkflowExecutionInfo) :
+    IO (Except Error (Array WorkflowExecutionInfo)) := do
+  let response ← match ← client.listArchivedWorkflowExecutionsPage cancellation {
+      query := options.query, pageSize := options.pageSize
+    } nextPageToken with
+    | .ok response => pure response
+    | .error error => return .error error
+  let accumulated := accumulated ++ response.executions
+  if response.next_page_token.isEmpty then pure (.ok accumulated)
+  else if options.maximumPages <= pagesFetched + 1 then
+    pure (.error (.visibilityPageLimitExceeded options.maximumPages))
+  else
+    collectArchivedWorkflowExecutionPages client cancellation options
+      response.next_page_token (pagesFetched + 1) accumulated
+
+/--
+Collect archived Workflow executions matching a visibility query. Archived
+visibility is a distinct service surface from the active visibility store. At
+most `maximumPages` RPCs are issued.
+-/
+def listArchivedWorkflowExecutions
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (options : WorkflowListOptions := {}) :
+    IO (Except Error (Array WorkflowExecutionInfo)) := do
+  if options.maximumPages == 0 then
+    return .error (.invalidVisibilityPageLimit options.maximumPages)
+  match visibilityPageSize options.pageSize with
+  | .error error => pure (.error error)
+  | .ok _ =>
+      collectArchivedWorkflowExecutionPages client cancellation options
         ByteArray.empty 0 #[]
 
 /--

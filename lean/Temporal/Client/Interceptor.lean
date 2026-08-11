@@ -76,6 +76,7 @@ inductive Operation where
   | signalWorkflow
   | signalWithStartWorkflow
   | listWorkflowExecutions
+  | listArchivedWorkflowExecutions
   | countWorkflowExecutions
   | createSchedule
   | describeSchedule
@@ -380,6 +381,9 @@ def intercept
   listWorkflowExecutions := fun cancellation request =>
     invoke interceptors .listWorkflowExecutions clientReject
       (service.listWorkflowExecutions cancellation request)
+  listArchivedWorkflowExecutions := fun cancellation request =>
+    invoke interceptors .listArchivedWorkflowExecutions clientReject
+      (service.listArchivedWorkflowExecutions cancellation request)
   countWorkflowExecutions := fun cancellation request =>
     invoke interceptors .countWorkflowExecutions clientReject
       (service.countWorkflowExecutions cancellation request)

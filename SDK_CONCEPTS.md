@@ -355,6 +355,10 @@ Cluster discovery preserves canonical cluster/version/storage metadata, system
 capability flags, and the Search Attribute name/type catalog. These
 cancellation-aware, intercepted reads support feature negotiation and
 server-specific visibility validation without a duplicated registry schema.
+Archived Workflow visibility remains separate from active visibility, matching
+Temporal's canonical service boundary. The Client supports both direct pages
+and bounded collection while preserving generated execution records and opaque
+continuation tokens.
 Task Queue discovery uses canonical Describe responses for pollers, backlog
 statistics, deployment routing, and effective configuration, and exposes
 partition ownership without reconstructing the API schema. Configuration

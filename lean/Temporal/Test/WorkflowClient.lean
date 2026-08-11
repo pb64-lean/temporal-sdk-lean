@@ -3694,6 +3694,45 @@ private def testTimeSkippingPollUsesCanonicalTransport : IO Unit := do
   expectEq (← calls.get) #["fast-forward-1"]
     "time-skipping Poll changed the canonical request"
 
+private def testArchivedVisibilityUsesCanonicalTransport : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let client := Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ cancellation request => do
+      expect (method == Temporal.Proto.listArchivedWorkflowExecutionsMethod)
+        "archived visibility List used the wrong RPC"
+      expect cancellation.isSome "archived visibility List lost caller cancellation"
+      let bytes ← match encode request with
+        | .ok bytes => pure bytes | .error _ => return .error .requestEncoding
+      match _root_.temporal.api.workflowservice.v1.ListArchivedWorkflowExecutionsRequest.decode bytes with
+      | .error _ => pure (.error .requestEncoding)
+      | .ok request =>
+          calls.modify (·.push s!"{request.«namespace»}:{request.page_size}:{request.query}:{request.next_page_token.size}")
+          let response :=
+            _root_.temporal.api.workflowservice.v1.ListArchivedWorkflowExecutionsResponse.encode {
+              executions := #[{ execution := some {
+                workflow_id := "archived-1", run_id := "run-1" } }]
+            }
+          match response with
+          | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
+          | .error _ => pure (.error .responseDecoding)
+  }
+  let cancellation ← Temporal.Cancellation.create
+  let response ← match ← WorkflowClient.listArchivedWorkflowExecutions
+      client cancellation {
+        «namespace» := "default"
+        page_size := 17
+        next_page_token := "archive-token".toUTF8
+        query := "ExecutionStatus = 'Completed'"
+      } with
+    | .ok response => pure response
+    | .error error => fail s!"archived visibility transport failed: {repr error}"
+  expect (response.executions[0]?.bind (·.execution) |>.any
+      (·.workflow_id == "archived-1"))
+    "archived visibility List changed its generated response"
+  expectEq (← calls.get)
+    #["default:17:ExecutionStatus = 'Completed':13"]
+    "archived visibility List changed its canonical request"
+
 def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
@@ -3730,6 +3769,7 @@ def run : IO Unit := do
   testWorkerDeploymentManagementMethodsUseCanonicalTransport
   testClusterMetadataMethodsUseCanonicalTransport
   testTimeSkippingPollUsesCanonicalTransport
+  testArchivedVisibilityUsesCanonicalTransport
   IO.println "Temporal WorkflowService client tests passed"
 
 end Temporal.Test.WorkflowClient

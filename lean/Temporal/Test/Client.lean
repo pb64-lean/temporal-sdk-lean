@@ -3252,6 +3252,57 @@ private def testClusterMetadataDiscovery : IO Unit := do
       (← ids.calls.get) == 0)
     "cluster metadata discovery changed call order or consumed a request ID"
 
+private def testArchivedWorkflowVisibility : IO Unit := do
+  let h ← harness [started "unused"]
+  let requests ← IO.mkRef (#[] : Array Temporal.WorkflowClient.ListArchivedRequest)
+  let page ← IO.mkRef 0
+  let service : Service := {
+    h.service with
+    listArchivedWorkflowExecutions := fun _ request => do
+      requests.modify (·.push request)
+      let current ← page.get
+      page.set (current + 1)
+      if current == 0 then
+        pure (.ok {
+          executions := #[{ execution := some {
+            workflow_id := "archived-1", run_id := "run-1" } }]
+          next_page_token := "next-archive-page".toUTF8
+        })
+      else
+        pure (.ok {
+          executions := #[{ execution := some {
+            workflow_id := "archived-2", run_id := "run-2" } }]
+        })
+  }
+  let ids ← generator []
+  let client ← match Client.ofService service config ids.generator with
+    | .ok client => pure client
+    | .error error => fail s!"archived visibility client failed: {repr error}"
+  let cancellation ← Temporal.Cancellation.create
+  let executions ← match ← client.listArchivedWorkflowExecutions cancellation {
+      query := "ExecutionStatus = 'Completed'", pageSize := 11, maximumPages := 2
+    } with
+    | .ok executions => pure executions
+    | .error error => fail s!"archived visibility List failed: {repr error}"
+  expect (executions.size == 2 &&
+      executions[0]?.any (fun info =>
+        info.execution.any (·.workflow_id == "archived-1")) &&
+      executions[1]?.any (fun info =>
+        info.execution.any (·.workflow_id == "archived-2")))
+    "archived visibility pagination changed generated executions"
+  let sent ← requests.get
+  expect (sent.size == 2 && sent[0]!.«namespace» == "payments" &&
+      sent[0]!.page_size == 11 &&
+      sent[0]!.query == "ExecutionStatus = 'Completed'" &&
+      sent[0]!.next_page_token.isEmpty &&
+      sent[1]!.next_page_token == "next-archive-page".toUTF8)
+    "archived visibility pagination changed scope, query, or opaque token"
+  match ← client.listArchivedWorkflowExecutions cancellation { maximumPages := 0 } with
+  | .error (.invalidVisibilityPageLimit 0) => pure ()
+  | _ => fail "invalid archived visibility page limit was accepted"
+  expect ((← requests.get).size == 2 && (← ids.calls.get) == 0)
+    "invalid archived visibility List reached transport or consumed an ID"
+
 def run : IO Unit := do
   testRequestConstructionAndDefaults
   testWorkflowPayloadCodecs
@@ -3277,6 +3328,7 @@ def run : IO Unit := do
   testWorkerConfigManagement
   testWorkerDeploymentAdvancedManagement
   testClusterMetadataDiscovery
+  testArchivedWorkflowVisibility
   IO.println "Temporal high-level Client tests passed"
 
 end Temporal.Test.ClientFacade

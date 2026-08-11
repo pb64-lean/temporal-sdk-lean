@@ -221,6 +221,9 @@ abbrev getWorkflowExecutionHistoryReverseMethod : Grpc.MethodName :=
 abbrev listWorkflowExecutionsMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.ListWorkflowExecutionsMethod
 
+abbrev listArchivedWorkflowExecutionsMethod : Grpc.MethodName :=
+  _root_.temporal.api.workflowservice.v1.WorkflowService.ListArchivedWorkflowExecutionsMethod
+
 abbrev countWorkflowExecutionsMethod : Grpc.MethodName :=
   _root_.temporal.api.workflowservice.v1.WorkflowService.CountWorkflowExecutionsMethod
 

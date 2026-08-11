@@ -275,6 +275,10 @@ abbrev ListRequest :=
   _root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest
 abbrev ListResponse :=
   _root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse
+abbrev ListArchivedRequest :=
+  _root_.temporal.api.workflowservice.v1.ListArchivedWorkflowExecutionsRequest
+abbrev ListArchivedResponse :=
+  _root_.temporal.api.workflowservice.v1.ListArchivedWorkflowExecutionsResponse
 abbrev CountRequest :=
   _root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest
 abbrev CountResponse :=
@@ -1809,6 +1813,16 @@ def listWorkflowExecutions
     _root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse.decode
     none (some cancellation) request
 
+def listArchivedWorkflowExecutions
+    (client : Client) (cancellation : Temporal.Cancellation)
+    (request : ListArchivedRequest) : IO (Except Error ListArchivedResponse) := do
+  if request.«namespace».isEmpty || request.page_size < 0 then
+    return .error .invalidListRequest
+  invoke client Temporal.Proto.listArchivedWorkflowExecutionsMethod
+    _root_.temporal.api.workflowservice.v1.ListArchivedWorkflowExecutionsRequest.encode
+    _root_.temporal.api.workflowservice.v1.ListArchivedWorkflowExecutionsResponse.decode
+    none (some cancellation) request
+
 /--
 Count executions matching one opaque visibility query. The generated canonical
 response, including aggregation Payloads, is preserved without imposing a
@@ -2993,6 +3007,10 @@ structure Service where
     Temporal.Cancellation →
       ListRequest → IO (Except Error ListResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
+  listArchivedWorkflowExecutions :
+    Temporal.Cancellation →
+      ListArchivedRequest → IO (Except Error ListArchivedResponse) :=
+      fun _ _ => pure (.error (.transport .channelClosed))
   countWorkflowExecutions :
     Temporal.Cancellation →
       CountRequest → IO (Except Error CountResponse) :=
@@ -3186,6 +3204,7 @@ def Client.service (client : Client) : Service := {
   signal := WorkflowClient.signal client
   signalWithStart := WorkflowClient.signalWithStart client
   listWorkflowExecutions := WorkflowClient.listWorkflowExecutions client
+  listArchivedWorkflowExecutions := WorkflowClient.listArchivedWorkflowExecutions client
   countWorkflowExecutions := WorkflowClient.countWorkflowExecutions client
   createSchedule := WorkflowClient.createSchedule client
   describeSchedule := WorkflowClient.describeSchedule client

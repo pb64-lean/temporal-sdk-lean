@@ -119,7 +119,10 @@ request and any decoded response evidence without falling back to separate
 RPCs or replaying it across a possible Workflow lifecycle boundary.
 Visibility callers can fetch one canonical page directly or
 use the bounded collector; opaque continuation tokens are preserved exactly,
-and grouped Count responses retain their canonical Payload values.
+and grouped Count responses retain their canonical Payload values. Archived
+Workflow visibility has its own one-page and bounded collection APIs because
+Temporal stores and queries archived executions through a distinct service
+operation; it retains the generated execution records and opaque page tokens.
 Workflow deletion always sends the handle's exact result Run ID, including for
 chain-aware handles. The canonical Delete request has neither a first-run fence
 nor an idempotency key, so the SDK never substitutes a mutable current-run
