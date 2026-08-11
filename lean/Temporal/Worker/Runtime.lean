@@ -1179,6 +1179,9 @@ structure Runtime where
   nexusPollerScalingMinimum : Option Nat := none
   /-- Number of Nexus long polls and maximum concurrent Nexus handlers. -/
   maxConcurrentNexusPollers : Nat := 1
+  /-- Nexus admission supplier; absent selects the fixed configured maximum. -/
+  nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none
+  private nexusSlotsIssued : Option (IO.Ref Nat) := none
   /-- Maximum concurrently polled or executing Workflow Tasks. -/
   maxConcurrentWorkflowTasks : Nat := 1
   /-- Aggregation interval when an Activity task has no heartbeat timeout. -/
@@ -1262,7 +1265,8 @@ def Runtime.ofConnection
     (nexusPollerScalingMinimum : Option Nat := none)
     (workerLocalActivitiesPerSecond : Option Float := none)
     (workerHeartbeatIntervalMilliseconds : Nat := 30000)
-    (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
+    (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
+    (nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
     Runtime := {
   service := connection.workerService
   connection := some connection
@@ -1289,6 +1293,7 @@ def Runtime.ofConnection
   activityPollerScalingMinimum
   nexusPollerScalingMinimum
   maxConcurrentNexusPollers
+  nexusSlotSupplier
   maxConcurrentWorkflowTasks
   defaultActivityHeartbeatThrottleMilliseconds
   maximumActivityHeartbeatThrottleMilliseconds
@@ -1335,7 +1340,8 @@ def Runtime.createForTest
     (pollerAutoscalingSupported : Bool := false)
     (workerHeartbeatIntervalMilliseconds : Nat := 30000)
     (workerInstanceKey : String := identity)
-    (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
+    (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
+    (nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
     Runtime := {
   service
   namespaceIdentity
@@ -1369,6 +1375,7 @@ def Runtime.createForTest
   activityPollerScalingMinimum
   nexusPollerScalingMinimum
   maxConcurrentNexusPollers
+  nexusSlotSupplier
   maxConcurrentWorkflowTasks
   defaultActivityHeartbeatThrottleMilliseconds
   maximumActivityHeartbeatThrottleMilliseconds
@@ -4929,6 +4936,11 @@ private def reportNexusSettlementFailure
   runtime.effects.reportAbandonedNexusSettlement
     s!"Temporal Nexus {kind} settlement was rejected: {repr error}"
 
+private def releaseNexusSlot
+    (issued : IO.Ref Nat) (lease : Temporal.Worker.SlotSupplier.Lease) :
+    IO Unit := do
+  if ← lease.release then issued.modify (· - 1)
+
 private partial def nexusLoop
     (runtime : Runtime) (signals : StopSignals)
     (readiness : PollReadiness)
@@ -4943,10 +4955,37 @@ private partial def nexusLoop
       readiness.resolve (.ok ())
       IO.sleep 10
       return ← nexusLoop runtime signals readiness localDeadlineStreak
+  let some supplier := runtime.nexusSlotSupplier
+    | return .error (.localFailure .supervisor
+        "Temporal Nexus slot supplier was not initialized")
+  let some issuedCounter := runtime.nexusSlotsIssued
+    | return .error (.localFailure .supervisor
+        "Temporal Nexus slot accounting was not initialized")
+  let issuedSlots ← issuedCounter.get
+  let lease? : Except IO.Error
+      (Option Temporal.Worker.SlotSupplier.Lease) ← try
+    pure (Except.ok (← supplier.reserve {
+      kind := .nexus
+      taskQueue := runtime.taskQueue
+      workerIdentity := runtime.identity
+      issuedSlots
+    } signals.shutdown))
+  catch error => pure (Except.error error)
+  let slotLease ← match lease? with
+    | .ok (some lease) =>
+        issuedCounter.modify (· + 1)
+        pure lease
+    | .ok none =>
+        if ← signals.shutdown.isCancelled then return .ok ()
+        return .error (.localFailure .supervisor
+          "Temporal Nexus slot reservation ended without shutdown")
+    | .error _ => return .error (.localFailure .supervisor
+        "Temporal Nexus slot reservation threw unexpectedly")
   let reservation ← match ← reservePollerGroup
       "Temporal Nexus poll" runtime.nexusPollerGroups with
     | .ok reservation => pure reservation
     | .error error =>
+        releaseNexusSlot issuedCounter slotLease
         readiness.resolve (.error error)
         return .error error
   readiness.resolve (.ok ())
@@ -4955,11 +4994,13 @@ private partial def nexusLoop
       (nexusPollRequest runtime reservation.groupId)
   catch _ =>
     let _ ← releasePollerGroup "Temporal Nexus poll" reservation
+    releaseNexusSlot issuedCounter slotLease
     return .error (.localFailure .nexusPoll
       "Temporal Nexus polling threw unexpectedly")
   match polled with
   | .error error =>
       let routing ← releasePollerGroup "Temporal Nexus poll" reservation
+      releaseNexusSlot issuedCounter slotLease
       match routing with
       | .error cleanup => return .error cleanup
       | .ok () => pure ()
@@ -4985,8 +5026,11 @@ private partial def nexusLoop
               "Temporal Nexus polling failed" error)
   | .ok none =>
       match ← settlePollerGroup "Temporal Nexus poll" reservation none with
-      | .error error => return .error error
+      | .error error =>
+          releaseNexusSlot issuedCounter slotLease
+          return .error error
       | .ok () =>
+          releaseNexusSlot issuedCounter slotLease
           if let some scaling := runtime.nexusPollerScaling then
             discard <| scaling.scaleDownAfterEmpty
               runtime.pollerAutoscalingSupported
@@ -4997,15 +5041,34 @@ private partial def nexusLoop
           discard <| scaling.apply decision
       let update := nexusPollerGroupUpdate? task
       match ← settlePollerGroup "Temporal Nexus poll" reservation update with
-      | .error error => return .error error
+      | .error error =>
+          releaseNexusSlot issuedCounter slotLease
+          return .error error
       | .ok () => pure ()
       if task.task_token.isEmpty then
+        releaseNexusSlot issuedCounter slotLease
         if update.isSome || task.poller_scaling_decision.isSome then
           return ← nexusLoop runtime signals readiness .clear
         else
           return .error (.localFailure .nexusPoll
             "Temporal returned a Nexus task without a task token")
-      let settlement ← match task.request, runtime.handlers.nexus with
+      let (serviceName, operationName) := match task.request.bind (fun request =>
+          match request.variant with
+          | some (.start_operation start) => some (start.service, start.operation)
+          | some (.cancel_operation cancel) => some (cancel.service, cancel.operation)
+          | none => none) with
+        | some names => names
+        | none => ("", "")
+      let marked ← slotLease.markUsed {
+        typeName := s!"{serviceName}/{operationName}"
+        taskQueue := runtime.taskQueue
+      }
+      unless marked do
+        releaseNexusSlot issuedCounter slotLease
+        return .error (.localFailure .supervisor
+          "Temporal Nexus slot was already used or released")
+      let settlement? : Except IO.Error (Except ClientError Unit) ← try
+        let settlement ← match task.request, runtime.handlers.nexus with
         | some request, some registry =>
             let dispatched ← try
               Temporal.Worker.Nexus.dispatch registry request
@@ -5048,9 +5111,20 @@ private partial def nexusLoop
               "Nexus polling has no handler registry")
             poller_group_id := task.poller_group_id
           }
+        pure (Except.ok settlement)
+      catch error => pure (Except.error error)
+      let settlement ← match settlement? with
+        | .ok settlement => pure settlement
+        | .error _ =>
+            releaseNexusSlot issuedCounter slotLease
+            return .error (.localFailure .nexusPoll
+              "Temporal Nexus settlement threw unexpectedly")
       match settlement with
       | .ok () => pure ()
-      | .error error => reportNexusSettlementFailure runtime "terminal" error
+      | .error error =>
+          try reportNexusSettlementFailure runtime "terminal" error
+          catch _ => pure ()
+      releaseNexusSlot issuedCounter slotLease
       nexusLoop runtime signals readiness .clear
 
 private def supervised
@@ -5118,6 +5192,9 @@ private def workerHeartbeat
     runtime.activityPollerScaling
   let nexusPollers ← pollerCount runtime.maxConcurrentNexusPollers
     runtime.nexusPollerScaling
+  let nexusUsed ← match runtime.nexusSlotsIssued with
+    | some issued => issued.get
+    | none => pure 0
   let heartbeatTime ← wallClockTimestamp
   let activityAvailable := match runtime.activitySlotSupplier with
     | some supplier => match supplier.maximumSlots with
@@ -5125,6 +5202,12 @@ private def workerHeartbeat
           ((min maximum activity.configuredCapacity) - activity.owned)
       | none => Int32.ofInt (-1)
     | none => boundedInt32 (activity.configuredCapacity - activity.owned)
+  let nexusAvailable := match runtime.nexusSlotSupplier with
+    | some supplier => match supplier.maximumSlots with
+      | some maximum => boundedInt32
+          ((min maximum runtime.maxConcurrentNexusPollers) - nexusUsed)
+      | none => Int32.ofInt (-1)
+    | none => boundedInt32 (runtime.maxConcurrentNexusPollers - nexusUsed)
   pure {
     worker_instance_key := runtime.workerInstanceKey
     worker_identity := runtime.identity
@@ -5155,6 +5238,12 @@ private def workerHeartbeat
         (snapshot.capacity - snapshot.activeLeaseIds.size)
       current_used_slots := boundedInt32 snapshot.activeLeaseIds.size
       slot_supplier_kind := "Fixed"
+    }
+    nexus_task_slots_info := some {
+      current_available_slots := nexusAvailable
+      current_used_slots := boundedInt32 nexusUsed
+      slot_supplier_kind := runtime.nexusSlotSupplier.map (·.kind) |>.getD
+        "Fixed"
     }
     workflow_poller_info := some {
       current_pollers := boundedInt32 workflowPollers
@@ -5615,6 +5704,29 @@ private def Runtime.ensureActivitySlotSupplier
   | .ok none | .error _ => pure (.error (.localFailure .supervisor
       "could not allocate the Temporal Activity slot supplier"))
 
+private def Runtime.ensureNexusSlotSupplier
+    (runtime : Runtime) : IO (Except Error Runtime) := do
+  if runtime.nexusSlotSupplier.isSome && runtime.nexusSlotsIssued.isSome then
+    return .ok runtime
+  let initialized? : Except IO.Error
+      (Option Temporal.Worker.SlotSupplier.Supplier × IO.Ref Nat) ← try
+    let supplier ← match runtime.nexusSlotSupplier with
+      | some supplier => pure (some supplier)
+      | none => Temporal.Worker.SlotSupplier.fixed runtime.maxConcurrentNexusPollers
+    let issued ← match runtime.nexusSlotsIssued with
+      | some issued => pure issued
+      | none => IO.mkRef 0
+    pure (Except.ok (supplier, issued))
+  catch error => pure (Except.error error)
+  match initialized? with
+  | .ok (some supplier, issued) => pure (.ok {
+      runtime with
+      nexusSlotSupplier := some supplier
+      nexusSlotsIssued := some issued
+    })
+  | .ok (none, _) | .error _ => pure (.error (.localFailure .supervisor
+      "could not allocate the Temporal Nexus slot supplier"))
+
 private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
   let runtime ← match ← runtime.ensureWorkerCommands with
     | .ok runtime => pure runtime
@@ -5623,6 +5735,9 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     | .ok runtime => pure runtime
     | .error error => return .error error
   let runtime ← match ← runtime.ensureActivitySlotSupplier with
+    | .ok runtime => pure runtime
+    | .error error => return .error error
+  let runtime ← match ← runtime.ensureNexusSlotSupplier with
     | .ok runtime => pure runtime
     | .error error => return .error error
   let runtime ← match ← runtime.ensureAutoEnrolledPollerScaling with

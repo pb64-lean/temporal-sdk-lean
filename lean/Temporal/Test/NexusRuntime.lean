@@ -60,6 +60,23 @@ private def testRuntimeDispatchAndSettlement : IO Unit := do
     (#[] : Array Temporal.WorkerClient.CompleteNexusRequest)
   let failed ← IO.mkRef
     (#[] : Array Temporal.WorkerClient.FailNexusRequest)
+  let reservations ← IO.mkRef
+    (#[] : Array Temporal.Worker.SlotSupplier.ReservationContext)
+  let used ← IO.mkRef
+    (#[] : Array Temporal.Worker.SlotSupplier.SlotInfo)
+  let releases ← IO.mkRef
+    (#[] : Array (Option Temporal.Worker.SlotSupplier.SlotInfo))
+  let nextPermit ← IO.mkRef (0 : Nat)
+  let supplier := Temporal.Worker.SlotSupplier.Supplier.custom "NexusCustom" {
+    reserve := fun context _ => do
+      reservations.modify (·.push context)
+      let permit ← nextPermit.modifyGet fun value =>
+        ({ token := (toString value).toUTF8 }, value + 1)
+      pure (some permit)
+    tryReserve := fun _ => pure none
+    markUsed := fun _ info => used.modify (·.push info)
+    release := fun _ info => releases.modify (·.push info)
+  }
   let settled : IO.Promise (Option Unit) ← IO.Promise.new
   let repolled : IO.Promise (Option Unit) ← IO.Promise.new
   let poll := fun cancellation request => do
@@ -118,6 +135,7 @@ private def testRuntimeDispatchAndSettlement : IO Unit := do
   let runtime := Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "nexus-queue" "worker-1"
     (Temporal.Worker.Runtime.Handlers.ofNexusRegistry registry)
+    (nexusSlotSupplier := some supplier)
   let owner ← match ← runtime.start with
     | .ok owner => pure owner
     | .error error => fail s!"Nexus runtime failed to start: {repr error}"
@@ -162,6 +180,19 @@ private def testRuntimeDispatchAndSettlement : IO Unit := do
       request.identity == "worker-1" &&
       request.worker_instance_key == "worker-1")
     "Nexus runtime poll envelope changed"
+  let reservationContexts ← reservations.get
+  expect (reservationContexts.size >= 4 && reservationContexts.all fun context =>
+      context.kind == .nexus && context.taskQueue == "nexus-queue" &&
+        context.workerIdentity == "worker-1")
+    "custom Nexus supplier observed incorrect reservation ownership"
+  let usedSlots ← used.get
+  expect (usedSlots.map (·.typeName) ==
+      #["payments/charge", "payments/charge", "missing/operation"])
+    "custom Nexus supplier observed incorrect task metadata"
+  let releasedSlots ← releases.get
+  expect (releasedSlots.size == reservationContexts.size &&
+      (releasedSlots.filter Option.isSome).size == 3)
+    "custom Nexus supplier did not release exact permit provenance"
 
 private def testServerAdvisedNexusPollerScaling : IO Unit := do
   let blocked ← IO.mkRef (0 : Nat)
