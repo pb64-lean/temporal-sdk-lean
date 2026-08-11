@@ -344,7 +344,9 @@ Workflow-class and Activity-class minimum, maximum, and ramp defaults.
 Worker plugins provide process-lifecycle extensions around an otherwise ready
 Worker. They start in declaration order; shutdown stops acquired instances
 exactly once in reverse order. Invalid names fail before polling, and a partial
-start failure closes the Worker before unwinding already-acquired plugins.
+start failure closes the Worker before unwinding already-acquired plugins. Each
+start receives the immutable SDK-owned Worker instance key, namespace, task
+queue, and worker identity.
 When the namespace advertises server-assisted Worker poll completion, graceful
 close sends one canonical `ShutdownWorker` notification before joining
 outstanding Workflow, Activity, and Nexus long polls and does not cancel their

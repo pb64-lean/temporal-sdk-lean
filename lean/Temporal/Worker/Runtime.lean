@@ -1088,13 +1088,21 @@ structure WorkerDeploymentConfig where
 structure PluginInstance where
   stop : IO (Except String Unit)
 
+/-- Immutable identity supplied to every plugin for one Worker owner. -/
+structure PluginContext where
+  workerInstanceKey : String
+  temporalNamespace : String
+  taskQueue : String
+  workerIdentity : String
+deriving BEq, Inhabited, Repr
+
 /--
 Worker extension started after the Worker has published readiness. Runtime
 owns successful instances and stops them in reverse declaration order.
 -/
 structure Plugin where
   name : String
-  start : IO (Except String PluginInstance)
+  start : PluginContext → IO (Except String PluginInstance)
 
 private inductive WorkflowPollKind where
   | normal
@@ -6640,15 +6648,6 @@ available for protocol/supervisor tests; an optional test selector exercises
 the same fail-closed retry and namespace checks without owning a real socket.
 -/
 private def Runtime.startBase (runtime : Runtime) : IO (Except Error Owner) := do
-  let runtime ← if runtime.workerInstanceKey.isEmpty then
-      try
-        pure { runtime with
-          workerInstanceKey := ← Temporal.Identifiers.randomUuidV4 }
-      catch _ =>
-        return .error (.localFailure .supervisor
-          "could not allocate the Temporal Worker instance key")
-    else
-      pure runtime
   if !Temporal.Identifiers.isSafeNonBlank runtime.workerInstanceKey ||
       runtime.workerInstanceKey.toUTF8.size > 256 then
     return .error (.localFailure .configuration
@@ -6689,7 +6688,8 @@ private structure PluginOwnerState where
   finishing : Bool := false
 
 private def attachPlugins
-    (owner : Owner) (plugins : Array Plugin) : IO (Except Error Owner) := do
+    (owner : Owner) (context : PluginContext) (plugins : Array Plugin) :
+    IO (Except Error Owner) := do
   if plugins.isEmpty then return .ok owner
   match ← owner.awaitPollingStarted with
   | .ok () => pure ()
@@ -6700,7 +6700,7 @@ private def attachPlugins
   let mut instances : Array (String × PluginInstance) := #[]
   for plugin in plugins do
     let started : Except IO.Error (Except String PluginInstance) ← try
-      pure (Except.ok (← plugin.start))
+      pure (Except.ok (← plugin.start context))
     catch error => pure (Except.error error)
     match started with
     | Except.ok (Except.ok acquired) =>
@@ -6762,10 +6762,24 @@ def Runtime.start (runtime : Runtime) : IO (Except Error Owner) := do
       names.eraseDups.size != names.size then
     return .error (.localFailure .configuration
       "Temporal Worker plugin names are invalid or duplicated")
+  let runtime ← if runtime.workerInstanceKey.isEmpty then
+      try
+        pure { runtime with
+          workerInstanceKey := ← Temporal.Identifiers.randomUuidV4 }
+      catch _ =>
+        return .error (.localFailure .supervisor
+          "could not allocate the Temporal Worker instance key")
+    else
+      pure runtime
   let owner ← match ← runtime.startBase with
     | .ok owner => pure owner
     | .error error => return .error error
-  attachPlugins owner runtime.plugins
+  attachPlugins owner {
+    workerInstanceKey := runtime.workerInstanceKey
+    temporalNamespace := runtime.temporalNamespace
+    taskQueue := runtime.taskQueue
+    workerIdentity := runtime.identity
+  } runtime.plugins
 
 private def eagerHandoffFailure (detail : String) : String :=
   s!"Temporal eager Workflow Task handoff failed: {detail}"

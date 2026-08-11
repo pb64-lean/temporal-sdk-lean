@@ -575,10 +575,13 @@ private def baseService
 
 private def lifecyclePlugin
     (name : String) (events : IO.Ref (Array String))
+    (contexts : Option (IO.Ref (Array Temporal.Worker.Runtime.PluginContext)) :=
+      none)
     (startFailure : Option String := none)
     (stopFailure : Option String := none) : Temporal.Worker.Runtime.Plugin := {
   name
-  start := do
+  start := fun context => do
+    if let some contexts := contexts then contexts.modify (·.push context)
     events.modify (·.push s!"start:{name}")
     if let some detail := startFailure then
       pure (.error detail)
@@ -603,18 +606,29 @@ private def pluginTestService
 
 private def testWorkerPluginLifecycle : IO Unit := do
   let events ← IO.mkRef (#[] : Array String)
+  let contexts ← IO.mkRef
+    (#[] : Array Temporal.Worker.Runtime.PluginContext)
   let polls ← IO.mkRef 0
   let activityOnly := { handlers with pollerMode := .activityOnly }
   let configured := runtime (pluginTestService polls) activityOnly
     (plugins := #[
-      lifecyclePlugin "first" events,
-      lifecyclePlugin "second" events
+      lifecyclePlugin "first" events (some contexts),
+      lifecyclePlugin "second" events (some contexts)
     ])
   let owner ← match ← configured.start with
     | .ok owner => pure owner
     | .error error => fail s!"plugin Worker failed to start: {repr error}"
   expect ((← events.get) == #["start:first", "start:second"])
     "Worker plugins did not start in declaration order"
+  let observedContexts ← contexts.get
+  expect (observedContexts.size == 2 &&
+      observedContexts.all fun context =>
+        Temporal.Identifiers.isSafeNonBlank context.workerInstanceKey &&
+          context.workerInstanceKey == observedContexts[0]!.workerInstanceKey &&
+          context.temporalNamespace == "default" &&
+          context.taskQueue == "queue-1" &&
+          context.workerIdentity == "worker-1")
+    "Worker plugins did not share the immutable Worker identity"
   let firstClose ← IO.asTask owner.close Task.Priority.dedicated
   let secondClose ← IO.asTask owner.close Task.Priority.dedicated
   for closing in #[firstClose, secondClose] do

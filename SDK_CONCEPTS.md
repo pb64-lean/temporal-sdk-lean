@@ -397,7 +397,8 @@ and validators.
 Worker lifecycle plugins are acquired in declaration order only after Worker
 readiness. Partial startup closes the Worker and unwinds acquired instances;
 ordinary shutdown stops every instance exactly once in reverse order, with
-extension failures isolated as Worker supervisor failures.
+extension failures isolated as Worker supervisor failures. Start callbacks
+share the immutable SDK-owned Worker instance key and routing identity.
 
 Worker Deployment management additionally covers conflict-token-fenced manager
 ownership, canonical version metadata mutation, and server-scaled compute
