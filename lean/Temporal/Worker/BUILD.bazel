@@ -103,6 +103,7 @@ lean_library(
     srcs = ["LocalActivityAdmission.lean"],
     deps = [
         ":activity_rate_limiter",
+        ":slot_supplier",
         "//lean/Temporal:cancellation",
     ],
     strip_module_prefix = "lean",

@@ -637,11 +637,15 @@ private def acquireAttemptLease
       Option Temporal.Worker.LocalActivityAdmission.Admission)
     (shutdown : Temporal.Cancellation)
     (batchAbort : Option Temporal.Cancellation)
-    (requestCancel : Option Temporal.Cancellation) :
+    (requestCancel : Option Temporal.Cancellation)
+    (request : Request) :
     IO (Except Error
       AttemptLeaseResult) := do
   let some admission := admission | return .ok (.acquired none)
-  match ← admission.acquire shutdown batchAbort requestCancel with
+  match ← admission.acquire shutdown batchAbort requestCancel (some {
+      typeName := request.activity_type
+      activityId := request.activity_id
+    }) with
   | .ok lease => pure (.ok (.acquired (some lease)))
   | .error .cancelled =>
       match ← controlCause shutdown batchAbort requestCancel with
@@ -908,7 +912,7 @@ private partial def executeAttempts
   | .running => pure ()
   let attemptScheduledAt := scheduledAt
   let lease ← match ← acquireAttemptLease admission shutdown batchAbort
-      requestCancel with
+      requestCancel request with
     | .ok (.acquired lease) => pure lease
     | .ok .requestCanceled =>
         return ← requestCancellationCompletion effects workflowTime request

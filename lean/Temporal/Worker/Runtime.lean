@@ -1163,6 +1163,8 @@ structure Runtime where
   maxEagerActivityReservationsPerWorkflowTask : Nat := 3
   /-- Maximum Local Activity attempts executing across all Workflow Tasks. -/
   maxConcurrentLocalActivities : Nat := 100
+  /-- Local Activity admission supplier; absent selects the fixed maximum. -/
+  localActivitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none
   /-- Optional start-rate limit for Local Activity attempts in this Worker. -/
   workerLocalActivitiesPerSecond : Option Float := none
   /-- Number of Activity long polls owned concurrently by this Worker. -/
@@ -1266,7 +1268,9 @@ def Runtime.ofConnection
     (workerLocalActivitiesPerSecond : Option Float := none)
     (workerHeartbeatIntervalMilliseconds : Nat := 30000)
     (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
-    (nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
+    (nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
+    (localActivitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
+      none) :
     Runtime := {
   service := connection.workerService
   connection := some connection
@@ -1285,6 +1289,7 @@ def Runtime.ofConnection
   activitySlotSupplier
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
+  localActivitySlotSupplier
   workerLocalActivitiesPerSecond
   maxConcurrentActivityPollers
   taskQueueActivitiesPerSecond
@@ -1341,7 +1346,9 @@ def Runtime.createForTest
     (workerHeartbeatIntervalMilliseconds : Nat := 30000)
     (workerInstanceKey : String := identity)
     (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
-    (nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none) :
+    (nexusSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
+    (localActivitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
+      none) :
     Runtime := {
   service
   namespaceIdentity
@@ -1367,6 +1374,7 @@ def Runtime.createForTest
   activitySlotSupplier
   maxEagerActivityReservationsPerWorkflowTask
   maxConcurrentLocalActivities
+  localActivitySlotSupplier
   workerLocalActivitiesPerSecond
   maxConcurrentActivityPollers
   taskQueueActivitiesPerSecond
@@ -5234,10 +5242,16 @@ private def workerHeartbeat
         "Fixed"
     }
     local_activity_slots_info := localActivity.map fun snapshot => {
-      current_available_slots := boundedInt32
-        (snapshot.capacity - snapshot.activeLeaseIds.size)
+      current_available_slots := match runtime.localActivitySlotSupplier with
+        | some supplier => match supplier.maximumSlots with
+          | some maximum => boundedInt32
+              ((min maximum snapshot.capacity) - snapshot.activeLeaseIds.size)
+          | none => Int32.ofInt (-1)
+        | none => boundedInt32
+            (snapshot.capacity - snapshot.activeLeaseIds.size)
       current_used_slots := boundedInt32 snapshot.activeLeaseIds.size
-      slot_supplier_kind := "Fixed"
+      slot_supplier_kind := runtime.localActivitySlotSupplier.map (·.kind) |>.getD
+        "Fixed"
     }
     nexus_task_slots_info := some {
       current_available_slots := nexusAvailable
@@ -5727,6 +5741,21 @@ private def Runtime.ensureNexusSlotSupplier
   | .ok (none, _) | .error _ => pure (.error (.localFailure .supervisor
       "could not allocate the Temporal Nexus slot supplier"))
 
+private def Runtime.ensureLocalActivitySlotSupplier
+    (runtime : Runtime) : IO (Except Error Runtime) := do
+  if runtime.localActivitySlotSupplier.isSome then return .ok runtime
+  let supplier? : Except IO.Error
+      (Option Temporal.Worker.SlotSupplier.Supplier) ← try
+    pure (Except.ok (← Temporal.Worker.SlotSupplier.fixed
+      runtime.maxConcurrentLocalActivities))
+  catch error => pure (Except.error error)
+  match supplier? with
+  | .ok (some supplier) => pure (.ok {
+      runtime with localActivitySlotSupplier := some supplier
+    })
+  | .ok none | .error _ => pure (.error (.localFailure .configuration
+      "could not allocate the Temporal Local Activity slot supplier"))
+
 private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) := do
   let runtime ← match ← runtime.ensureWorkerCommands with
     | .ok runtime => pure runtime
@@ -5738,6 +5767,9 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     | .ok runtime => pure runtime
     | .error error => return .error error
   let runtime ← match ← runtime.ensureNexusSlotSupplier with
+    | .ok runtime => pure runtime
+    | .error error => return .error error
+  let runtime ← match ← runtime.ensureLocalActivitySlotSupplier with
     | .ok runtime => pure runtime
     | .error error => return .error error
   let runtime ← match ← runtime.ensureAutoEnrolledPollerScaling with
@@ -5840,7 +5872,8 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
       (Except Temporal.Worker.LocalActivityAdmission.Error
         Temporal.Worker.LocalActivityAdmission.Admission) ← try
     pure (Except.ok (← Temporal.Worker.LocalActivityAdmission.Admission.create
-      runtime.maxConcurrentLocalActivities localActivityRateLimiter))
+      runtime.maxConcurrentLocalActivities localActivityRateLimiter
+      runtime.localActivitySlotSupplier runtime.taskQueue runtime.identity))
   catch error =>
     pure (Except.error error)
   let localActivityAdmission ← match admissionResult with

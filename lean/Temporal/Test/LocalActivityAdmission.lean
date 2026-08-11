@@ -335,6 +335,46 @@ private def testWorkerLocalActivityRateSpacesAdmission : IO Unit := do
   release second
   closeAndDrain admission
 
+private def testCustomSupplierOwnsExactAttempt : IO Unit := do
+  let reservations ← IO.mkRef
+    (#[] : Array Temporal.Worker.SlotSupplier.ReservationContext)
+  let used ← IO.mkRef
+    (#[] : Array Temporal.Worker.SlotSupplier.SlotInfo)
+  let releases ← IO.mkRef
+    (#[] : Array (Option Temporal.Worker.SlotSupplier.SlotInfo))
+  let supplier := Temporal.Worker.SlotSupplier.Supplier.custom "LocalCustom" {
+    reserve := fun context _ => do
+      reservations.modify (·.push context)
+      pure (some { token := ByteArray.mk #[1] })
+    tryReserve := fun _ => pure none
+    markUsed := fun _ info => used.modify (·.push info)
+    release := fun _ info => releases.modify (·.push info)
+  }
+  let admission ← match ← Admission.create 2 none (some supplier)
+      "queue-1" "worker-1" with
+    | .ok admission => pure admission
+    | .error error => fail s!"custom admission creation failed: {repr error}"
+  let shutdown ← freshCancellation
+  let lease ← match ← admission.acquire shutdown none none (some {
+      typeName := "local-type"
+      activityId := "local-id"
+    }) with
+    | .ok lease => pure lease
+    | .error error => fail s!"custom admission acquisition failed: {repr error}"
+  release lease
+  let contexts ← reservations.get
+  expect (contexts.size == 1 && contexts.all fun context =>
+      context.kind == .localActivity && context.taskQueue == "queue-1" &&
+        context.workerIdentity == "worker-1" && context.issuedSlots == 0)
+    "custom Local Activity supplier observed incorrect reservation context"
+  expect ((← used.get).map (·.typeName) == #["local-type"])
+    "custom Local Activity supplier observed incorrect task metadata"
+  let released ← releases.get
+  expect (released.size == 1 && released[0]?.join.map (·.activityId) ==
+      some "local-id")
+    "custom Local Activity supplier changed exact release provenance"
+  closeAndDrain admission
+
 def run : IO Unit := do
   testCapacityIdentityAndPreCancellation
   testFifoCapacityAndStaleRelease
@@ -344,6 +384,7 @@ def run : IO Unit := do
   testCloseWakesRejectsAndDrains
   testConcurrentCapacityBound
   testWorkerLocalActivityRateSpacesAdmission
+  testCustomSupplierOwnsExactAttempt
   IO.println "Temporal Local Activity admission tests passed"
 
 end Temporal.Test.LocalActivityAdmission

@@ -2,6 +2,7 @@ import Std.Async
 import Std.Sync.Mutex
 import Temporal.Cancellation
 import Temporal.Worker.ActivityRateLimiter
+import Temporal.Worker.SlotSupplier
 
 /-!
 # Local Activity admission
@@ -99,12 +100,16 @@ structure Admission where
   private identity : IO.Ref Unit
   private drained : IO.Promise Unit
   private rateLimiter : Option Temporal.Worker.ActivityRateLimiter.Limiter
+  private slotSupplier : Option Temporal.Worker.SlotSupplier.Supplier
+  private taskQueue : String
+  private workerIdentity : String
 
 /-- Exact authority for one counted Local Activity execution slot. -/
 structure Lease where
   private mk ::
   private admission : Admission
   private leaseId : Nat
+  private supplierLease : Option Temporal.Worker.SlotSupplier.Lease
 
 private def cancellationRequested
     (shutdown : Temporal.Cancellation)
@@ -208,10 +213,15 @@ private def releaseLease (lease : Lease) : IO (Except Error Unit) := do
         candidate.activeLeaseIds.isEmpty && candidate.waiters.isEmpty
     })
   match result with
-  | .error error => pure (.error error)
+  | .error error =>
+      if let some supplierLease := lease.supplierLease then
+        discard <| supplierLease.release
+      pure (.error error)
   | .ok effects =>
       effects.wakeNext.forM (·.cancel)
       if effects.resolveDrained then lease.admission.drained.resolve ()
+      if let some supplierLease := lease.supplierLease then
+        discard <| supplierLease.release
       pure (.ok ())
 
 namespace Admission
@@ -219,7 +229,9 @@ namespace Admission
 /-- Allocate a fresh open FIFO admission owner with positive capacity. -/
 def create
     (capacity : Nat)
-    (rateLimiter : Option Temporal.Worker.ActivityRateLimiter.Limiter := none) :
+    (rateLimiter : Option Temporal.Worker.ActivityRateLimiter.Limiter := none)
+    (slotSupplier : Option Temporal.Worker.SlotSupplier.Supplier := none)
+    (taskQueue : String := "") (workerIdentity : String := "") :
     IO (Except Error Admission) := do
   if capacity == 0 then
     pure (.error .invalidCapacity)
@@ -229,7 +241,8 @@ def create
       pure (.error (.invariantViolation "admission creation"))
     else
       pure (.ok (.mk capacity
-        (← Std.Mutex.new state) (← IO.mkRef ()) (← IO.Promise.new) rateLimiter))
+        (← Std.Mutex.new state) (← IO.mkRef ()) (← IO.Promise.new) rateLimiter
+        slotSupplier taskQueue workerIdentity))
 
 /-- Capability identity without exposing the mutex or rendering local state. -/
 def same (left right : Admission) : BaseIO Bool :=
@@ -345,11 +358,55 @@ private inductive TicketResult where
   | acquired (lease : Lease)
   | failed (error : Error) (queued : Bool)
 
+private def watchReservationCancellation
+    (source combined : Temporal.Cancellation) : IO Unit := do
+  discard <| (Std.Async.Selectable.one #[
+    Std.Async.Selectable.case source.selector fun _ => pure (),
+    Std.Async.Selectable.case combined.selector fun _ => pure ()
+  ]).block
+  combined.cancel
+
+private def reserveSupplier
+    (admission : Admission) (shutdown : Temporal.Cancellation)
+    (abort requestCancel : Option Temporal.Cancellation) :
+    IO (Except Error (Option Temporal.Worker.SlotSupplier.Lease)) := do
+  let some supplier := admission.slotSupplier | return .ok none
+  let issued ← admission.state.atomically do
+    pure (← get).activeLeaseIds.size
+  let combined ← Temporal.Cancellation.create
+  let mut watchers : Array (Task (Except IO.Error Unit)) := #[]
+  for source in #[some shutdown, abort, requestCancel] do
+    if let some source := source then
+      watchers := watchers.push (← IO.asTask
+        (watchReservationCancellation source combined))
+  let reserved : Except IO.Error
+      (Option Temporal.Worker.SlotSupplier.Lease) ← try
+    pure (Except.ok (← supplier.reserve {
+      kind := .localActivity
+      taskQueue := admission.taskQueue
+      workerIdentity := admission.workerIdentity
+      issuedSlots := issued
+    } combined))
+  catch error => pure (Except.error error)
+  combined.cancel
+  for watcher in watchers do discard <| IO.wait watcher
+  match reserved with
+  | .error _ => pure (.error (.invariantViolation
+      "Local Activity slot reservation threw unexpectedly"))
+  | .ok (some lease) => pure (.ok (some lease))
+  | .ok none =>
+      if ← cancellationRequested shutdown abort requestCancel then
+        pure (.error .cancelled)
+      else
+        pure (.error (.invariantViolation
+          "Local Activity slot reservation ended without cancellation"))
+
 private partial def awaitTicket
     (admission : Admission)
     (shutdown : Temporal.Cancellation)
     (abort : Option Temporal.Cancellation)
     (requestCancel : Option Temporal.Cancellation)
+    (supplierLease : Option Temporal.Worker.SlotSupplier.Lease)
     (ticket : Nat) : IO TicketResult := do
   if (← IO.checkCanceled) ||
       (← cancellationRequested shutdown abort requestCancel) then
@@ -363,10 +420,10 @@ private partial def awaitTicket
   | .wait wake =>
       match ← waitForNotification wake shutdown abort requestCancel with
       | .error error => pure (.failed error true)
-      | .ok () => admission.awaitTicket shutdown abort requestCancel ticket
+      | .ok () => admission.awaitTicket shutdown abort requestCancel supplierLease ticket
   | .acquired leaseId wakeNext =>
       wakeNext.forM (·.cancel)
-      let lease := Lease.mk admission leaseId
+      let lease := Lease.mk admission leaseId supplierLease
       if (← IO.checkCanceled) ||
           (← cancellationRequested shutdown abort requestCancel) then
         match ← releaseLease lease with
@@ -385,16 +442,25 @@ def acquire
     (admission : Admission)
     (shutdown : Temporal.Cancellation)
     (abort : Option Temporal.Cancellation := none)
-    (requestCancel : Option Temporal.Cancellation := none) :
+    (requestCancel : Option Temporal.Cancellation := none)
+    (slotInfo : Option Temporal.Worker.SlotSupplier.SlotInfo := none) :
     IO (Except Error Lease) := do
   if (← IO.checkCanceled) ||
       (← cancellationRequested shutdown abort requestCancel) then
     return .error .cancelled
+  let supplierLease ← match ← admission.reserveSupplier shutdown abort
+      requestCancel with
+    | .ok lease => pure lease
+    | .error error => return .error error
   let acquired ← match ← admission.begin with
-  | .failed error => return .error error
-  | .closed => return .error .closed
+  | .failed error =>
+      supplierLease.forM fun lease => discard <| lease.release
+      return .error error
+  | .closed =>
+      supplierLease.forM fun lease => discard <| lease.release
+      return .error .closed
   | .acquired leaseId =>
-      let lease := Lease.mk admission leaseId
+      let lease := Lease.mk admission leaseId supplierLease
       if (← IO.checkCanceled) ||
           (← cancellationRequested shutdown abort requestCancel) then
         match ← releaseLease lease with
@@ -403,26 +469,45 @@ def acquire
       else
         pure lease
   | .queued waiter =>
-      let result ← admission.awaitTicket shutdown abort requestCancel waiter.ticket
+      let result ← admission.awaitTicket shutdown abort requestCancel
+        supplierLease waiter.ticket
       match result with
       | .acquired lease => pure lease
-      | .failed error false => return .error error
+      | .failed error false =>
+          supplierLease.forM fun lease => discard <| lease.release
+          return .error error
       | .failed error true =>
           match ← admission.withdraw waiter.ticket with
-          | .ok () => return .error error
-          | .error cleanup => return .error cleanup
-  match admission.rateLimiter with
-  | none => pure (.ok acquired)
+          | .ok () =>
+              supplierLease.forM fun lease => discard <| lease.release
+              return .error error
+          | .error cleanup =>
+              supplierLease.forM fun lease => discard <| lease.release
+              return .error cleanup
+  let admitted : Except Error Lease ← match admission.rateLimiter with
+  | none => pure (Except.ok acquired)
   | some limiter =>
       let live ← limiter.waitUntil do
         pure ((← IO.checkCanceled) ||
           (← cancellationRequested shutdown abort requestCancel))
       if live then
-        pure (.ok acquired)
+        pure (Except.ok acquired)
       else
         match ← releaseLease acquired with
-        | .ok () => pure (.error .cancelled)
-        | .error error => pure (.error error)
+        | .ok () => pure (Except.error .cancelled)
+        | .error error => pure (Except.error error)
+  let lease ← match admitted with
+    | .ok lease => pure lease
+    | .error error => return .error error
+  match lease.supplierLease, slotInfo with
+  | some supplierLease, some info =>
+      unless (← supplierLease.markUsed info) do
+        match ← releaseLease lease with
+        | .ok () => return .error (.invariantViolation
+            "Local Activity slot was already used or released")
+        | .error error => return .error error
+  | _, _ => pure ()
+  pure (.ok lease)
 
 /--
 Stop new admission and wake every queued caller. Existing leases retain exact
