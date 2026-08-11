@@ -65,10 +65,14 @@ private def workflowStarted
   })
 }
 
-private def workflowSignaled : Event := {
+private def workflowSignaled
+    (input : Option Activation.Payloads := none)
+    (header : Option Activation.Header := none) : Event := {
   event 2 Temporal.Proto.eventWorkflowExecutionSignaled with
   attributes := some (.workflow_execution_signaled_event_attributes {
     signal_name := "ready"
+    input
+    header
     identity := "sender"
   })
 }
@@ -645,10 +649,15 @@ private def testDeterministicRandomLanguageAPI : IO Unit := do
           fail s!"deterministic random Workflow result was invalid: {repr error}"
   | _ => fail "deterministic random Workflow did not complete"
 
+private def readySignalDefinition : SignalDefinition Unit := {
+  name := "ready"
+  inputCodec := unitCodec
+}
+
 private def timeWorkflow (inputValue : String) : Workflow String := do
   let timestamp ← Workflow.now
   Workflow.yieldNow
-  let signal ← Workflow.waitSignal "ready"
+  let signal ← Workflow.waitSignalTyped readySignalDefinition
   let cancellation ← Workflow.waitCancellation
   pure s!"{inputValue}:{timestamp.seconds}:{timestamp.nanos}:{signal.identity}:{cancellation.reason}"
 
@@ -666,6 +675,59 @@ private def queryEnvelopeChain : _root_.Temporal.PayloadCodec.Chain :=
   match _root_.Temporal.PayloadCodec.Chain.create #[queryEnvelopeStage] with
   | .ok chain => chain
   | .error _ => .empty
+
+private def encodedReadySignal : SignalDefinition String := {
+  name := "ready"
+  inputCodec := stringCodec
+  payloadCodecs := queryEnvelopeChain
+}
+
+private def typedSignalRegistration : Registered Unit String := {
+  inputCodec := unitCodec
+  resultCodec := stringCodec
+  workflow := fun _ => do
+    let signal ← Workflow.waitSignalTyped encodedReadySignal
+    pure s!"{signal.value}:{signal.identity}:{signal.headers.isSome}"
+}
+
+private def testTypedSignalWait : IO Unit := do
+  let encoded ← match encodedReadySignal.inputConverter.encode "buffered" with
+    | .ok payloads => pure payloads
+    | .error error => fail s!"typed Signal fixture encoding failed: {repr error}"
+  let successfulTask := task #[
+    workflowStarted,
+    workflowSignaled (some encoded) (some {}),
+    workflowTaskScheduled 3,
+    workflowTaskStarted 4 3 1_700_000_000 7
+  ] 4
+  let successful ← getOk "typed buffered Signal failed" <|
+    Engine.run "payments" typedSignalRegistration.frontend successfulTask
+  let some intent := successful.completion.intents[0]?
+    | fail "typed buffered Signal omitted Workflow completion"
+  match intent with
+  | .completeWorkflow attributes =>
+      let some payloads := attributes.result
+        | fail "typed buffered Signal omitted result payloads"
+      match stringCodec.decode payloads with
+      | .ok "buffered:sender:true" => pure ()
+      | .ok value => fail s!"typed buffered Signal returned {value}"
+      | .error error => fail s!"typed buffered Signal result failed: {repr error}"
+  | _ => fail "typed buffered Signal did not complete the Workflow"
+
+  let malformedTask := task #[
+    workflowStarted,
+    workflowSignaled (some (stringCodec.encode "missing envelope")),
+    workflowTaskScheduled 3,
+    workflowTaskStarted 4 3 1_700_000_000 7
+  ] 4
+  match Engine.run "payments" typedSignalRegistration.frontend malformedTask with
+  | .error (.frontendFailure 4
+      (.scheduler (.driverAbort (.malformedData detail)))) =>
+      expect (detail.contains "ready" && detail.contains "query-envelope" &&
+          detail.contains "Query envelope is absent")
+        "typed Signal decode failure lost definition or stage provenance"
+  | .error error => fail s!"typed Signal decode failure changed: {repr error}"
+  | .ok _ => fail "malformed typed Signal reached Workflow code"
 
 private def timeQueryDefinition : QueryDefinition Unit String := {
   name := "logical-time"
@@ -5027,6 +5089,7 @@ def runTests : IO Unit := do
   testStatefulSignalUpdateAndQuery
   testStatefulNonStickyReplay
   testStatefulAsyncUpdateAcrossSuspension
+  testTypedSignalWait
   testCodecsTimeAndEventWaits
   testTypedQueryConversionFailures
   testWorkflowContextProjectionAndRefresh

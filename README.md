@@ -121,6 +121,10 @@ before any invalid protocol completion is emitted. Definition-backed Update
 adapters also decode requests for synchronous and asynchronous stateless or
 stateful handlers. Live validation receives the typed input, while accepted
 replay reconstructs the typed handler without rerunning validation.
+Workflow code can likewise wait on a shared `SignalDefinition`; buffered and
+future deliveries decode through its complete converter while retaining
+headers, sender identity, and external-execution metadata. Malformed Signal
+payloads fail deterministic task processing before user code observes a value.
 
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,

@@ -258,6 +258,13 @@ structure StatefulWorkflow (Shared α : Type) where
 /-- A deterministic Workflow without explicit application state. -/
 abbrev Workflow (α : Type) := StatefulWorkflow Unit α
 
+/-- A decoded Signal value together with its canonical delivery metadata. -/
+structure ReceivedSignal (Input : Type) where
+  value : Input
+  headers : Option Activation.Header
+  identity : String
+  externalExecution : Option Activation.WorkflowExecution
+
 namespace Workflow
 
 /-- Compatibility spelling for the original stateless program projection. -/
@@ -327,6 +334,28 @@ def quiesce : StatefulWorkflow Shared Unit :=
 def waitSignal
     (name : String) : StatefulWorkflow Shared Activation.WorkflowSignal :=
   ⟨fun next => .waitSignal name next⟩
+
+/--
+Wait for the oldest buffered or future Signal matching a shared definition and
+decode its arguments through the complete Data Converter. Delivery metadata is
+retained, while malformed payloads abort deterministic task processing before
+the Workflow can observe a fabricated value.
+-/
+def waitSignalTyped
+    (definition : SignalDefinition Input) :
+    StatefulWorkflow Shared (ReceivedSignal Input) := do
+  let signal ← waitSignal definition.name
+  let arguments := signal.arguments.getD { payloads := #[] }
+  match definition.inputConverter.decode arguments with
+  | .ok value => pure {
+      value
+      headers := signal.headers
+      identity := signal.identity
+      externalExecution := signal.externalExecution
+    }
+  | .error error =>
+      ⟨fun _ => .abort (.malformedData
+        s!"Workflow signal '{definition.name}' input is invalid: {repr error}")⟩
 
 def waitCancellation :
     StatefulWorkflow Shared Activation.WorkflowCancellation :=
