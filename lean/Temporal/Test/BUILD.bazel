@@ -463,6 +463,7 @@ lean_test(
         "replay_corpus/sdk-core-e3f54276-timer.history.pb.hex",
         "replay_corpus/temporal-sdk-go-a8750ab-activity.history.pb.hex",
         "replay_corpus/temporal-sdk-go-a8750ab-child.history.pb.hex",
+        "replay_corpus/temporal-sdk-go-a8750ab-signal.history.pb.hex",
         "replay_corpus/temporal-sdk-go-a8750ab-timer.history.pb.hex",
         "replay_corpus/temporal-sdk-lean-df3508b-timer.history.pb.hex",
     ],

@@ -6,8 +6,8 @@ import Temporal.Workflow.API
 /-!
 # Persisted History replay conformance
 
-This test replays provenance-labelled binary Histories: one persisted upstream
-fixture and one same-build live capture. Both remain encoded as canonical
+This test replays provenance-labelled binary Histories from an upstream corpus,
+this SDK, and another official SDK. Every fixture remains encoded as canonical
 `temporal.api.history.v1.History` protobuf bytes; no Temporal schema or History
 event is reproduced in Lean source.
 -/
@@ -101,6 +101,7 @@ private structure FixtureDigests where
   goSdk : String
   goActivity : String
   goChild : String
+  goSignal : String
 
 private def fixtureById?
     (fixtures : Array Temporal.Json.Value) (id : String) :
@@ -113,8 +114,8 @@ private def testManifest : IO FixtureDigests := do
     "saved replay manifest format version changed"
   let some fixtures := arrayField? manifest "fixtures"
     | fail "saved replay manifest has no fixtures array"
-  expect (fixtures.size == 5)
-    "saved replay manifest must describe exactly five checked-in fixtures"
+  expect (fixtures.size == 6)
+    "saved replay manifest must describe exactly six checked-in fixtures"
   let some upstream := fixtureById? fixtures "sdk-core-e3f54276-timer"
     | fail "saved upstream replay fixture is missing"
   let some sameBuild :=
@@ -127,6 +128,8 @@ private def testManifest : IO FixtureDigests := do
     | fail "saved Go SDK Activity replay fixture is missing"
   let some goChild := fixtureById? fixtures "temporal-sdk-go-a8750ab-child"
     | fail "saved Go SDK Child replay fixture is missing"
+  let some goSignal := fixtureById? fixtures "temporal-sdk-go-a8750ab-signal"
+    | fail "saved Go SDK Signal replay fixture is missing"
   let some upstreamDigest := stringField? upstream "sourceBinarySha256"
     | fail "saved upstream replay fixture SHA-256 is missing"
   let some sameBuildDigest := stringField? sameBuild "sourceBinarySha256"
@@ -137,6 +140,8 @@ private def testManifest : IO FixtureDigests := do
     | fail "saved Go SDK Activity replay fixture SHA-256 is missing"
   let some goChildDigest := stringField? goChild "sourceBinarySha256"
     | fail "saved Go SDK Child replay fixture SHA-256 is missing"
+  let some goSignalDigest := stringField? goSignal "sourceBinarySha256"
+    | fail "saved Go SDK Signal replay fixture SHA-256 is missing"
   expect (stringField? upstream "file" ==
         some "sdk-core-e3f54276-timer.history.pb.hex" &&
       stringField? upstream "wireType" ==
@@ -356,12 +361,56 @@ private def testManifest : IO FixtureDigests := do
       stringArrayField? goChildExpected "matchedCommandKinds" ==
         some #["startChildWorkflow", "completeWorkflow"])
     "saved Go SDK Child replay expectations changed"
+  expect (stringField? goSignal "file" ==
+        some "temporal-sdk-go-a8750ab-signal.history.pb.hex" &&
+      stringField? goSignal "wireType" ==
+        some "temporal.api.history.v1.History" &&
+      integerField? goSignal "decodedBytes" == some 1339 &&
+      goSignalDigest ==
+        "74468864a37b92514c273a46331c474e16df20d202dc1e524caa2b3385811807")
+    "saved Go SDK Signal fixture identity or integrity metadata changed"
+  let some goSignalSource := objectField? goSignal "source"
+    | fail "saved Go SDK Signal producer provenance is missing"
+  expect (stringField? goSignalSource "project" == some "temporalio/sdk-go" &&
+      stringField? goSignalSource "commit" ==
+        some "a8750ab4caa9470a1f74f05956deebc7eda5e916" &&
+      stringField? goSignalSource "sdkVersionRecordedInHistory" == some "1.47.0")
+    "saved Go SDK Signal producer provenance changed"
+  let some goSignalCapture := objectField? goSignal "capture"
+    | fail "saved Go SDK Signal server provenance is missing"
+  expect (stringField? goSignalCapture "kind" ==
+        some "live-cross-sdk-execute-save-replay" &&
+      stringField? goSignalCapture "serverVersion" == some "1.31.1" &&
+      stringField? goSignalCapture "clusterId" ==
+        some "e3e722b3-2b2a-4662-a4a8-df06008a178c" &&
+      stringField? goSignalCapture "persistence" == some "PostgreSQL" &&
+      stringField? goSignalCapture "visibility" == some "PostgreSQL" &&
+      integerField? goSignalCapture "historyPageCount" == some 1)
+    "saved Go SDK Signal server provenance changed"
+  let some goSignalEnvelope := objectField? goSignal "replayEnvelope"
+    | fail "saved Go SDK Signal replay envelope is missing"
+  expect (stringField? goSignalEnvelope "namespace" == some "default" &&
+      stringField? goSignalEnvelope "workflowId" ==
+        some "temporal-sdk-lean-conformance-go-signal-a8750ab-20260811" &&
+      stringField? goSignalEnvelope "runId" ==
+        some "019ff0cd-7317-7572-8fcb-22c67d77de65")
+    "saved Go SDK Signal replay envelope changed"
+  let some goSignalExpected := objectField? goSignal "expected"
+    | fail "saved Go SDK Signal expectations are missing"
+  expect (integerField? goSignalExpected "activationCount" == some 2 &&
+      integerField? goSignalExpected "terminalEventId" == some 10 &&
+      integerArrayField? goSignalExpected "matchedCommandEventIds" ==
+        some #[5, 10] &&
+      stringArrayField? goSignalExpected "matchedCommandKinds" ==
+        some #["signalExternalWorkflow", "completeWorkflow"])
+    "saved Go SDK Signal replay expectations changed"
   pure {
     upstream := upstreamDigest
     sameBuild := sameBuildDigest
     goSdk := goSdkDigest
     goActivity := goActivityDigest
     goChild := goChildDigest
+    goSignal := goSignalDigest
   }
 
 private def lowercaseHexNibble? (character : Char) : Option UInt8 :=
@@ -462,6 +511,24 @@ private def goChildRegistration : Registered Unit Unit := {
     | .error _ => Workflow.failMessage "Go Child failed to start"
 }
 
+private def goSignalRegistration : Registered Unit Unit := {
+  inputCodec := unitCodec
+  resultCodec := unitCodec
+  workflow := fun _ => do
+    let handle ← External.signal {
+      «namespace» := "default"
+      execution := some {
+        workflow_id :=
+          "temporal-sdk-lean-conformance-go-signal-target-a8750ab-20260811"
+      }
+      signal_name := "lean-conformance-signal"
+      control := "5"
+    }
+    match ← External.awaitSignal handle with
+    | .succeeded => pure ()
+    | _ => Workflow.failMessage "Go external Signal failed"
+}
+
 private def upstreamExecution : Activation.WorkflowExecution := {
   workflow_id := "timer_workflow_NqA7v+rB"
   run_id := "8212ae33-7a76-4bb1-8496-5e0515d2ce1a"
@@ -508,6 +575,15 @@ private def goChildExecution : Activation.WorkflowExecution := {
 
 private def goChildWorkflowType : Engine.WireWorkflowType := {
   name := "LeanConformanceGoChildParentA8750ab"
+}
+
+private def goSignalExecution : Activation.WorkflowExecution := {
+  workflow_id := "temporal-sdk-lean-conformance-go-signal-a8750ab-20260811"
+  run_id := "019ff0cd-7317-7572-8fcb-22c67d77de65"
+}
+
+private def goSignalWorkflowType : Engine.WireWorkflowType := {
+  name := "LeanConformanceGoSignalSenderA8750ab"
 }
 
 private def loadHistoryBytes
@@ -702,6 +778,55 @@ private def testGoChildHistoryProvenance (encoded : ByteArray) : IO Unit := do
         SdkMetadata.temporalGoMemoUserDataConverter)
     "Go SDK Child History omitted producer SDK metadata"
 
+private def testGoSignalHistoryProvenance (encoded : ByteArray) : IO Unit := do
+  let history ← match _root_.temporal.api.history.v1.History.decode encoded with
+    | .ok history => pure history
+    | .error error => fail s!"Go SDK Signal History did not decode: {repr error}"
+  expect (history.events.size == 10)
+    "Go SDK Signal History event count changed"
+  let some first := history.events[0]?
+    | fail "Go SDK Signal History omitted its start event"
+  let some (.workflow_execution_started_event_attributes started) :=
+      first.attributes
+    | fail "Go SDK Signal History start attributes changed"
+  expect (started.workflow_id == goSignalExecution.workflow_id &&
+      started.original_execution_run_id == goSignalExecution.run_id &&
+      started.first_execution_run_id == goSignalExecution.run_id &&
+      started.workflow_type.map (·.name) == some goSignalWorkflowType.name)
+    "Go SDK Signal sender execution identity changed"
+  let some initiated := history.events[4]?
+    | fail "Go SDK Signal History omitted Signal initiation"
+  let some (.signal_external_workflow_execution_initiated_event_attributes
+      signal) := initiated.attributes
+    | fail "Go SDK Signal initiation attributes changed"
+  expect (signal.workflow_execution.any fun execution =>
+      execution.workflow_id ==
+        "temporal-sdk-lean-conformance-go-signal-target-a8750ab-20260811" &&
+      execution.run_id.isEmpty && signal.signal_name ==
+        "lean-conformance-signal" && signal.control == "5")
+    "Go SDK Signal target, name, or command control changed"
+  let some acknowledged := history.events[5]?
+    | fail "Go SDK Signal History omitted Signal acknowledgment"
+  let some (.external_workflow_execution_signaled_event_attributes ack) :=
+      acknowledged.attributes
+    | fail "Go SDK Signal acknowledgment attributes changed"
+  expect (ack.initiated_event_id == 5 && ack.control == "5" &&
+      ack.workflow_execution.any fun execution =>
+        execution.workflow_id ==
+          "temporal-sdk-lean-conformance-go-signal-target-a8750ab-20260811" &&
+        execution.run_id.isEmpty)
+    "Go SDK Signal acknowledgment identity changed"
+  let some completion := history.events[3]?
+    | fail "Go SDK Signal History omitted Workflow Task completion"
+  let some (.workflow_task_completed_event_attributes completed) :=
+      completion.attributes
+    | fail "Go SDK Signal Workflow Task completion attributes changed"
+  expect (completed.sdk_metadata.any fun metadata =>
+      metadata.sdk_name == "temporal-go" && metadata.sdk_version == "1.47.0" &&
+      metadata.lang_used_flags.contains
+        SdkMetadata.temporalGoProtocolMessageCommand)
+    "Go SDK Signal History omitted producer SDK metadata"
+
 private def testPersistedTimerReplay
     (label temporalNamespace timerId : String)
     (execution : Activation.WorkflowExecution)
@@ -811,6 +936,44 @@ private def testChangedChildWorkflowNondeterminism
       fail s!"changed Go SDK Child nondeterminism error changed: {repr error}"
   | .ok _ => fail "a changed Timer Workflow replayed against Go SDK Child History"
 
+private def testPersistedGoSignalReplay (encoded : ByteArray) : IO Unit := do
+  let result ← match goSignalRegistration.replayClosedProto "default"
+      goSignalExecution goSignalWorkflowType encoded {
+        maxMessageBytes := 4096
+        maxRecursionDepth := 64
+      } with
+    | .ok result => pure result
+    | .error error =>
+        fail s!"persisted Go SDK Signal History failed replay: {repr error}"
+  expect (result.activationCount == 2 && result.terminalEventId == 10 &&
+      result.finalState.terminalSelected &&
+      result.finalStore.externalSignals.size == 1 &&
+      result.finalStore.pendingJobs.isEmpty &&
+      Machine.Store.commandPlanSize result.finalStore == 0)
+    "persisted Go SDK Signal History did not settle the engine"
+  match result.finalStore.terminal with
+  | .closed close =>
+      expect (close.family == .completed && close.eventId == 10)
+        "persisted Go SDK Signal terminal machine result changed"
+  | _ => fail "persisted Go SDK Signal did not close the terminal machine"
+  expect (result.matchedCommands.map (·.eventId) == #[5, 10] &&
+      result.matchedCommands.map (·.kind) ==
+        #[.signalExternalWorkflow, .completeWorkflow])
+    "persisted Go SDK Signal command matches changed"
+
+private def testChangedSignalWorkflowNondeterminism
+    (encoded : ByteArray) : IO Unit := do
+  match (timerRegistration "changed-timer").replayClosedProto "default"
+      goSignalExecution goSignalWorkflowType encoded {
+        maxMessageBytes := 4096
+        maxRecursionDepth := 64
+      } with
+  | .error (.replay (.commandReplay (.commandKindMismatch
+      5 0 .startTimer .signalExternalWorkflow))) => pure ()
+  | .error error =>
+      fail s!"changed Go SDK Signal nondeterminism error changed: {repr error}"
+  | .ok _ => fail "a changed Timer Workflow replayed against Go SDK Signal History"
+
 private def testChangedWorkflowNondeterminism
     (label temporalNamespace : String)
     (execution : Activation.WorkflowExecution)
@@ -861,6 +1024,11 @@ def runTests : IO Unit := do
   testGoChildHistoryProvenance goChild
   testPersistedGoChildReplay goChild
   testChangedChildWorkflowNondeterminism goChild
+  let goSignal ← loadHistoryBytes
+    "temporal-sdk-go-a8750ab-signal.history.pb.hex" 1339 digests.goSignal
+  testGoSignalHistoryProvenance goSignal
+  testPersistedGoSignalReplay goSignal
+  testChangedSignalWorkflowNondeterminism goSignal
   IO.println "Temporal persisted History replay conformance tests passed"
 
 end Temporal.Test.SavedHistoryReplay

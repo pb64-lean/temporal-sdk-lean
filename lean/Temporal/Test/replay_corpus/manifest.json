@@ -309,6 +309,70 @@
         "compatibility with other Temporal server versions",
         "a broad replay corpus or cross-version release matrix"
       ]
+    },
+    {
+      "id": "temporal-sdk-go-a8750ab-signal",
+      "file": "temporal-sdk-go-a8750ab-signal.history.pb.hex",
+      "wireType": "temporal.api.history.v1.History",
+      "encoding": "lowercase-hex-of-protobuf-binary",
+      "decodedBytes": 1339,
+      "sourceBinarySha256": "74468864a37b92514c273a46331c474e16df20d202dc1e524caa2b3385811807",
+      "transformation": "Lossless lowercase hexadecimal of deterministic canonical protobuf binary; decoding removes ASCII whitespace only.",
+      "source": {
+        "project": "temporalio/sdk-go",
+        "repositoryUrl": "https://github.com/temporalio/sdk-go",
+        "commit": "a8750ab4caa9470a1f74f05956deebc7eda5e916",
+        "sdkName": "temporal-go",
+        "sdkVersionRecordedInHistory": "1.47.0",
+        "apiDependency": "go.temporal.io/api v1.63.4",
+        "goVersion": "1.26.5"
+      },
+      "capture": {
+        "kind": "live-cross-sdk-execute-save-replay",
+        "capturedAt": "2026-08-11T08:30:24-04:00",
+        "producerSdk": "temporal-go 1.47.0 at a8750ab4caa9470a1f74f05956deebc7eda5e916",
+        "serverVersion": "1.31.1",
+        "clusterId": "e3e722b3-2b2a-4662-a4a8-df06008a178c",
+        "persistence": "PostgreSQL",
+        "visibility": "PostgreSQL",
+        "historyPageCount": 1,
+        "cleanup": "The exact completed sender and target executions were deleted after successful sender History encoding and hashing.",
+        "method": "A disposable Go SDK Worker started a target Workflow and a sender Workflow on the local default namespace. The sender awaited SignalExternalWorkflow acknowledgment, every sender event was fetched through GetWorkflowHistory, temporal.api.history.v1.History was deterministically encoded and hashed, and both exact runs were deleted."
+      },
+      "workflow": {
+        "type": "LeanConformanceGoSignalSenderA8750ab",
+        "taskQueue": "temporal-sdk-lean-conformance",
+        "workerIdentity": "2989638@bill-nixos-beta@",
+        "signalName": "lean-conformance-signal",
+        "targetWorkflowId": "temporal-sdk-lean-conformance-go-signal-target-a8750ab-20260811",
+        "targetRunId": "019ff0cd-7313-7167-9dfa-3515a63798c9",
+        "targetWorkflowType": "LeanConformanceGoSignalTargetA8750ab",
+        "semantics": "send one external Signal, await its server acknowledgment, then complete"
+      },
+      "replayEnvelope": {
+        "namespace": "default",
+        "workflowId": "temporal-sdk-lean-conformance-go-signal-a8750ab-20260811",
+        "runId": "019ff0cd-7317-7572-8fcb-22c67d77de65",
+        "identitySource": "The exact sender execution came from the Go SDK ExecuteWorkflow result; the Signal initiation and acknowledgment independently retain the target identity and initiation Event ID."
+      },
+      "expected": {
+        "activationCount": 2,
+        "terminalEventId": 10,
+        "matchedCommandEventIds": [5, 10],
+        "matchedCommandKinds": ["signalExternalWorkflow", "completeWorkflow"]
+      },
+      "evidence": [
+        "full deterministic Engine replay of a live external Signal history produced by the Go SDK",
+        "external Signal initiation with the Go SDK command-sequence control, acknowledgment, and terminal-command interoperability with temporal-go 1.47.0",
+        "compatibility with Temporal server 1.31.1 using PostgreSQL persistence and visibility",
+        "changed Lean Workflow code is rejected as nondeterministic against the Go-produced external Signal history"
+      ],
+      "notEvidence": [
+        "backward compatibility with a released temporal-sdk-lean version",
+        "interoperability for command families other than Timer, Activity, Child Workflow, external Signal, and Workflow completion",
+        "compatibility with other Temporal server versions",
+        "a broad replay corpus or cross-version release matrix"
+      ]
     }
   ]
 }
