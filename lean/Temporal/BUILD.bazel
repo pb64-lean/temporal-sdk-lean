@@ -88,6 +88,7 @@ lean_library(
     name = "payload_codec",
     srcs = ["PayloadCodec.lean"],
     deps = [
+        ":external_storage",
         ":identifiers",
         ":payloads",
     ],

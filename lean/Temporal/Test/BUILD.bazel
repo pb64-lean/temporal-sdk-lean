@@ -7,7 +7,7 @@ package(default_visibility = ["//visibility:public"])
 lean_test(
     name = "external_storage_test",
     srcs = ["ExternalStorage.lean"],
-    deps = ["//lean/Temporal:external_storage"],
+    deps = ["//lean/Temporal:payload_codec"],
     strip_module_prefix = "lean",
 )
 

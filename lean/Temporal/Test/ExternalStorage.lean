@@ -1,4 +1,4 @@
-import Temporal.ExternalStorage
+import Temporal.PayloadCodec
 
 namespace Temporal.Test.ExternalStorage
 
@@ -97,6 +97,27 @@ def run : IO Unit := do
     | .error error => fail s!"external retrieval failed: {repr error}"
   expect (samePayloads restored.payloads originals.payloads)
     "external storage did not restore exact Payload order and content"
+  let stringCodec : Temporal.Payloads.Codec String := {
+    encode := fun value => { payloads := #[Temporal.Payloads.stringPayload value] }
+    decode := fun payloads => Temporal.Payloads.stringAt payloads.payloads 0 "value"
+  }
+  let converter : Temporal.PayloadCodec.StoredDataConverter String := {
+    dataConverter := .ofCodec stringCodec
+    externalStorage := config
+  }
+  let converted ← match ← converter.encode {
+      temporalNamespace := "default"
+      workflowId := "workflow-1"
+    } "stored-value" with
+    | .ok converted => pure converted
+    | .error error => fail s!"stored converter encode failed: {repr error}"
+  expect (converted.payloads.size == 1 &&
+      converted.payloads.all Temporal.ExternalStorage.isReference)
+    "stored converter bypassed external storage after payload conversion"
+  match ← converter.decode converted with
+  | .ok "stored-value" => pure ()
+  | .ok value => fail s!"stored converter returned {value}"
+  | .error error => fail s!"stored converter decode failed: {repr error}"
   match Temporal.ExternalStorage.Config.create #[driver, { driver with
       name := "acme:memory-2" }] with
   | .error .selectorRequired => pure ()

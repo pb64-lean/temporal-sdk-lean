@@ -1,4 +1,5 @@
 import Temporal.Identifiers
+import Temporal.ExternalStorage
 import Temporal.Payloads
 
 /-!
@@ -39,6 +40,7 @@ inductive Error where
       (direction : Direction) (stage : String) (limit actual : Nat)
   | invalidPayload (direction : Direction) (stage : String) (index : Nat)
   | payloadConversion (error : Temporal.Payloads.Error)
+  | externalStorage (error : Temporal.ExternalStorage.Error)
 deriving BEq, Repr
 
 /-- One named, cardinality-preserving or cardinality-changing codec stage. -/
@@ -153,5 +155,41 @@ def decode
     |>.mapError Error.payloadConversion
 
 end DataConverter
+
+/--
+An application converter with asynchronous external claim-check storage.
+Conversion remains ordered: encode converts and codecs before storage, while
+decode retrieves before reversing codecs and converting the application value.
+-/
+structure StoredDataConverter (α : Type) where
+  dataConverter : DataConverter α
+  externalStorage : Temporal.ExternalStorage.Config
+
+namespace StoredDataConverter
+
+def encode
+    (converter : StoredDataConverter α)
+    (context : Temporal.ExternalStorage.StoreContext) (value : α) :
+    IO (Except Error Payloads) := do
+  let encoded ← match converter.dataConverter.encode value with
+    | .ok encoded => pure encoded
+    | .error error => return .error error
+  match ← Temporal.ExternalStorage.store converter.externalStorage context encoded with
+  | .ok stored => pure (.ok stored)
+  | .error error => pure (.error (.externalStorage error))
+
+def decode
+    (converter : StoredDataConverter α) (payloads : Payloads) :
+    IO (Except Error α) := do
+  let restored ← match ←
+      Temporal.ExternalStorage.retrieve converter.externalStorage payloads with
+    | .ok restored => pure restored
+    | .error error => return .error (.externalStorage error)
+  pure (converter.dataConverter.decode restored)
+
+def driverTypes (converter : StoredDataConverter α) : Array String :=
+  converter.externalStorage.driverTypes
+
+end StoredDataConverter
 
 end Temporal.PayloadCodec
