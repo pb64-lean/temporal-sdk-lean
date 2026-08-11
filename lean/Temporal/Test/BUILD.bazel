@@ -26,6 +26,13 @@ lean_test(
 )
 
 lean_test(
+    name = "payload_codec_test",
+    srcs = ["PayloadCodec.lean"],
+    deps = ["//lean/Temporal:payload_codec"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "context_propagation_test",
     srcs = ["ContextPropagation.lean"],
     deps = [

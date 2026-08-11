@@ -92,6 +92,15 @@ timeout, Retry Policy, Memo, Search Attribute, versioning, and Priority
 validation/defaulting as ordinary typed Starts. Matching-time calculation and
 canonical visibility counts round out the Schedule read surface.
 
+`PayloadCodec.Chain` provides the raw envelope layer required by compression,
+encryption, and external codec implementations. Encoding applies named stages
+in declaration order and decoding reverses them; stages may change payload
+cardinality and report failures with direction and stage provenance. Every
+input and stage output is bounded by configurable payload-count, individual
+protobuf-wire-size, and aggregate-wire-size limits. `PayloadCodec.DataConverter`
+lifts an existing typed `Payloads.Codec` into this fallible pipeline without
+changing identity behavior when the chain is empty.
+
 The Activity Worker owns configurable bounded polling, concurrency
 backpressure, user-driven heartbeat aggregation, cancellation settlement,
 registration and dispatch, graceful shutdown, and reconnect supervision. The

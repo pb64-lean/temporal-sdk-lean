@@ -55,6 +55,16 @@ lean_library(
 )
 
 lean_library(
+    name = "payload_codec",
+    srcs = ["PayloadCodec.lean"],
+    deps = [
+        ":identifiers",
+        ":payloads",
+    ],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "activity",
     srcs = ["Activity.lean"],
     deps = [":payloads"],
