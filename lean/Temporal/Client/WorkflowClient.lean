@@ -4,7 +4,7 @@ import Temporal.Proto.Wire
 import Temporal.Proto.WorkerWire
 import Temporal.ExternalStorage
 import Temporal.ProtoPayloadVisitor
-import Temporal.Transport.Channel
+import Grpc.ManagedChannel
 import Std.Async
 
 /-!
@@ -373,7 +373,7 @@ abbrev Payloads := _root_.temporal.api.common.v1.Payloads
 abbrev WireFailure := _root_.temporal.api.failure.v1.Failure
 
 inductive Error where
-  | transport (error : Temporal.Transport.CallError)
+  | transport (error : Grpc.CallError)
   | interceptor (detail : String)
   | invalidStartResponse
   | invalidSignalWithStartResponse
@@ -708,10 +708,10 @@ structure TrustedUnaryInvoker where
       Grpc.MethodName →
       (Request → Except EncodeError ByteArray) →
       (ByteArray → Except DecodeError Response) →
-      Option Temporal.Transport.RpcDeadline →
-      Option Temporal.Cancellation →
+      Option Grpc.RpcDeadline →
+      Option Grpc.Cancellation →
       Request →
-      IO (Except Temporal.Transport.CallError Response)
+      IO (Except Grpc.CallError Response)
 
 /--
 Higher-rank owner for one exact transport generation. Production keeps both
@@ -723,7 +723,7 @@ structure TrustedGenerationInvoker where
   withGeneration :
     {Result : Type} →
       (TrustedUnaryInvoker → IO Result) →
-      IO (Except Temporal.Transport.CallError Result)
+      IO (Except Grpc.CallError Result)
 
 structure Client where
   private mk ::
@@ -857,7 +857,7 @@ end RpcRetryPolicy
 
 private def productionRetrySleep
     (milliseconds : Nat)
-    (cancellation : Option Temporal.Cancellation) : IO Bool := do
+    (cancellation : Option Grpc.Cancellation) : IO Bool := do
   match cancellation with
   | none =>
       IO.sleep (UInt32.ofNat milliseconds)
@@ -883,7 +883,7 @@ private def productionRetryJitter (baseMilliseconds : Nat) : IO Nat := do
 /-- Replaceable host effects for deterministic retry tests. -/
 structure RpcRetryEffects where
   nowMilliseconds : IO Nat := IO.monoMsNow
-  sleepMilliseconds : Nat → Option Temporal.Cancellation → IO Bool :=
+  sleepMilliseconds : Nat → Option Grpc.Cancellation → IO Bool :=
     productionRetrySleep
   jitterMilliseconds : Nat → IO Nat := productionRetryJitter
 
@@ -979,7 +979,7 @@ private def requestHasStableDeduplicationKey
   else
     false
 
-private def retryableRpcFailure : Temporal.Transport.CallError → Bool
+private def retryableRpcFailure : Grpc.CallError → Bool
   | .rpc status _ =>
       status.code == .aborted ||
         status.code == .resourceExhausted ||
@@ -989,14 +989,14 @@ private def retryableRpcFailure : Temporal.Transport.CallError → Bool
   | _ => false
 
 private def cancellationRequested
-    (cancellation : Option Temporal.Cancellation) : IO Bool :=
+    (cancellation : Option Grpc.Cancellation) : IO Bool :=
   match cancellation with
   | none => pure false
   | some cancellation => cancellation.isCancelled
 
 private def remainingRpcDeadline?
     (absoluteDeadlineMilliseconds nowMilliseconds : Nat) :
-    Option Temporal.Transport.RpcDeadline :=
+    Option Grpc.RpcDeadline :=
   if absoluteDeadlineMilliseconds <= nowMilliseconds then
     none
   else
@@ -1004,12 +1004,12 @@ private def remainingRpcDeadline?
     -- `RpcDeadline` is whole-second granularity. Rounding down may leave a
     -- sub-second tail unused, but never lets an attempt's local timer extend
     -- past the logical call's absolute budget.
-    Temporal.Transport.RpcDeadline.ofSeconds? (remaining / 1000)
+    Grpc.RpcDeadline.ofSeconds? (remaining / 1000)
 
 private def retryingInvoker
     (inner : TrustedUnaryInvoker)
     (policy : RpcRetryPolicy)
-    (defaultDeadline : Temporal.Transport.RpcDeadline)
+    (defaultDeadline : Grpc.RpcDeadline)
     (effects : RpcRetryEffects) : TrustedUnaryInvoker := {
   invoke := fun method encode decode deadline cancellation request => do
     let disposition := rpcRetryDisposition method
@@ -1035,7 +1035,7 @@ private def retryingInvoker
         startedAt + effectiveDeadline.seconds * 1000
       let rec run
           (remainingAttempts backoffMilliseconds attemptStartedAt : Nat) :
-          IO (Except Temporal.Transport.CallError ByteArray) := do
+          IO (Except Grpc.CallError ByteArray) := do
         match remainingAttempts with
         | 0 => pure (.error .callActionFailed)
         | remainingAttempts + 1 =>
@@ -1096,7 +1096,7 @@ stored once and the resulting frozen reference bytes are replayed physically.
 def withRpcRetryPolicyUsing
     (client : Client)
     (policy : RpcRetryPolicy := .default)
-    (defaultDeadline : Temporal.Transport.RpcDeadline := .default)
+    (defaultDeadline : Grpc.RpcDeadline := .default)
     (effects : RpcRetryEffects := {}) : Client :=
   .mk (retryingInvoker client.invoker policy defaultDeadline effects)
     client.generationInvoker
@@ -1105,7 +1105,7 @@ def withRpcRetryPolicyUsing
 def withRpcRetryPolicy
     (client : Client)
     (policy : RpcRetryPolicy := .default)
-    (defaultDeadline : Temporal.Transport.RpcDeadline := .default) : Client :=
+    (defaultDeadline : Grpc.RpcDeadline := .default) : Client :=
   client.withRpcRetryPolicyUsing policy defaultDeadline {}
 
 private def externalStorageSchema :
@@ -1119,7 +1119,7 @@ private def visitExternalPayloadBytes
     (storage : Temporal.ExternalStorage.Config)
     (context : Temporal.ExternalStorage.StoreContext)
     (store : Bool) (rootMessage : String) (bytes : ByteArray) :
-    IO (Except Temporal.Transport.CallError ByteArray) := do
+    IO (Except Grpc.CallError ByteArray) := do
   let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
     if store then
       match ← Temporal.ExternalStorage.store storage context payloads with
@@ -1342,33 +1342,33 @@ def withExternalStorage
             action (decorate invoker)
       })
 
-def ofSharedChannel
+def ofManagedChannel
     (channel :
-      Temporal.Transport.SharedChannel
+      Grpc.ManagedChannel
         Grpc.Client.Connection) : Client :=
   .mk
     {
       invoke := fun method encode decode deadline cancellation request =>
         match deadline, cancellation with
         | none, none =>
-            Temporal.Transport.SharedChannel.unary
+            Grpc.ManagedChannel.unary
               channel method encode decode request
         | some deadline, none =>
-            Temporal.Transport.SharedChannel.unaryWithDeadline
+            Grpc.ManagedChannel.unaryWithDeadline
               channel deadline method encode decode request
         | none, some cancellation =>
-            Temporal.Transport.SharedChannel.unaryWithCancellation
+            Grpc.ManagedChannel.unaryWithCancellation
               channel cancellation method encode decode request
         | some deadline, some cancellation =>
-            Temporal.Transport.SharedChannel.unaryWithDeadlineAndCancellation
+            Grpc.ManagedChannel.unaryWithDeadlineAndCancellation
               channel deadline cancellation method encode decode request
     }
     {
       withGeneration := fun action =>
-        Temporal.Transport.SharedChannel.withGeneration channel fun generation => do
+        Grpc.ManagedChannel.withGeneration channel fun generation => do
           let pinned : TrustedUnaryInvoker := {
             invoke := fun method encode decode deadline cancellation request =>
-              Temporal.Transport.SharedChannel.Generation.invoke
+              Grpc.ManagedChannel.Generation.invoke
                 generation method encode decode deadline cancellation request
           }
           pure (.ok (← action pinned))
@@ -1386,7 +1386,7 @@ def ofTrustedInvoker (invoker : TrustedUnaryInvoker) : Client :=
 def withGeneration
     (client : Client)
     (action : Client → IO Result) :
-    IO (Except Temporal.Transport.CallError Result) :=
+    IO (Except Grpc.CallError Result) :=
   client.generationInvoker.withGeneration fun invoker =>
     action (.mk invoker {
       -- A nested scope is already pinned and therefore must not reacquire or
@@ -1402,8 +1402,8 @@ private def invoke
     (method : Grpc.MethodName)
     (encode : Request → Except EncodeError ByteArray)
     (decode : ByteArray → Except DecodeError Response)
-    (deadline : Option Temporal.Transport.RpcDeadline)
-    (cancellation : Option Temporal.Cancellation)
+    (deadline : Option Grpc.RpcDeadline)
+    (cancellation : Option Grpc.Cancellation)
     (request : Request) :
     IO (Except Error Response) := do
   pure ((← client.invoker.invoke method encode decode deadline cancellation request)
@@ -1434,7 +1434,7 @@ private def startOutcomeOf
 
 private def startUsing
     (client : Client)
-    (cancellation : Option Temporal.Cancellation)
+    (cancellation : Option Grpc.Cancellation)
     (request : StartRequest) :
     IO (Except Error StartOutcome) := do
   let response ← match ← invoke client
@@ -1464,7 +1464,7 @@ not evidence that Temporal did not commit the immutable Start request.
 -/
 def startWithCancellation
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : StartRequest) :
     IO (Except Error StartOutcome) :=
   startUsing client (some cancellation) request
@@ -1499,7 +1499,7 @@ def namespaceIdentity
     pure (.ok info.id)
 
 def registerNamespace
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : RegisterNamespaceRequest) : IO (Except Error Unit) := do
   if request.«namespace».isEmpty then return .error .invalidNamespaceRequest
   match ← invoke client Temporal.Proto.registerNamespaceMethod
@@ -1510,7 +1510,7 @@ def registerNamespace
   | .error error => pure (.error error)
 
 def describeNamespace
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DescribeNamespaceRequest) : IO (Except Error DescribeNamespaceResponse) := do
   if request.«namespace».isEmpty == request.id.isEmpty then
     return .error .invalidNamespaceRequest
@@ -1520,7 +1520,7 @@ def describeNamespace
     none (some cancellation) request
 
 def listNamespaces
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ListNamespacesRequest) : IO (Except Error ListNamespacesResponse) := do
   if request.page_size < 0 then return .error .invalidNamespaceRequest
   invoke client Temporal.Proto.listNamespacesMethod
@@ -1529,7 +1529,7 @@ def listNamespaces
     none (some cancellation) request
 
 def updateNamespace
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : UpdateNamespaceRequest) : IO (Except Error UpdateNamespaceResponse) := do
   if request.«namespace».isEmpty then return .error .invalidNamespaceRequest
   invoke client Temporal.Proto.updateNamespaceMethod
@@ -1538,7 +1538,7 @@ def updateNamespace
     none (some cancellation) request
 
 def deprecateNamespace
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DeprecateNamespaceRequest) : IO (Except Error Unit) := do
   if request.«namespace».isEmpty then return .error .invalidNamespaceRequest
   match ← invoke client Temporal.Proto.deprecateNamespaceMethod
@@ -1549,7 +1549,7 @@ def deprecateNamespace
   | .error error => pure (.error error)
 
 def getClusterInfo
-    (client : Client) (cancellation : Temporal.Cancellation) :
+    (client : Client) (cancellation : Grpc.Cancellation) :
     IO (Except Error GetClusterInfoResponse) :=
   invoke client Temporal.Proto.getClusterInfoMethod
     _root_.temporal.api.workflowservice.v1.GetClusterInfoRequest.encode
@@ -1557,7 +1557,7 @@ def getClusterInfo
     none (some cancellation) {}
 
 def getSystemInfo
-    (client : Client) (cancellation : Temporal.Cancellation) :
+    (client : Client) (cancellation : Grpc.Cancellation) :
     IO (Except Error GetSystemInfoResponse) :=
   invoke client Temporal.Proto.getSystemInfoMethod
     _root_.temporal.api.workflowservice.v1.GetSystemInfoRequest.encode
@@ -1565,7 +1565,7 @@ def getSystemInfo
     none (some cancellation) {}
 
 def getSearchAttributes
-    (client : Client) (cancellation : Temporal.Cancellation) :
+    (client : Client) (cancellation : Grpc.Cancellation) :
     IO (Except Error GetSearchAttributesResponse) :=
   invoke client Temporal.Proto.getSearchAttributesMethod
     _root_.temporal.api.workflowservice.v1.GetSearchAttributesRequest.encode
@@ -1573,7 +1573,7 @@ def getSearchAttributes
     none (some cancellation) {}
 
 def pollWorkflowExecutionTimeSkipping
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : PollWorkflowExecutionTimeSkippingRequest) :
     IO (Except Error PollWorkflowExecutionTimeSkippingResponse) := do
   let some execution := request.workflow_execution
@@ -1747,7 +1747,7 @@ def updateOptions
     none none request
 
 def startActivityExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : StartActivityExecutionRequest) :
     IO (Except Error StartActivityExecutionResponse) := do
   if request.«namespace».isEmpty || request.identity.isEmpty ||
@@ -1767,7 +1767,7 @@ def startActivityExecution
     pure (.ok response)
 
 def describeActivityExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DescribeActivityExecutionRequest) :
     IO (Except Error DescribeActivityExecutionResponse) := do
   if request.«namespace».isEmpty || request.activity_id.isEmpty ||
@@ -1785,7 +1785,7 @@ def describeActivityExecution
     pure (.ok response)
 
 def pollActivityExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : PollActivityExecutionRequest) :
     IO (Except Error PollActivityExecutionResponse) := do
   if request.«namespace».isEmpty || request.activity_id.isEmpty then
@@ -1802,7 +1802,7 @@ def pollActivityExecution
     pure (.ok response)
 
 def listActivityExecutions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ListActivityExecutionsRequest) :
     IO (Except Error ListActivityExecutionsResponse) := do
   if request.«namespace».isEmpty || request.page_size < 0 then
@@ -1813,7 +1813,7 @@ def listActivityExecutions
     none (some cancellation) request
 
 def countActivityExecutions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CountActivityExecutionsRequest) :
     IO (Except Error CountActivityExecutionsResponse) := do
   if request.«namespace».isEmpty then return .error .invalidActivityRequest
@@ -1823,7 +1823,7 @@ def countActivityExecutions
     none (some cancellation) request
 
 def requestCancelActivityExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : RequestCancelActivityExecutionRequest) : IO (Except Error Unit) := do
   if request.«namespace».isEmpty || request.activity_id.isEmpty ||
       request.identity.isEmpty || request.request_id.isEmpty then
@@ -1836,7 +1836,7 @@ def requestCancelActivityExecution
   | .error error => pure (.error error)
 
 def terminateActivityExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : TerminateActivityExecutionRequest) : IO (Except Error Unit) := do
   if request.«namespace».isEmpty || request.activity_id.isEmpty ||
       request.identity.isEmpty || request.request_id.isEmpty then
@@ -1849,7 +1849,7 @@ def terminateActivityExecution
   | .error error => pure (.error error)
 
 def deleteActivityExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DeleteActivityExecutionRequest) : IO (Except Error Unit) := do
   if request.«namespace».isEmpty || request.activity_id.isEmpty then
     return .error .invalidActivityRequest
@@ -1866,7 +1866,7 @@ private def validActivityMutationIdentity
     !identity.isEmpty && !requestId.isEmpty
 
 def pauseActivityExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : PauseActivityExecutionRequest) : IO (Except Error Unit) := do
   unless validActivityMutationIdentity request.«namespace» request.activity_id
       request.run_id request.identity request.request_id &&
@@ -1880,7 +1880,7 @@ def pauseActivityExecution
   | .error error => pure (.error error)
 
 def unpauseActivityExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : UnpauseActivityExecutionRequest) : IO (Except Error Unit) := do
   unless validActivityMutationIdentity request.«namespace» request.activity_id
       request.run_id request.identity request.request_id &&
@@ -1894,7 +1894,7 @@ def unpauseActivityExecution
   | .error error => pure (.error error)
 
 def resetActivityExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ResetActivityExecutionRequest) : IO (Except Error Unit) := do
   unless validActivityMutationIdentity request.«namespace» request.activity_id
       request.run_id request.identity request.request_id &&
@@ -1908,7 +1908,7 @@ def resetActivityExecution
   | .error error => pure (.error error)
 
 def updateActivityExecutionOptions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : UpdateActivityExecutionOptionsRequest) :
     IO (Except Error UpdateActivityExecutionOptionsResponse) := do
   unless validActivityMutationIdentity request.«namespace» request.activity_id
@@ -1934,7 +1934,7 @@ def updateActivityExecutionOptions
     pure (.ok response)
 
 def startNexusOperationExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : StartNexusOperationExecutionRequest) :
     IO (Except Error StartNexusOperationExecutionResponse) := do
   if request.«namespace».isEmpty || request.identity.isEmpty ||
@@ -1952,7 +1952,7 @@ def startNexusOperationExecution
   else pure (.ok response)
 
 def describeNexusOperationExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DescribeNexusOperationExecutionRequest) :
     IO (Except Error DescribeNexusOperationExecutionResponse) := do
   if request.«namespace».isEmpty || request.operation_id.isEmpty ||
@@ -1969,7 +1969,7 @@ def describeNexusOperationExecution
   else pure (.ok response)
 
 def pollNexusOperationExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : PollNexusOperationExecutionRequest) :
     IO (Except Error PollNexusOperationExecutionResponse) := do
   if request.«namespace».isEmpty || request.operation_id.isEmpty then
@@ -1984,7 +1984,7 @@ def pollNexusOperationExecution
   else pure (.ok response)
 
 def listNexusOperationExecutions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ListNexusOperationExecutionsRequest) :
     IO (Except Error ListNexusOperationExecutionsResponse) := do
   if request.«namespace».isEmpty || request.page_size < 0 then
@@ -1995,7 +1995,7 @@ def listNexusOperationExecutions
     none (some cancellation) request
 
 def countNexusOperationExecutions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CountNexusOperationExecutionsRequest) :
     IO (Except Error CountNexusOperationExecutionsResponse) := do
   if request.«namespace».isEmpty then return .error .invalidNexusOperationRequest
@@ -2010,7 +2010,7 @@ private def validNexusOperationMutation
     !identity.isEmpty && !requestId.isEmpty
 
 def requestCancelNexusOperationExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : RequestCancelNexusOperationExecutionRequest) : IO (Except Error Unit) := do
   unless validNexusOperationMutation request.«namespace» request.operation_id
       request.identity request.request_id do
@@ -2023,7 +2023,7 @@ def requestCancelNexusOperationExecution
   | .error error => pure (.error error)
 
 def terminateNexusOperationExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : TerminateNexusOperationExecutionRequest) : IO (Except Error Unit) := do
   unless validNexusOperationMutation request.«namespace» request.operation_id
       request.identity request.request_id do
@@ -2036,7 +2036,7 @@ def terminateNexusOperationExecution
   | .error error => pure (.error error)
 
 def deleteNexusOperationExecution
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DeleteNexusOperationExecutionRequest) : IO (Except Error Unit) := do
   if request.«namespace».isEmpty || request.operation_id.isEmpty then
     return .error .invalidNexusOperationRequest
@@ -2048,7 +2048,7 @@ def deleteNexusOperationExecution
   | .error error => pure (.error error)
 
 def startBatchOperation
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : StartBatchOperationRequest) : IO (Except Error Unit) := do
   let hasQuery := !request.visibility_query.isEmpty
   let hasExecutions := !request.target_executions.isEmpty
@@ -2065,7 +2065,7 @@ def startBatchOperation
   | .error error => pure (.error error)
 
 def stopBatchOperation
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : StopBatchOperationRequest) : IO (Except Error Unit) := do
   if request.«namespace».isEmpty || request.job_id.isEmpty ||
       request.reason.isEmpty || request.identity.isEmpty then
@@ -2078,7 +2078,7 @@ def stopBatchOperation
   | .error error => pure (.error error)
 
 def describeBatchOperation
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DescribeBatchOperationRequest) :
     IO (Except Error DescribeBatchOperationResponse) := do
   if request.«namespace».isEmpty || request.job_id.isEmpty then
@@ -2094,7 +2094,7 @@ def describeBatchOperation
   else pure (.ok response)
 
 def listBatchOperations
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ListBatchOperationsRequest) :
     IO (Except Error ListBatchOperationsResponse) := do
   if request.«namespace».isEmpty || request.page_size < 0 then
@@ -2105,7 +2105,7 @@ def listBatchOperations
     none (some cancellation) request
 
 def createWorkflowRule
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CreateWorkflowRuleRequest) :
     IO (Except Error CreateWorkflowRuleResponse) := do
   if request.«namespace».isEmpty || request.identity.isEmpty ||
@@ -2124,7 +2124,7 @@ def createWorkflowRule
   else pure (.ok response)
 
 def describeWorkflowRule
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DescribeWorkflowRuleRequest) :
     IO (Except Error DescribeWorkflowRuleResponse) := do
   if request.«namespace».isEmpty || request.rule_id.isEmpty then
@@ -2140,7 +2140,7 @@ def describeWorkflowRule
   else pure (.ok response)
 
 def deleteWorkflowRule
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DeleteWorkflowRuleRequest) : IO (Except Error Unit) := do
   if request.«namespace».isEmpty || request.rule_id.isEmpty then
     return .error .invalidWorkflowRuleRequest
@@ -2152,7 +2152,7 @@ def deleteWorkflowRule
   | .error error => pure (.error error)
 
 def listWorkflowRules
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ListWorkflowRulesRequest) :
     IO (Except Error ListWorkflowRulesResponse) := do
   if request.«namespace».isEmpty then return .error .invalidWorkflowRuleRequest
@@ -2162,7 +2162,7 @@ def listWorkflowRules
     none (some cancellation) request
 
 def triggerWorkflowRule
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : TriggerWorkflowRuleRequest) :
     IO (Except Error TriggerWorkflowRuleResponse) := do
   if request.«namespace».isEmpty || request.identity.isEmpty ||
@@ -2175,7 +2175,7 @@ def triggerWorkflowRule
     none (some cancellation) request
 
 def recordWorkerHeartbeat
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : RecordWorkerHeartbeatRequest) : IO (Except Error Unit) := do
   if request.«namespace».isEmpty || request.identity.isEmpty ||
       request.resource_id.isEmpty || request.worker_heartbeat.isEmpty ||
@@ -2190,7 +2190,7 @@ def recordWorkerHeartbeat
   | .error error => pure (.error error)
 
 def listWorkers
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ListWorkersRequest) : IO (Except Error ListWorkersResponse) := do
   if request.«namespace».isEmpty || request.page_size < 0 then
     return .error .invalidWorkerVisibilityRequest
@@ -2200,7 +2200,7 @@ def listWorkers
     none (some cancellation) request
 
 def describeWorker
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DescribeWorkerRequest) : IO (Except Error DescribeWorkerResponse) := do
   if request.«namespace».isEmpty || request.worker_instance_key.isEmpty then
     return .error .invalidWorkerVisibilityRequest
@@ -2216,7 +2216,7 @@ def describeWorker
   else pure (.ok response)
 
 def countWorkers
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CountWorkersRequest) : IO (Except Error CountWorkersResponse) := do
   if request.«namespace».isEmpty then return .error .invalidWorkerVisibilityRequest
   invoke client Temporal.Proto.countWorkersMethod
@@ -2225,7 +2225,7 @@ def countWorkers
     none (some cancellation) request
 
 def describeTaskQueue
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DescribeTaskQueueRequest) :
     IO (Except Error DescribeTaskQueueResponse) := do
   if request.«namespace».isEmpty || !request.task_queue.any (fun queue => !queue.name.isEmpty) then
@@ -2236,7 +2236,7 @@ def describeTaskQueue
     none (some cancellation) request
 
 def listTaskQueuePartitions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ListTaskQueuePartitionsRequest) :
     IO (Except Error ListTaskQueuePartitionsResponse) := do
   if request.«namespace».isEmpty || !request.task_queue.any (fun queue => !queue.name.isEmpty) then
@@ -2247,7 +2247,7 @@ def listTaskQueuePartitions
     none (some cancellation) request
 
 def updateTaskQueueConfig
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : UpdateTaskQueueConfigRequest) :
     IO (Except Error UpdateTaskQueueConfigResponse) := do
   if request.«namespace».isEmpty || request.identity.isEmpty || request.task_queue.isEmpty then
@@ -2258,7 +2258,7 @@ def updateTaskQueueConfig
     none (some cancellation) request
 
 def fetchWorkerConfig
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : FetchWorkerConfigRequest) : IO (Except Error FetchWorkerConfigResponse) := do
   if request.«namespace».isEmpty || request.identity.isEmpty || request.reason.isEmpty ||
       request.resource_id.isEmpty || request.selector.isNone then
@@ -2273,7 +2273,7 @@ def fetchWorkerConfig
   else pure (.ok response)
 
 def updateWorkerConfig
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : UpdateWorkerConfigRequest) : IO (Except Error UpdateWorkerConfigResponse) := do
   if request.«namespace».isEmpty || request.identity.isEmpty || request.reason.isEmpty ||
       request.resource_id.isEmpty || request.selector.isNone ||
@@ -2289,7 +2289,7 @@ def updateWorkerConfig
   else pure (.ok response)
 
 def heartbeatActivityById
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : HeartbeatActivityByIdRequest) :
     IO (Except Error HeartbeatActivityByIdResponse) :=
   invoke client Temporal.Proto.recordActivityTaskHeartbeatByIdMethod
@@ -2298,7 +2298,7 @@ def heartbeatActivityById
     none (some cancellation) request
 
 def completeActivityById
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CompleteActivityByIdRequest) : IO (Except Error Unit) := do
   match ← invoke client Temporal.Proto.respondActivityTaskCompletedByIdMethod
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.encode
@@ -2308,7 +2308,7 @@ def completeActivityById
   | .error error => pure (.error error)
 
 def failActivityById
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : FailActivityByIdRequest) :
     IO (Except Error FailActivityByIdResponse) :=
   invoke client Temporal.Proto.respondActivityTaskFailedByIdMethod
@@ -2317,7 +2317,7 @@ def failActivityById
     none (some cancellation) request
 
 def cancelActivityById
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CancelActivityByIdRequest) : IO (Except Error Unit) := do
   match ← invoke client Temporal.Proto.respondActivityTaskCanceledByIdMethod
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdRequest.encode
@@ -2327,7 +2327,7 @@ def cancelActivityById
   | .error error => pure (.error error)
 
 def heartbeatActivity
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : HeartbeatActivityRequest) :
     IO (Except Error HeartbeatActivityResponse) :=
   invoke client Temporal.Proto.recordActivityTaskHeartbeatMethod
@@ -2336,7 +2336,7 @@ def heartbeatActivity
     none (some cancellation) request
 
 def completeActivity
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CompleteActivityRequest) : IO (Except Error Unit) := do
   match ← invoke client Temporal.Proto.respondActivityTaskCompletedMethod
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.encode
@@ -2346,7 +2346,7 @@ def completeActivity
   | .error error => pure (.error error)
 
 def failActivity
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : FailActivityRequest) : IO (Except Error FailActivityResponse) :=
   invoke client Temporal.Proto.respondActivityTaskFailedMethod
     _root_.temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.encode
@@ -2354,7 +2354,7 @@ def failActivity
     none (some cancellation) request
 
 def cancelActivity
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CancelActivityRequest) : IO (Except Error Unit) := do
   match ← invoke client Temporal.Proto.respondActivityTaskCanceledMethod
       _root_.temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.encode
@@ -2415,7 +2415,7 @@ capability owns the unary RPC.
 -/
 def listWorkflowExecutions
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : ListRequest) :
     IO (Except Error ListResponse) := do
   if request.«namespace».isEmpty || request.page_size < 0 then
@@ -2427,7 +2427,7 @@ def listWorkflowExecutions
     none (some cancellation) request
 
 def listArchivedWorkflowExecutions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ListArchivedRequest) : IO (Except Error ListArchivedResponse) := do
   if request.«namespace».isEmpty || request.page_size < 0 then
     return .error .invalidListRequest
@@ -2443,7 +2443,7 @@ second schema at the SDK boundary.
 -/
 def countWorkflowExecutions
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : CountRequest) :
     IO (Except Error CountResponse) := do
   if request.«namespace».isEmpty then
@@ -2459,7 +2459,7 @@ private def validScheduleIdentity
   !temporalNamespace.isEmpty && !scheduleId.isEmpty
 
 def createSchedule
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CreateScheduleRequest) :
     IO (Except Error CreateScheduleResponse) := do
   unless validScheduleIdentity request.«namespace» request.schedule_id &&
@@ -2472,7 +2472,7 @@ def createSchedule
     none (some cancellation) request
 
 def describeSchedule
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DescribeScheduleRequest) :
     IO (Except Error DescribeScheduleResponse) := do
   unless validScheduleIdentity request.«namespace» request.schedule_id do
@@ -2483,7 +2483,7 @@ def describeSchedule
     none (some cancellation) request
 
 def updateSchedule
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : UpdateScheduleRequest) : IO (Except Error Unit) := do
   unless validScheduleIdentity request.«namespace» request.schedule_id &&
       !request.identity.isEmpty && !request.request_id.isEmpty &&
@@ -2497,7 +2497,7 @@ def updateSchedule
   | .error error => pure (.error error)
 
 def patchSchedule
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : PatchScheduleRequest) : IO (Except Error Unit) := do
   unless validScheduleIdentity request.«namespace» request.schedule_id &&
       !request.identity.isEmpty && !request.request_id.isEmpty &&
@@ -2511,7 +2511,7 @@ def patchSchedule
   | .error error => pure (.error error)
 
 def deleteSchedule
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DeleteScheduleRequest) : IO (Except Error Unit) := do
   unless validScheduleIdentity request.«namespace» request.schedule_id &&
       !request.identity.isEmpty do
@@ -2524,7 +2524,7 @@ def deleteSchedule
   | .error error => pure (.error error)
 
 def listSchedules
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ListSchedulesRequest) :
     IO (Except Error ListSchedulesResponse) := do
   if request.«namespace».isEmpty || request.maximum_page_size < 0 then
@@ -2535,7 +2535,7 @@ def listSchedules
     none (some cancellation) request
 
 def listScheduleMatchingTimes
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ListScheduleMatchingTimesRequest) :
     IO (Except Error ListScheduleMatchingTimesResponse) := do
   unless validScheduleIdentity request.«namespace» request.schedule_id &&
@@ -2547,7 +2547,7 @@ def listScheduleMatchingTimes
     none (some cancellation) request
 
 def countSchedules
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CountSchedulesRequest) : IO (Except Error CountSchedulesResponse) := do
   if request.«namespace».isEmpty then return .error .invalidScheduleRequest
   invoke client Temporal.Proto.countSchedulesMethod
@@ -2561,7 +2561,7 @@ private def validWorkerDeploymentIdentity
 
 /-- Create a named Worker Deployment with caller-owned request idempotency. -/
 def createWorkerDeployment
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CreateWorkerDeploymentRequest) :
     IO (Except Error CreateWorkerDeploymentResponse) := do
   unless validWorkerDeploymentIdentity request.«namespace»
@@ -2573,7 +2573,7 @@ def createWorkerDeployment
     none (some cancellation) request
 
 def describeWorkerDeployment
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DescribeWorkerDeploymentRequest) :
     IO (Except Error DescribeWorkerDeploymentResponse) := do
   if request.«namespace».isEmpty || request.deployment_name.isEmpty then
@@ -2584,7 +2584,7 @@ def describeWorkerDeployment
     none (some cancellation) request
 
 def listWorkerDeployments
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ListWorkerDeploymentsRequest) :
     IO (Except Error ListWorkerDeploymentsResponse) := do
   if request.«namespace».isEmpty || request.page_size < 0 then
@@ -2595,7 +2595,7 @@ def listWorkerDeployments
     none (some cancellation) request
 
 def setWorkerDeploymentCurrentVersion
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : SetWorkerDeploymentCurrentVersionRequest) :
     IO (Except Error SetWorkerDeploymentCurrentVersionResponse) := do
   unless validWorkerDeploymentIdentity request.«namespace»
@@ -2607,7 +2607,7 @@ def setWorkerDeploymentCurrentVersion
     none (some cancellation) request
 
 def setWorkerDeploymentRampingVersion
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : SetWorkerDeploymentRampingVersionRequest) :
     IO (Except Error SetWorkerDeploymentRampingVersionResponse) := do
   unless validWorkerDeploymentIdentity request.«namespace»
@@ -2627,7 +2627,7 @@ private def validWorkerDeploymentVersion
   | none => false
 
 def describeWorkerDeploymentVersion
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DescribeWorkerDeploymentVersionRequest) :
     IO (Except Error DescribeWorkerDeploymentVersionResponse) := do
   unless !request.«namespace».isEmpty &&
@@ -2639,7 +2639,7 @@ def describeWorkerDeploymentVersion
     none (some cancellation) request
 
 def createWorkerDeploymentVersion
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : CreateWorkerDeploymentVersionRequest) : IO (Except Error Unit) := do
   unless !request.«namespace».isEmpty && !request.identity.isEmpty &&
       !request.request_id.isEmpty &&
@@ -2653,7 +2653,7 @@ def createWorkerDeploymentVersion
   | .error error => pure (.error error)
 
 def deleteWorkerDeploymentVersion
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DeleteWorkerDeploymentVersionRequest) : IO (Except Error Unit) := do
   unless !request.«namespace».isEmpty && !request.identity.isEmpty &&
       validWorkerDeploymentVersion request.deployment_version do
@@ -2666,7 +2666,7 @@ def deleteWorkerDeploymentVersion
   | .error error => pure (.error error)
 
 def deleteWorkerDeployment
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : DeleteWorkerDeploymentRequest) : IO (Except Error Unit) := do
   unless validWorkerDeploymentIdentity request.«namespace»
       request.deployment_name request.identity do
@@ -2679,7 +2679,7 @@ def deleteWorkerDeployment
   | .error error => pure (.error error)
 
 def setWorkerDeploymentManager
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : SetWorkerDeploymentManagerRequest) :
     IO (Except Error SetWorkerDeploymentManagerResponse) := do
   unless validWorkerDeploymentIdentity request.«namespace»
@@ -2691,7 +2691,7 @@ def setWorkerDeploymentManager
     none (some cancellation) request
 
 def updateWorkerDeploymentVersionMetadata
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : UpdateWorkerDeploymentVersionMetadataRequest) :
     IO (Except Error UpdateWorkerDeploymentVersionMetadataResponse) := do
   unless !request.«namespace».isEmpty && !request.identity.isEmpty &&
@@ -2703,7 +2703,7 @@ def updateWorkerDeploymentVersionMetadata
     none (some cancellation) request
 
 def updateWorkerDeploymentVersionComputeConfig
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : UpdateWorkerDeploymentVersionComputeConfigRequest) : IO (Except Error Unit) := do
   unless !request.«namespace».isEmpty && !request.identity.isEmpty &&
       !request.request_id.isEmpty && validWorkerDeploymentVersion request.deployment_version do
@@ -2716,7 +2716,7 @@ def updateWorkerDeploymentVersionComputeConfig
   | .error error => pure (.error error)
 
 def validateWorkerDeploymentVersionComputeConfig
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : ValidateWorkerDeploymentVersionComputeConfigRequest) : IO (Except Error Unit) := do
   unless !request.«namespace».isEmpty && !request.identity.isEmpty &&
       validWorkerDeploymentVersion request.deployment_version do
@@ -2735,7 +2735,7 @@ RPC for its complete lifetime.
 -/
 def query
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : QueryRequest) :
     IO (Except Error QueryOutcome) := do
   let some execution := request.execution
@@ -2758,9 +2758,9 @@ def query
   | _, _ => pure (.error .invalidQueryResponse)
 
 /-- Relative bound for one server-side Workflow Update wait. -/
-def updateDeadline : Temporal.Transport.RpcDeadline :=
-  (Temporal.Transport.RpcDeadline.ofSeconds? 70).getD
-    Temporal.Transport.RpcDeadline.default
+def updateDeadline : Grpc.RpcDeadline :=
+  (Grpc.RpcDeadline.ofSeconds? 70).getD
+    Grpc.RpcDeadline.default
 
 private def updateReferenceOf?
     (reference : Option _root_.temporal.api.update.v1.UpdateRef) :
@@ -3032,7 +3032,7 @@ positionally correlated to the same exact Workflow run.
 -/
 def executeUpdateWithStart
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : UpdateWithStartRequest) :
     IO (Except UpdateWithStartError UpdateWithStartOutcome) := do
   let expected ← match updateWithStartExpectation request with
@@ -3084,7 +3084,7 @@ Update IDs; a nonempty requested run remains an exact correlation constraint.
 -/
 def updateWorkflowExecution
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : UpdateRequest) :
     IO (Except UpdateError UpdateObservation) := do
   let expected ← match updateRequestReferenceExpectation request with
@@ -3107,7 +3107,7 @@ the typed Update handle.
 -/
 def pollWorkflowExecutionUpdate
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : PollUpdateRequest) :
     IO (Except UpdateError UpdateObservation) := do
   let expected ← match pollUpdateRequestReference request with
@@ -3123,9 +3123,9 @@ def pollWorkflowExecutionUpdate
   pure <| validateUpdateObservation expected response.update_ref response.stage
     response.outcome
 
-def closeEventDeadline : Temporal.Transport.RpcDeadline :=
-  (Temporal.Transport.RpcDeadline.ofSeconds? 70).getD
-    Temporal.Transport.RpcDeadline.default
+def closeEventDeadline : Grpc.RpcDeadline :=
+  (Grpc.RpcDeadline.ofSeconds? 70).getD
+    Grpc.RpcDeadline.default
 
 private structure HistoryEvents where
   events : Array HistoryEvent
@@ -3179,7 +3179,7 @@ raw-history encoding. The caller owns cancellation of the exact unary RPC.
 -/
 def getHistoryPage
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : HistoryRequest) : IO (Except Error HistoryPage) := do
   let response ← match ← invoke client
       Temporal.Proto.getWorkflowExecutionHistoryMethod
@@ -3201,7 +3201,7 @@ the canonical reverse response has no raw-history alternative.
 -/
 def getReverseHistoryPage
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : ReverseHistoryRequest) :
     IO (Except Error ReverseHistoryPage) := do
   match ← invoke client
@@ -3337,7 +3337,7 @@ joins the exact HTTP/2 stream before this function returns.
 -/
 def getClosePage
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : HistoryRequest) :
     IO (Except Error ClosePage) := do
   let response ← match ← invoke client
@@ -3377,41 +3377,41 @@ workflow lifecycle owners receive only these monomorphic workflow actions.
 structure Service where
   start : StartRequest → IO (Except Error StartOutcome)
   startWithCancellation :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       StartRequest → IO (Except Error StartOutcome) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   namespaceIdentity :
     String → IO (Except Error String) :=
       fun _ => pure (.error (.transport .channelClosed))
   registerNamespace :
-    Temporal.Cancellation → RegisterNamespaceRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → RegisterNamespaceRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   describeNamespace :
-    Temporal.Cancellation → DescribeNamespaceRequest →
+    Grpc.Cancellation → DescribeNamespaceRequest →
       IO (Except Error DescribeNamespaceResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   listNamespaces :
-    Temporal.Cancellation → ListNamespacesRequest →
+    Grpc.Cancellation → ListNamespacesRequest →
       IO (Except Error ListNamespacesResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   updateNamespace :
-    Temporal.Cancellation → UpdateNamespaceRequest →
+    Grpc.Cancellation → UpdateNamespaceRequest →
       IO (Except Error UpdateNamespaceResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   deprecateNamespace :
-    Temporal.Cancellation → DeprecateNamespaceRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → DeprecateNamespaceRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   getClusterInfo :
-    Temporal.Cancellation → IO (Except Error GetClusterInfoResponse) :=
+    Grpc.Cancellation → IO (Except Error GetClusterInfoResponse) :=
       fun _ => pure (.error (.transport .channelClosed))
   getSystemInfo :
-    Temporal.Cancellation → IO (Except Error GetSystemInfoResponse) :=
+    Grpc.Cancellation → IO (Except Error GetSystemInfoResponse) :=
       fun _ => pure (.error (.transport .channelClosed))
   getSearchAttributes :
-    Temporal.Cancellation → IO (Except Error GetSearchAttributesResponse) :=
+    Grpc.Cancellation → IO (Except Error GetSearchAttributesResponse) :=
       fun _ => pure (.error (.transport .channelClosed))
   pollWorkflowExecutionTimeSkipping :
-    Temporal.Cancellation → PollWorkflowExecutionTimeSkippingRequest →
+    Grpc.Cancellation → PollWorkflowExecutionTimeSkippingRequest →
       IO (Except Error PollWorkflowExecutionTimeSkippingResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   describe : DescribeRequest → IO (Except Error Execution)
@@ -3436,180 +3436,180 @@ structure Service where
     UpdateOptionsRequest → IO (Except Error UpdateOptionsResponse) :=
     fun _ => pure (.error (.transport .channelClosed))
   startActivityExecution :
-    Temporal.Cancellation → StartActivityExecutionRequest →
+    Grpc.Cancellation → StartActivityExecutionRequest →
       IO (Except Error StartActivityExecutionResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   describeActivityExecution :
-    Temporal.Cancellation → DescribeActivityExecutionRequest →
+    Grpc.Cancellation → DescribeActivityExecutionRequest →
       IO (Except Error DescribeActivityExecutionResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   pollActivityExecution :
-    Temporal.Cancellation → PollActivityExecutionRequest →
+    Grpc.Cancellation → PollActivityExecutionRequest →
       IO (Except Error PollActivityExecutionResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   listActivityExecutions :
-    Temporal.Cancellation → ListActivityExecutionsRequest →
+    Grpc.Cancellation → ListActivityExecutionsRequest →
       IO (Except Error ListActivityExecutionsResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   countActivityExecutions :
-    Temporal.Cancellation → CountActivityExecutionsRequest →
+    Grpc.Cancellation → CountActivityExecutionsRequest →
       IO (Except Error CountActivityExecutionsResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   requestCancelActivityExecution :
-    Temporal.Cancellation → RequestCancelActivityExecutionRequest →
+    Grpc.Cancellation → RequestCancelActivityExecutionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   terminateActivityExecution :
-    Temporal.Cancellation → TerminateActivityExecutionRequest →
+    Grpc.Cancellation → TerminateActivityExecutionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   deleteActivityExecution :
-    Temporal.Cancellation → DeleteActivityExecutionRequest →
+    Grpc.Cancellation → DeleteActivityExecutionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   pauseActivityExecution :
-    Temporal.Cancellation → PauseActivityExecutionRequest →
+    Grpc.Cancellation → PauseActivityExecutionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   unpauseActivityExecution :
-    Temporal.Cancellation → UnpauseActivityExecutionRequest →
+    Grpc.Cancellation → UnpauseActivityExecutionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   resetActivityExecution :
-    Temporal.Cancellation → ResetActivityExecutionRequest →
+    Grpc.Cancellation → ResetActivityExecutionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   updateActivityExecutionOptions :
-    Temporal.Cancellation → UpdateActivityExecutionOptionsRequest →
+    Grpc.Cancellation → UpdateActivityExecutionOptionsRequest →
       IO (Except Error UpdateActivityExecutionOptionsResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   startNexusOperationExecution :
-    Temporal.Cancellation → StartNexusOperationExecutionRequest →
+    Grpc.Cancellation → StartNexusOperationExecutionRequest →
       IO (Except Error StartNexusOperationExecutionResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   describeNexusOperationExecution :
-    Temporal.Cancellation → DescribeNexusOperationExecutionRequest →
+    Grpc.Cancellation → DescribeNexusOperationExecutionRequest →
       IO (Except Error DescribeNexusOperationExecutionResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   pollNexusOperationExecution :
-    Temporal.Cancellation → PollNexusOperationExecutionRequest →
+    Grpc.Cancellation → PollNexusOperationExecutionRequest →
       IO (Except Error PollNexusOperationExecutionResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   listNexusOperationExecutions :
-    Temporal.Cancellation → ListNexusOperationExecutionsRequest →
+    Grpc.Cancellation → ListNexusOperationExecutionsRequest →
       IO (Except Error ListNexusOperationExecutionsResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   countNexusOperationExecutions :
-    Temporal.Cancellation → CountNexusOperationExecutionsRequest →
+    Grpc.Cancellation → CountNexusOperationExecutionsRequest →
       IO (Except Error CountNexusOperationExecutionsResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   requestCancelNexusOperationExecution :
-    Temporal.Cancellation → RequestCancelNexusOperationExecutionRequest →
+    Grpc.Cancellation → RequestCancelNexusOperationExecutionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   terminateNexusOperationExecution :
-    Temporal.Cancellation → TerminateNexusOperationExecutionRequest →
+    Grpc.Cancellation → TerminateNexusOperationExecutionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   deleteNexusOperationExecution :
-    Temporal.Cancellation → DeleteNexusOperationExecutionRequest →
+    Grpc.Cancellation → DeleteNexusOperationExecutionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   startBatchOperation :
-    Temporal.Cancellation → StartBatchOperationRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → StartBatchOperationRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   stopBatchOperation :
-    Temporal.Cancellation → StopBatchOperationRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → StopBatchOperationRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   describeBatchOperation :
-    Temporal.Cancellation → DescribeBatchOperationRequest →
+    Grpc.Cancellation → DescribeBatchOperationRequest →
       IO (Except Error DescribeBatchOperationResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   listBatchOperations :
-    Temporal.Cancellation → ListBatchOperationsRequest →
+    Grpc.Cancellation → ListBatchOperationsRequest →
       IO (Except Error ListBatchOperationsResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   createWorkflowRule :
-    Temporal.Cancellation → CreateWorkflowRuleRequest →
+    Grpc.Cancellation → CreateWorkflowRuleRequest →
       IO (Except Error CreateWorkflowRuleResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   describeWorkflowRule :
-    Temporal.Cancellation → DescribeWorkflowRuleRequest →
+    Grpc.Cancellation → DescribeWorkflowRuleRequest →
       IO (Except Error DescribeWorkflowRuleResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   deleteWorkflowRule :
-    Temporal.Cancellation → DeleteWorkflowRuleRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → DeleteWorkflowRuleRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   listWorkflowRules :
-    Temporal.Cancellation → ListWorkflowRulesRequest →
+    Grpc.Cancellation → ListWorkflowRulesRequest →
       IO (Except Error ListWorkflowRulesResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   triggerWorkflowRule :
-    Temporal.Cancellation → TriggerWorkflowRuleRequest →
+    Grpc.Cancellation → TriggerWorkflowRuleRequest →
       IO (Except Error TriggerWorkflowRuleResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   recordWorkerHeartbeat :
-    Temporal.Cancellation → RecordWorkerHeartbeatRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → RecordWorkerHeartbeatRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   listWorkers :
-    Temporal.Cancellation → ListWorkersRequest →
+    Grpc.Cancellation → ListWorkersRequest →
       IO (Except Error ListWorkersResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   describeWorker :
-    Temporal.Cancellation → DescribeWorkerRequest →
+    Grpc.Cancellation → DescribeWorkerRequest →
       IO (Except Error DescribeWorkerResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   countWorkers :
-    Temporal.Cancellation → CountWorkersRequest →
+    Grpc.Cancellation → CountWorkersRequest →
       IO (Except Error CountWorkersResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   describeTaskQueue :
-    Temporal.Cancellation → DescribeTaskQueueRequest →
+    Grpc.Cancellation → DescribeTaskQueueRequest →
       IO (Except Error DescribeTaskQueueResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   listTaskQueuePartitions :
-    Temporal.Cancellation → ListTaskQueuePartitionsRequest →
+    Grpc.Cancellation → ListTaskQueuePartitionsRequest →
       IO (Except Error ListTaskQueuePartitionsResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   updateTaskQueueConfig :
-    Temporal.Cancellation → UpdateTaskQueueConfigRequest →
+    Grpc.Cancellation → UpdateTaskQueueConfigRequest →
       IO (Except Error UpdateTaskQueueConfigResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   fetchWorkerConfig :
-    Temporal.Cancellation → FetchWorkerConfigRequest →
+    Grpc.Cancellation → FetchWorkerConfigRequest →
       IO (Except Error FetchWorkerConfigResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   updateWorkerConfig :
-    Temporal.Cancellation → UpdateWorkerConfigRequest →
+    Grpc.Cancellation → UpdateWorkerConfigRequest →
       IO (Except Error UpdateWorkerConfigResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   heartbeatActivityById :
-    Temporal.Cancellation → HeartbeatActivityByIdRequest →
+    Grpc.Cancellation → HeartbeatActivityByIdRequest →
       IO (Except Error HeartbeatActivityByIdResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   completeActivityById :
-    Temporal.Cancellation → CompleteActivityByIdRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → CompleteActivityByIdRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   failActivityById :
-    Temporal.Cancellation → FailActivityByIdRequest →
+    Grpc.Cancellation → FailActivityByIdRequest →
       IO (Except Error FailActivityByIdResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   cancelActivityById :
-    Temporal.Cancellation → CancelActivityByIdRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → CancelActivityByIdRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   heartbeatActivity :
-    Temporal.Cancellation → HeartbeatActivityRequest →
+    Grpc.Cancellation → HeartbeatActivityRequest →
       IO (Except Error HeartbeatActivityResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   completeActivity :
-    Temporal.Cancellation → CompleteActivityRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → CompleteActivityRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   failActivity :
-    Temporal.Cancellation → FailActivityRequest →
+    Grpc.Cancellation → FailActivityRequest →
       IO (Except Error FailActivityResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   cancelActivity :
-    Temporal.Cancellation → CancelActivityRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → CancelActivityRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   signal : SignalRequest → IO (Except Error Unit) :=
     fun _ => pure (.error (.transport .channelClosed))
@@ -3617,125 +3617,125 @@ structure Service where
     SignalWithStartRequest → IO (Except Error SignalWithStartOutcome) :=
       fun _ => pure (.error (.transport .channelClosed))
   listWorkflowExecutions :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       ListRequest → IO (Except Error ListResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   listArchivedWorkflowExecutions :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       ListArchivedRequest → IO (Except Error ListArchivedResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   countWorkflowExecutions :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       CountRequest → IO (Except Error CountResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   createSchedule :
-    Temporal.Cancellation → CreateScheduleRequest →
+    Grpc.Cancellation → CreateScheduleRequest →
       IO (Except Error CreateScheduleResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   describeSchedule :
-    Temporal.Cancellation → DescribeScheduleRequest →
+    Grpc.Cancellation → DescribeScheduleRequest →
       IO (Except Error DescribeScheduleResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   updateSchedule :
-    Temporal.Cancellation → UpdateScheduleRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → UpdateScheduleRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   patchSchedule :
-    Temporal.Cancellation → PatchScheduleRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → PatchScheduleRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   deleteSchedule :
-    Temporal.Cancellation → DeleteScheduleRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → DeleteScheduleRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   listSchedules :
-    Temporal.Cancellation → ListSchedulesRequest →
+    Grpc.Cancellation → ListSchedulesRequest →
       IO (Except Error ListSchedulesResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   listScheduleMatchingTimes :
-    Temporal.Cancellation → ListScheduleMatchingTimesRequest →
+    Grpc.Cancellation → ListScheduleMatchingTimesRequest →
       IO (Except Error ListScheduleMatchingTimesResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   countSchedules :
-    Temporal.Cancellation → CountSchedulesRequest →
+    Grpc.Cancellation → CountSchedulesRequest →
       IO (Except Error CountSchedulesResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   createWorkerDeployment :
-    Temporal.Cancellation → CreateWorkerDeploymentRequest →
+    Grpc.Cancellation → CreateWorkerDeploymentRequest →
       IO (Except Error CreateWorkerDeploymentResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   describeWorkerDeployment :
-    Temporal.Cancellation → DescribeWorkerDeploymentRequest →
+    Grpc.Cancellation → DescribeWorkerDeploymentRequest →
       IO (Except Error DescribeWorkerDeploymentResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   listWorkerDeployments :
-    Temporal.Cancellation → ListWorkerDeploymentsRequest →
+    Grpc.Cancellation → ListWorkerDeploymentsRequest →
       IO (Except Error ListWorkerDeploymentsResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   setWorkerDeploymentCurrentVersion :
-    Temporal.Cancellation → SetWorkerDeploymentCurrentVersionRequest →
+    Grpc.Cancellation → SetWorkerDeploymentCurrentVersionRequest →
       IO (Except Error SetWorkerDeploymentCurrentVersionResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   setWorkerDeploymentRampingVersion :
-    Temporal.Cancellation → SetWorkerDeploymentRampingVersionRequest →
+    Grpc.Cancellation → SetWorkerDeploymentRampingVersionRequest →
       IO (Except Error SetWorkerDeploymentRampingVersionResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   describeWorkerDeploymentVersion :
-    Temporal.Cancellation → DescribeWorkerDeploymentVersionRequest →
+    Grpc.Cancellation → DescribeWorkerDeploymentVersionRequest →
       IO (Except Error DescribeWorkerDeploymentVersionResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   createWorkerDeploymentVersion :
-    Temporal.Cancellation → CreateWorkerDeploymentVersionRequest →
+    Grpc.Cancellation → CreateWorkerDeploymentVersionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   deleteWorkerDeploymentVersion :
-    Temporal.Cancellation → DeleteWorkerDeploymentVersionRequest →
+    Grpc.Cancellation → DeleteWorkerDeploymentVersionRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   deleteWorkerDeployment :
-    Temporal.Cancellation → DeleteWorkerDeploymentRequest →
+    Grpc.Cancellation → DeleteWorkerDeploymentRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   setWorkerDeploymentManager :
-    Temporal.Cancellation → SetWorkerDeploymentManagerRequest →
+    Grpc.Cancellation → SetWorkerDeploymentManagerRequest →
       IO (Except Error SetWorkerDeploymentManagerResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   updateWorkerDeploymentVersionMetadata :
-    Temporal.Cancellation → UpdateWorkerDeploymentVersionMetadataRequest →
+    Grpc.Cancellation → UpdateWorkerDeploymentVersionMetadataRequest →
       IO (Except Error UpdateWorkerDeploymentVersionMetadataResponse) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   updateWorkerDeploymentVersionComputeConfig :
-    Temporal.Cancellation → UpdateWorkerDeploymentVersionComputeConfigRequest →
+    Grpc.Cancellation → UpdateWorkerDeploymentVersionComputeConfigRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   validateWorkerDeploymentVersionComputeConfig :
-    Temporal.Cancellation → ValidateWorkerDeploymentVersionComputeConfigRequest →
+    Grpc.Cancellation → ValidateWorkerDeploymentVersionComputeConfigRequest →
       IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   query :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       QueryRequest → IO (Except Error QueryOutcome) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   updateWorkflowExecution :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       UpdateRequest → IO (Except UpdateError UpdateObservation) :=
       fun _ _ => pure (.error (.client (.transport .channelClosed)))
   executeUpdateWithStart :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       UpdateWithStartRequest →
         IO (Except UpdateWithStartError UpdateWithStartOutcome) :=
       fun _ _ => pure (.error
         (.update (.client (.transport .channelClosed))))
   pollWorkflowExecutionUpdate :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       PollUpdateRequest → IO (Except UpdateError UpdateObservation) :=
       fun _ _ => pure (.error (.client (.transport .channelClosed)))
   getClosePage :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       HistoryRequest → IO (Except Error ClosePage)
   getHistoryPage :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       HistoryRequest → IO (Except Error HistoryPage) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   getReverseHistoryPage :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       ReverseHistoryRequest → IO (Except Error ReverseHistoryPage) :=
       fun _ _ => pure (.error (.transport .channelClosed))
 
@@ -3866,7 +3866,7 @@ backed by the exact generation selected for that scope.
 def Client.withServiceGeneration
     (client : Client)
     (action : Service → IO Result) :
-    IO (Except Temporal.Transport.CallError Result) :=
+    IO (Except Grpc.CallError Result) :=
   client.withGeneration fun pinned => action pinned.service
 
 end Temporal.WorkflowClient

@@ -1,6 +1,6 @@
 import Temporal.Client.Client
 import Temporal.Client.WorkflowClient
-import Temporal.Transport.Channel
+import Grpc.ManagedChannel
 
 /-!
 # High-level Client connection owner
@@ -30,16 +30,16 @@ structure Access where
   temporalNamespace : String
   defaultTaskQueue : String
   identity : String
-  credentials : Temporal.Transport.CallCredentials := .anonymous
-  deadline : Temporal.Transport.RpcDeadline := .default
+  credentials : Grpc.CallCredentials := .anonymous
+  deadline : Grpc.RpcDeadline := .default
   /-- Bounded replay policy for safe or canonically deduplicated service RPCs. -/
   rpcRetryPolicy : Temporal.WorkflowClient.RpcRetryPolicy := .default
   /-- Optional claim-check storage used by the high-level Client data path. -/
   externalStorage : Option Temporal.ExternalStorage.Config := none
   /-- Maximum uncompressed bytes accepted for one outbound request message. -/
-  maxSendMessageBytes : Nat := Temporal.Transport.defaultMaxMessageBytes
+  maxSendMessageBytes : Nat := Grpc.defaultMaxMessageBytes
   /-- Maximum bytes accepted for one inbound response message. -/
-  maxReceiveMessageBytes : Nat := Temporal.Transport.defaultMaxMessageBytes
+  maxReceiveMessageBytes : Nat := Grpc.defaultMaxMessageBytes
 
 namespace Access
 
@@ -77,16 +77,16 @@ service backed by that channel.
 -/
 structure CreationHooks where
   createChannel :
-    Temporal.Transport.Configuration →
-      IO (Temporal.Transport.SharedChannel Grpc.Client.Connection) :=
-    Temporal.Transport.SharedChannel.create
+    Grpc.ManagedChannel.Config →
+      IO (Grpc.ManagedChannel Grpc.Client.Connection) :=
+    Grpc.ManagedChannel.create
   probeNamespaceIdentity :
     Temporal.WorkflowClient.Client →
       String → IO (Except Temporal.WorkflowClient.Error String) :=
     fun client temporalNamespace =>
       client.service.namespaceIdentity temporalNamespace
   initializationCleanupBudgetMilliseconds : Nat :=
-    Temporal.Transport.productionCloseBudgetMilliseconds
+    Grpc.productionCloseBudgetMilliseconds
   beforeInitializationCleanup : IO Unit := pure ()
 
 /-- The operation which failed while acquiring a Client connection. -/
@@ -101,7 +101,7 @@ deriving Repr
 
 /-- Why compensating close of a partially initialized channel did not settle. -/
 inductive InitializationCleanupFailure where
-  | terminal (error : Temporal.Transport.CloseError)
+  | terminal (error : Grpc.CloseError)
   | stillClosing
   | needsDriver
   | raised
@@ -113,8 +113,8 @@ cleaned up authoritatively. Both operations are idempotent views of the same
 close generation.
 -/
 structure InitializationCleanupOwner where
-  closeWithin : Nat → IO Temporal.Transport.CloseObservation
-  close : IO (Except Temporal.Transport.CloseError Unit)
+  closeWithin : Nat → IO Grpc.CloseObservation
+  close : IO (Except Grpc.CloseError Unit)
 
 instance : Repr InitializationCleanupOwner where
   reprPrec _ _ :=
@@ -173,30 +173,30 @@ structure Owner where
   /-- Validated plugin identities in declaration order. -/
   pluginNames : Array String
   private channel :
-    Temporal.Transport.SharedChannel Grpc.Client.Connection
+    Grpc.ManagedChannel Grpc.Client.Connection
 
 /-- Request close and observe it through one absolute monotonic deadline. -/
 def Owner.closeUntil (owner : Owner) (deadline : Nat) :
-    IO Temporal.Transport.CloseObservation :=
+    IO Grpc.CloseObservation :=
   owner.channel.awaitCloseUntil deadline
 
 /-- Request close and observe it for one relative monotonic budget. -/
 def Owner.closeWithin (owner : Owner) (milliseconds : Nat) :
-    IO Temporal.Transport.CloseObservation :=
+    IO Grpc.CloseObservation :=
   owner.channel.closeWithin milliseconds
 
 /-- Production bounded close using the shared transport observation budget. -/
 def Owner.closeBounded (owner : Owner) :
-    IO Temporal.Transport.CloseObservation :=
-  owner.closeWithin Temporal.Transport.productionCloseBudgetMilliseconds
+    IO Grpc.CloseObservation :=
+  owner.closeWithin Grpc.productionCloseBudgetMilliseconds
 
 /--
 Stop new calls, join every admitted call and initialization, and close every
 transport generation acquired by this Client.
 -/
 def Owner.close (owner : Owner) :
-    IO (Except Temporal.Transport.CloseError Unit) :=
-  Temporal.Transport.SharedChannel.close owner.channel
+    IO (Except Grpc.CloseError Unit) :=
+  Grpc.ManagedChannel.close owner.channel
 
 /--
 Run a compound WorkflowService action on one exact retained connection
@@ -205,15 +205,15 @@ generation. The generation capability is revoked when the callback returns.
 def Owner.withWorkflowGeneration
     (owner : Owner)
     (action : Temporal.WorkflowClient.Service → IO Result) :
-    IO (Except Temporal.Transport.CallError Result) :=
+    IO (Except Grpc.CallError Result) :=
   let client :=
-    Temporal.WorkflowClient.Client.ofSharedChannel owner.channel
+    Temporal.WorkflowClient.Client.ofManagedChannel owner.channel
   client.withServiceGeneration action
 
 private def refinedConfiguration
     (access : Access) :
-    Except Error Temporal.Transport.Configuration := do
-  let endpoint ← match Temporal.Transport.parseEndpoint access.address with
+    Except Error Grpc.ManagedChannel.Config := do
+  let endpoint ← match Grpc.Endpoint.parse access.address with
     | .ok endpoint => pure endpoint
     | .error _ => throw .invalidAddress
   pure {
@@ -237,10 +237,10 @@ private def configureAccess
     | .error detail => throw (.pluginConfiguration plugin.name detail)) initial
 
 private def cleanupOwner
-    (channel : Temporal.Transport.SharedChannel Grpc.Client.Connection) :
+    (channel : Grpc.ManagedChannel Grpc.Client.Connection) :
     InitializationCleanupOwner := {
   closeWithin := fun milliseconds => channel.closeWithin milliseconds
-  close := Temporal.Transport.SharedChannel.close channel
+  close := Grpc.ManagedChannel.close channel
 }
 
 /--
@@ -250,10 +250,10 @@ observation carries the exact cleanup capability.
 -/
 private def cleanupFailedInitialization
     (cause : InitializationFailure)
-    (channel : Temporal.Transport.SharedChannel Grpc.Client.Connection)
+    (channel : Grpc.ManagedChannel Grpc.Client.Connection)
     (hooks : CreationHooks) : IO Error := do
   let owner := cleanupOwner channel
-  let observed : Except IO.Error Temporal.Transport.CloseObservation ← try
+  let observed : Except IO.Error Grpc.CloseObservation ← try
     hooks.beforeInitializationCleanup
     pure (Except.ok (← owner.closeWithin
       hooks.initializationCleanupBudgetMilliseconds))
@@ -307,7 +307,7 @@ def createWithHooks
     | Except.ok configuration => pure configuration
     | Except.error error => return .error error
   let channelResult : Except IO.Error
-      (Temporal.Transport.SharedChannel Grpc.Client.Connection) ← try
+      (Grpc.ManagedChannel Grpc.Client.Connection) ← try
     pure (Except.ok (← hooks.createChannel configuration))
   catch error =>
     pure (Except.error error)
@@ -316,7 +316,7 @@ def createWithHooks
     | Except.error _ =>
         return .error (.initialization .channelCreation)
   let workflowClient :=
-    (Temporal.WorkflowClient.Client.ofSharedChannel channel).withRpcRetryPolicy
+    (Temporal.WorkflowClient.Client.ofManagedChannel channel).withRpcRetryPolicy
       access.rpcRetryPolicy access.deadline
   let initialized : Except IO.Error
       (Except Temporal.Client.Error Temporal.Client.Client) ← try

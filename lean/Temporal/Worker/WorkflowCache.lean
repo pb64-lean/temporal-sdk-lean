@@ -1,6 +1,6 @@
 import Std.Async
 import Std.Sync.Mutex
-import Temporal.Cancellation
+import Grpc.Cancellation
 
 /-!
 # Transactional Workflow session cache
@@ -69,7 +69,7 @@ private structure Busy (Session : Type) where
   execution : Execution
   leaseId : Nat
   prior : Option (Entry Session)
-  wake : Temporal.Cancellation
+  wake : Grpc.Cancellation
 
 private structure State (Session : Type) where
   capacity : Nat
@@ -202,7 +202,7 @@ def create (capacity : Nat) : IO (Except Error (Cache Session)) := do
 private inductive BeginDecision (Session : Type) where
   | acquired (leaseId : Nat) (session : Option Session)
       (evicted : Array (OwnedEviction Session))
-  | wait (wake : Temporal.Cancellation)
+  | wait (wake : Grpc.Cancellation)
   | saturated
   | closed
 
@@ -211,8 +211,8 @@ private inductive WaitDecision where
   | cancelled
 
 private def waitForLeaseWake
-    (wake : Temporal.Cancellation)
-    (cancellation : Option Temporal.Cancellation)
+    (wake : Grpc.Cancellation)
+    (cancellation : Option Grpc.Cancellation)
     (execution : Execution) : IO (Except Error WaitDecision) := do
   match cancellation with
   | none =>
@@ -233,7 +233,7 @@ private def waitForLeaseWake
       | .error _ => pure (.error (.waiterDropped execution))
 
 private def whileCancellationActive
-    (cancellation : Option Temporal.Cancellation)
+    (cancellation : Option Grpc.Cancellation)
     (action : IO α) : IO (Option α) :=
   -- Lock order is caller cancellation, then cache state. Settlement and close
   -- must continue publishing their per-lease wake only after releasing state.
@@ -243,10 +243,10 @@ private def whileCancellationActive
 
 private partial def beginOwnedLoop
     (cache : Cache Session)
-    (cancellation : Option Temporal.Cancellation)
+    (cancellation : Option Grpc.Cancellation)
     (execution : Execution) :
     IO (Except Error (OwnedBeginResult Session)) := do
-  let freshWake ← Temporal.Cancellation.create
+  let freshWake ← Grpc.Cancellation.create
   let decision? : Option (Except Error (BeginDecision Session)) ←
       whileCancellationActive cancellation <| cache.state.atomically do
         let state ← get
@@ -351,7 +351,7 @@ may grant ownership.
 -/
 def beginOwnedWithCancellation
     (cache : Cache Session)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (execution : Execution) :
     IO (Except Error (OwnedBeginResult Session)) :=
   beginOwnedLoop cache (some shutdown) execution
@@ -375,7 +375,7 @@ def begin
 /-- Non-resource-owning view of `beginOwnedWithCancellation`. -/
 def beginWithCancellation
     (cache : Cache Session)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (execution : Execution) :
     IO (Except Error (BeginResult Session)) := do
   pure <| (← cache.beginOwnedWithCancellation shutdown execution).map fun
@@ -389,16 +389,16 @@ def beginWithCancellation
 
 private inductive ExistingDecision (Session : Type) where
   | acquired (leaseId : Nat) (session : Session)
-  | wait (wake : Temporal.Cancellation)
+  | wait (wake : Grpc.Cancellation)
   | miss
   | closed
 
 private partial def beginExistingLoop
     (cache : Cache Session)
-    (cancellation : Option Temporal.Cancellation)
+    (cancellation : Option Grpc.Cancellation)
     (execution : Execution) :
     IO (Except Error (ExistingBeginResult Session)) := do
-  let freshWake ← Temporal.Cancellation.create
+  let freshWake ← Grpc.Cancellation.create
   let decision? : Option (Except Error (ExistingDecision Session)) ←
       whileCancellationActive cancellation <| cache.state.atomically do
         let state ← get
@@ -461,7 +461,7 @@ never converts that notification into session ownership.
 -/
 def beginExistingWithCancellation
     (cache : Cache Session)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (execution : Execution) :
     IO (Except Error (ExistingBeginResult Session)) :=
   beginExistingLoop cache (some shutdown) execution
@@ -477,7 +477,7 @@ private inductive Settlement (Session : Type) where
   | drop
 
 private structure Settled (Session : Type) where
-  wake : Temporal.Cancellation
+  wake : Grpc.Cancellation
   evicted : Array (OwnedEviction Session)
 
 private def settleOwned
@@ -607,7 +607,7 @@ def closeOwned
     (cache : Cache Session) :
     IO (Except Error (Array (OwnedEviction Session))) := do
   let result : Except Error
-      (Array (OwnedEviction Session) × Array Temporal.Cancellation) ←
+      (Array (OwnedEviction Session) × Array Grpc.Cancellation) ←
       cache.state.atomically do
     let state ← get
     if !state.valid then

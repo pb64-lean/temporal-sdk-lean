@@ -19,9 +19,9 @@ private abbrev ClientError := Temporal.WorkflowClient.Error
 
 private structure Captured where
   lists : Array ListRequest := #[]
-  listCancellations : Array Temporal.Cancellation := #[]
+  listCancellations : Array Grpc.Cancellation := #[]
   counts : Array CountRequest := #[]
-  countCancellations : Array Temporal.Cancellation := #[]
+  countCancellations : Array Grpc.Cancellation := #[]
 
 private structure Harness where
   captured : IO.Ref Captured
@@ -108,7 +108,7 @@ private def testPageAndBoundedCollection : IO Unit := do
     .ok (page #[secondInfo] ByteArray.empty)
   ]
   let client ← makeClient h
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let executions ← match ← client.listWorkflowExecutions cancellation {
       query := "WorkflowType = 'PaymentWorkflow'"
       pageSize := 2
@@ -143,7 +143,7 @@ private def testPageAndBoundedCollection : IO Unit := do
   expect (captured.listCancellations.size == 3)
     "visibility collection omitted a page cancellation owner"
   for observed in captured.listCancellations do
-    expect (← Temporal.Cancellation.same observed cancellation)
+    expect (← Grpc.Cancellation.same observed cancellation)
       "visibility collection substituted its caller cancellation capability"
 
 private def testPublicPageAndCount : IO Unit := do
@@ -159,7 +159,7 @@ private def testPublicPageAndCount : IO Unit := do
       groups := #[{ group_values := #[groupValue], count := 4 }]
     }]
   let client ← makeClient h
-  let pageCancellation ← Temporal.Cancellation.create
+  let pageCancellation ← Grpc.Cancellation.create
   let listed ← match ← client.listWorkflowExecutionsPage pageCancellation {
       query := "ExecutionStatus = 'Terminated'"
       pageSize := 17
@@ -171,7 +171,7 @@ private def testPublicPageAndCount : IO Unit := do
       listed.executions[0]!.history_length == 73)
     "one-page listing did not return the canonical response intact"
 
-  let countCancellation ← Temporal.Cancellation.create
+  let countCancellation ← Grpc.Cancellation.create
   let counted ← match ← client.countWorkflowExecutions countCancellation
       "GROUP BY ExecutionStatus" with
   | .ok response => pure response
@@ -199,15 +199,15 @@ private def testPublicPageAndCount : IO Unit := do
     | fail "one-page listing omitted cancellation ownership"
   let some observedCountCancellation := captured.countCancellations[0]?
     | fail "Count omitted cancellation ownership"
-  expect (← Temporal.Cancellation.same observedPageCancellation pageCancellation)
+  expect (← Grpc.Cancellation.same observedPageCancellation pageCancellation)
     "one-page listing substituted its cancellation capability"
-  expect (← Temporal.Cancellation.same observedCountCancellation countCancellation)
+  expect (← Grpc.Cancellation.same observedCountCancellation countCancellation)
     "Count substituted its cancellation capability"
 
 private def testBoundsBeforeEffects : IO Unit := do
   let h ← harness
   let client ← makeClient h
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.listWorkflowExecutionsPage cancellation {
       pageSize := maximumWorkflowListPageSize + 1
     } with
@@ -227,7 +227,7 @@ private def testBoundsBeforeEffects : IO Unit := do
 private def testDefaults : IO Unit := do
   let h ← harness [.ok (page #[] ByteArray.empty)] [.ok {}]
   let client ← makeClient h
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.listWorkflowExecutionsPage cancellation with
   | .ok _ => pure ()
   | .error error => fail s!"default visibility page failed: {repr error}"
@@ -253,7 +253,7 @@ private def testPageLimitAndTransportError : IO Unit := do
   ]
   let boundedClient ← makeClient bounded
   match ← boundedClient.listWorkflowExecutions
-      (← Temporal.Cancellation.create) {
+      (← Grpc.Cancellation.create) {
         pageSize := 1
         maximumPages := 2
       } with
@@ -267,7 +267,7 @@ private def testPageLimitAndTransportError : IO Unit := do
   let failed ← harness [.error (.transport (.rpc status))]
   let failedClient ← makeClient failed
   match ← failedClient.listWorkflowExecutionsPage
-      (← Temporal.Cancellation.create) with
+      (← Grpc.Cancellation.create) with
   | .error (.visibility error) =>
       expect (error.peerStatus? == some status)
         "visibility listing lost the exact peer status"

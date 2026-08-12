@@ -1,4 +1,4 @@
-import Temporal.Cancellation
+import Grpc.Cancellation
 import Temporal.Proto.WorkerWire
 import Std.Sync.Mutex
 
@@ -20,7 +20,6 @@ explicitly acknowledge cancellation.
 
 namespace Temporal.Worker.Liveness
 
-abbrev Cancellation := Temporal.Cancellation
 abbrev HeartbeatResponse :=
   _root_.temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse
 
@@ -114,7 +113,7 @@ inductive Error where
 deriving BEq, DecidableEq, Repr
 
 private def systemSleepMilliseconds
-    (milliseconds : Nat) (cancellation : Cancellation) : IO Unit := do
+    (milliseconds : Nat) (cancellation : Grpc.Cancellation) : IO Unit := do
   let sleeper ← (Std.Async.Sleep.mk
     (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
   discard <| (Std.Async.Selectable.one #[
@@ -129,7 +128,7 @@ joins that exact action before returning from a competing event.
 -/
 structure Effects where
   nowMilliseconds : IO Nat := IO.monoMsNow
-  sleepMilliseconds : Nat → Cancellation → IO Unit :=
+  sleepMilliseconds : Nat → Grpc.Cancellation → IO Unit :=
     systemSleepMilliseconds
   reportHeartbeatFailure : String → IO Unit := fun detail => do
     try IO.eprintln detail catch _ => pure ()
@@ -137,7 +136,7 @@ structure Effects where
   beforeSupervise : IO Unit := pure ()
 
 private structure State (Details : Type) where
-  wake : Cancellation
+  wake : Grpc.Cancellation
   /-- The first record is retained separately so a rapid successor cannot replace it. -/
   immediate : Option Details := none
   /-- Latest record after the first, coalesced while a send is in flight/throttled. -/
@@ -163,7 +162,7 @@ private abbrev BodyTask (ε α : Type) :=
 
 private def record
     (state : Std.Mutex (State Details)) (details : Details) : IO Bool := do
-  let replacement ← Cancellation.create
+  let replacement ← Grpc.Cancellation.create
   let wake? ← state.atomically do
     let current ← get
     if current.closed || current.stopsHeartbeatOwner then
@@ -212,7 +211,7 @@ private def latchInterruption
       pure (isFirst && !current.closed)
 
 private structure WorkObservation (Details : Type) where
-  wake : Cancellation
+  wake : Grpc.Cancellation
   details : Option Details
   hasPending : Bool
   stopped : Bool
@@ -276,7 +275,7 @@ private def takeClosingImmediate
 
 private def closeState
     (state : Std.Mutex (State Details)) : IO (Snapshot Details) := do
-  let replacement ← Cancellation.create
+  let replacement ← Grpc.Cancellation.create
   let (wake, snapshot) ← state.atomically do
     let current ← get
     let latestPending := current.pending.orElse fun _ => current.immediate
@@ -301,7 +300,7 @@ private def joinBody (task : BodyTask ε α) :
   | .error _ => pure (.error .bodyJoin)
 
 private def cancelAndJoin
-    (cancellation : Cancellation) (task : BodyTask ε α) :
+    (cancellation : Grpc.Cancellation) (task : BodyTask ε α) :
     IO (Except Error Unit) := do
   cancellation.cancel
   match ← joinBody task with
@@ -334,8 +333,8 @@ deriving BEq
 
 private def waitEvent
     (effects : Effects)
-    (wake shutdown bodySettled : Cancellation)
-    (serverCancellation : Option Cancellation)
+    (wake shutdown bodySettled : Grpc.Cancellation)
+    (serverCancellation : Option Grpc.Cancellation)
     (milliseconds : Option Nat) : IO (Except Error WaitEvent) := do
   let selected : Except IO.Error WaitEvent ← try
     let choices := #[
@@ -355,8 +354,8 @@ private def waitEvent
     | none =>
         pure (Except.ok (← (Std.Async.Selectable.one choices).block))
     | some delay =>
-        let timerCancellation ← Cancellation.create
-        let timerDone ← Cancellation.create
+        let timerCancellation ← Grpc.Cancellation.create
+        let timerDone ← Grpc.Cancellation.create
         let timerTask ← IO.asTask
           (try effects.sleepMilliseconds delay timerCancellation
            finally timerDone.cancel)
@@ -438,13 +437,13 @@ private def responseInterruption?
 
 private def signalInterruption
     (state : Std.Mutex (State Details))
-    (bodyCancellation : Cancellation)
+    (bodyCancellation : Grpc.Cancellation)
     (info : CancellationInfo) : IO Unit := do
   if ← latchInterruption state info then bodyCancellation.cancel
 
 private def primaryInterruption
     (state : Std.Mutex (State Details))
-    (bodyCancellation : Cancellation)
+    (bodyCancellation : Grpc.Cancellation)
     (reason : CancellationReason) : IO Unit :=
   signalInterruption state bodyCancellation { primary := reason }
 
@@ -462,8 +461,8 @@ private def earliestDelay
 
 private partial def supervise
     (effects : Effects)
-    (shutdown bodySettled bodyCancellation : Cancellation)
-    (serverCancellation : Option Cancellation)
+    (shutdown bodySettled bodyCancellation : Grpc.Cancellation)
+    (serverCancellation : Option Grpc.Cancellation)
     (state : Std.Mutex (State Details))
     (sendHeartbeat : Details → IO (Except HeartbeatFailure HeartbeatResponse))
     (task : BodyTask BodyError Value)
@@ -517,7 +516,7 @@ private partial def supervise
     return ← settleBody state task
   match work.details with
   | some details =>
-      let sendDone ← Cancellation.create
+      let sendDone ← Grpc.Cancellation.create
       let sendTask? : Except IO.Error
           (Task (Except IO.Error (Except HeartbeatFailure HeartbeatResponse))) ← try
         let sendTask ← IO.asTask (sendHeartbeat details) Task.Priority.dedicated
@@ -634,14 +633,14 @@ the Activity body's stack. `cancellationInfo` exposes the first interruption
 without transferring ownership of its token.
 -/
 def execute
-    (shutdown : Cancellation)
+    (shutdown : Grpc.Cancellation)
     (sendHeartbeat : Details → IO (Except HeartbeatFailure HeartbeatResponse))
     (body :
       (Details → IO Bool) →
       IO (Option CancellationInfo) →
-      Cancellation → IO (Except BodyError Value))
+      Grpc.Cancellation → IO (Except BodyError Value))
     (effects : Effects := {})
-    (serverCancellation : Option Cancellation := none)
+    (serverCancellation : Option Grpc.Cancellation := none)
     (heartbeatTimeoutMilliseconds : Option Nat := none)
     (startToCloseTimeoutMilliseconds : Option Nat := none)
     (localTimeoutBufferMilliseconds : Nat :=
@@ -652,11 +651,11 @@ def execute
       maximumHeartbeatThrottleMilliseconds) :
     IO (Except Error (Settlement Details BodyError Value)) := do
   let allocated : Except IO.Error
-      (Cancellation × Cancellation × Std.Mutex (State Details) ×
+      (Grpc.Cancellation × Grpc.Cancellation × Std.Mutex (State Details) ×
         BodyTask BodyError Value) ← try
-    let bodyCancellation ← Cancellation.create
-    let bodySettled ← Cancellation.create
-    let wake ← Cancellation.create
+    let bodyCancellation ← Grpc.Cancellation.create
+    let bodySettled ← Grpc.Cancellation.create
+    let wake ← Grpc.Cancellation.create
     let state ← Std.Mutex.new ({ wake } : State Details)
     let task ← IO.asTask
       (body (record state) (interruption? state) bodyCancellation)

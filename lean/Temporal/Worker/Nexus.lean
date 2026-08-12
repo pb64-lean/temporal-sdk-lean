@@ -1,5 +1,5 @@
 import Temporal.Proto.WorkerWire
-import Temporal.Cancellation
+import Grpc.Cancellation
 import Temporal.Identifiers
 import Temporal.Logging
 import Temporal.Nexus
@@ -32,7 +32,7 @@ structure StartContext where
   taskQueue : String := ""
   workerIdentity : String := ""
   /-- Worker shutdown signal when dispatched by the owned runtime. -/
-  shutdown : Option Temporal.Cancellation := none
+  shutdown : Option Grpc.Cancellation := none
   /-- Nexus-operation-scoped structured logger, when configured. -/
   logger : Option Temporal.Logging.Logger := none
 
@@ -43,7 +43,7 @@ structure CancelContext where
   taskQueue : String := ""
   workerIdentity : String := ""
   /-- Worker shutdown signal when dispatched by the owned runtime. -/
-  shutdown : Option Temporal.Cancellation := none
+  shutdown : Option Grpc.Cancellation := none
   /-- Nexus-operation-scoped structured logger, when configured. -/
   logger : Option Temporal.Logging.Logger := none
 
@@ -221,7 +221,7 @@ inductive DispatchError where
 /-- Route one canonical request and construct its correlated response variant. -/
 def dispatch
     (registry : Registry) (request : Request)
-    (shutdown : Option Temporal.Cancellation := none)
+    (shutdown : Option Grpc.Cancellation := none)
     (temporalNamespace : String := "") (taskQueue : String := "")
     (workerIdentity : String := "")
     (logger : Option Temporal.Logging.Logger := none) :

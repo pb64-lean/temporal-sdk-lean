@@ -1,4 +1,4 @@
-import Temporal.Transport.Channel
+import Grpc.ManagedChannel
 import Temporal.Proto.WorkerWire
 
 /-!
@@ -111,7 +111,7 @@ structure NamespaceDescription where
   legacyPollerGroups : Array PollerGroupInfo := #[]
 
 inductive Error where
-  | transport (error : Temporal.Transport.CallError)
+  | transport (error : Grpc.CallError)
   | invalidNamespaceResponse
 deriving Repr
 
@@ -129,10 +129,10 @@ structure TrustedUnaryInvoker where
       Grpc.MethodName →
       (Request → Except EncodeError ByteArray) →
       (ByteArray → Except DecodeError Response) →
-      Option Temporal.Transport.RpcDeadline →
-      Option Temporal.Cancellation →
+      Option Grpc.RpcDeadline →
+      Option Grpc.Cancellation →
       Request →
-      IO (Except Temporal.Transport.CallError Response)
+      IO (Except Grpc.CallError Response)
 
 /--
 Higher-rank owner for one exact worker transport generation.  A worker task
@@ -144,7 +144,7 @@ structure TrustedGenerationInvoker where
   withGeneration :
     {Result : Type} →
       (TrustedUnaryInvoker → IO Result) →
-      IO (Except Temporal.Transport.CallError Result)
+      IO (Except Grpc.CallError Result)
 
 structure Client where
   private mk ::
@@ -153,33 +153,33 @@ structure Client where
 
 namespace Client
 
-def ofSharedChannel
+def ofManagedChannel
     (channel :
-      Temporal.Transport.SharedChannel
+      Grpc.ManagedChannel
         Grpc.Client.Connection) : Client :=
   .mk
     {
       invoke := fun method encode decode deadline cancellation request =>
         match deadline, cancellation with
         | none, none =>
-            Temporal.Transport.SharedChannel.unary
+            Grpc.ManagedChannel.unary
               channel method encode decode request
         | some deadline, none =>
-            Temporal.Transport.SharedChannel.unaryWithDeadline
+            Grpc.ManagedChannel.unaryWithDeadline
               channel deadline method encode decode request
         | none, some cancellation =>
-            Temporal.Transport.SharedChannel.unaryWithCancellation
+            Grpc.ManagedChannel.unaryWithCancellation
               channel cancellation method encode decode request
         | some deadline, some cancellation =>
-            Temporal.Transport.SharedChannel.unaryWithDeadlineAndCancellation
+            Grpc.ManagedChannel.unaryWithDeadlineAndCancellation
               channel deadline cancellation method encode decode request
     }
     {
       withGeneration := fun action =>
-        Temporal.Transport.SharedChannel.withGeneration channel fun generation => do
+        Grpc.ManagedChannel.withGeneration channel fun generation => do
           let pinned : TrustedUnaryInvoker := {
             invoke := fun method encode decode deadline cancellation request =>
-              Temporal.Transport.SharedChannel.Generation.invoke
+              Grpc.ManagedChannel.Generation.invoke
                 generation method encode decode deadline cancellation request
           }
           pure (.ok (← action pinned))
@@ -196,7 +196,7 @@ def ofTrustedInvoker (invoker : TrustedUnaryInvoker) : Client :=
 def withGeneration
     (client : Client)
     (action : Client → IO Result) :
-    IO (Except Temporal.Transport.CallError Result) :=
+    IO (Except Grpc.CallError Result) :=
   client.generationInvoker.withGeneration fun invoker =>
     action (.mk invoker {
       -- Nested scopes remain on the already-retained generation.
@@ -211,8 +211,8 @@ private def invoke
     (method : Grpc.MethodName)
     (encode : Request → Except EncodeError ByteArray)
     (decode : ByteArray → Except DecodeError Response)
-    (deadline : Option Temporal.Transport.RpcDeadline)
-    (cancellation : Option Temporal.Cancellation)
+    (deadline : Option Grpc.RpcDeadline)
+    (cancellation : Option Grpc.Cancellation)
     (request : Request) :
     IO (Except Error Response) := do
   pure ((← client.invoker.invoke method encode decode deadline cancellation request)
@@ -291,13 +291,13 @@ def sdkMetadataSupported (client : Client) : IO (Except Error Bool) := do
   pure (response.map fun response =>
     response.capabilities.any (fun capabilities => capabilities.sdk_metadata))
 
-def pollDeadline : Temporal.Transport.RpcDeadline :=
-  (Temporal.Transport.RpcDeadline.ofSeconds? 70).getD
-    Temporal.Transport.RpcDeadline.default
+def pollDeadline : Grpc.RpcDeadline :=
+  (Grpc.RpcDeadline.ofSeconds? 70).getD
+    Grpc.RpcDeadline.default
 
 def pollWorkflowTask
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : PollWorkflowRequest) :
     IO (Except Error (Option PollWorkflowResponse)) := do
   let response ← match ← invoke client
@@ -316,7 +316,7 @@ def pollWorkflowTask
 
 def pollActivityTask
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : PollActivityRequest) :
     IO (Except Error (Option PollActivityResponse)) := do
   let response ← match ← invoke client
@@ -336,7 +336,7 @@ def pollActivityTask
 /-- Poll one canonical Nexus task. Metadata-only responses are surfaced. -/
 def pollNexusTask
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : PollNexusRequest) :
     IO (Except Error (Option PollNexusResponse)) := do
   let response ← match ← invoke client
@@ -384,7 +384,7 @@ def shutdownWorker
   | .error error => pure (.error error)
 
 def recordWorkerHeartbeat
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : RecordWorkerHeartbeatRequest) : IO (Except Error Unit) := do
   match ← invoke client Temporal.Proto.recordWorkerHeartbeatMethod
       _root_.temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest.encode
@@ -478,7 +478,7 @@ never valid.
 -/
 def getHistoryPage
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (request : HistoryRequest) :
     IO (Except Error HistoryResponse) :=
   invoke client Temporal.Proto.getWorkflowExecutionHistoryMethod
@@ -499,15 +499,15 @@ structure Service where
   -/
   sdkMetadataSupported : IO (Except Error Bool) := pure (.ok true)
   pollWorkflowTask :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       PollWorkflowRequest →
       IO (Except Error (Option PollWorkflowResponse))
   pollActivityTask :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       PollActivityRequest →
       IO (Except Error (Option PollActivityResponse))
   pollNexusTask :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       PollNexusRequest →
       IO (Except Error (Option PollNexusResponse)) :=
         fun _ _ => pure (.error (.transport .channelClosed))
@@ -520,7 +520,7 @@ structure Service where
     ShutdownWorkerRequest → IO (Except Error Unit) :=
       fun _ => pure (.error (.transport .channelClosed))
   recordWorkerHeartbeat :
-    Temporal.Cancellation → RecordWorkerHeartbeatRequest → IO (Except Error Unit) :=
+    Grpc.Cancellation → RecordWorkerHeartbeatRequest → IO (Except Error Unit) :=
       fun _ _ => pure (.error (.transport .channelClosed))
   failWorkflowTask : FailWorkflowRequest → IO (Except Error Unit)
   respondQueryTaskCompleted :
@@ -536,7 +536,7 @@ structure Service where
   failNexusTask : FailNexusRequest → IO (Except Error Unit) :=
     fun _ => pure (.error (.transport .channelClosed))
   getHistoryPage :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       HistoryRequest → IO (Except Error HistoryResponse)
 
 def Client.service (client : Client) : Service := {
@@ -569,7 +569,7 @@ has either received its terminal response or the worker has failed closed.
 def Client.withServiceGeneration
     (client : Client)
     (action : Service → IO Result) :
-    IO (Except Temporal.Transport.CallError Result) :=
+    IO (Except Grpc.CallError Result) :=
   client.withGeneration fun pinned => action pinned.service
 
 end Temporal.WorkerClient

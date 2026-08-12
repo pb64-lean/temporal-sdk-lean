@@ -23,13 +23,13 @@ private def create (capacity : Nat) : IO Admission := do
   | .ok admission => pure admission
   | .error error => fail s!"admission creation failed: {repr error}"
 
-private def freshCancellation : IO Temporal.Cancellation :=
-  Temporal.Cancellation.create
+private def freshCancellation : IO Grpc.Cancellation :=
+  Grpc.Cancellation.create
 
 private def acquire
     (admission : Admission)
-    (shutdown : Temporal.Cancellation)
-    (abort : Option Temporal.Cancellation := none) : IO Lease := do
+    (shutdown : Grpc.Cancellation)
+    (abort : Option Grpc.Cancellation := none) : IO Lease := do
   match ← admission.acquire shutdown abort with
   | .ok lease => pure lease
   | .error error => fail s!"admission acquisition failed: {repr error}"
@@ -72,10 +72,10 @@ private def awaitWaiterCount
   fail s!"{context}: waiter count did not reach {expected}"
 
 private def awaitRegisteredWaiter
-    (cancellation : Temporal.Cancellation) (context : String) : IO Unit := do
+    (cancellation : Grpc.Cancellation) (context : String) : IO Unit := do
   let mut attempts := 0
   while attempts < 10_000 do
-    if (← Temporal.Cancellation.TestSupport.registeredWaiters cancellation) != 0 then
+    if (← Grpc.Cancellation.TestSupport.registeredWaiters cancellation) != 0 then
       return
     attempts := attempts + 1
     IO.sleep 1
@@ -160,9 +160,9 @@ private def testCancellationWithdrawsExactTicket : IO Unit := do
       afterCancellation.activeLeaseIds.size == 1 &&
       afterCancellation.waiterTickets.isEmpty)
     "batch cancellation retained or released the wrong ownership"
-  expectEq (← Temporal.Cancellation.TestSupport.registeredWaiters shutdown) 0
+  expectEq (← Grpc.Cancellation.TestSupport.registeredWaiters shutdown) 0
     "batch cancellation retained a Worker-shutdown selector"
-  expectEq (← Temporal.Cancellation.TestSupport.registeredWaiters batchAbort) 0
+  expectEq (← Grpc.Cancellation.TestSupport.registeredWaiters batchAbort) 0
     "batch cancellation retained its abort selector"
 
   let racingShutdown ← freshCancellation
@@ -191,7 +191,7 @@ private def testTaskCancellationWithdrawsExactTicket : IO Unit := do
   IO.cancel waiting
   expectAcquireError waiting .cancelled
     "task cancellation changed admission error"
-  expectEq (← Temporal.Cancellation.TestSupport.registeredWaiters shutdown) 0
+  expectEq (← Grpc.Cancellation.TestSupport.registeredWaiters shutdown) 0
     "task cancellation retained a shutdown selector"
   let afterCancellation ← admission.snapshot
   expect (afterCancellation.valid &&

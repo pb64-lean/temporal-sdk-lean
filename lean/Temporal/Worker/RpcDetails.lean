@@ -1,6 +1,6 @@
 import Google.Rpc.status
 import Temporal.Api.Errordetails.V1.message
-import Temporal.Transport.Channel
+import Grpc.ManagedChannel
 
 /-!
 # Temporal RPC error details
@@ -42,7 +42,7 @@ be `ABORTED`; exactly one canonical, decodable detail must identify the
 empty failure message.
 -/
 def isWorkflowTaskCompletionBufferLost :
-    Temporal.Transport.CallError → Bool
+    Grpc.CallError → Bool
   | .rpc status (some details) =>
       status.code == .aborted &&
         match _root_.google.rpc.Status.decode details with

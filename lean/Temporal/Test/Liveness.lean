@@ -46,7 +46,7 @@ by its Worker.  Leave the body alive briefly so the owner has an opportunity to
 make an unsolicited call if that behavior regresses.
 -/
 private def testNoUnsolicitedHeartbeat : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let calls ← IO.mkRef (0 : Nat)
   let result : Except Error (Settlement String String String) ← execute shutdown
     (fun _ => do
@@ -73,7 +73,7 @@ accepted heartbeat forces supervision into `waitEvent` before the body is
 allowed to return.
 -/
 private def testCompletedBodyCancelsRealTimerPromptly : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let sendStarted : IO.Promise (Option Unit) ← IO.Promise.new
   let started ← IO.monoMsNow
   let result : Except Error (Settlement Unit String String) ← execute shutdown
@@ -118,7 +118,7 @@ not wait for the heartbeat RPC.  The callback waits for proof that `record`
 returned; an in-line RPC implementation would deadlock this test.
 -/
 private def testFirstHeartbeatIsImmediateAndNonblocking : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let recordReturned : IO.Promise (Option Unit) ← IO.Promise.new
   let sendStarted : IO.Promise (Option Unit) ← IO.Promise.new
   let calls ← IO.mkRef (0 : Nat)
@@ -157,7 +157,7 @@ Even when the body has already settled before supervision begins, the owner
 must start that report before closing its heartbeat state.
 -/
 private def testAcceptedFirstHeartbeatPrecedesSettlement : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let bodyReturned : IO.Promise (Option Unit) ← IO.Promise.new
   let sent ← IO.mkRef (#[] : Array String)
   let result : Except Error (Settlement String String String) ← execute shutdown
@@ -189,7 +189,7 @@ final NOT_FOUND response proves the token is already gone and must survive in
 the settlement so the runtime can suppress its terminal RPC.
 -/
 private def testFinalHeartbeatNotFoundSurvivesFastCompletion : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let bodyReturned : IO.Promise (Option Unit) ← IO.Promise.new
   let calls ← IO.mkRef (0 : Nat)
   let result : Except Error (Settlement String String String) ← execute shutdown
@@ -226,7 +226,7 @@ inspects that exact report, so a concurrent NOT_FOUND prevents the later
 WorkerShutdown failure RPC from targeting a vanished token.
 -/
 private def testShutdownInspectsInFlightNotFound : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let bodyObservedShutdown : IO.Promise (Option Unit) ← IO.Promise.new
   let result : Except Error (Settlement String String Unit) ← execute shutdown
     (fun details => do
@@ -259,7 +259,7 @@ The first record is sent as A. Records B and C made before the throttle opens
 coalesce to C, while `latest` still proves that the user record was retained.
 -/
 private def testRapidHeartbeatsCoalesceLatest : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let clock ← IO.mkRef (100 : Nat)
   let delays ← IO.mkRef (#[] : Array Nat)
   let sent ← IO.mkRef (#[] : Array String)
@@ -309,7 +309,7 @@ private def checkControlResponse
     (response : HeartbeatResponse)
     (expected : CancellationInfo)
     (label : String) : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let observed ← IO.mkRef (none : Option CancellationInfo)
   let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
   let result : Except Error (Settlement String String Unit) ← execute shutdown
@@ -370,7 +370,7 @@ Server cancellation wakes the body but does not evict its heartbeat owner.
 Cleanup may continue heartbeating until the body returns its acknowledgment.
 -/
 private def testCancellationCleanupHeartbeatIsSent : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let clock ← IO.mkRef (0 : Nat)
   let sent ← IO.mkRef (#[] : Array String)
   let cleanupSent : IO.Promise (Option Unit) ← IO.Promise.new
@@ -418,7 +418,7 @@ private def testCancellationCleanupHeartbeatIsSent : IO Unit := do
 
 /-- Ordinary heartbeat RPC errors are reported but do not stop the Activity. -/
 private def testGenericHeartbeatFailureIsNonfatal : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let reported : IO.Promise (Option Unit) ← IO.Promise.new
   let reports ← IO.mkRef (#[] : Array String)
   let wasCancelled ← IO.mkRef false
@@ -459,7 +459,7 @@ private def testGenericHeartbeatFailureIsNonfatal : IO Unit := do
 
 /-- NotFound means the server no longer owns the task token. -/
 private def testNotFoundInterruptsAndJoinsBody : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let observed ← IO.mkRef (none : Option CancellationInfo)
   let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
   let result : Except Error (Settlement String String Unit) ← execute shutdown
@@ -493,7 +493,7 @@ private def testNotFoundInterruptsAndJoinsBody : IO Unit := do
 
 /-- The local heartbeat deadline applies even when the Activity never records. -/
 private def testHeartbeatTimeoutInterruptsAndJoinsBody : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let clock ← IO.mkRef (0 : Nat)
   let delays ← IO.mkRef (#[] : Array Nat)
   let heartbeatCalls ← IO.mkRef (0 : Nat)
@@ -541,7 +541,7 @@ private def testHeartbeatTimeoutInterruptsAndJoinsBody : IO Unit := do
 
 /-- A completed report resets heartbeat timeout from completion, including grace. -/
 private def testHeartbeatCompletionResetsBufferedTimeout : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let clock ← IO.mkRef (0 : Nat)
   let bodyRecorded : IO.Promise (Option Unit) ← IO.Promise.new
   let delays ← IO.mkRef (#[] : Array Nat)
@@ -582,7 +582,7 @@ private def testHeartbeatCompletionResetsBufferedTimeout : IO Unit := do
 
 /-- Start-to-close is locally enforced even when no heartbeat timeout exists. -/
 private def testStartToCloseTimeoutInterruptsAndJoinsBody : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let clock ← IO.mkRef (0 : Nat)
   let delays ← IO.mkRef (#[] : Array Nat)
   let heartbeatCalls ← IO.mkRef (0 : Nat)
@@ -634,7 +634,7 @@ private def testStartToCloseTimeoutInterruptsAndJoinsBody : IO Unit := do
 -/
 
 private def testShutdownInterruptsAndJoinsBody : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   shutdown.cancel
   let heartbeatCalls ← IO.mkRef (0 : Nat)
   let observed ← IO.mkRef (none : Option CancellationInfo)
@@ -668,8 +668,8 @@ private def testShutdownInterruptsAndJoinsBody : IO Unit := do
 
 /-- A Worker Command cancellation enters through the liveness owner. -/
 private def testServerCommandInterruptsAndJoinsBody : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
-  let serverCancellation ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
+  let serverCancellation ← Grpc.Cancellation.create
   serverCancellation.cancel
   let heartbeatCalls ← IO.mkRef (0 : Nat)
   let observed ← IO.mkRef (none : Option CancellationInfo)
@@ -704,8 +704,8 @@ private def testServerCommandInterruptsAndJoinsBody : IO Unit := do
 
 /-- Command cancellation joins an already in-flight heartbeat before eviction. -/
 private def testServerCommandJoinsInFlightHeartbeat : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
-  let serverCancellation ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
+  let serverCancellation ← Grpc.Cancellation.create
   let heartbeatExited : IO.Promise (Option Unit) ← IO.Promise.new
   let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
   let observed ← IO.mkRef (none : Option CancellationInfo)
@@ -742,7 +742,7 @@ private def testServerCommandJoinsInFlightHeartbeat : IO Unit := do
     "in-flight Worker Command cancellation lost server provenance"
 
 private def testBodyTaskExceptionIsJoinFailure : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let result : Except Error (Settlement String String Unit) ← execute shutdown
     (fun _ => pure (.ok successfulHeartbeat))
     (fun _ _ _ =>
@@ -756,7 +756,7 @@ private def testBodyTaskExceptionIsJoinFailure : IO Unit := do
       fail "body task exception unexpectedly produced a settlement"
 
 private def testPostAllocationExceptionCancelsAndJoinsBody : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let bodyExited : IO.Promise (Option Unit) ← IO.Promise.new
   let result : Except Error (Settlement String String Unit) ← execute shutdown
     (fun _ => pure (.ok successfulHeartbeat))

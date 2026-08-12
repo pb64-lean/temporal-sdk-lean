@@ -37,7 +37,7 @@ namespace, task queue, deadline, and message ceilings — and is consulted once
 per acquisition; those identities are pinned for the life of the returned owner
 and the provider is never re-invoked.  Rotating credential material must not
 be fetched there: it flows through
-`Temporal.Transport.CallCredentials.ofProvider` inside `Access.credentials`,
+`Grpc.CallCredentials.ofProvider` inside `Access.credentials`,
 which the transport re-invokes on every call, so each rebuilt connection
 generation — the lazy channel reconnects on its next RPC after a
 transport-liveness failure — automatically presents current material without
@@ -82,18 +82,18 @@ structure Access where
   temporalNamespace : String
   taskQueue : String
   taskQueuePolicy : TaskQueuePolicy := .shared
-  credentials : Temporal.Transport.CallCredentials := .anonymous
-  deadline : Temporal.Transport.RpcDeadline := .default
+  credentials : Grpc.CallCredentials := .anonymous
+  deadline : Grpc.RpcDeadline := .default
   /-- Maximum uncompressed bytes accepted for one outbound request message. -/
-  maxSendMessageBytes : Nat := Temporal.Transport.defaultMaxMessageBytes
+  maxSendMessageBytes : Nat := Grpc.defaultMaxMessageBytes
   /-- Maximum bytes accepted for one inbound response message. -/
-  maxReceiveMessageBytes : Nat := Temporal.Transport.defaultMaxMessageBytes
+  maxReceiveMessageBytes : Nat := Grpc.defaultMaxMessageBytes
 
 /--
 Caller-supplied acquisition effect resolving the connection configuration —
 consulted exactly once per acquisition and never re-invoked.  Expiring
 per-call credentials do not belong here: express them through
-`Temporal.Transport.CallCredentials.ofProvider` in `Access.credentials`,
+`Grpc.CallCredentials.ofProvider` in `Access.credentials`,
 which the transport consults on every call.
 -/
 abbrev AccessProvider := IO (Except String Access)
@@ -101,18 +101,18 @@ abbrev AccessProvider := IO (Except String Access)
 /-- Deterministic construction seams with production-equivalent defaults. -/
 structure CreationHooks where
   createChannel :
-    Temporal.Transport.Configuration →
-      IO (Temporal.Transport.SharedChannel Grpc.Client.Connection) :=
-    Temporal.Transport.SharedChannel.create
+    Grpc.ManagedChannel.Config →
+      IO (Grpc.ManagedChannel Grpc.Client.Connection) :=
+    Grpc.ManagedChannel.create
   initializationCleanupBudgetMilliseconds : Nat :=
-    Temporal.Transport.productionCloseBudgetMilliseconds
+    Grpc.productionCloseBudgetMilliseconds
   beforeWorkerChannelCreation : IO Unit := pure ()
   beforeInitializationCleanup : IO Unit := pure ()
 
 /-- Terminal channel provenance for a fully constructed connection owner. -/
 inductive ConnectionCloseError where
-  | workflow (error : Temporal.Transport.CloseError)
-  | worker (error : Temporal.Transport.CloseError)
+  | workflow (error : Grpc.CloseError)
+  | worker (error : Grpc.CloseError)
 deriving BEq, DecidableEq, Repr
 
 namespace ConnectionCloseError
@@ -145,7 +145,7 @@ exact `InitializationCleanupOwner` accompanies every constructor result of
 this shape, including a raised observation boundary.
 -/
 inductive InitializationCleanupFailure where
-  | terminal (error : Temporal.Transport.CloseError)
+  | terminal (error : Grpc.CloseError)
   | stillClosing
   | needsDriver
   | raised
@@ -158,8 +158,8 @@ only effects are bounded observation and idempotent join of that same close
 generation.
 -/
 structure InitializationCleanupOwner where
-  closeWithin : Nat → IO Temporal.Transport.CloseObservation
-  close : IO (Except Temporal.Transport.CloseError Unit)
+  closeWithin : Nat → IO Grpc.CloseObservation
+  close : IO (Except Grpc.CloseError Unit)
 
 instance : Repr InitializationCleanupOwner where
   reprPrec _ _ := Std.Format.text "[retained Temporal initialization owner]"
@@ -214,7 +214,7 @@ structure Owner where
   /-- Actual outbound request-message ceiling applied to both owned channels. -/
   maxSendMessageBytes : Nat
   private workflowChannel :
-    Temporal.Transport.SharedChannel Grpc.Client.Connection
+    Grpc.ManagedChannel Grpc.Client.Connection
   /--
   The long-lived worker generation is intentionally isolated from workflow
   mutation/recovery generations. Retiring either channel can therefore join
@@ -222,22 +222,22 @@ structure Owner where
   other channel.
   -/
   private workerChannel :
-    Temporal.Transport.SharedChannel Grpc.Client.Connection
+    Grpc.ManagedChannel Grpc.Client.Connection
   close :
-    IO (Except Temporal.Transport.CloseError Unit)
+    IO (Except Grpc.CloseError Unit)
 
 private def observeRequestedUntil
-    (channel : Temporal.Transport.SharedChannel Grpc.Client.Connection)
+    (channel : Grpc.ManagedChannel Grpc.Client.Connection)
     (deadline : Nat)
-    (requested : Temporal.Transport.CloseObservation) :
-    IO Temporal.Transport.CloseObservation :=
+    (requested : Grpc.CloseObservation) :
+    IO Grpc.CloseObservation :=
   match requested with
   | .stillClosing => channel.awaitCloseUntil deadline
   | .settled result => pure (.settled result)
   | .needsDriver => pure .needsDriver
 
 private def aggregateClose
-    (workflow worker : Temporal.Transport.CloseObservation) :
+    (workflow worker : Grpc.CloseObservation) :
     ConnectionCloseObservation :=
   match workflow, worker with
   | .needsDriver, _ | _, .needsDriver => .needsDriver
@@ -277,7 +277,7 @@ def Owner.closeWithin (owner : Owner) (milliseconds : Nat) :
 
 /-- Production bounded close using the shared transport observation budget. -/
 def Owner.closeBounded (owner : Owner) : IO ConnectionCloseObservation :=
-  owner.closeWithin Temporal.Transport.productionCloseBudgetMilliseconds
+  owner.closeWithin Grpc.productionCloseBudgetMilliseconds
 
 /--
 Run a compound WorkflowService action on one exact retained connection
@@ -287,9 +287,9 @@ resource owner remains universe-small and can itself be returned through IO.
 def Owner.withWorkflowGeneration
     (owner : Owner)
     (action : Temporal.WorkflowClient.Service → IO Result) :
-    IO (Except Temporal.Transport.CallError Result) :=
+    IO (Except Grpc.CallError Result) :=
   let client :=
-    Temporal.WorkflowClient.Client.ofSharedChannel owner.workflowChannel
+    Temporal.WorkflowClient.Client.ofManagedChannel owner.workflowChannel
   client.withServiceGeneration action
 
 /--
@@ -301,9 +301,9 @@ generation lease.
 def Owner.withWorkerGeneration
     (owner : Owner)
     (action : Temporal.WorkerClient.Service → IO Result) :
-    IO (Except Temporal.Transport.CallError Result) :=
+    IO (Except Grpc.CallError Result) :=
   let client :=
-    Temporal.WorkerClient.Client.ofSharedChannel owner.workerChannel
+    Temporal.WorkerClient.Client.ofManagedChannel owner.workerChannel
   client.withServiceGeneration action
 
 private def processNonce : IO (Except Error String) := do
@@ -314,8 +314,8 @@ private def processNonce : IO (Except Error String) := do
 
 private def refinedConfiguration
     (access : Access) :
-    Except Error Temporal.Transport.Configuration := do
-  let endpoint ← match Temporal.Transport.parseEndpoint access.address with
+    Except Error Grpc.ManagedChannel.Config := do
+  let endpoint ← match Grpc.Endpoint.parse access.address with
     | .ok endpoint => pure endpoint
     | .error _ => throw .invalidAddress
   pure {
@@ -369,7 +369,7 @@ def createWithHooks
   let Except.ok (workerCommands, workerCommandPollerSeed) := workerCommandsResult
     | return .error .initialization
   let workflowChannelResult : Except IO.Error
-      (Temporal.Transport.SharedChannel Grpc.Client.Connection) ←
+      (Grpc.ManagedChannel Grpc.Client.Connection) ←
     try
       pure (Except.ok (← hooks.createChannel configuration))
     catch failure =>
@@ -378,7 +378,7 @@ def createWithHooks
   | .error _ => pure (.error .initialization)
   | .ok workflowChannel =>
       let workerChannelResult : Except IO.Error
-          (Temporal.Transport.SharedChannel Grpc.Client.Connection) ←
+          (Grpc.ManagedChannel Grpc.Client.Connection) ←
         try
           hooks.beforeWorkerChannelCreation
           pure (Except.ok (← hooks.createChannel configuration))
@@ -391,10 +391,10 @@ def createWithHooks
               closeWithin := fun milliseconds =>
                 workflowChannel.closeWithin milliseconds
               close :=
-                Temporal.Transport.SharedChannel.close workflowChannel
+                Grpc.ManagedChannel.close workflowChannel
             }
             let closed : Except IO.Error
-                Temporal.Transport.CloseObservation ← try
+                Grpc.CloseObservation ← try
               hooks.beforeInitializationCleanup
               pure (Except.ok (← cleanupOwner.closeWithin
                 hooks.initializationCleanupBudgetMilliseconds))
@@ -415,9 +415,9 @@ def createWithHooks
                 return .error
                   (.initializationCleanup .raised cleanupOwner)
       let workflowClient :=
-        Temporal.WorkflowClient.Client.ofSharedChannel workflowChannel
+        Temporal.WorkflowClient.Client.ofManagedChannel workflowChannel
       let workerClient :=
-        Temporal.WorkerClient.Client.ofSharedChannel workerChannel
+        Temporal.WorkerClient.Client.ofManagedChannel workerChannel
       let workerCommandPoller := workerCommandPollerSeed.bind
         workerClient.service access.temporalNamespace
         (identityPrefix ++ nonce) (identityPrefix ++ nonce) workerCommands
@@ -438,13 +438,13 @@ def createWithHooks
           -- A joining close can recover any needs-driver result, while neither
           -- channel remains accepting behind a blocked peer.
           discard <|
-            Temporal.Transport.SharedChannel.requestClose workflowChannel
+            Grpc.ManagedChannel.requestClose workflowChannel
           discard <|
-            Temporal.Transport.SharedChannel.requestClose workerChannel
+            Grpc.ManagedChannel.requestClose workerChannel
           let workflowResult ←
-            Temporal.Transport.SharedChannel.close workflowChannel
+            Grpc.ManagedChannel.close workflowChannel
           let workerResult ←
-            Temporal.Transport.SharedChannel.close workerChannel
+            Grpc.ManagedChannel.close workerChannel
           match workflowResult with
           | .error error => pure (.error error)
           | .ok () => pure workerResult

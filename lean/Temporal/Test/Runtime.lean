@@ -328,7 +328,7 @@ private def runtime
     (workflowTaskCompletionPaginationSupported : Bool := false)
     (workflowTaskCompletionSizeLimitError : Nat := 0)
     (workflowTaskCompletionMaximumRequestBytes : Nat :=
-      Temporal.Transport.defaultMaxMessageBytes)
+      Grpc.defaultMaxMessageBytes)
     (activitySlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
       none)
     (workflowSlotSupplier : Option Temporal.Worker.SlotSupplier.Supplier :=
@@ -528,14 +528,14 @@ private def testActivitySupervisorSnapshotRejectsInvalidOwnership : IO Unit := d
 private def blockingWorkflowPoll
     (entered exited : IO.Promise (Option Unit))
     (calls : IO.Ref Nat) :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       Temporal.WorkerClient.PollWorkflowRequest →
       IO (Except Temporal.WorkerClient.Error
         (Option Temporal.WorkerClient.PollWorkflowResponse)) :=
   fun cancellation _ => do
     calls.modify (· + 1)
     entered.resolve (some ())
-    Temporal.Cancellation.wait cancellation
+    Grpc.Cancellation.wait cancellation
     exited.resolve (some ())
     pure (.error cancelled)
 
@@ -543,25 +543,25 @@ private def blockingActivityPoll
     (entered exited : IO.Promise (Option Unit))
     (calls : IO.Ref Nat)
     (completion : Temporal.WorkerClient.Error := cancelled) :
-    Temporal.Cancellation →
+    Grpc.Cancellation →
       Temporal.WorkerClient.PollActivityRequest →
       IO (Except Temporal.WorkerClient.Error
         (Option Temporal.WorkerClient.PollActivityResponse)) :=
   fun cancellation _ => do
     calls.modify (· + 1)
     entered.resolve (some ())
-    Temporal.Cancellation.wait cancellation
+    Grpc.Cancellation.wait cancellation
     exited.resolve (some ())
     pure (.error completion)
 
 private def baseService
     (pollWorkflow :
-      Temporal.Cancellation →
+      Grpc.Cancellation →
         Temporal.WorkerClient.PollWorkflowRequest →
         IO (Except Temporal.WorkerClient.Error
           (Option Temporal.WorkerClient.PollWorkflowResponse)))
     (pollActivity :
-      Temporal.Cancellation →
+      Grpc.Cancellation →
         Temporal.WorkerClient.PollActivityRequest →
         IO (Except Temporal.WorkerClient.Error
           (Option Temporal.WorkerClient.PollActivityResponse))) :
@@ -607,7 +607,7 @@ private def pluginTestService
     (fun _ _ => fail "an Activity-only plugin fixture polled Workflow Tasks")
     (fun cancellation _ => do
       polls.modify (· + 1)
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled))
 
 private def testWorkerPluginLifecycle : IO Unit := do
@@ -730,7 +730,7 @@ private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
   }
   let deliveredTask := { workflowTask with attempt := 7 }
   let observedShutdown ← IO.mkRef
-    (none : Option Temporal.Cancellation)
+    (none : Option Grpc.Cancellation)
   let completed : IO.Promise (Option Unit) ← IO.Promise.new
   let repolled : IO.Promise (Option Unit) ← IO.Promise.new
   let pollWorkflow := fun cancellation _ => do
@@ -739,7 +739,7 @@ private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
       pure (.ok (some deliveredTask))
     else
       repolled.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (fun _ _ => fail "a Workflow-only worker polled Activities")
@@ -1004,7 +1004,7 @@ private def testAllWorkflowPollersReachReadinessAndJoin : IO Unit := do
         (next, next)
       if entered == 3 then
         allEntered.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       let exited ← workflowExits.modifyGet fun count =>
         let next := count + 1
         (next, next)
@@ -1068,7 +1068,7 @@ private def testWorkflowPollerStartFailureResolvesReadiness : IO Unit := do
     (fun cancellation _ => do
       workflowPolls.modify (· + 1)
       firstEntered.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       firstExited.resolve (some ())
       pure (.error cancelled))
     (fun _ _ => fail "a Workflow-only worker polled Activities")
@@ -1144,7 +1144,7 @@ private def testConcurrentWorkflowCapacityAllowsPeerProgress : IO Unit := do
       pure (.ok (some second))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (fun _ _ => fail "a Workflow-only worker polled Activities")
@@ -1227,7 +1227,7 @@ private def testWorkflowCapacityOneBackpressuresPolling : IO Unit := do
       pure (.ok (some second))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (fun _ _ => fail "a Workflow-only worker polled Activities")
@@ -1308,7 +1308,7 @@ private def testWorkflowCloseDrainsAllAcceptedTasks : IO Unit := do
     else if call == 1 then
       pure (.ok (some second))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (fun _ _ => fail "a Workflow-only worker polled Activities")
@@ -1384,7 +1384,7 @@ private def testWorkflowPollerFailureContainsAndJoinsPeer : IO Unit := do
         pure (.error (.transport (.rpc exactStatus)))
       else
         peerEntered.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         peerExited.resolve (some ())
         pure (.error ownerCancelled))
     (fun _ _ => fail "a Workflow-only worker polled Activities")
@@ -1451,7 +1451,7 @@ private def testWorkflowTaskCompletionConfigHasDeterministicDefaults : IO Unit :
   expectEq defaults.workflowTaskCompletionSizeLimitError 0
     "direct Runtime default fabricated a Workflow Task completion size limit"
   expectEq defaults.workflowTaskCompletionMaximumRequestBytes
-    Temporal.Transport.defaultMaxMessageBytes
+    Grpc.defaultMaxMessageBytes
     "direct Runtime changed the default transport request ceiling"
   let configured :=
     Temporal.Worker.Runtime.Runtime.createForTest service
@@ -1508,7 +1508,7 @@ private def testGenerationScopesSdkMetadataCapabilityProbe : IO Unit := do
     (fun _ _ => fail "an Activity-only generation polled Workflow Tasks")
     (fun cancellation _ => do
       activityPolls.modify (· + 1)
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled))
   let activityService : Service := {
     activityBase with
@@ -1566,7 +1566,7 @@ private def testAdditionalWorkflowTypeDispatch : IO Unit := do
       awaitSignal activityEntered
       pure (.ok (some exact))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -1636,7 +1636,7 @@ private def testWorkflowExternalStorageBoundaries : IO Unit := do
       awaitSignal activityEntered
       pure (.ok (some externalTask))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -1755,7 +1755,7 @@ private def testWorkflowExternalStorageFailureClassification : IO Unit := do
       awaitSignal activityEntered
       pure (.ok (some workflowTask))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -1832,7 +1832,7 @@ private def testWorkflowExternalReferenceWithoutDriver : IO Unit := do
           delivered.set true
           pure (.ok (some task))
         else
-          Temporal.Cancellation.wait cancellation
+          Grpc.Cancellation.wait cancellation
           pure (.error cancelled))
       (fun _ _ => fail "driverless Workflow test polled Activity Tasks") with
     failWorkflowTask := fun request => do
@@ -1891,7 +1891,7 @@ private def testActivityExternalStorageBoundaries : IO Unit := do
           pure (.ok (some task))
         else
           repolled.resolve (some ())
-          Temporal.Cancellation.wait cancellation
+          Grpc.Cancellation.wait cancellation
           pure (.error cancelled)) with
     completeActivityTask := fun request => do
       completed.modify (·.push request)
@@ -1992,7 +1992,7 @@ private def testNexusExternalStorageBoundaries : IO Unit := do
         pure (.ok (some task))
       else
         repolled.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     completeNexusTask := fun request => do
       completed.modify (·.push request)
@@ -2076,7 +2076,7 @@ private def testKeyedQueriesReachWorkflowCompletion : IO Unit := do
       awaitSignal activityEntered
       pure (.ok (some queryTask))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -2171,7 +2171,7 @@ private def testProtocolMessagesReachWorkflowCompletion : IO Unit := do
       pure (.ok (some exact))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -2290,7 +2290,7 @@ private def testDurableUpdateProtocolShapesReachWorkflowCompletion : IO Unit := 
       pure (.ok (some completionTask))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -2370,7 +2370,7 @@ private def testAdditionalActivityTypeDispatch : IO Unit := do
       awaitSignal workflowEntered
       pure (.ok (some exact))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService
     (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
@@ -2443,7 +2443,7 @@ private def testUnsupportedWorkflowTypesSettleExactTokens : IO Unit := do
         pure (.ok (some good))
       else
         workflowRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     let base := baseService pollWorkflow
       (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -2511,7 +2511,7 @@ private def testUnsupportedWorkflowTypesSettleExactTokens : IO Unit := do
         awaitSignal workflowEntered
         pure (.ok (some exact))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     let base := baseService
       (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
@@ -2580,7 +2580,7 @@ private def testActivityOnlyWorkerDispatchesUngatedActivities : IO Unit := do
       awaitSignal workflowEntered
       pure (.ok (some exact))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService
     (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
@@ -2721,7 +2721,7 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
       awaitSignal workflowEntered
       pure (.ok (some exact))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService
     (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
@@ -2738,7 +2738,7 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
     handlers with
     activity := fun context => do
       handlerEntered.resolve (some ())
-      Temporal.Cancellation.wait context.cancellation
+      Grpc.Cancellation.wait context.cancellation
       handlerExited.resolve (some ())
       pure (.ok (.canceled none))
   }
@@ -2816,7 +2816,7 @@ private def testHistoryAndImmutableReplyRetry : IO Unit := do
       pure (.ok (some (workflowTask (ByteArray.mk #[9]))))
     else
       pollAfterReply.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -2900,7 +2900,7 @@ private def testPaginatedCompletionRestartsFrozenPages : IO Unit := do
         pure (.ok (some workflowTask))
       else
         workflowRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
     (fun _ _ => fail "a Workflow-only pagination worker polled Activities")
   let service : Service := {
@@ -2988,7 +2988,7 @@ private def testExhaustedBufferLossSettlesOriginalLease : IO Unit := do
         delivered.set true
         pure (.ok (some workflowTask))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
     (fun _ _ => fail "a Workflow-only buffer-loss worker polled Activities")
   let service : Service := {
@@ -3095,7 +3095,7 @@ private def testPaginationRetainsEagerReservationAcrossRestart : IO Unit := do
       pure (.ok (some workflowTask))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityPollEntered activityPollExited
@@ -3236,7 +3236,7 @@ private def testCompletionPlanningFailureFailsExactLeaseAndContinues :
         pure (.ok (some good))
       else
         workflowRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
     (blockingActivityPoll activityPollEntered activityPollExited
       activityPollCalls)
@@ -3348,7 +3348,7 @@ private def testIntermediateCompletionResponseContainsTransferredTokens :
       if call == 0 then
         pure (.ok (some workflowTask))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
     (fun _ _ => fail "a Workflow-only anomaly worker polled Activities")
   let service : Service := {
@@ -3460,7 +3460,7 @@ private def testIntermediateCompletionResponseDefersOriginalTokenAlias :
         delivered.set true
         pure (.ok (some workflowTask))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
     (fun _ _ => fail "a Workflow-only alias worker polled Activities")
   let service : Service := {
@@ -3569,7 +3569,7 @@ private def runLegacyQuerySettlementCase
       awaitSignal activityEntered
       pure (.ok (some exact))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -3717,7 +3717,7 @@ private def assertTaskLocalWorkflowFailureContinues
       pure (.ok (some good))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -4362,7 +4362,7 @@ private def testHandlerFailureFailsLeaseAndContinues : IO Unit := do
       pure (.ok (some good))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -4541,7 +4541,7 @@ private def testMissingWorkflowResourceSettlesExactTokens : IO Unit := do
       pure (.ok (some good))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (fun _ _ => fail "a Workflow-only worker polled Activities")
@@ -4617,7 +4617,7 @@ private def testMalformedWorkflowTaskSettlesAndContinues : IO Unit := do
       pure (.ok (some good))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -4681,7 +4681,7 @@ private def testMalformedActivityTaskSettlesExactToken : IO Unit := do
       awaitSignal workflowEntered
       pure (.ok (some malformed))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService
     (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
@@ -4740,7 +4740,7 @@ private def testMissingActivityResourceSettlesExactToken : IO Unit := do
         delivered.set true
         pure (.ok (some exact))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let service : Service := {
     service with
@@ -4826,7 +4826,7 @@ private def testRejectedActivitySettlementIsAbandonedNonfatally : IO Unit := do
         awaitSignal rejectedSettled
         pure (.ok (some later))
     | _ =>
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
   let base := baseService
     (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
@@ -4914,7 +4914,7 @@ private def testLocalCancellationUsesFailedSettlement : IO Unit := do
       awaitSignal workflowEntered
       pure (.ok (some exact))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService
     (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
@@ -4932,7 +4932,7 @@ private def testLocalCancellationUsesFailedSettlement : IO Unit := do
     handlers with
     activity := fun context => do
       handlerEntered.resolve (some ())
-      Temporal.Cancellation.wait context.cancellation
+      Grpc.Cancellation.wait context.cancellation
       pure (.ok (.canceled none))
   }
   let effects : Temporal.Worker.Runtime.Effects := {
@@ -4997,7 +4997,7 @@ private def testHistoryFailureSettlesAndContinues : IO Unit := do
       pure (.ok (some good))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityCalls)
@@ -5089,7 +5089,7 @@ private def testCompletionResponseSettlesEveryTransferredToken : IO Unit := do
         delivered.set true
         pure (.ok (some workflowTask))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
     (fun _ _ => fail "a Workflow-only worker polled Activities")
   let service : Service := {
@@ -5192,7 +5192,7 @@ private def testEligibleEagerActivitiesExecuteAndReleaseUnusedReservation :
       pure (.ok (some workflowTask))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityPollEntered activityPollExited
@@ -5354,7 +5354,7 @@ private def testEagerActivitySettlesBeforeRetainedPublishFailureSurfaces :
       awaitSignal activityPollEntered
       pure (.ok (some workflowTask))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityPollEntered activityPollExited
@@ -5516,7 +5516,7 @@ private def runEagerFlagSelectionCase
       pure (.ok (some workflowTask))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let pollActivity := if workflowOnly then
       (fun _ _ => fail "a Workflow-only eager worker polled Activities")
@@ -5620,7 +5620,7 @@ private def testEagerReservationAuditFailureSettlesWorkflowToken :
       awaitSignal allowWorkflowTask
       pure (.ok (some workflowTask))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityPollEntered activityPollExited
@@ -5718,7 +5718,7 @@ private def testEagerReservationsReleaseOnWorkflowCompletionFailure :
       awaitSignal activityPollEntered
       pure (.ok (some workflowTask))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityPollEntered activityPollExited
@@ -5825,7 +5825,7 @@ private def testDuplicateEagerTokenIsContainedOnceAndFailsClosed :
       awaitSignal activityPollEntered
       pure (.ok (some workflowTask))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityPollEntered activityPollExited
@@ -5923,7 +5923,7 @@ private def testUnexpectedEagerTasksFailWithoutWaitingForCapacity : IO Unit := d
       pure (.ok (some workflowTask))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityPollCalls)
@@ -6018,7 +6018,7 @@ private def testUnexpectedMalformedEagerDoesNotAbandonLaterToken : IO Unit := do
       pure (.ok (some workflowTask))
     else
       workflowRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService pollWorkflow
     (blockingActivityPoll activityEntered activityExited activityPollCalls)
@@ -6131,7 +6131,7 @@ private def testOrdinaryAbsentActivityInputIsCanonicalized : IO Unit := do
       pure (.ok (some exact))
     else
       activityRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       activityPollExited.resolve (some ())
       pure (.error cancelled)
   let base := baseService
@@ -6261,7 +6261,7 @@ private def testOrdinaryActivityRepollsWhileBodyBlocksAndCloseJoins :
       pure (.ok (some owned))
     else
       activityRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       activityPollExited.resolve (some ())
       pure (.error cancelled)
   let base := baseService
@@ -6277,7 +6277,7 @@ private def testOrdinaryActivityRepollsWhileBodyBlocksAndCloseJoins :
     handlers with
     activity := fun context => do
       handlerEntered.resolve (some ())
-      Temporal.Cancellation.wait context.cancellation
+      Grpc.Cancellation.wait context.cancellation
       handlerExited.resolve (some ())
       pure (.ok (.canceled none))
   }
@@ -6393,12 +6393,12 @@ private def testCapacityBackpressureWaitsBeforeSecondPoll : IO Unit := do
       pure (.ok (some second))
     else
       activityRepoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService
     (fun cancellation _ => do
       workflowCalls.modify (· + 1)
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled))
     pollActivity
   let service : Service := {
@@ -6483,12 +6483,12 @@ private def testShutdownWhileCapacityWaitingJoinsCleanly : IO Unit := do
       pure (.ok (some owned))
     else
       unexpectedSecondPoll.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService
     (fun cancellation _ => do
       workflowCalls.modify (· + 1)
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled))
     pollActivity
   let service : Service := {
@@ -6503,7 +6503,7 @@ private def testShutdownWhileCapacityWaitingJoinsCleanly : IO Unit := do
     pollerMode := .activityOnly
     activity := fun context => do
       handlerEntered.resolve (some ())
-      Temporal.Cancellation.wait context.cancellation
+      Grpc.Cancellation.wait context.cancellation
       handlerExited.resolve (some ())
       pure (.ok (.canceled none))
   }
@@ -6567,7 +6567,7 @@ private def testActivitySpawnFailureSettlesExactToken : IO Unit := do
       awaitSignal workflowEntered
       pure (.ok (some exact))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService
     (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
@@ -6640,7 +6640,7 @@ private def testExactGenerationOwnsConcurrentTaskLifecycle : IO Unit := do
         workflowDelivered.set true
         pure (.ok (some (workflowTask (ByteArray.mk #[0x77]))))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
     (fun cancellation _ => do
       events.modify (·.push "g:activity-poll")
@@ -6649,7 +6649,7 @@ private def testExactGenerationOwnsConcurrentTaskLifecycle : IO Unit := do
         pure (.ok (some activityTask))
       else
         activityRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let generation : Service := {
     generationBase with
@@ -6689,7 +6689,7 @@ private def testExactGenerationOwnsConcurrentTaskLifecycle : IO Unit := do
       match ← context.heartbeat none with
       | .error error => return .error s!"heartbeat failed: {repr error}"
       | .ok _ => pure ()
-      Temporal.Cancellation.wait context.cancellation
+      Grpc.Cancellation.wait context.cancellation
       pure (.ok (.canceled none))
   }
   let selected :=
@@ -6751,7 +6751,7 @@ private def testExactGenerationRetriesLocalPollDeadline : IO Unit := do
         pure (.error localDeadlineExceeded)
       else
         workflowRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         workflowExited.resolve (some ())
         pure (.error ownerCancelled))
     (blockingActivityPoll activityEntered activityExited activityCalls
@@ -6805,7 +6805,7 @@ private def testLocalPollDeadlineSuccessResetsStreak : IO Unit := do
         pure (.error localDeadlineExceeded)
       else
         workflowRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         workflowExited.resolve (some ())
         pure (.error ownerCancelled))
     (blockingActivityPoll activityEntered activityExited activityCalls
@@ -6929,7 +6929,7 @@ private def testLocalPollDeadlineStreaksAreIndependent : IO Unit := do
         pure (.error localDeadlineExceeded)
       else
         workflowRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         workflowExited.resolve (some ())
         pure (.error ownerCancelled))
     (fun cancellation _ => do
@@ -6939,7 +6939,7 @@ private def testLocalPollDeadlineStreaksAreIndependent : IO Unit := do
         pure (.error localDeadlineExceeded)
       else
         activityRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         activityExited.resolve (some ())
         pure (.error ownerCancelled))
   let effects : Temporal.Worker.Runtime.Effects := {
@@ -6981,18 +6981,18 @@ private def testRetirementClassPollFailureSelectsFreshGeneration : IO Unit := do
   let expectedNamespaceIdentity :=
     "00000000-0000-0000-0000-0000000000bb"
   let endpoint ← match
-      Temporal.Transport.parseEndpoint "http://127.0.0.1:7233" with
+      Grpc.Endpoint.parse "http://127.0.0.1:7233" with
     | .ok endpoint => pure endpoint
     | .error error => fail s!"retirement test endpoint failed: {repr error}"
-  let configuration : Temporal.Transport.Configuration := { endpoint }
-  let destinations ← match ← Temporal.Net.Resolver.resolveWith
+  let configuration : Grpc.ManagedChannel.Config := { endpoint }
+  let destinations ← match ← Grpc.NameResolver.resolveWith
       (fun _ _ => fail "literal retirement endpoint reached DNS") endpoint with
     | .ok destinations => pure destinations
     | .error error => fail s!"retirement test resolution failed: {error}"
   let connectCount ← IO.mkRef (0 : Nat)
   let nextResource ← IO.mkRef (100 : Nat)
   let closes ← IO.mkRef (#[] : Array Nat)
-  let dependencies : Temporal.Transport.Dependencies Nat := {
+  let dependencies : Grpc.ManagedChannel.Dependencies Nat := {
     resolve := fun _ => pure (.ok destinations)
     loadTrust := fail "plaintext retirement test loaded trust anchors"
     connector := {
@@ -7009,7 +7009,7 @@ private def testRetirementClassPollFailureSelectsFreshGeneration : IO Unit := do
     }
   }
   let shared ←
-    Temporal.Transport.SharedChannel.createWith
+    Grpc.ManagedChannel.createWith
       dependencies configuration
   let generationRuns ← IO.mkRef (0 : Nat)
   let workflowPolls ← IO.mkRef (0 : Nat)
@@ -7035,7 +7035,7 @@ private def testRetirementClassPollFailureSelectsFreshGeneration : IO Unit := do
   }
   let runGeneration :
       Temporal.Worker.Runtime.GenerationRunner := fun action =>
-    Temporal.Transport.SharedChannel.TestSupport.withGeneration
+    Grpc.ManagedChannel.TestSupport.withGeneration
         shared fun generation => do
       let run ← generationRuns.modifyGet fun value => (value, value + 1)
       let gatedService : Service :=
@@ -7048,7 +7048,7 @@ private def testRetirementClassPollFailureSelectsFreshGeneration : IO Unit := do
               expectEq resource 100
                 "peer cancellation reached the wrong retained resource"
               pure (.error (.rpc exactStatus) :
-                Except Temporal.Transport.Call.Error
+                Except Grpc.UnaryCall.Error
                   (Option Temporal.WorkerClient.PollWorkflowResponse))
             pure (result.mapError .transport)
         }
@@ -7056,7 +7056,7 @@ private def testRetirementClassPollFailureSelectsFreshGeneration : IO Unit := do
           selectedService with
           pollWorkflowTask := fun cancellation _ => do
             secondGenerationRepoll.resolve (some ())
-            Temporal.Cancellation.wait cancellation
+            Grpc.Cancellation.wait cancellation
             pure (.error ownerCancelled)
         }
       pure (.ok (← action gatedService))
@@ -7089,7 +7089,7 @@ private def testRetirementClassPollFailureSelectsFreshGeneration : IO Unit := do
   | .error error =>
       fail s!"rebuilt worker lost its clean close: {repr error}"
   awaitSignal activityExited
-  match ← Temporal.Transport.SharedChannel.close shared with
+  match ← Grpc.ManagedChannel.close shared with
   | .ok () => pure ()
   | .error error => fail s!"retirement test shared close failed: {repr error}"
   expectEq (← closes.get) #[100, 101]
@@ -7141,10 +7141,10 @@ private def testTransportPollFailureRebuildsGenerationAndContinuesPolling :
             pure (.error unavailable)
         else
           finalRepoll.resolve (some ())
-          Temporal.Cancellation.wait cancellation
+          Grpc.Cancellation.wait cancellation
           pure (.error ownerCancelled))
       (fun cancellation _ => do
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error ownerCancelled))
     ({ base with
       namespaceIdentity := fun _ => pure (.ok expectedNamespaceIdentity)
@@ -7236,7 +7236,7 @@ private def testTaskLocalWorkflowFailureContinuesWithoutRebuild :
         pure (.ok (some good))
       else
         workflowRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
     (blockingActivityPoll activityEntered activityExited activityCalls)
   let service : Service := {
@@ -7308,7 +7308,7 @@ private def testRebuiltGenerationNamespaceMismatchStaysFatal : IO Unit := do
     let base := baseService
       (fun _ _ => pure (.error unavailable))
       (fun cancellation _ => do
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error ownerCancelled))
     ({ base with
       namespaceIdentity := fun _ => pure (.ok expectedNamespaceIdentity)
@@ -7371,7 +7371,7 @@ private def testNamespaceIdentityIsResolvedInternallyAndPinned : IO Unit := do
     let base := baseService
       (fun _ _ => pure (.error unavailable))
       (fun cancellation _ => do
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error ownerCancelled))
     ({ base with
       namespaceIdentity := fun _ => do
@@ -7435,7 +7435,7 @@ private def testCloseDuringReconnectDelayStopsRebuilding : IO Unit := do
   let base := baseService
     (fun _ _ => pure (.error unavailable))
     (fun cancellation _ => do
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error ownerCancelled))
   let service : Service := {
     base with
@@ -7677,9 +7677,9 @@ private def registryTask
 
 private def registryContext
     (task : Temporal.WorkerClient.PollActivityResponse)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (heartbeats : IO.Ref Nat) : IO RegistryContext := do
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   pure {
     task
     shutdown
@@ -7691,7 +7691,7 @@ private def registryContext
   }
 
 private def testActivityContextHeartbeatDetails : IO Unit := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let recorded ← IO.mkRef (none : Option (Option EnvelopePayloads))
   let codec : Temporal.Payloads.Codec String := {
     encode := echoInput
@@ -7756,7 +7756,7 @@ private def expectFailedReply
 
 private def testRegistryRegistrationIsUnambiguous : IO Unit := do
   let handler := fun (value : String) (_ : RegistryContext)
-      (_ : Temporal.Cancellation) =>
+      (_ : Grpc.Cancellation) =>
     pure (.ok value : Except Temporal.Payloads.ActivityError String)
   let some registry := (Temporal.Worker.Runtime.Registry.empty).register?
       exampleActivityType echoDecode echoEncode handler
@@ -7796,7 +7796,7 @@ private def testRegistrySharedDefinitionUsesExactContract : IO Unit := do
       unsafeDefinition handler).isNone)
     "shared Activity registration bypassed name validation"
 
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
   let encodedInput ← match
       sharedActivityDefinition.inputConverter.encode "contract-input" with
@@ -7836,7 +7836,7 @@ private def testRegistryAsyncDefinitionTransfersExactToken : IO Unit := do
   let handler : Temporal.Worker.Runtime.AsyncActivityHandler String String :=
     fun value context cancellation => do
       observed.set (some (value, context.task.task_token,
-        ← Temporal.Cancellation.same cancellation context.cancellation))
+        ← Grpc.Cancellation.same cancellation context.cancellation))
       pure (.ok .willCompleteAsync)
   let some registry :=
       (Temporal.Worker.Runtime.Registry.empty).registerAsyncDefinition?
@@ -7845,7 +7845,7 @@ private def testRegistryAsyncDefinitionTransfersExactToken : IO Unit := do
   expect ((registry.registerAsyncDefinition?
       sharedActivityDefinition handler).isNone)
     "asynchronous Activity registration bypassed duplicate-name rejection"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
   let token := ByteArray.mk #[0xa1, 0x00, 0xff, 0xa2]
   let encodedInput ← match
@@ -7894,7 +7894,7 @@ private def testRegistryRoutesByActivityTypeWithDecodedInputs : IO Unit := do
           "registered zero-argument Activity observed nonempty input"
         pure (.ok "zero"))
     | fail "zero-argument registration was rejected"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
   let echoContext ← registryContext
     (registryTask "EchoActivity" (some (echoInput "abc"))) shutdown heartbeats
@@ -7933,7 +7933,7 @@ private def testRegistryTaskLocalFailureShapes : IO Unit := do
         handlerCalls.modify (· + 1)
         pure (.ok value))
     | fail "echo registration was rejected"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
   let dispatchReply := fun task => do
     let context ← registryContext task shutdown heartbeats
@@ -7972,10 +7972,10 @@ private def testRegistryPlainStringFailureStaysMessageOnly : IO Unit := do
     (livenessEffects := fastLiveness)
   let some registry := registry.register?
       "PlainFail" echoDecode echoEncode
-      (fun (_ : String) (_ : RegistryContext) (_ : Temporal.Cancellation) =>
+      (fun (_ : String) (_ : RegistryContext) (_ : Grpc.Cancellation) =>
         pure (.error "plain failure detail"))
     | fail "plain-failure registration was rejected"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let heartbeats ← IO.mkRef (0 : Nat)
   let context ← registryContext (registryTask "PlainFail") shutdown heartbeats
   let reply ← match ← registry.dispatch
@@ -8016,7 +8016,7 @@ private def testRegistryStructuredFailureReachesWire : IO Unit := do
       awaitSignal workflowEntered
       pure (.ok (some exact))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService
     (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
@@ -8033,7 +8033,7 @@ private def testRegistryStructuredFailureReachesWire : IO Unit := do
   let some registry := registry.register?
       "FailingActivity" echoDecode echoEncode
       (fun (value : String) (_ : RegistryContext)
-          (_ : Temporal.Cancellation) =>
+          (_ : Grpc.Cancellation) =>
         pure (.error (.application {
           «type» := "InvalidOrder"
           «message» := s!"{value} is invalid"
@@ -8105,7 +8105,7 @@ private def testAsyncActivityHandoffSuppressesWorkerSettlement : IO Unit := do
         pure (.ok (some exact))
       else
         repolled.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let service : Service := {
     base with
@@ -8170,7 +8170,7 @@ private def testRegistrySendsNoUnsolicitedHeartbeat : IO Unit := do
         pure (.ok (some exact))
       else
         repolled.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let service : Service := {
     base with
@@ -8252,7 +8252,7 @@ private def testRegistryManagedHeartbeatCancellationEvidence : IO Unit := do
         pure (.ok (some exact))
       else
         repolled.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let service : Service := {
     base with
@@ -8281,9 +8281,9 @@ private def testRegistryManagedHeartbeatCancellationEvidence : IO Unit := do
   let some registry := registry.register?
       "EchoActivity" echoDecode echoEncode
       (fun (_ : String) context cancellation => do
-        let isContextToken ← Temporal.Cancellation.same
+        let isContextToken ← Grpc.Cancellation.same
           cancellation context.cancellation
-        let isShutdownToken ← Temporal.Cancellation.same
+        let isShutdownToken ← Grpc.Cancellation.same
           cancellation context.shutdown
         tokenIdentity.set (isContextToken, isShutdownToken)
         initialInfo.set (← context.cancellationInfo)
@@ -8291,7 +8291,7 @@ private def testRegistryManagedHeartbeatCancellationEvidence : IO Unit := do
         | .error error =>
             return .error s!"could not record heartbeat: {repr error}"
         | .ok () => pure ()
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         observedInfo.set (← context.cancellationInfo)
         pure (.error (.canceled (some (echoInput "acknowledged"))) :
           Except Temporal.Payloads.ActivityError String))
@@ -8374,7 +8374,7 @@ private def testWorkerCommandCancelsExactActivity : IO Unit := do
         pure (.ok (some exact))
       else
         repolled.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let canceledRequests ← IO.mkRef
     (#[] : Array
@@ -8391,7 +8391,7 @@ private def testWorkerCommandCancelsExactActivity : IO Unit := do
       "EchoActivity" echoDecode echoEncode
       (fun (_ : String) context cancellation => do
         bodyEntered.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         observedInfo.set (← context.cancellationInfo)
         pure (.error (.canceled none) :
           Except Temporal.Payloads.ActivityError String))
@@ -8460,7 +8460,7 @@ private def testRegistryCanceledFlushesLatestPendingHeartbeat : IO Unit := do
         pure (.ok (some exact))
       else
         repolled.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let service : Service := {
     base with
@@ -8516,7 +8516,7 @@ private def testRegistryCanceledFlushesLatestPendingHeartbeat : IO Unit := do
             return .error s!"could not record latest heartbeat: {repr error}"
         | .ok () => pure ()
         releaseFirstHeartbeat.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error (.canceled (some (echoInput "acknowledged"))) :
           Except Temporal.Payloads.ActivityError String))
     | fail "heartbeat-order registration was rejected"
@@ -8594,7 +8594,7 @@ private def testRegistryHeartbeatNotFoundSuppressesSettlement : IO Unit := do
         pure (.ok (some exact))
       else
         repolled.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let service : Service := {
     base with
@@ -8621,7 +8621,7 @@ private def testRegistryHeartbeatNotFoundSuppressesSettlement : IO Unit := do
         | .error error =>
             return .error s!"could not record NOT_FOUND heartbeat: {repr error}"
         | .ok () => pure ()
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         observedInfo.set (← context.cancellationInfo)
         bodyCanceled.resolve (some ())
         pure (.error (.canceled (some (echoInput "ignored"))) :
@@ -8688,7 +8688,7 @@ private def testRegistryCancellationPreservesBodyCompletion : IO Unit := do
         pure (.ok (some exact))
       else
         repolled.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let service : Service := {
     base with
@@ -8716,7 +8716,7 @@ private def testRegistryCancellationPreservesBodyCompletion : IO Unit := do
         | .error error =>
             return .error s!"could not record heartbeat: {repr error}"
         | .ok () => pure ()
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.ok (value ++ "-completed") :
           Except Temporal.Payloads.ActivityError String))
     | fail "completion-authority registration was rejected"
@@ -8770,7 +8770,7 @@ private def testRegistryFailureRetainsLatestHeartbeatDetails : IO Unit := do
         pure (.ok (some exact))
       else
         repolled.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let service : Service := {
     base with
@@ -8843,7 +8843,7 @@ private def testRegistryUnknownTypeSettlesExactTokenThroughRuntime :
       awaitSignal workflowEntered
       pure (.ok (some exact))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService
     (blockingWorkflowPoll workflowEntered workflowExited workflowCalls)
@@ -8925,7 +8925,7 @@ private def testActivityOnlyTopologyAndTaskLocalContinuation : IO Unit := do
   let base := baseService
     (fun cancellation _ => do
       workflowPolls.modify (· + 1)
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled))
     (fun cancellation _ => do
       let call ← activityPolls.modifyGet fun value => (value, value + 1)
@@ -8938,7 +8938,7 @@ private def testActivityOnlyTopologyAndTaskLocalContinuation : IO Unit := do
         pure (.ok (some good))
       else
         activityRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let service : Service := {
     base with
@@ -9027,7 +9027,7 @@ private def testStandaloneActivityTaskUsesOrdinaryWorker : IO Unit := do
   }
   let base := baseService
     (fun cancellation _ => do
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled))
     (fun cancellation _ => do
       if !(← delivered.get) then
@@ -9035,7 +9035,7 @@ private def testStandaloneActivityTaskUsesOrdinaryWorker : IO Unit := do
         pure (.ok (some standalone))
       else
         repolled.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
   let service : Service := {
     base with
@@ -9113,11 +9113,11 @@ private def testWorkflowOnlyTopologyAndCompletionMetadata : IO Unit := do
         pure (.ok (some workflowTask))
       else
         workflowRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
     (fun cancellation _ => do
       activityPolls.modify (· + 1)
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled))
   let service : Service := {
     base with
@@ -9272,7 +9272,7 @@ private def testServerAdvisedWorkflowPollerScaling : IO Unit := do
         let next := current + 1
         (next, next)
       if active == 1 then gated.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       postScaleDownPolls.modify (· - 1)
       pure (.error cancelled)
   let base := baseService pollWorkflow
@@ -9339,7 +9339,7 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
             task_token := ByteArray.mk #[1, 0, 3]
           }))
         else
-          Temporal.Cancellation.wait cancellation
+          Grpc.Cancellation.wait cancellation
           pure (.error cancelled))
       (fun cancellation _ => do
         let poll ← activityPolls.modifyGet fun count => (count, count + 1)
@@ -9352,7 +9352,7 @@ private def testCapabilityGatedWorkerHeartbeats : IO Unit := do
           }))
         else
           activityEntered.resolve (some ())
-          Temporal.Cancellation.wait cancellation
+          Grpc.Cancellation.wait cancellation
           pure (.error cancelled)) with
     recordWorkerHeartbeat := fun _ request => do
       heartbeats.modify (·.push request)
@@ -9565,7 +9565,7 @@ private def testUnsupportedWorkerHeartbeatsStaySilent : IO Unit := do
       (fun _ _ => fail "heartbeat capability test polled Workflow Tasks")
       (fun cancellation _ => do
         entered.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)) with
     recordWorkerHeartbeat := fun _ _ => do
       calls.modify (· + 1)
@@ -9629,7 +9629,7 @@ private def testRejectedGracefulPollShutdownCancelsLocally : IO Unit := do
       (fun _ _ => fail "graceful fallback Worker polled Workflow Tasks")
       (fun cancellation _ => do
         entered.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pollCancellationObserved.set true
         pure (.error cancelled)) with
     shutdownWorker := fun _ => pure (.error unavailable)
@@ -9661,7 +9661,7 @@ private def testWorkerInstanceKeyIsSdkOwnedAndStable : IO Unit := do
       (fun _ _ => fail "instance-key Activity-only Worker polled Workflow Tasks")
       (fun cancellation request => do
         observed.resolve (some request)
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)) with
     shutdownWorker := fun request => do
       shutdownRequest.set (some request)
@@ -9694,7 +9694,7 @@ private def testActivityTaskQueueRateReachesPollMetadata : IO Unit := do
   let observed : IO.Promise (Option Float) ← IO.Promise.new
   let pollActivity := fun cancellation request => do
     observed.resolve <| request.task_queue_metadata >>= (·.max_tasks_per_second) |>.map (·.value)
-    Temporal.Cancellation.wait cancellation
+    Grpc.Cancellation.wait cancellation
     pure (.error cancelled)
   let service := baseService
     (fun _ _ => fail "Activity rate test unexpectedly polled Workflows")
@@ -9756,7 +9756,7 @@ private def testWorkerActivityRateSpacesHandlerStarts : IO Unit := do
         activity_id := s!"rate-{call}"
       }))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let base := baseService
     (fun _ _ => fail "worker Activity rate test unexpectedly polled Workflows")
@@ -9856,7 +9856,7 @@ private def testServerAdvisedActivityPollerScaling : IO Unit := do
         let next := current + 1
         (next, next)
       if active == 3 then scaled.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       blockedPolls.modify (· - 1)
       pure (.error cancelled)
   let base := baseService
@@ -9899,7 +9899,7 @@ private def testNamespaceAutoEnrollsActivityPollers : IO Unit := do
         let next := current + 1
         (next, next)
       if active == 8 then scaled.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       blockedPolls.modify (· - 1)
       pure (.error cancelled)
   let service := baseService
@@ -9932,7 +9932,7 @@ private def testExplicitPollerScalingOverridesAutoEnrollment : IO Unit := do
       let next := current + 1
       (next, next)
     if active == 2 then ready.resolve (some ())
-    Temporal.Cancellation.wait cancellation
+    Grpc.Cancellation.wait cancellation
     blockedPolls.modify (· - 1)
     pure (.error cancelled)
   let service := baseService
@@ -9975,7 +9975,7 @@ private def testAutoscalingCapabilityReclaimsEmptyPollers : IO Unit := do
         let next := current + 1
         (next, next)
       if active == 1 then reclaimed.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       blockedPolls.modify (· - 1)
       pure (.error cancelled)
   let service := baseService
@@ -10027,7 +10027,7 @@ private def runWorkerCommandCapabilityCase (supported : Bool) : IO Unit := do
         pure (.ok (some workflowTask))
       else
         workflowEntered.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         workflowExited.resolve (some ())
         pure (.error cancelled))
     (fun cancellation request => do

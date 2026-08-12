@@ -51,7 +51,7 @@ private def run : IO Unit := do
   -- sleeper must suspend the controller instead.
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (config := { pollIntervalMilliseconds := 500 })
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← match ← executor.openStream shutdown with
     | .ok owner => pure owner
     | .error error => fail s!"opening stream failed: {repr error}"

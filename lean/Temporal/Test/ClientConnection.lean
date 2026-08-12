@@ -53,11 +53,11 @@ private def closeOwner (owner : Connection.Owner) : IO Unit := do
   | .error error => fail s!"Client connection failed to close: {error}"
 
 private def successfulHooks
-    (configurations : IO.Ref (Array Temporal.Transport.Configuration))
+    (configurations : IO.Ref (Array Grpc.ManagedChannel.Config))
     (probes : IO.Ref Nat) : Connection.CreationHooks := {
   createChannel := fun configuration => do
     configurations.modify (·.push configuration)
-    Temporal.Transport.SharedChannel.create configuration
+    Grpc.ManagedChannel.create configuration
   probeNamespaceIdentity := fun _ _ => do
     probes.modify (· + 1)
     pure (.ok "00000000-0000-0000-0000-000000000001")
@@ -66,14 +66,14 @@ private def successfulHooks
 private def testSuccessfulAcquisitionAndClose : IO Unit := do
   let providerCalls ← IO.mkRef 0
   let configurations ←
-    IO.mkRef (#[] : Array Temporal.Transport.Configuration)
+    IO.mkRef (#[] : Array Grpc.ManagedChannel.Config)
   let probes ← IO.mkRef 0
   let configuredSend := 6 * 1024 * 1024
   let configuredReceive := 9 * 1024 * 1024
   let some configuredDeadline :=
-      Temporal.Transport.RpcDeadline.ofSeconds? 17
+      Grpc.RpcDeadline.ofSeconds? 17
     | fail "test deadline was unexpectedly invalid"
-  let some credential := Temporal.Transport.CredentialEntry.of?
+  let some credential := Grpc.CredentialEntry.of?
       "authorization" "Bearer test-client-token"
     | fail "test credential was unexpectedly invalid"
   let externalStorage ← match Temporal.ExternalStorage.Config.create #[] with
@@ -81,7 +81,7 @@ private def testSuccessfulAcquisitionAndClose : IO Unit := do
     | .error error => fail s!"empty external-storage config failed: {repr error}"
   let access : Connection.Access := {
     validAccess with
-    credentials := Temporal.Transport.CallCredentials.ofEntries #[credential]
+    credentials := Grpc.CallCredentials.ofEntries #[credential]
     deadline := configuredDeadline
     externalStorage := some externalStorage
     maxSendMessageBytes := configuredSend
@@ -146,7 +146,7 @@ private def testSuccessfulAcquisitionAndClose : IO Unit := do
   | .error error =>
       fail s!"post-close generation access had the wrong error: {error}"
   | .ok () => fail "post-close generation access was admitted"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← owner.client.countWorkflowExecutions cancellation with
   | .error (.visibility (.transport .channelClosed)) => pure ()
   | .error error =>
@@ -161,7 +161,7 @@ private def testSuccessfulAcquisitionAndClose : IO Unit := do
 private def testIndependentAcquisitionsConsultProvider : IO Unit := do
   let providerCalls ← IO.mkRef 0
   let configurations ←
-    IO.mkRef (#[] : Array Temporal.Transport.Configuration)
+    IO.mkRef (#[] : Array Grpc.ManagedChannel.Config)
   let probes ← IO.mkRef 0
   let hooks := successfulHooks configurations probes
   let first ← match ← Connection.createWithHooks
@@ -204,7 +204,7 @@ private def testInvalidConfigurationIsOwnerFree : IO Unit := do
     let hooks : Connection.CreationHooks := {
       createChannel := fun configuration => do
         channels.modify (· + 1)
-        Temporal.Transport.SharedChannel.create configuration
+        Grpc.ManagedChannel.create configuration
       probeNamespaceIdentity := fun _ _ => do
         probes.modify (· + 1)
         pure (.ok "00000000-0000-0000-0000-000000000001")
@@ -226,7 +226,7 @@ private def testAddressAndProviderFailuresAreOwnerFree : IO Unit := do
   let hooks : Connection.CreationHooks := {
     createChannel := fun configuration => do
       channels.modify (· + 1)
-      Temporal.Transport.SharedChannel.create configuration
+      Grpc.ManagedChannel.create configuration
   }
   match ← Connection.createWithHooks
       (pure (.ok { validAccess with address := "ftp://127.0.0.1:1" }))
@@ -261,7 +261,7 @@ private def testAddressAndProviderFailuresAreOwnerFree : IO Unit := do
 
 private def testClientPluginsConfigureAndIntercept : IO Unit := do
   let providerCalls ← IO.mkRef 0
-  let channels ← IO.mkRef (#[] : Array Temporal.Transport.Configuration)
+  let channels ← IO.mkRef (#[] : Array Grpc.ManagedChannel.Config)
   let probes ← IO.mkRef 0
   let observed ← IO.mkRef (#[] : Array String)
   let interceptor : Temporal.ClientInterceptor.Interceptor := {
@@ -304,7 +304,7 @@ private def testClientPluginsConfigureAndIntercept : IO Unit := do
   expectEq owner.maxSendMessageBytes (7 * 1024 * 1024)
     "Client plugin refinement did not reach transport configuration"
   closeOwner owner
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   discard <| owner.client.countWorkflowExecutions cancellation
   let events ← observed.get
   expect (events.size == 2 &&
@@ -318,7 +318,7 @@ private def testClientPluginRejectionIsOwnerFree : IO Unit := do
   let hooks : Connection.CreationHooks := {
     createChannel := fun configuration => do
       channels.modify (· + 1)
-      Temporal.Transport.SharedChannel.create configuration
+      Grpc.ManagedChannel.create configuration
   }
   let duplicate : Array Connection.Plugin := #[
     { name := "same" }, { name := "same" }
@@ -453,8 +453,8 @@ private def testUncertainInitializationCleanupRetainsOwner : IO Unit := do
 private def testNeedsDriverCleanupRetainsOwner : IO Unit := do
   let hooks : Connection.CreationHooks := {
     createChannel := fun configuration =>
-      Temporal.Transport.SharedChannel.createWith {
-        Temporal.Transport.productionDependencies with
+      Grpc.ManagedChannel.createWith {
+        Grpc.ManagedChannel.Dependencies.production with
         beforeClaimedCloseTask :=
           throw (IO.userError "injected close-task allocation failure")
       } configuration
@@ -485,8 +485,8 @@ private def testStillClosingCleanupRetainsOwner : IO Unit := do
   let allowPublication ← IO.Promise.new
   let hooks : Connection.CreationHooks := {
     createChannel := fun configuration =>
-      Temporal.Transport.SharedChannel.createWith {
-        Temporal.Transport.productionDependencies with
+      Grpc.ManagedChannel.createWith {
+        Grpc.ManagedChannel.Dependencies.production with
         beforeCloseCompletionPublication := do
           publicationEntered.resolve (some ())
           awaitSignal allowPublication
@@ -519,8 +519,8 @@ private def testStillClosingCleanupRetainsOwner : IO Unit := do
 private def testTerminalCleanupRetainsOwner : IO Unit := do
   let hooks : Connection.CreationHooks := {
     createChannel := fun configuration =>
-      Temporal.Transport.SharedChannel.createWith {
-        Temporal.Transport.productionDependencies with
+      Grpc.ManagedChannel.createWith {
+        Grpc.ManagedChannel.Dependencies.production with
         beforeCloseCompletionPublication :=
           throw (IO.userError "injected close-completion publication failure")
       } configuration
@@ -551,12 +551,12 @@ private def liveSmoke : IO Unit := do
     (← IO.getEnv "TEMPORAL_LEAN_LIVE_NAMESPACE").getD "default"
   let credentials ← match ← IO.getEnv
       "TEMPORAL_LEAN_LIVE_BEARER_TOKEN" with
-    | none => pure Temporal.Transport.CallCredentials.anonymous
+    | none => pure Grpc.CallCredentials.anonymous
     | some token =>
-        let some entry := Temporal.Transport.CredentialEntry.of?
+        let some entry := Grpc.CredentialEntry.of?
             "authorization" ("Bearer " ++ token)
           | fail "live bearer token was not valid gRPC metadata"
-        pure <| Temporal.Transport.CallCredentials.ofEntries #[entry]
+        pure <| Grpc.CallCredentials.ofEntries #[entry]
   let owner ← match ← Connection.create (pure (.ok {
       address
       temporalNamespace
@@ -567,7 +567,7 @@ private def liveSmoke : IO Unit := do
     | .ok owner => pure owner
     | .error error => fail s!"live Client connection failed: {repr error}"
   try
-    let cancellation ← Temporal.Cancellation.create
+    let cancellation ← Grpc.Cancellation.create
     match ← owner.client.countWorkflowExecutions cancellation with
     | .ok _ => pure ()
     | .error error =>

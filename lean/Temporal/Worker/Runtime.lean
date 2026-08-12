@@ -116,7 +116,7 @@ def transportLiveness (error : Error) : Bool :=
   | some (.transport transport) =>
       match transport with
       | .rpc status _ =>
-          Temporal.Transport.SharedChannel.rpcCodeRequiresGenerationRetirement
+          Grpc.ManagedChannel.rpcCodeRequiresGenerationRetirement
             status.code
       | .localDeadlineExceeded => true
       | _ => false
@@ -174,7 +174,7 @@ structure WorkflowTaskContext where
   taskQueue : String := ""
   /-- Identity sent on Workflow Task settlement RPCs. -/
   workerIdentity : String := ""
-  shutdown : Temporal.Cancellation
+  shutdown : Grpc.Cancellation
   /--
   Worker-monotonic time captured immediately after this Workflow Task was
   polled. Long Local Activity ownership derives its heartbeat deadline from
@@ -251,9 +251,9 @@ structure ActivityContext where
   taskQueue : String := ""
   /-- Worker identity sent on Activity settlement and heartbeat RPCs. -/
   workerIdentity : String := ""
-  shutdown : Temporal.Cancellation
+  shutdown : Grpc.Cancellation
   /-- Fresh cancellation authority owned by this exact Activity execution. -/
-  cancellation : Temporal.Cancellation
+  cancellation : Grpc.Cancellation
   /-- First external interruption, including every heartbeat response flag. -/
   cancellationInfo : IO (Option ActivityCancellationInfo)
   /--
@@ -525,8 +525,8 @@ did not authorize it and suppresses replies for tokens known to be gone.
 private def superviseActivity
     (task : ActivityTask)
     (temporalNamespace taskQueue workerIdentity : String)
-    (shutdown : Temporal.Cancellation)
-    (serverCancellation : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
+    (serverCancellation : Grpc.Cancellation)
     (sendHeartbeat : HeartbeatSender)
     (logger : Option Temporal.Logging.Logger)
     (body : ActivityContext → IO (Except String ActivityReply))
@@ -629,7 +629,7 @@ canceled failure metadata; the liveness supervisor separately ensures that a
 server-canceled reply is sent only after Temporal requested cancellation.
 -/
 abbrev ActivityHandler (Input Output : Type) :=
-  Input → ActivityContext → Temporal.Cancellation →
+  Input → ActivityContext → Grpc.Cancellation →
     IO (Except Temporal.Payloads.ActivityError Output)
 
 /-- Result of a handler which may transfer completion to an external owner. -/
@@ -640,7 +640,7 @@ inductive AsyncActivityResult (Output : Type) where
 
 /-- Typed handler that can deliberately suppress automatic Worker settlement. -/
 abbrev AsyncActivityHandler (Input Output : Type) :=
-  Input → ActivityContext → Temporal.Cancellation →
+  Input → ActivityContext → Grpc.Cancellation →
     IO (Except Temporal.Payloads.ActivityError (AsyncActivityResult Output))
 
 private structure ActivityEntry where
@@ -1101,7 +1101,7 @@ remains live until every owned poll/task has joined.
 -/
 abbrev GenerationRunner :=
   (Service → IO (Except Error Unit)) →
-    IO (Except Temporal.Transport.CallError (Except Error Unit))
+    IO (Except Grpc.CallError (Except Error Unit))
 
 /--
 Sticky Workflow execution settings for one Worker owner. The queue name is a
@@ -1237,7 +1237,7 @@ structure Runtime where
   This stays stable across connection generations.
   -/
   workflowTaskCompletionMaximumRequestBytes : Nat :=
-    Temporal.Transport.defaultMaxMessageBytes
+    Grpc.defaultMaxMessageBytes
   /-- Deterministic retained-scope seam; production uses `connection`. -/
   runWorkerGenerationForTest : Option GenerationRunner := none
   /-- True only while the worker is running inside an exact retained scope. -/
@@ -1548,7 +1548,7 @@ def Runtime.createForTest
     (workflowTaskCompletionPaginationSupported : Bool := false)
     (workflowTaskCompletionSizeLimitError : Nat := 0)
     (workflowTaskCompletionMaximumRequestBytes : Nat :=
-      Temporal.Transport.defaultMaxMessageBytes)
+      Grpc.defaultMaxMessageBytes)
     (deployment : Option WorkerDeploymentConfig := none)
     (workflowPollerScalingMinimum : Option Nat := none)
     (activityPollerScalingMinimum : Option Nat := none)
@@ -1864,18 +1864,18 @@ structure Owner where
   activitySupervisorSnapshot : IO ActivitySupervisorSnapshot
 
 private structure StopSignals where
-  shutdown : Temporal.Cancellation
-  workflowPoll : Temporal.Cancellation
-  activityPoll : Temporal.Cancellation
-  nexusPoll : Temporal.Cancellation
+  shutdown : Grpc.Cancellation
+  workflowPoll : Grpc.Cancellation
+  activityPoll : Grpc.Cancellation
+  nexusPoll : Grpc.Cancellation
 
 private def StopSignals.stopBodies (signals : StopSignals) : IO Unit :=
-  Temporal.Cancellation.cancel signals.shutdown
+  Grpc.Cancellation.cancel signals.shutdown
 
 private def StopSignals.stopPolls (signals : StopSignals) : IO Unit := do
-  Temporal.Cancellation.cancel signals.workflowPoll
-  Temporal.Cancellation.cancel signals.activityPoll
-  Temporal.Cancellation.cancel signals.nexusPoll
+  Grpc.Cancellation.cancel signals.workflowPoll
+  Grpc.Cancellation.cancel signals.activityPoll
+  Grpc.Cancellation.cancel signals.nexusPoll
 
 private def StopSignals.stop (signals : StopSignals) : IO Unit := do
   signals.stopBodies
@@ -2608,7 +2608,7 @@ private def retryable (runtime : Runtime) : ClientError → Bool
         | _ => false
       statusRetryable &&
         (!runtime.exactGeneration ||
-          !Temporal.Transport.SharedChannel.requiresGenerationRetirement error)
+          !Grpc.ManagedChannel.requiresGenerationRetirement error)
   | .invalidNamespaceResponse => false
 
 private def sleepRetry
@@ -4194,7 +4194,7 @@ private def handleActivityTask
   let some workerCommands := runtime.workerCommands
     | return .error (.localFailure .supervisor
         "Temporal Worker Command routing was not initialized")
-  let serverCancellation ← Temporal.Cancellation.create
+  let serverCancellation ← Grpc.Cancellation.create
   let registration ←
     match ← workerCommands.register task.task_token serverCancellation with
     | .ok registration => pure registration
@@ -4782,7 +4782,7 @@ private def commitPrepared
         "Workflow cache preparation lost its candidate ownership"))
 
 private def rawWorkflowAttempt
-    (runtime : Runtime) (shutdown : Temporal.Cancellation)
+    (runtime : Runtime) (shutdown : Grpc.Cancellation)
     (ingestionTimeMilliseconds : Nat)
     (task : WorkflowTask) :
     IO (Except WorkflowHandlerError WorkflowReply) := do
@@ -4803,7 +4803,7 @@ private def rawWorkflowAttempt
   catch _ => pure (.error "workflow handler threw unexpectedly")
 
 private def retainedStart
-    (runtime : Runtime) (shutdown : Temporal.Cancellation)
+    (runtime : Runtime) (shutdown : Grpc.Cancellation)
     (ingestionTimeMilliseconds : Nat)
     (task : WorkflowTask) :
     IO (Except WorkflowHandlerError
@@ -4832,7 +4832,7 @@ private def retainedStart
 
 private def retainedAdvance
     (runtime : Runtime)
-    (retained : RetainedWorkflow) (shutdown : Temporal.Cancellation)
+    (retained : RetainedWorkflow) (shutdown : Grpc.Cancellation)
     (ingestionTimeMilliseconds : Nat)
     (task : WorkflowTask) :
     IO (Except WorkflowHandlerError
@@ -6363,7 +6363,7 @@ private def ShutdownNotifier.sendOnce
         pure delivered
 
 private partial def waitWorkerHeartbeatInterval
-    (runtime : Runtime) (shutdown : Temporal.Cancellation)
+    (runtime : Runtime) (shutdown : Grpc.Cancellation)
     (remaining : Nat) : IO Bool := do
   if ← shutdown.isCancelled then return false
   if remaining == 0 then return true
@@ -6945,10 +6945,10 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
     | some rate => Temporal.Worker.ActivityRateLimiter.Limiter.create rate
   let runtime := { runtime with activityRateLimiter }
   let signalsResult : Except IO.Error StopSignals ← try
-    let shutdown ← Temporal.Cancellation.create
-    let workflowPoll ← Temporal.Cancellation.create
-    let activityPoll ← Temporal.Cancellation.create
-    let nexusPoll ← Temporal.Cancellation.create
+    let shutdown ← Grpc.Cancellation.create
+    let workflowPoll ← Grpc.Cancellation.create
+    let activityPoll ← Grpc.Cancellation.create
+    let nexusPoll ← Grpc.Cancellation.create
     pure (Except.ok { shutdown, workflowPoll, activityPoll, nexusPoll })
   catch error =>
     pure (Except.error error)
@@ -7187,10 +7187,10 @@ private def resolveSdkMetadataGeneration
 
 private abbrev GenerationOwnerTask :=
   Task (Except IO.Error
-    (Except Temporal.Transport.CallError (Except Error Unit)))
+    (Except Grpc.CallError (Except Error Unit)))
 
 private def generationFailure
-    (error : Temporal.Transport.CallError) : Error :=
+    (error : Grpc.CallError) : Error :=
   .remote .supervisor
     "the exact Temporal worker connection generation failed"
     (.transport error)
@@ -7279,10 +7279,10 @@ private partial def superviseWorkerGenerations
     (generationStarted : IO.Ref Bool)
     (innerResult : IO.Ref (Option (Except Error Unit)))
     (runOne : Bool →
-      IO (Except Temporal.Transport.CallError (Except Error Unit)))
+      IO (Except Grpc.CallError (Except Error Unit)))
     (startupGeneration : Bool)
     (consecutiveFailures : Nat) :
-    IO (Except Temporal.Transport.CallError (Except Error Unit)) := do
+    IO (Except Grpc.CallError (Except Error Unit)) := do
   generationStarted.set false
   innerResult.set none
   let result ← runOne startupGeneration
@@ -7383,7 +7383,7 @@ private def Runtime.startOnGeneration
     | some inner => inner.requestClose
     | none => pure ()
   let runOne (publishReadiness : Bool) : IO
-      (Except Temporal.Transport.CallError (Except Error Unit)) := do
+      (Except Grpc.CallError (Except Error Unit)) := do
     try
       let generationResult ← runGeneration fun service => do
         match ← resolveNamespaceGeneration runtime service pinnedIdentity with
@@ -7465,7 +7465,7 @@ private def Runtime.startOnGeneration
         ready.resolve (some (Except.error error))
       pure (Except.ok (Except.error error))
   let taskAction : IO
-      (Except Temporal.Transport.CallError (Except Error Unit)) :=
+      (Except Grpc.CallError (Except Error Unit)) :=
     superviseWorkerGenerations runtime isClosing generationStarted
       innerResult runOne true 0
   let taskResult : Except IO.Error GenerationOwnerTask ← try

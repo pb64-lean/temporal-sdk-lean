@@ -25,7 +25,7 @@ lean_library(
     deps = [
         "//lean/Temporal/Proto:errordetails_v1_lean_proto",
         "//lean/Temporal/Proto:google_rpc_status_lean_proto",
-        "//lean/Temporal/Transport:channel",
+        "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",
     target_compatible_with = select({
@@ -59,7 +59,7 @@ lean_library(
 lean_library(
     name = "activity_rate_limiter",
     srcs = ["ActivityRateLimiter.lean"],
-    deps = ["//lean/Temporal:cancellation"],
+    deps = ["@rules_lean_grpc//:grpc_lean"],
     strip_module_prefix = "lean",
 )
 
@@ -67,7 +67,6 @@ lean_library(
     name = "liveness",
     srcs = ["Liveness.lean"],
     deps = [
-        "//lean/Temporal:cancellation",
         "//lean/Temporal/Proto:worker_wire",
         "@grpc_lean_protobuf//:protobuf",
         "@rules_lean_grpc//:grpc_lean",
@@ -79,9 +78,9 @@ lean_library(
     name = "worker_commands",
     srcs = ["WorkerCommands.lean"],
     deps = [
-        "//lean/Temporal:cancellation",
         "//lean/Temporal/Proto:nexusservices_workerservice_v1_lean_proto",
         "//lean/Temporal/Proto:worker_v1_lean_proto",
+        "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",
 )
@@ -92,8 +91,8 @@ lean_library(
     deps = [
         ":client",
         ":worker_commands",
-        "//lean/Temporal:cancellation",
         "//lean/Temporal/Proto:worker_wire",
+        "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",
 )
@@ -104,7 +103,7 @@ lean_library(
     deps = [
         ":activity_rate_limiter",
         ":slot_supplier",
-        "//lean/Temporal:cancellation",
+        "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",
 )
@@ -112,7 +111,7 @@ lean_library(
 lean_library(
     name = "workflow_cache",
     srcs = ["WorkflowCache.lean"],
-    deps = ["//lean/Temporal:cancellation"],
+    deps = ["@rules_lean_grpc//:grpc_lean"],
     strip_module_prefix = "lean",
 )
 
@@ -133,7 +132,7 @@ lean_library(
 lean_library(
     name = "slot_supplier",
     srcs = ["SlotSupplier.lean"],
-    deps = ["//lean/Temporal:cancellation"],
+    deps = ["@rules_lean_grpc//:grpc_lean"],
     strip_module_prefix = "lean",
 )
 
@@ -145,7 +144,7 @@ lean_library(
         ":worker_command_poller",
         "//lean/Temporal:identifiers",
         "//lean/Temporal/Client:workflow_client",
-        "//lean/Temporal/Transport:channel",
+        "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",
     target_compatible_with = select({
@@ -161,7 +160,7 @@ lean_library(
     deps = [
         "//lean/Temporal/Proto:wire",
         "//lean/Temporal/Proto:worker_wire",
-        "//lean/Temporal/Transport:channel",
+        "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",
     target_compatible_with = select({
@@ -175,11 +174,11 @@ lean_library(
     name = "nexus",
     srcs = ["Nexus.lean"],
     deps = [
-        "//lean/Temporal:cancellation",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:logging",
         "//lean/Temporal:nexus",
         "//lean/Temporal/Proto:worker_wire",
+        "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",
 )
@@ -245,13 +244,13 @@ lean_library(
     deps = [
         ":local_activity_admission",
         "//lean/Temporal:activity",
-        "//lean/Temporal:cancellation",
         "//lean/Temporal:identifiers",
         "//lean/Temporal:payloads",
         "//lean/Temporal/Proto:sdk_core_activity_result_lean_proto",
         "//lean/Temporal/Proto:sdk_core_workflow_commands_lean_proto",
         "//lean/Temporal/Workflow:activation",
         "//lean/Temporal/Workflow:local_activity",
+        "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",
 )

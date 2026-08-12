@@ -106,7 +106,7 @@ private def testLifecycleAndPagination : IO Unit := do
   let ids ← IO.mkRef ["create-id", "update-id", "pause-id", "trigger-id",
     "backfill-id"]
   let client ← client captured pages ids
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let action ← match client.scheduleWorkflowAction workflow "invoice-42" {
       workflowId := "scheduled-workflow-id"
       taskQueue := some "scheduled-queue"
@@ -229,7 +229,7 @@ private def testValidationAndPageBound : IO Unit := do
   ]
   let ids ← IO.mkRef ["unused"]
   let client ← client captured pages ids
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match client.getScheduleHandle " " with
   | .error (.invalidField .scheduleId _) => pure ()
   | .error error => fail s!"invalid Schedule ID returned {repr error}"

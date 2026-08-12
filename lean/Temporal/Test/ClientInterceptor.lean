@@ -107,7 +107,7 @@ private def testTypedUpdateRejections : IO Unit := do
     before := fun _ => pure (.error "maintenance")
   }
   let service := intercept (baseService starts signals) #[rejectAll]
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← service.updateWorkflowExecution cancellation {} with
   | .error (.client (.interceptor "maintenance")) => pure ()
   | _ => fail "Update interceptor rejection used the wrong error boundary"
@@ -146,7 +146,7 @@ private def testHistoryPageCoverage : IO Unit := do
       nextPageToken := ByteArray.empty
     })
   } #[recording "trace" events]
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expect (← service.getHistoryPage cancellation {}).isOk
     "intercepted full History page lost success"
   expect (← service.getReverseHistoryPage cancellation {}).isOk
@@ -211,7 +211,7 @@ private def testAsyncActivityCoverage : IO Unit := do
     failActivity := fun _ _ => pure (.ok {})
     cancelActivity := fun _ _ => pure (.ok ())
   } #[recording "trace" events]
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expect (← service.heartbeatActivityById cancellation {}).isOk
     "intercepted Activity heartbeat lost success"
   expect (← service.completeActivityById cancellation {}).isOk
@@ -306,7 +306,7 @@ private def testStandaloneActivityCoverage : IO Unit := do
     pollWorkflowExecutionTimeSkipping := fun _ _ => pure (.ok {})
     listArchivedWorkflowExecutions := fun _ _ => pure (.ok {})
   } #[recording "trace" events]
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expect (← service.startActivityExecution cancellation {}).isOk
     "intercepted standalone Activity Start lost success"
   expect (← service.describeActivityExecution cancellation {}).isOk

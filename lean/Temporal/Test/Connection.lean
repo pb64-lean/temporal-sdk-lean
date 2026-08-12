@@ -71,11 +71,11 @@ private def processPrivateProvider
   })
 
 private def recordingHooks
-    (configurations : IO.Ref (Array Temporal.Transport.Configuration)) :
+    (configurations : IO.Ref (Array Grpc.ManagedChannel.Config)) :
     Temporal.Worker.Connection.CreationHooks := {
   createChannel := fun configuration => do
     configurations.modify (·.push configuration)
-    Temporal.Transport.SharedChannel.create configuration
+    Grpc.ManagedChannel.create configuration
 }
 
 private def closeOwner
@@ -130,7 +130,7 @@ private def testSharedTaskQueueIsDefault : IO Unit := do
 private def testMessageSizeConfigurationAndDefaults : IO Unit := do
   let defaultCalls ← IO.mkRef (0 : Nat)
   let defaultConfigurations ←
-    IO.mkRef (#[] : Array Temporal.Transport.Configuration)
+    IO.mkRef (#[] : Array Grpc.ManagedChannel.Config)
   let defaultOwner ← match ←
       Temporal.Worker.Connection.createWithHooks
         (provider defaultCalls) (recordingHooks defaultConfigurations) with
@@ -143,12 +143,12 @@ private def testMessageSizeConfigurationAndDefaults : IO Unit := do
       "default connection did not configure both owned channels"
     expect (configurations.all fun configuration =>
         configuration.maxSendMessageBytes ==
-          Temporal.Transport.defaultMaxMessageBytes &&
+          Grpc.defaultMaxMessageBytes &&
         configuration.maxReceiveMessageBytes ==
-          Temporal.Transport.defaultMaxMessageBytes)
+          Grpc.defaultMaxMessageBytes)
       "Access defaults did not reach both transport channel configurations"
     expectEq defaultOwner.maxSendMessageBytes
-      Temporal.Transport.defaultMaxMessageBytes
+      Grpc.defaultMaxMessageBytes
       "connection owner changed the default outbound request ceiling"
   finally
     closeOwner defaultOwner
@@ -156,7 +156,7 @@ private def testMessageSizeConfigurationAndDefaults : IO Unit := do
   let configuredSend := 6 * 1024 * 1024
   let configuredReceive := 9 * 1024 * 1024
   let configuredConfigurations ←
-    IO.mkRef (#[] : Array Temporal.Transport.Configuration)
+    IO.mkRef (#[] : Array Grpc.ManagedChannel.Config)
   let configuredOwner ← match ←
       Temporal.Worker.Connection.createWithHooks
         (pure (.ok {

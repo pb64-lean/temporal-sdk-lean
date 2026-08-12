@@ -36,7 +36,7 @@ private structure Captured where
   calls : Array CallShape := #[]
   starts : Array StartRequest := #[]
   startCancellations :
-    Array Temporal.Cancellation := #[]
+    Array Grpc.Cancellation := #[]
   namespaces : Array DescribeNamespaceRequest := #[]
   descriptions : Array DescribeRequest := #[]
   cancellations : Array CancelRequest := #[]
@@ -49,11 +49,11 @@ private structure Captured where
   signals : Array SignalRequest := #[]
   signalWithStarts : Array SignalWithStartRequest := #[]
   lists : Array ListRequest := #[]
-  listCancellations : Array Temporal.Cancellation := #[]
+  listCancellations : Array Grpc.Cancellation := #[]
   counts : Array CountRequest := #[]
-  countCancellations : Array Temporal.Cancellation := #[]
+  countCancellations : Array Grpc.Cancellation := #[]
   queries : Array QueryRequest := #[]
-  queryCancellations : Array Temporal.Cancellation := #[]
+  queryCancellations : Array Grpc.Cancellation := #[]
   histories : Array HistoryRequest := #[]
   reverseHistories : Array ReverseHistoryRequest := #[]
 
@@ -73,12 +73,12 @@ private structure Harness where
 private structure UpdateWithStartCaptured where
   calls : Array CallShape := #[]
   requests : Array UpdateWithStartRequest := #[]
-  cancellations : Array Temporal.Cancellation := #[]
+  cancellations : Array Grpc.Cancellation := #[]
 
 private structure UpdateWithStartHarness where
   captured : IO.Ref UpdateWithStartCaptured
   result : IO.Ref
-    (Except Temporal.Transport.CallError UpdateWithStartResponse)
+    (Except Grpc.CallError UpdateWithStartResponse)
 
 private def Harness.client (h : Harness) : Client :=
   Client.ofTrustedInvoker {
@@ -108,7 +108,7 @@ private def Harness.client (h : Harness) : Client :=
                     | none => state.startCancellations
                 }
               match cancellation with
-              | some signal => Temporal.Cancellation.cancel signal
+              | some signal => Grpc.Cancellation.cancel signal
               | none => pure ()
               pure <|
                 (_root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode
@@ -260,7 +260,7 @@ private def Harness.client (h : Harness) : Client :=
                     | none => state.listCancellations
                 }
               match cancellation with
-              | some signal => Temporal.Cancellation.cancel signal
+              | some signal => Grpc.Cancellation.cancel signal
               | none => pure ()
               pure <|
                 (_root_.temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse.encode
@@ -280,7 +280,7 @@ private def Harness.client (h : Harness) : Client :=
                     | none => state.countCancellations
                 }
               match cancellation with
-              | some signal => Temporal.Cancellation.cancel signal
+              | some signal => Grpc.Cancellation.cancel signal
               | none => pure ()
               pure <|
                 (_root_.temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse.encode
@@ -300,7 +300,7 @@ private def Harness.client (h : Harness) : Client :=
                     | none => state.queryCancellations
                 }
               match cancellation with
-              | some signal => Temporal.Cancellation.cancel signal
+              | some signal => Grpc.Cancellation.cancel signal
               | none => pure ()
               pure <|
                 (_root_.temporal.api.workflowservice.v1.QueryWorkflowResponse.encode
@@ -317,7 +317,7 @@ private def Harness.client (h : Harness) : Client :=
                 { state with histories := state.histories.push decoded }
               match cancellation with
               | some signal =>
-                  Temporal.Cancellation.cancel signal
+                  Grpc.Cancellation.cancel signal
               | none => pure ()
               pure <|
                 (_root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode
@@ -334,7 +334,7 @@ private def Harness.client (h : Harness) : Client :=
                 { state with
                   reverseHistories := state.reverseHistories.push decoded }
               match cancellation with
-              | some signal => Temporal.Cancellation.cancel signal
+              | some signal => Grpc.Cancellation.cancel signal
               | none => pure ()
               pure <|
                 (_root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryReverseResponse.encode
@@ -398,7 +398,7 @@ private def harness : IO Harness := do
   }
 
 private def updateWithStartHarness
-    (result : Except Temporal.Transport.CallError UpdateWithStartResponse) :
+    (result : Except Grpc.CallError UpdateWithStartResponse) :
     IO UpdateWithStartHarness := do
   let captured ← IO.mkRef ({} : UpdateWithStartCaptured)
   let result ← IO.mkRef result
@@ -1205,7 +1205,7 @@ private def testCancellableStartCapability : IO Unit := do
   let ordinary ← match ← WorkflowClient.start client startRequest with
     | .ok outcome => pure outcome
     | .error error => fail s!"ordinary Start failed: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expect (!(← cancellation.isCancelled))
     "fresh Start cancellation was already resolved"
   let cancellable ← match ←
@@ -1243,7 +1243,7 @@ private def testCancellableStartCapability : IO Unit := do
     "Start transport observed the wrong cancellation count"
   let some observedCancellation := captured.startCancellations[0]?
     | fail "Start transport lost the captured cancellation capability"
-  expect (← Temporal.Cancellation.same
+  expect (← Grpc.Cancellation.same
       observedCancellation cancellation)
     "Start transport received a different cancellation capability"
 
@@ -1262,7 +1262,7 @@ private def testFullHistoryPageNormalization : IO Unit := do
     }]
     next_page_token := nextToken
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let request : HistoryRequest := {
     startHistoryRequest with
     maximum_page_size := 50
@@ -1297,7 +1297,7 @@ private def testReverseHistoryPageTransport : IO Unit := do
     ] }
     next_page_token := nextToken
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let request : ReverseHistoryRequest := {
     «namespace» := "default"
     execution := some {
@@ -1338,7 +1338,7 @@ private def testCancellableStartFailureParity : IO Unit := do
   h.startResponse.set { run_id := "" }
   let ordinaryInvalid ←
     WorkflowClient.start (Harness.client h) startRequest
-  let invalidCancellation ← Temporal.Cancellation.create
+  let invalidCancellation ← Grpc.Cancellation.create
   let cancellableInvalid ← WorkflowClient.startWithCancellation
     (Harness.client h) invalidCancellation startRequest
   match ordinaryInvalid, cancellableInvalid with
@@ -1359,14 +1359,14 @@ private def testCancellableStartFailureParity : IO Unit := do
 
   let expected := Grpc.Status.error .resourceExhausted "Temporal overloaded"
   let seen ← IO.mkRef
-    (#[] : Array (Option Temporal.Cancellation))
+    (#[] : Array (Option Grpc.Cancellation))
   let peer := Client.ofTrustedInvoker {
     invoke := fun _ _ _ _ cancellation _ => do
       seen.modify fun values => values.push cancellation
       pure (.error (.rpc expected))
   }
   let ordinaryPeer ← WorkflowClient.start peer startRequest
-  let peerCancellation ← Temporal.Cancellation.create
+  let peerCancellation ← Grpc.Cancellation.create
   let cancellablePeer ← WorkflowClient.startWithCancellation
     peer peerCancellation startRequest
   match ordinaryPeer, cancellablePeer with
@@ -1384,7 +1384,7 @@ private def testCancellableStartFailureParity : IO Unit := do
     "ordinary Start unexpectedly installed cancellation on peer failure"
   let some observedCancellation := observed[1]!
     | fail "cancellable Start omitted cancellation on peer failure"
-  expect (← Temporal.Cancellation.same
+  expect (← Grpc.Cancellation.same
       observedCancellation peerCancellation)
     "peer-error transport received a different cancellation capability"
 
@@ -1394,7 +1394,7 @@ private def testCancellableStartFailureParity : IO Unit := do
     requestCancel := fun _ => pure (.error (.transport .actionFailed))
     getClosePage := fun _ _ => pure (.error (.transport .actionFailed))
   }
-  let defaultCancellation ← Temporal.Cancellation.create
+  let defaultCancellation ← Grpc.Cancellation.create
   match ← defaultService.startWithCancellation
       defaultCancellation startRequest with
   | .error (.transport .channelClosed) => pure ()
@@ -1514,7 +1514,7 @@ private def testResetResponseValidation : IO Unit := do
 
 private def testUpdateWithStartAcceptedAndCompleted : IO Unit := do
   let h ← updateWithStartHarness (.ok acceptedUpdateWithStartResponse)
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let accepted ← match ← WorkflowClient.executeUpdateWithStart
       (UpdateWithStartHarness.client h) cancellation updateWithStartRequest with
     | .ok outcome => pure outcome
@@ -1584,7 +1584,7 @@ private def testUpdateWithStartAcceptedAndCompleted : IO Unit := do
   expectEq captured.cancellations.size 2
     "Update-With-Start transport observed the wrong cancellation count"
   for observed in captured.cancellations do
-    expect (← Temporal.Cancellation.same observed cancellation)
+    expect (← Grpc.Cancellation.same observed cancellation)
       "Update-With-Start transport received a different cancellation capability"
 
 private def testUpdateWithStartInvalidRequests : IO Unit := do
@@ -1626,7 +1626,7 @@ private def testUpdateWithStartInvalidRequests : IO Unit := do
   ]
   let h ← updateWithStartHarness (.ok acceptedUpdateWithStartResponse)
   for invalid in invalidRequests do
-    let cancellation ← Temporal.Cancellation.create
+    let cancellation ← Grpc.Cancellation.create
     match ← WorkflowClient.executeUpdateWithStart
         (UpdateWithStartHarness.client h) cancellation invalid with
     | .error (.update .invalidRequest) => pure ()
@@ -1643,7 +1643,7 @@ private def testUpdateWithStartInvalidRequests : IO Unit := do
 private def expectInvalidUpdateWithStartResponse
     (response : UpdateWithStartResponse) (detail : String) : IO Unit := do
   let h ← updateWithStartHarness (.ok response)
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← WorkflowClient.executeUpdateWithStart
       (UpdateWithStartHarness.client h) cancellation updateWithStartRequest with
   | .error (.responseValidation .invalidResponse observed) =>
@@ -1658,7 +1658,7 @@ private def expectInvalidUpdateWithStartResponse
 private def expectMismatchedUpdateWithStartResponse
     (response : UpdateWithStartResponse) (detail : String) : IO Unit := do
   let h ← updateWithStartHarness (.ok response)
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← WorkflowClient.executeUpdateWithStart
       (UpdateWithStartHarness.client h) cancellation updateWithStartRequest with
   | .error (.responseValidation .referenceMismatch observed) =>
@@ -1729,7 +1729,7 @@ private def expectCanonicalMultiOperationFailure
     "atomic Start-plus-Update rejected"
   let h ← updateWithStartHarness
     (.error (.rpc status (some details)))
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← WorkflowClient.executeUpdateWithStart
       (UpdateWithStartHarness.client h) cancellation updateWithStartRequest with
   | .error error@(.operationFailure observedStatus observedFailure) =>
@@ -1770,7 +1770,7 @@ private def expectNonDefinitiveMultiOperationFailure
     "ambiguous Start-plus-Update failure"
   let h ← updateWithStartHarness
     (.error (.rpc status (some details)))
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← WorkflowClient.executeUpdateWithStart
       (UpdateWithStartHarness.client h) cancellation updateWithStartRequest with
   | .error error@(.update (.client (.transport
@@ -1951,7 +1951,7 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   | .error error => fail s!"signal failed: {repr error}"
 
   h.queryResponse.set { query_result := some resultPayloads }
-  let queryCancellation ← Temporal.Cancellation.create
+  let queryCancellation ← Grpc.Cancellation.create
   expect (!(← queryCancellation.isCancelled))
     "fresh Query cancellation was already resolved"
   match ← WorkflowClient.query client queryCancellation queryRequest with
@@ -1968,7 +1968,7 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   h.historyResponse.set {
     history := some { events := #[completedEvent] }
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expect (!(← cancellation.isCancelled))
     "fresh history cancellation was already resolved"
   let page ← match ← WorkflowClient.getClosePage
@@ -2099,7 +2099,7 @@ private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
     "Query transport observed the wrong cancellation count"
   let some observedQueryCancellation := captured.queryCancellations[0]?
     | fail "Query transport lost the captured cancellation capability"
-  expect (← Temporal.Cancellation.same
+  expect (← Grpc.Cancellation.same
       observedQueryCancellation queryCancellation)
     "Query transport received a different cancellation capability"
   expectEq captured.histories.size 1
@@ -2201,7 +2201,7 @@ private def testVisibilityMethodsPaginationAndCanonicalResponses : IO Unit := do
   }
   h.listResponse.set firstResponse
 
-  let listCancellation ← Temporal.Cancellation.create
+  let listCancellation ← Grpc.Cancellation.create
   let first ← match ← WorkflowClient.listWorkflowExecutions
       client listCancellation (listRequest) with
     | .ok response => pure response
@@ -2262,7 +2262,7 @@ private def testVisibilityMethodsPaginationAndCanonicalResponses : IO Unit := do
     }]
   }
   h.countResponse.set countResponse
-  let countCancellation ← Temporal.Cancellation.create
+  let countCancellation ← Grpc.Cancellation.create
   let counted ← match ← WorkflowClient.countWorkflowExecutions
       client countCancellation countRequest with
     | .ok response => pure response
@@ -2308,7 +2308,7 @@ private def testVisibilityMethodsPaginationAndCanonicalResponses : IO Unit := do
   expectEq captured.listCancellations.size 2
     "visibility transport observed the wrong List cancellation count"
   for observed in captured.listCancellations do
-    expect (← Temporal.Cancellation.same observed listCancellation)
+    expect (← Grpc.Cancellation.same observed listCancellation)
       "visibility pagination substituted the caller's cancellation capability"
   expectEq captured.counts.size 1
     "visibility count was not invoked exactly once"
@@ -2317,14 +2317,14 @@ private def testVisibilityMethodsPaginationAndCanonicalResponses : IO Unit := do
     "visibility count request changed across the typed invoker"
   let some observedCountCancellation := captured.countCancellations[0]?
     | fail "visibility count transport lost its cancellation capability"
-  expect (← Temporal.Cancellation.same
+  expect (← Grpc.Cancellation.same
       observedCountCancellation countCancellation)
     "visibility count substituted the caller's cancellation capability"
 
 private def testVisibilityValidationAndPeerErrors : IO Unit := do
   let h ← harness
   let client := Harness.client h
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
 
   match ← WorkflowClient.listWorkflowExecutions client cancellation {
       (listRequest) with «namespace» := "" } with
@@ -2384,7 +2384,7 @@ private def testVisibilityValidationAndPeerErrors : IO Unit := do
     requestCancel := fun _ => pure (.error (.transport .actionFailed))
     getClosePage := fun _ _ => pure (.error (.transport .actionFailed))
   }
-  let defaultCancellation ← Temporal.Cancellation.create
+  let defaultCancellation ← Grpc.Cancellation.create
   match ← defaultService.listWorkflowExecutions
       defaultCancellation (listRequest) with
   | .error (.transport .channelClosed) => pure ()
@@ -2401,13 +2401,13 @@ private def testVisibilityValidationAndPeerErrors : IO Unit := do
     invoke := fun _ _ _ _ _ _ => pure (.error (.rpc expected))
   }
   match ← WorkflowClient.listWorkflowExecutions
-      peer (← Temporal.Cancellation.create) (listRequest) with
+      peer (← Grpc.Cancellation.create) (listRequest) with
   | .error error =>
       expectEq error.peerStatus? (some expected)
         "List peer status was not preserved exactly"
   | .ok _ => fail "List peer failure was accepted"
   match ← WorkflowClient.countWorkflowExecutions
-      peer (← Temporal.Cancellation.create) countRequest with
+      peer (← Grpc.Cancellation.create) countRequest with
   | .error error =>
       expectEq error.peerStatus? (some expected)
         "Count peer status was not preserved exactly"
@@ -2421,7 +2421,7 @@ private def testQueryValidationAndResponseShape : IO Unit := do
     }
   }
   match ← WorkflowClient.query (Harness.client h)
-      (← Temporal.Cancellation.create) queryRequest with
+      (← Grpc.Cancellation.create) queryRequest with
   | .ok (.rejected status) =>
       expectEq status
         Temporal.Proto.workflowExecutionStatusCompleted.toInt32
@@ -2431,7 +2431,7 @@ private def testQueryValidationAndResponseShape : IO Unit := do
 
   h.queryResponse.set {}
   match ← WorkflowClient.query (Harness.client h)
-      (← Temporal.Cancellation.create) queryRequest with
+      (← Grpc.Cancellation.create) queryRequest with
   | .error .invalidQueryResponse => pure ()
   | .error error => fail s!"empty Query response returned {repr error}"
   | .ok _ => fail "empty Query response was accepted"
@@ -2443,13 +2443,13 @@ private def testQueryValidationAndResponseShape : IO Unit := do
     }
   }
   match ← WorkflowClient.query (Harness.client h)
-      (← Temporal.Cancellation.create) queryRequest with
+      (← Grpc.Cancellation.create) queryRequest with
   | .error .invalidQueryResponse => pure ()
   | .error error => fail s!"ambiguous Query response returned {repr error}"
   | .ok _ => fail "Query response containing both variants was accepted"
 
   h.queryResponse.set { query_result := some resultPayloads }
-  let currentCancellation ← Temporal.Cancellation.create
+  let currentCancellation ← Grpc.Cancellation.create
   let currentRequest : QueryRequest := {
     queryRequest with
     execution := some {
@@ -2475,7 +2475,7 @@ private def getPage
     IO (Except Error ClosePage) := do
   h.historyResponse.set response
   WorkflowClient.getClosePage (Harness.client h)
-    (← Temporal.Cancellation.create) (historyRequest)
+    (← Grpc.Cancellation.create) (historyRequest)
 
 private def testEmptyAndTerminalHistoryMapping : IO Unit := do
   let h ← harness
@@ -2877,7 +2877,7 @@ private def testScheduleMethodsUseCanonicalTransport : IO Unit := do
       | .error _ => pure (.error .responseDecoding)
       | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let create : CreateScheduleRequest := {
     «namespace» := "default", schedule_id := "daily", schedule := some {},
     identity := "worker", request_id := "create-id"
@@ -3025,7 +3025,7 @@ private def testStandaloneActivityMethodsUseCanonicalTransport : IO Unit := do
       | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
       | .error _ => pure (.error .responseDecoding)
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectClientOk "standalone Activity Start transport failed" <|
     WorkflowClient.startActivityExecution client cancellation {
       «namespace» := "default", identity := "client", request_id := "start-id"
@@ -3156,7 +3156,7 @@ private def testNexusOperationExecutionMethodsUseCanonicalTransport : IO Unit :=
       | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
       | .error _ => pure (.error .responseDecoding)
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectClientOk "Nexus operation Start transport failed" <|
     WorkflowClient.startNexusOperationExecution client cancellation {
       «namespace» := "default", identity := "client", request_id := "start-id"
@@ -3238,7 +3238,7 @@ private def testBatchOperationMethodsUseCanonicalTransport : IO Unit := do
       | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
       | .error _ => pure (.error .responseDecoding)
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectClientOk "Batch Start transport failed" <|
     WorkflowClient.startBatchOperation client cancellation {
       «namespace» := "default", visibility_query := "Running"
@@ -3313,7 +3313,7 @@ private def testWorkflowRuleMethodsUseCanonicalTransport : IO Unit := do
       | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
       | .error _ => pure (.error .responseDecoding)
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectClientOk "Workflow Rule Create transport failed" <|
     WorkflowClient.createWorkflowRule client cancellation {
       «namespace» := "default", spec := some ruleSpec, request_id := "create-id",
@@ -3378,7 +3378,7 @@ private def testWorkerVisibilityMethodsUseCanonicalTransport : IO Unit := do
       | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
       | .error _ => pure (.error .responseDecoding)
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let heartbeat : _root_.temporal.api.worker.v1.WorkerHeartbeat := {
     worker_instance_key := "worker-1"
     worker_identity := "worker"
@@ -3449,7 +3449,7 @@ private def testNamespaceMethodsUseCanonicalTransport : IO Unit := do
       | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
       | .error _ => pure (.error .responseDecoding)
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectClientOk "Namespace Register transport failed" <|
     WorkflowClient.registerNamespace client cancellation { «namespace» := "payments" }
   expectClientOk "Namespace Describe transport failed" <|
@@ -3496,7 +3496,7 @@ private def testTaskQueueMethodsUseCanonicalTransport : IO Unit := do
       | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
       | .error _ => pure (.error .responseDecoding)
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectClientOk "Task Queue Describe transport failed" <|
     WorkflowClient.describeTaskQueue client cancellation {
       «namespace» := "default", task_queue := some { name := "payments" }
@@ -3546,7 +3546,7 @@ private def testWorkerConfigMethodsUseCanonicalTransport : IO Unit := do
   let selector : _root_.temporal.api.common.v1.WorkerSelector := {
     selector := some (.worker_instance_key "worker-1")
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectClientOk "Worker config Fetch transport failed" <|
     WorkflowClient.fetchWorkerConfig client cancellation {
       «namespace» := "default", identity := "client", reason := "inspect"
@@ -3603,7 +3603,7 @@ private def testWorkerDeploymentManagementMethodsUseCanonicalTransport : IO Unit
   let version : _root_.temporal.api.deployment.v1.WorkerDeploymentVersion := {
     deployment_name := "payments", build_id := "build-1"
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectClientOk "Worker Deployment manager transport failed" <|
     WorkflowClient.setWorkerDeploymentManager client cancellation {
       «namespace» := "default", deployment_name := "payments"
@@ -3650,7 +3650,7 @@ private def testClusterMetadataMethodsUseCanonicalTransport : IO Unit := do
       | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
       | .error _ => pure (.error .responseDecoding)
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectClientOk "Cluster Info transport failed" <|
     WorkflowClient.getClusterInfo client cancellation
   expectClientOk "System Info transport failed" <|
@@ -3684,7 +3684,7 @@ private def testTimeSkippingPollUsesCanonicalTransport : IO Unit := do
           | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
           | .error _ => pure (.error .responseDecoding)
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectClientOk "time-skipping Poll transport failed" <|
     WorkflowClient.pollWorkflowExecutionTimeSkipping client cancellation {
       «namespace» := "default"
@@ -3716,7 +3716,7 @@ private def testArchivedVisibilityUsesCanonicalTransport : IO Unit := do
           | .ok bytes => pure ((decode bytes).mapError fun _ => .responseDecoding)
           | .error _ => pure (.error .responseDecoding)
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let response ← match ← WorkflowClient.listArchivedWorkflowExecutions
       client cancellation {
         «namespace» := "default"
@@ -3906,8 +3906,8 @@ private def testExternalStoragePreCancellation : IO Unit := do
       })
     }
   let exercise (client : Temporal.WorkflowClient.Client) : IO Unit := do
-    let cancellation ← Temporal.Cancellation.create
-    Temporal.Cancellation.cancel cancellation
+    let cancellation ← Grpc.Cancellation.create
+    Grpc.Cancellation.cancel cancellation
     match ← WorkflowClient.query client cancellation queryRequest with
     | .error (.transport .ownerCancelled) => pure ()
     | .error error =>
@@ -3983,7 +3983,7 @@ private def testSelectiveRpcRetry : IO Unit := do
       pure <| (decode response).mapError fun _ => .responseDecoding
   }
   let client := raw.withRpcRetryPolicyUsing policy
-    ((Temporal.Transport.RpcDeadline.ofSeconds? 10).getD .default)
+    ((Grpc.RpcDeadline.ofSeconds? 10).getD .default)
     (deterministicRetryEffects clock sleeps)
   match ← WorkflowClient.namespaceIdentity client "default" with
   | .ok "namespace-id" => pure ()
@@ -4138,7 +4138,7 @@ private def testRpcRetryBoundaries : IO Unit := do
   }
   let oneSecondClock ← IO.mkRef 0
   let oneSecondClient := oneSecondRaw.withRpcRetryPolicyUsing policy
-    ((Temporal.Transport.RpcDeadline.ofSeconds? 1).getD .default)
+    ((Grpc.RpcDeadline.ofSeconds? 1).getD .default)
     (deterministicRetryEffects oneSecondClock oneSecondSleeps)
   match ← WorkflowClient.namespaceIdentity oneSecondClient "default" with
   | .error (.transport (.rpc status _)) =>
@@ -4166,7 +4166,7 @@ private def testRpcRetryBoundaries : IO Unit := do
       pure (.error (.rpc (Grpc.Status.error .unavailable "late failure")))
   }
   let exhaustedClient := exhaustedRaw.withRpcRetryPolicyUsing policy
-    ((Temporal.Transport.RpcDeadline.ofSeconds? 2).getD .default) {
+    ((Grpc.RpcDeadline.ofSeconds? 2).getD .default) {
       nowMilliseconds := exhaustedClock.get
       sleepMilliseconds := fun milliseconds _ => do
         exhaustedSleeps.modify (·.push milliseconds)
@@ -4190,8 +4190,8 @@ private def testRpcRetryBoundaries : IO Unit := do
   }
   let cancelledClient := cancelledRaw.withRpcRetryPolicyUsing policy .default
     (deterministicRetryEffects (← IO.mkRef 0) (← IO.mkRef #[]))
-  let alreadyCancelled ← Temporal.Cancellation.create
-  Temporal.Cancellation.cancel alreadyCancelled
+  let alreadyCancelled ← Grpc.Cancellation.create
+  Grpc.Cancellation.cancel alreadyCancelled
   match ← WorkflowClient.listWorkflowExecutions cancelledClient
       alreadyCancelled { «namespace» := "default" } with
   | .error (.transport .ownerCancelled) => pure ()
@@ -4200,7 +4200,7 @@ private def testRpcRetryBoundaries : IO Unit := do
   expectEq (← cancelledCalls.get) 0
     "pre-cancelled retry reached the transport"
 
-  let backoffCancellation ← Temporal.Cancellation.create
+  let backoffCancellation ← Grpc.Cancellation.create
   let backoffCalls ← IO.mkRef (0 : Nat)
   let backoffSleeps ← IO.mkRef (#[] : Array Nat)
   let backoffRaw := Client.ofTrustedInvoker {
@@ -4216,7 +4216,7 @@ private def testRpcRetryBoundaries : IO Unit := do
     sleepMilliseconds := fun milliseconds cancellation => do
       backoffSleeps.modify (·.push milliseconds)
       match cancellation with
-      | some cancellation => Temporal.Cancellation.cancel cancellation
+      | some cancellation => Grpc.Cancellation.cancel cancellation
       | none => pure ()
       pure false
     jitterMilliseconds := pure

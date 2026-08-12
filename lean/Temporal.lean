@@ -4,20 +4,10 @@ import Temporal.Logging.Interceptors
 import Temporal.Memo
 import Temporal.Nexus
 import Temporal.Activity
-import Temporal.Cancellation
 import Temporal.ContextPropagation
 import Temporal.ExternalStorage
 import Temporal.Failure
 import Temporal.Identifiers
-import Temporal.Net.Native
-import Temporal.Net.Posix
-import Temporal.Net.Resolver
-import Temporal.Net.TrustAnchors
-import Temporal.Transport.Endpoint
-import Temporal.Transport.ChannelLease
-import Temporal.Transport.ChannelOwner
-import Temporal.Transport.Call
-import Temporal.Transport.Channel
 import Temporal.Proto.Wire
 import Temporal.Proto.WorkerWire
 import Temporal.Payloads
@@ -85,13 +75,13 @@ import Temporal.Workflow.UpdateBoundary
 /-!
 # Temporal
 
-Root module for the Temporal SDK for Lean.  The current surface is the
-service-client transport foundation — strict JSON parsing, bounded
-cancellation utilities, endpoint refinement, DNS resolution and trust-anchor
-loading, and the invariant-checked shared gRPC channel with typed unary calls —
-together with generated canonical Temporal WorkflowService bindings, Worker
-runtime, and the language-neutral full-history and retained-session Workflow
-replay foundation. The Worker supports bounded sticky execution with
+Root module for the Temporal SDK for Lean.  Service transport builds on the
+`Grpc` managed-channel runtime — endpoint refinement, bounded cancellation,
+DNS resolution and trust-anchor loading, and the invariant-checked shared
+channel with typed unary calls — whose types the SDK surface exposes
+directly.  On top of that sit strict JSON parsing, generated canonical
+Temporal WorkflowService bindings, Worker runtime, and the language-neutral
+full-history and retained-session Workflow replay foundation. The Worker supports bounded sticky execution with
 incremental replay and full-history cache-miss recovery, plus capacity-reserved
 same-queue eager Activity execution with exact response correlation and
 capability-gated, exact-size Workflow Task completion pagination.

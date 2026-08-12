@@ -307,11 +307,11 @@ private structure Captured where
   signalWithStarts : Array SignalWithStartRequest := #[]
   updates : Array Temporal.WorkflowClient.UpdateRequest := #[]
   updateWithStarts : Array UpdateWithStartRequest := #[]
-  updateWithStartCancellations : Array Temporal.Cancellation := #[]
+  updateWithStartCancellations : Array Grpc.Cancellation := #[]
   pollUpdates : Array Temporal.WorkflowClient.PollUpdateRequest := #[]
-  pollUpdateCancellations : Array Temporal.Cancellation := #[]
+  pollUpdateCancellations : Array Grpc.Cancellation := #[]
   closeRequests : Array Temporal.WorkflowClient.HistoryRequest := #[]
-  closeCancellations : Array Temporal.Cancellation := #[]
+  closeCancellations : Array Grpc.Cancellation := #[]
   signals : Array Temporal.WorkflowClient.SignalRequest := #[]
   cancelRequests : Array Temporal.WorkflowClient.CancelRequest := #[]
   descriptions : Array Temporal.WorkflowClient.DescribeRequest := #[]
@@ -671,7 +671,7 @@ private def testRequestConstructionAndDefaults : IO Unit := do
   | .ok () => pure ()
   | .error error =>
       fail s!"confirmed Start handle cancellation failed: {repr error}"
-  match ← firstHandle.result (← Temporal.Cancellation.create) with
+  match ← firstHandle.result (← Grpc.Cancellation.create) with
   | .ok (.completed result) =>
       expect (result.summary == "first-result")
         "confirmed Start handle decoded the wrong result"
@@ -796,7 +796,7 @@ private def testWorkflowPayloadCodecs : IO Unit := do
   expect (encodedInput.payloads.all fun payload =>
       payload.data.extract 0 1 == "W".toUTF8)
     "typed Workflow Start bypassed its payload-codec chain"
-  match ← handle.result (← Temporal.Cancellation.create) with
+  match ← handle.result (← Grpc.Cancellation.create) with
   | .ok (.completed result) =>
       expect (result.summary == "encoded-result")
         "Workflow handle bypassed reverse payload-codec decoding"
@@ -1174,7 +1174,7 @@ private def testTypedExecute : IO Unit := do
   let ids ← generator ["execute-request"]
   let sleeps ← IO.mkRef 0
   let client ← makeClient h ids (effects sleeps)
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.executeWorkflow workflow { name := "batch", count := 41 } {
       workflowId := "workflow-result"
     } cancellation with
@@ -1195,7 +1195,7 @@ private def testTypedExecute : IO Unit := do
   | none => fail "executeWorkflow close poll omitted execution identity"
   let some observedCancellation := captured.closeCancellations[0]?
     | fail "executeWorkflow omitted result cancellation"
-  expect (← Temporal.Cancellation.same observedCancellation cancellation)
+  expect (← Grpc.Cancellation.same observedCancellation cancellation)
     "executeWorkflow substituted the result cancellation capability"
 
 private def testValidationBeforeEffects : IO Unit := do
@@ -1423,7 +1423,7 @@ private def testValidationBeforeEffects : IO Unit := do
     | .error error =>
         fail s!"invalid typed Signal-With-Start returned {repr error}"
     | .ok _ => fail "invalid typed Signal-With-Start reached the service"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.startUpdateWithStartWorkflow cancellation workflow
       { name := "invalid", count := 1 } adjustUpdate
       { delta := 1, reason := "invalid" } adjustUpdateOptions {
@@ -1541,7 +1541,7 @@ private def testUpdateWithStartConstructionAndHandles : IO Unit := do
     "start-id-terminate"]
   let sleeps ← IO.mkRef 0
   let client ← makeClient h ids (effects sleeps)
-  let startCancellation ← Temporal.Cancellation.create
+  let startCancellation ← Grpc.Cancellation.create
 
   let accepted ← match ← client.startUpdateWithStartWorkflow
       startCancellation workflow workflowInput adjustUpdate updateInput
@@ -1570,7 +1570,7 @@ private def testUpdateWithStartConstructionAndHandles : IO Unit := do
       accepted.startLink.isSome && accepted.updateLink.isSome)
     "accepted Update-With-Start lost typed observation or Start evidence"
 
-  let pollCancellation ← Temporal.Cancellation.create
+  let pollCancellation ← Grpc.Cancellation.create
   match ← accepted.update.handle.poll pollCancellation (some .completed) with
   | .ok observation =>
       expect (observation.stage == .completed)
@@ -1650,7 +1650,7 @@ private def testUpdateWithStartConstructionAndHandles : IO Unit := do
   expect (captured.updateWithStartCancellations.size == 3)
     "Update-With-Start lost a compound-RPC cancellation"
   for observed in captured.updateWithStartCancellations do
-    expect (← Temporal.Cancellation.same observed startCancellation)
+    expect (← Grpc.Cancellation.same observed startCancellation)
       "Update-With-Start substituted the caller cancellation"
 
   let request := captured.updateWithStarts[0]!
@@ -1780,7 +1780,7 @@ private def testUpdateWithStartConstructionAndHandles : IO Unit := do
     "same-run Update handle Poll changed exact reference or requested stage"
   let some observedPollCancellation := captured.pollUpdateCancellations[0]?
     | fail "same-run Update handle Poll omitted cancellation"
-  expect (← Temporal.Cancellation.same
+  expect (← Grpc.Cancellation.same
       observedPollCancellation pollCancellation)
     "same-run Update handle substituted Poll cancellation"
   expect ((← ids.calls.get) == 3 && (← sleeps.get) == 0)
@@ -1827,7 +1827,7 @@ private def testUpdateWithStartUncertaintyAndErrors : IO Unit := do
     "start-id-definitive"]
   let sleeps ← IO.mkRef 0
   let client ← makeClient h ids (effects sleeps)
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let workflowInput : LaunchInput := { name := "uncertain", count := 3 }
   let updateInput : AdjustInput := { delta := 1, reason := "uncertain" }
 
@@ -1998,7 +1998,7 @@ private def testUncertainStartPropagation : IO Unit := do
   let ids ← generator ["stable-request"]
   let sleeps ← IO.mkRef 0
   let client ← makeClient h ids (effects sleeps 3)
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let retained ← match ← client.executeWorkflow workflow
       { name := "uncertain", count := 9 }
       { configuredWorkflowOptions with
@@ -2065,7 +2065,7 @@ private def testReplayWorkflowStart : IO Unit := do
       handle.identity.workflowId == "workflow-replayed" &&
       handle.identity.runId == "run-replayed")
     "replayed Start constructed the wrong typed handle identity"
-  match ← handle.result (← Temporal.Cancellation.create) with
+  match ← handle.result (← Grpc.Cancellation.create) with
   | .ok (.completed { summary := "replayed-result" }) => pure ()
   | .ok _ => fail "replayed handle returned the wrong typed close outcome"
   | .error error => fail s!"replayed handle result failed: {repr error}"
@@ -2247,7 +2247,7 @@ private def testCurrentWorkflowHandle : IO Unit := do
   match ← handle.requestCancel "current-cancel" "cancel current" with
   | .ok () => pure ()
   | .error error => fail s!"current Workflow handle cancellation failed: {repr error}"
-  match ← handle.result (← Temporal.Cancellation.create) with
+  match ← handle.result (← Grpc.Cancellation.create) with
   | .ok (.completed { summary := "current-result" }) => pure ()
   | .ok _ => fail "current Workflow handle returned the wrong result"
   | .error error => fail s!"current Workflow handle result failed: {repr error}"
@@ -2312,7 +2312,7 @@ private def testWorkerDeploymentManagement : IO Unit := do
   let h ← harness []
   let ids ← generator ["deployment-request", "version-request"]
   let client ← makeClient h ids (effects (← IO.mkRef 0))
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.createWorkerDeployment cancellation "payments-workers" with
   | .ok response =>
       expect (response.conflict_token == "create-token".toUTF8)
@@ -2590,7 +2590,7 @@ private def testStandaloneActivityLifecycle : IO Unit := do
     inputCodec
     outputCodec := resultCodec
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let handle ← match ← client.startStandaloneActivity cancellation definition
       { name := "activity", count := 3 } {
         activityId := "activity-1"
@@ -2806,7 +2806,7 @@ private def testStandaloneActivitySearchAttributeValidation : IO Unit := do
     indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
       "Tenant" invalidPayload
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.startStandaloneActivity cancellation definition
       { name := "invalid", count := 1 } {
         baseOptions with scheduleToCloseTimeout := some {}
@@ -2898,7 +2898,7 @@ private def testStandaloneNexusOperationLifecycle : IO Unit := do
     inputCodec := nexusInputCodec
     outputCodec := resultCodec
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let handle ← match ← client.startStandaloneNexusOperation cancellation definition
       "charge" {
         operationId := "operation-1"
@@ -3026,7 +3026,7 @@ private def testStandaloneNexusSearchAttributeValidation : IO Unit := do
     indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert
       "Tenant" invalidPayload
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.startStandaloneNexusOperation cancellation definition "charge" {
       operationId := "invalid-search-attributes"
       endpoint := "payments-endpoint"
@@ -3071,7 +3071,7 @@ private def testBatchOperationLifecycle : IO Unit := do
   let client ← match Client.ofService service config ids.generator with
     | .ok client => pure client
     | .error error => fail s!"Batch client failed: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let handle ← match ← client.startBatchOperation cancellation {
       jobId := "batch-1"
       reason := "notify running workflows"
@@ -3165,7 +3165,7 @@ private def testWorkflowRuleLifecycle : IO Unit := do
   let client ← match Client.ofService service config ids.generator with
     | .ok client => pure client
     | .error error => fail s!"Workflow Rule client failed: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let created ← match ← client.createWorkflowRule cancellation {
       spec, description := "pause repeatedly failing Activities", forceScan := true } with
     | .ok created => pure created
@@ -3238,7 +3238,7 @@ private def testWorkerVisibilityLifecycle : IO Unit := do
   let client ← match Client.ofService service config ids.generator with
     | .ok client => pure client
     | .error error => fail s!"Worker visibility client failed: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let heartbeat : WorkerHeartbeat := {
     worker_instance_key := "worker-1"
     worker_identity := "worker@test"
@@ -3313,7 +3313,7 @@ private def testNamespaceManagementLifecycle : IO Unit := do
   let client ← match Client.ofService service config ids.generator with
     | .ok client => pure client
     | .error error => fail s!"Namespace management client failed: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.registerNamespace cancellation {
       «namespace» := "analytics", description := "analytics workflows" } with
   | .ok () => pure ()
@@ -3379,7 +3379,7 @@ private def testTaskQueueManagement : IO Unit := do
   let client ← match Client.ofService service config ids.generator with
     | .ok client => pure client
     | .error error => fail s!"Task Queue management client failed: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.describeTaskQueue cancellation "payments-default"
       Temporal.Proto.taskQueueTypeActivity true true with
   | .ok response => do
@@ -3445,7 +3445,7 @@ private def testWorkerConfigManagement : IO Unit := do
   let client ← match Client.ofService service config ids.generator with
     | .ok client => pure client
     | .error error => fail s!"Worker config client failed: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.fetchWorkerConfig cancellation "worker-1" "grouping-1" "inspect" with
   | .ok observed => do
       expect (observed.workflow_cache_size == 128)
@@ -3509,7 +3509,7 @@ private def testWorkerDeploymentAdvancedManagement : IO Unit := do
   let client ← match Client.ofService service config ids.generator with
     | .ok client => pure client
     | .error error => fail s!"advanced Worker Deployment client failed: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.setWorkerDeploymentManager cancellation
       "payments-workers" (some "release-controller") "describe-token".toUTF8 with
   | .ok token => do
@@ -3584,7 +3584,7 @@ private def testClusterMetadataDiscovery : IO Unit := do
   let client ← match Client.ofService service config ids.generator with
     | .ok client => pure client
     | .error error => fail s!"cluster metadata client failed: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← client.getClusterInfo cancellation with
   | .ok info => do
       expect (info.cluster_id == "cluster-id" && info.persistence_store == "postgres")
@@ -3631,7 +3631,7 @@ private def testArchivedWorkflowVisibility : IO Unit := do
   let client ← match Client.ofService service config ids.generator with
     | .ok client => pure client
     | .error error => fail s!"archived visibility client failed: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let executions ← match ← client.listArchivedWorkflowExecutions cancellation {
       query := "ExecutionStatus = 'Completed'", pageSize := 11, maximumPages := 2
     } with

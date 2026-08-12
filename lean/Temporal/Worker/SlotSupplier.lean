@@ -1,4 +1,4 @@
-import Temporal.Cancellation
+import Grpc.Cancellation
 import Std.Sync.Mutex
 
 /-!
@@ -40,7 +40,7 @@ structure Permit where
 deriving BEq
 
 structure Callbacks where
-  reserve : ReservationContext → Temporal.Cancellation → IO (Option Permit)
+  reserve : ReservationContext → Grpc.Cancellation → IO (Option Permit)
   tryReserve : ReservationContext → IO (Option Permit)
   markUsed : Permit → SlotInfo → IO Unit := fun _ _ => pure ()
   release : Permit → Option SlotInfo → IO Unit := fun _ _ => pure ()
@@ -115,7 +115,7 @@ def custom
 
 def reserve
     (supplier : Supplier) (context : ReservationContext)
-    (cancellation : Temporal.Cancellation) : IO (Option Lease) := do
+    (cancellation : Grpc.Cancellation) : IO (Option Lease) := do
   let some permit ← supplier.callbacks.reserve context cancellation
     | return none
   some <$> Lease.create supplier.callbacks permit
@@ -130,7 +130,7 @@ end Supplier
 private structure FixedState where
   nextId : Nat := 1
   issued : Nat := 0
-  wake : Temporal.Cancellation
+  wake : Grpc.Cancellation
 
 private def natToken (value : Nat) : ByteArray :=
   toString value |>.toUTF8
@@ -150,7 +150,7 @@ private def tryFixed
 
 private partial def reserveFixed
     (capacity : Nat) (state : Std.Mutex FixedState)
-    (cancellation : Temporal.Cancellation) : IO (Option Permit) := do
+    (cancellation : Grpc.Cancellation) : IO (Option Permit) := do
   if ← cancellation.isCancelled then return none
   let attempt ← tryFixed capacity state
   if attempt.isSome then return attempt
@@ -164,7 +164,7 @@ private partial def reserveFixed
 /-- A bounded fixed-size supplier. -/
 def fixed (capacity : Nat) : IO (Option Supplier) := do
   if capacity == 0 then return none
-  let wake ← Temporal.Cancellation.create
+  let wake ← Grpc.Cancellation.create
   let state ← Std.Mutex.new ({ wake } : FixedState)
   let callbacks : Callbacks := {
     reserve := fun _ cancellation => reserveFixed capacity state cancellation
@@ -172,7 +172,7 @@ def fixed (capacity : Nat) : IO (Option Supplier) := do
     release := fun _ _ => do
       let oldWake ← state.atomically do
         let current ← get
-        let fresh ← Temporal.Cancellation.create
+        let fresh ← Grpc.Cancellation.create
         set { current with issued := current.issued - 1, wake := fresh }
         pure current.wake
       oldWake.cancel
@@ -197,7 +197,7 @@ structure ResourceOptions where
   targetMemoryUsage : Float
 
 private def cancellableSleepMilliseconds
-    (milliseconds : Nat) (cancellation : Temporal.Cancellation) : IO Unit := do
+    (milliseconds : Nat) (cancellation : Grpc.Cancellation) : IO Unit := do
   let sleeper ← (Std.Async.Sleep.mk
     (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
   discard <| (Std.Async.Selectable.one #[
@@ -210,7 +210,7 @@ structure ResourceEffects where
   memoryUsage : IO Float
   nowMilliseconds : IO Nat := IO.monoMsNow
   /-- Retry delay; custom implementations must return when canceled. -/
-  sleepMilliseconds : Nat → Temporal.Cancellation → IO Unit :=
+  sleepMilliseconds : Nat → Grpc.Cancellation → IO Unit :=
     cancellableSleepMilliseconds
 
 private structure ResourceState where
@@ -252,7 +252,7 @@ private def tryResource
 private partial def reserveResource
     (options : ResourceOptions) (effects : ResourceEffects)
     (state : Std.Mutex ResourceState)
-    (cancellation : Temporal.Cancellation) : IO (Option Permit) := do
+    (cancellation : Grpc.Cancellation) : IO (Option Permit) := do
   if ← cancellation.isCancelled then return none
   let attempt ← tryResource options effects state
   if attempt.isSome then return attempt

@@ -25,9 +25,9 @@ private def awaitSignal (signal : IO.Promise (Option Unit)) : IO Unit := do
     | fail "test synchronization promise was dropped"
 
 private partial def waitForCancellationWaiter
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (remaining : Nat := 500) : IO Unit := do
-  if 0 < (← Temporal.Cancellation.TestSupport.registeredWaiters cancellation) then
+  if 0 < (← Grpc.Cancellation.TestSupport.registeredWaiters cancellation) then
     pure ()
   else if remaining == 0 then
     fail "Runtime cache acquisition did not register its shutdown waiter"
@@ -59,20 +59,20 @@ private def workflowTask
 }
 
 private def blockingActivityPoll
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (_ : Temporal.WorkerClient.PollActivityRequest) :
     IO (Except Temporal.WorkerClient.Error
       (Option Temporal.WorkerClient.PollActivityResponse)) := do
-  Temporal.Cancellation.wait cancellation
+  Grpc.Cancellation.wait cancellation
   pure (.error cancelled)
 
 private def service
-    (pollWorkflow : Temporal.Cancellation →
+    (pollWorkflow : Grpc.Cancellation →
       Temporal.WorkerClient.PollWorkflowRequest →
       IO (Except Temporal.WorkerClient.Error (Option WorkflowTask)))
     (complete : CompletionRequest → IO (Except Temporal.WorkerClient.Error
       _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse))
-    (getHistory : Temporal.Cancellation →
+    (getHistory : Grpc.Cancellation →
       Temporal.WorkerClient.HistoryRequest →
       IO (Except Temporal.WorkerClient.Error Temporal.WorkerClient.HistoryResponse) :=
         fun _ _ => pure (.ok {}))
@@ -84,7 +84,7 @@ private def service
       IO (Except Temporal.WorkerClient.Error Unit) := fun _ => pure (.ok ()))
     (shutdown : Temporal.WorkerClient.ShutdownWorkerRequest →
       IO (Except Temporal.WorkerClient.Error Unit) := fun _ => pure (.ok ()))
-    (recordWorkerHeartbeat : Temporal.Cancellation →
+    (recordWorkerHeartbeat : Grpc.Cancellation →
       Temporal.WorkerClient.RecordWorkerHeartbeatRequest →
       IO (Except Temporal.WorkerClient.Error Unit) :=
         fun _ _ => pure (.ok ())) :
@@ -144,7 +144,7 @@ private def runRetainedWaiterShutdownCase
   let contenderPolled : IO.Promise (Option Unit) ← IO.Promise.new
   let contenderSettled : IO.Promise (Option Unit) ← IO.Promise.new
   let observedShutdown ← IO.mkRef
-    (none : Option Temporal.Cancellation)
+    (none : Option Grpc.Cancellation)
   let normalPolls ← IO.mkRef (0 : Nat)
   let stickyPolls ← IO.mkRef (0 : Nat)
   let rawCalls ← IO.mkRef (0 : Nat)
@@ -198,7 +198,7 @@ private def runRetainedWaiterShutdownCase
       if call == 0 then
         pure (.ok (some active))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     else if queue.kind == Temporal.Proto.taskQueueKindSticky then
       let call ← stickyPolls.modifyGet fun count => (count, count + 1)
@@ -207,7 +207,7 @@ private def runRetainedWaiterShutdownCase
         contenderPolled.resolve (some ())
         pure (.ok (some contender))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     else
       pure (.error (.transport .actionFailed))
@@ -246,7 +246,7 @@ private def runRetainedWaiterShutdownCase
   expect (← shutdown.isCancelled)
     s!"same-run {name} close did not cancel the worker signal"
   expectEq
-    (← Temporal.Cancellation.TestSupport.registeredWaiters shutdown) 0
+    (← Grpc.Cancellation.TestSupport.registeredWaiters shutdown) 0
     s!"same-run {name} waiter remained registered after shutdown"
   expectEq (← completions.get).size 0
     s!"same-run {name} shutdown settled the active owner before release"
@@ -347,7 +347,7 @@ private def testTransactionalStickyAdvance : IO Unit := do
   let queryCalls ← IO.mkRef (0 : Nat)
   let disposeCalls ← IO.mkRef (0 : Nat)
   let observedShutdown ← IO.mkRef
-    (none : Option Temporal.Cancellation)
+    (none : Option Grpc.Cancellation)
   let observedAdmission ← IO.mkRef
     (none : Option Temporal.Worker.LocalActivityAdmission.Admission)
   let normalCalls ← IO.mkRef (0 : Nat)
@@ -377,7 +377,7 @@ private def testTransactionalStickyAdvance : IO Unit := do
         "retained advance received an already-canceled shutdown signal"
       let some startShutdown ← observedShutdown.get
         | fail "retained start did not record its shutdown signal"
-      expect (← Temporal.Cancellation.same startShutdown context.shutdown)
+      expect (← Grpc.Cancellation.same startShutdown context.shutdown)
         "retained start and advance received different shutdown signals"
       let some startAdmission ← observedAdmission.get
         | fail "retained start did not record Local Activity admission"
@@ -446,7 +446,7 @@ private def testTransactionalStickyAdvance : IO Unit := do
         pure (.ok (some initial))
       else
         normalRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     else
       expect (queue.kind == Temporal.Proto.taskQueueKindSticky)
@@ -464,7 +464,7 @@ private def testTransactionalStickyAdvance : IO Unit := do
         pure (.ok (some delta))
       else
         stickyRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
   let workerService := service pollWorkflow (fun request => do
     let index ← completions.modifyGet fun requests =>
@@ -626,7 +626,7 @@ private def testCompleteHistoryReplacesRetainedOwner : IO Unit := do
         pure (.ok (some initial))
       else
         normalRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     else
       let call ← stickyCalls.modifyGet fun value => (value, value + 1)
@@ -635,7 +635,7 @@ private def testCompleteHistoryReplacesRetainedOwner : IO Unit := do
         pure (.ok (some replacement))
       else
         stickyRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
   let workerService := service pollWorkflow (fun _ => do
     completionCalls.modify (· + 1)
@@ -694,7 +694,7 @@ private def testCompletionFailureDisposesRetainedOwner : IO Unit := do
       delivered.set true
       pure (.ok (some initial))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let denied := Grpc.Status.error .permissionDenied
     "Workflow Task completion denied"
@@ -767,7 +767,7 @@ private def testInvalidFreshReplyDisposesRetainedOwner : IO Unit := do
     else
       if queue.kind == Temporal.Proto.taskQueueKindNormal then
         repolled.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let workerService := service pollWorkflow
     (fun _ => fail "invalid retained reply reached the completion RPC")
@@ -853,7 +853,7 @@ private def testInvalidIncrementalReplyDropsRetainedOwner : IO Unit := do
         pure (.ok (some initial))
       else
         normalRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     else
       let call ← stickyCalls.modifyGet fun value => (value, value + 1)
@@ -862,7 +862,7 @@ private def testInvalidIncrementalReplyDropsRetainedOwner : IO Unit := do
         pure (.ok (some delta))
       else
         stickyRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
   let workerService := service pollWorkflow
     (fun request => do
@@ -952,10 +952,10 @@ private def testCacheMissFetchesFullHistoryAndHonorsServerReset : IO Unit := do
         pure (.ok (some partialTask))
       else
         stickyRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let workerService := service pollWorkflow (fun request => do
       completionRequests.modify (·.push request)
@@ -1021,7 +1021,7 @@ private def testNonStickyShutdownNotification : IO Unit := do
     (#[] : Array Temporal.WorkerClient.ShutdownWorkerRequest)
   let workerService := service
     (fun cancellation _ => do
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled))
     (fun _ => pure (.ok {}))
     (shutdown := fun request => do
@@ -1071,7 +1071,7 @@ private def testWorkerHeartbeatPublishesCacheOccupancy : IO Unit := do
       else if poll == 1 then
         pure (.ok (some incremental))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled))
     (fun _ => pure (.ok {}))
     (recordWorkerHeartbeat := fun _ request => do

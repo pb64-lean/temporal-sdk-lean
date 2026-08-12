@@ -107,7 +107,7 @@ private def malformedWorkflowTaskFailure (detail : String) : TaskFailure :=
 private structure RetainedLocalActivityOwner where
   executor : Option Temporal.Worker.LocalActivity.BatchExecutor
   admission : Option Temporal.Worker.LocalActivityAdmission.Admission
-  shutdown : Temporal.Cancellation
+  shutdown : Grpc.Cancellation
   stream : IO.Ref (Option Temporal.Worker.LocalActivity.StreamingOwner)
 
 namespace RetainedLocalActivityOwner
@@ -115,7 +115,7 @@ namespace RetainedLocalActivityOwner
 private def create
     (executor : Option Temporal.Worker.LocalActivity.BatchExecutor)
     (admission : Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation) : IO RetainedLocalActivityOwner := do
+    (shutdown : Grpc.Cancellation) : IO RetainedLocalActivityOwner := do
   pure { executor, admission, shutdown, stream := ← IO.mkRef none }
 
 private def getOrOpen
@@ -298,7 +298,7 @@ private partial def drive [Repr FrontendError]
     (executor : Option Temporal.Worker.LocalActivity.BatchExecutor)
     (admission :
       Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (driven : Temporal.Workflow.Engine.Drive Output FrontendError) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError Output) := do
   match driven.view with
@@ -328,7 +328,7 @@ private def runWorkflow [Repr FrontendError]
     (config : Config State FrontendError)
     (admission :
       Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (task : Temporal.Workflow.Engine.WorkflowTask)
     (liveBuildId : String := config.liveBuildId) :
     IO (Except Temporal.Worker.Runtime.WorkflowHandlerError
@@ -354,8 +354,8 @@ private def startWorkflow [Repr FrontendError]
       driveRetained owner workflowTaskTimeout ingestionTimeMilliseconds driven
 
 private def withFreshShutdown
-    (action : Temporal.Cancellation → IO α) : IO α := do
-  let shutdown ← Temporal.Cancellation.create
+    (action : Grpc.Cancellation → IO α) : IO α := do
+  let shutdown ← Grpc.Cancellation.create
   action shutdown
 
 private def advanceRetained [Repr FrontendError]
@@ -405,7 +405,7 @@ private def retainedWorkflow [Repr FrontendError]
 private def startRetainedWorkflow [Repr FrontendError]
     (config : Config State FrontendError)
     (admission : Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (ingestionTimeMilliseconds : Nat)
     (task : Temporal.Workflow.Engine.WorkflowTask)
     (liveBuildId : String := config.liveBuildId) :

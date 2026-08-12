@@ -111,7 +111,7 @@ private structure Captured where
   calls : Array CallShape := #[]
   updates : Array UpdateRequest := #[]
   polls : Array PollRequest := #[]
-  cancellations : Array Temporal.Cancellation := #[]
+  cancellations : Array Grpc.Cancellation := #[]
 
 private structure Harness where
   captured : IO.Ref Captured
@@ -197,7 +197,7 @@ private def testLowLevelMethodsAndCorrelation : IO Unit := do
     [updateResponse .accepted]
     [pollResponse .completed (some (wireOutcome "done"))]
   let client := harness.client
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let started ← match ← Temporal.WorkflowClient.updateWorkflowExecution
       client cancellation request with
     | .ok observation => pure observation
@@ -249,7 +249,7 @@ private def testLowLevelMethodsAndCorrelation : IO Unit := do
   expectEq captured.cancellations.size 2
     "Update calls did not retain both cancellation capabilities"
   for observed in captured.cancellations do
-    expect (← Temporal.Cancellation.same observed cancellation)
+    expect (← Grpc.Cancellation.same observed cancellation)
       "an Update call received a different cancellation capability"
 
 private def testCurrentRunUpdateCorrelation : IO Unit := do
@@ -264,7 +264,7 @@ private def testCurrentRunUpdateCorrelation : IO Unit := do
   let harness ← harness [updateResponse .accepted none
     (wireReference (runId := currentRun))]
   let observation ← match ← Temporal.WorkflowClient.updateWorkflowExecution
-      harness.client (← Temporal.Cancellation.create) currentRequest with
+      harness.client (← Grpc.Cancellation.create) currentRequest with
     | .ok observation => pure observation
     | .error error => fail s!"current-run Update failed: {repr error}"
   expectEq observation.reference {
@@ -299,7 +299,7 @@ private def testLowLevelValidation : IO Unit := do
   let noCall ← harness
   expectUpdateError
     (Temporal.WorkflowClient.updateWorkflowExecution noCall.client
-      (← Temporal.Cancellation.create) invalidRequest)
+      (← Grpc.Cancellation.create) invalidRequest)
     .invalidRequest "invalid Update request"
   expectEq (← noCall.captured.get).calls.size 0
     "invalid Update request reached the transport"
@@ -308,7 +308,7 @@ private def testLowLevelValidation : IO Unit := do
   let noWaitCall ← harness
   expectUpdateError
     (Temporal.WorkflowClient.updateWorkflowExecution noWaitCall.client
-      (← Temporal.Cancellation.create) invalidWait)
+      (← Grpc.Cancellation.create) invalidWait)
     .invalidRequest "unspecified Update wait stage"
   expectEq (← noWaitCall.captured.get).calls.size 0
     "unspecified Update wait stage reached the transport"
@@ -317,7 +317,7 @@ private def testLowLevelValidation : IO Unit := do
   let noPollWaitCall ← harness
   expectUpdateError
     (Temporal.WorkflowClient.pollWorkflowExecutionUpdate noPollWaitCall.client
-      (← Temporal.Cancellation.create) invalidPollWait)
+      (← Grpc.Cancellation.create) invalidPollWait)
     .invalidRequest "unspecified Poll Update wait stage"
   expectEq (← noPollWaitCall.captured.get).calls.size 0
     "unspecified Poll Update wait stage reached the transport"
@@ -327,21 +327,21 @@ private def testLowLevelValidation : IO Unit := do
   }]
   expectUpdateError
     (Temporal.WorkflowClient.updateWorkflowExecution missingReference.client
-      (← Temporal.Cancellation.create) request)
+      (← Grpc.Cancellation.create) request)
     .invalidResponse "missing Update reference"
 
   let mismatched ← harness [updateResponse .accepted none
     (wireReference (updateId := "other-update"))]
   expectUpdateError
     (Temporal.WorkflowClient.updateWorkflowExecution mismatched.client
-      (← Temporal.Cancellation.create) request)
+      (← Grpc.Cancellation.create) request)
     .referenceMismatch "mismatched Update ID"
 
   let mismatchedWorkflow ← harness [updateResponse .accepted none
     (wireReference (workflowId := "other-workflow"))]
   expectUpdateError
     (Temporal.WorkflowClient.updateWorkflowExecution mismatchedWorkflow.client
-      (← Temporal.Cancellation.create) {
+      (← Grpc.Cancellation.create) {
         request with
         workflow_execution := some {
           workflow_id := "workflow-1"
@@ -354,7 +354,7 @@ private def testLowLevelValidation : IO Unit := do
     (wireReference (runId := ""))]
   expectUpdateError
     (Temporal.WorkflowClient.updateWorkflowExecution unresolvedRun.client
-      (← Temporal.Cancellation.create) {
+      (← Grpc.Cancellation.create) {
         request with
         workflow_execution := some {
           workflow_id := "workflow-1"
@@ -367,27 +367,27 @@ private def testLowLevelValidation : IO Unit := do
     (wireReference (runId := "other-run"))]
   expectUpdateError
     (Temporal.WorkflowClient.updateWorkflowExecution mismatchedRun.client
-      (← Temporal.Cancellation.create) request)
+      (← Grpc.Cancellation.create) request)
     .referenceMismatch "exact-run Update response changed Run ID"
 
   let prematureOutcome ← harness [updateResponse .accepted
     (some (wireOutcome "too-early"))]
   expectUpdateError
     (Temporal.WorkflowClient.updateWorkflowExecution prematureOutcome.client
-      (← Temporal.Cancellation.create) request)
+      (← Grpc.Cancellation.create) request)
     .invalidResponse "outcome before completion"
 
   let absentOutcome ← harness [updateResponse .completed]
   expectUpdateError
     (Temporal.WorkflowClient.updateWorkflowExecution absentOutcome.client
-      (← Temporal.Cancellation.create) request)
+      (← Grpc.Cancellation.create) request)
     .invalidResponse "completion without outcome"
 
   let emptyOutcome : _root_.temporal.api.update.v1.Outcome := {}
   let malformedOutcome ← harness [updateResponse .completed (some emptyOutcome)]
   expectUpdateError
     (Temporal.WorkflowClient.updateWorkflowExecution malformedOutcome.client
-      (← Temporal.Cancellation.create) request)
+      (← Grpc.Cancellation.create) request)
     .invalidResponse "empty terminal outcome"
 
   let unknownStage ← harness [{
@@ -396,14 +396,14 @@ private def testLowLevelValidation : IO Unit := do
   }]
   expectUpdateError
     (Temporal.WorkflowClient.updateWorkflowExecution unknownStage.client
-      (← Temporal.Cancellation.create) request)
+      (← Grpc.Cancellation.create) request)
     (.invalidStage 91) "unknown Update lifecycle stage"
 
   let mismatchedPoll ← harness [] [pollResponse .accepted none
     (wireReference (runId := "other-run"))]
   expectUpdateError
     (Temporal.WorkflowClient.pollWorkflowExecutionUpdate mismatchedPoll.client
-      (← Temporal.Cancellation.create) pollRequest)
+      (← Grpc.Cancellation.create) pollRequest)
     .referenceMismatch "Poll response retargeted the exact run"
 
 private def handle (harness : Harness) : IO (Temporal.WorkflowHandle.Handle String) := do
@@ -446,7 +446,7 @@ private def testTypedStartAndPoll : IO Unit := do
     [updateResponse .accepted]
     [pollResponse .completed (some (wireOutcome "typed-result"))]
   let workflow ← handle harness
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let started ← match ← workflow.startUpdate cancellation definition "typed-input"
       options with
     | .ok started => pure started
@@ -532,7 +532,7 @@ private def testTypedCurrentRunStartResolvesExactPoll : IO Unit := do
     [pollResponse .completed (some (wireOutcome "current-result"))
       resolvedReference]
   let workflow ← currentHandle harness
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let started ← match ← workflow.startUpdate cancellation definition
       "current-input" options with
     | .ok started => pure started
@@ -595,7 +595,7 @@ private def testRecoveredUpdateHandle : IO Unit := do
   let recovered ← match workflow.updateHandle "update-1" stringCodec with
     | .ok recovered => pure recovered
     | .error error => fail s!"could not recover Update handle: {repr error}"
-  let observation ← match ← recovered.poll (← Temporal.Cancellation.create) with
+  let observation ← match ← recovered.poll (← Grpc.Cancellation.create) with
     | .ok observation => pure observation
     | .error error => fail s!"recovered Update poll failed: {repr error}"
   match observation.outcome with
@@ -629,7 +629,7 @@ private def testTypedExecuteRepollsAndConvertsFailure : IO Unit := do
     [updateResponse .unspecified]
     [pollResponse .accepted,
       pollResponse .completed (some (wireOutcome "eventual-result"))]
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let result ← match ← (← handle executeHarness).executeUpdate cancellation
       definition "input" options with
     | .ok result => pure result
@@ -654,7 +654,7 @@ private def testTypedExecuteRepollsAndConvertsFailure : IO Unit := do
   expectEq captured.cancellations.size 3
     "typed Update execute changed cancellation ownership"
   for observed in captured.cancellations do
-    expect (← Temporal.Cancellation.same observed cancellation)
+    expect (← Grpc.Cancellation.same observed cancellation)
       "typed Update execute used a different cancellation capability"
 
   let wireFailure : _root_.temporal.api.failure.v1.Failure := {
@@ -668,7 +668,7 @@ private def testTypedExecuteRepollsAndConvertsFailure : IO Unit := do
     value := some (.failure wireFailure)
   })]
   let failure ← match ← (← handle failedHarness).executeUpdate
-      (← Temporal.Cancellation.create) definition "input" options with
+      (← Grpc.Cancellation.create) definition "input" options with
     | .ok (.failed failure) => pure failure
     | .ok (.succeeded _) => fail "failed Update was mapped to success"
     | .error error => fail s!"typed Update failure conversion failed: {repr error}"
@@ -685,7 +685,7 @@ private def testTypedExecuteRepollsAndConvertsFailure : IO Unit := do
 private def testTypedValidationAndDecoding : IO Unit := do
   let noCall ← harness
   let workflow ← handle noCall
-  match ← workflow.startUpdate (← Temporal.Cancellation.create) definition "input"
+  match ← workflow.startUpdate (← Grpc.Cancellation.create) definition "input"
       { options with updateId := "" } with
   | .error (.invalidRequest .updateId _) => pure ()
   | .error error => fail s!"invalid Update ID returned {repr error}"
@@ -698,7 +698,7 @@ private def testTypedValidationAndDecoding : IO Unit := do
       payloads := #[Temporal.Payloads.integerPayload 7]
     })
   })]
-  match ← (← handle malformed).executeUpdate (← Temporal.Cancellation.create)
+  match ← (← handle malformed).executeUpdate (← Grpc.Cancellation.create)
       definition "input" options with
   | .error (.updateDecoding _) => pure ()
   | .error error => fail s!"malformed Update result returned {repr error}"

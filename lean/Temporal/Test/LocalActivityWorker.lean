@@ -122,7 +122,7 @@ private def executeOk
     (task : LocalActivity.Request)
     (config : LocalActivity.Config := {})
     (effects : LocalActivity.Effects := {}) : IO LocalActivity.Completion := do
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   match ← LocalActivity.execute registry shutdown task
       (config := config) (effects := effects) with
   | .ok completion => pure completion
@@ -340,7 +340,7 @@ private def testBoundaryFailuresAreTerminal : IO Unit := do
     }
   ]
   for (invalid, caseIndex) in invalidRequests.zipIdx do
-    let shutdown ← Temporal.Cancellation.create
+    let shutdown ← Grpc.Cancellation.create
     match ← LocalActivity.execute registry shutdown invalid with
     | .error (.invalidRequest _) => pure ()
     | .error error =>
@@ -723,7 +723,7 @@ private def testExpiredOriginalScheduleTimeSkipsBody : IO Unit := do
 private def testShutdownCancelsAndJoins : IO Unit := do
   let joined ← IO.mkRef false
   let registry ← register (handler := cancellationBody joined)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let effects : LocalActivity.Effects := {
     nowMilliseconds := pure 0
     wallTime := pure (timestampMilliseconds 0)
@@ -740,7 +740,7 @@ private def testShutdownCancelsAndJoins : IO Unit := do
 private def testTimerFailureStillJoins : IO Unit := do
   let joined ← IO.mkRef false
   let registry ← register (handler := cancellationBody joined)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let result ← LocalActivity.execute registry shutdown request (effects := {
     nowMilliseconds := pure 0
     wallTime := pure (timestampMilliseconds 0)
@@ -754,7 +754,7 @@ private def testTimerFailureStillJoins : IO Unit := do
 
 private def testOtherInfrastructureFailures : IO Unit := do
   let registry ← register
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   match ← LocalActivity.execute registry shutdown request
       (config := { maxBackoffMilliseconds := 4_294_967_296 }) with
   | .error (.invalidConfiguration _) => pure ()
@@ -828,7 +828,7 @@ private def testAdmissionBoundsConcurrentBatches : IO Unit := do
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (effects := fixedWallEffects)
   let admission ← createAdmission 2
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
     | fail "test Workflow time was invalid"
@@ -904,7 +904,7 @@ private def testAdmissionQueueCountsTowardScheduleToStart : IO Unit := do
   let queuedExecutor := LocalActivity.BatchExecutor.ofRegistry registry
     (effects := queuedEffects)
   let admission ← createAdmission 1
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
     | fail "test Workflow time was invalid"
@@ -984,7 +984,7 @@ private def testRetryBackoffReleasesAdmission : IO Unit := do
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (config := { pollIntervalMilliseconds := 100 }) (effects := effects)
   let admission ← createAdmission 1
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
     | fail "test Workflow time was invalid"
@@ -1059,7 +1059,7 @@ private def testRetryPreservesScheduleToStartOrigin : IO Unit := do
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (config := { pollIntervalMilliseconds := 100 }) (effects := effects)
   let admission ← createAdmission 1
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
     | fail "test Workflow time was invalid"
@@ -1110,7 +1110,7 @@ private def testRetryPreservesScheduleToStartOrigin : IO Unit := do
 
 private def openStreamingOk
     (executor : LocalActivity.BatchExecutor)
-    (shutdown : Temporal.Cancellation) : IO LocalActivity.StreamingOwner := do
+    (shutdown : Grpc.Cancellation) : IO LocalActivity.StreamingOwner := do
   match ← executor.openStream shutdown with
   | .ok owner => pure owner
   | .error error => fail s!"opening Local Activity stream failed: {repr error}"
@@ -1200,7 +1200,7 @@ private def testStreamingOwnerIncrementalObservedOrder : IO Unit := do
     pure (.ok input))
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (effects := fixedWallEffects)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
@@ -1306,7 +1306,7 @@ private def testStreamingOwnerQueuedCancellationAndAdmission : IO Unit := do
     beforeStart := fun _ => beforeStartCalls.atomically do modify (· + 1)
   })
   let admission ← createAdmission 1
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← match ← executor.openStreamWithAdmission admission shutdown with
     | .ok owner => pure owner
     | .error error =>
@@ -1380,7 +1380,7 @@ private def testStreamingTryCancelAfterHandoff : IO Unit := do
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (config := { pollIntervalMilliseconds := 1 })
     (effects := fixedWallEffects)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
@@ -1477,7 +1477,7 @@ private def testStreamingWaitCancellationCompletedAfterHandoff : IO Unit := do
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (config := { pollIntervalMilliseconds := 1 })
     (effects := fixedWallEffects)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
@@ -1582,7 +1582,7 @@ private def testStreamingWaitCancellationPreservesActualResult : IO Unit := do
         sleepMilliseconds := fun _ => IO.sleep 0
         beforeStart := fun _ => clock.set 140
       })
-    let shutdown ← Temporal.Cancellation.create
+    let shutdown ← Grpc.Cancellation.create
     let owner ← openStreamingOk executor shutdown
     let some workflowTime :=
         Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
@@ -1649,7 +1649,7 @@ private def testStreamingWaitCancellationPreservesFinishedFailure : IO Unit := d
         sleepEntered.resolve (some ())
         awaitSignal resumeSleep
     })
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
@@ -1707,7 +1707,7 @@ private def testStreamingAbandonAfterHandoff : IO Unit := do
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (config := { pollIntervalMilliseconds := 1 })
     (effects := fixedWallEffects)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
@@ -1801,7 +1801,7 @@ private def testStreamingWaitCancellationDuringAdmission : IO Unit := do
     (config := { pollIntervalMilliseconds := 1 })
     (effects := fixedWallEffects)
   let admission ← createAdmission 1
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← match ← executor.openStreamWithAdmission admission shutdown with
     | .ok owner => pure owner
     | .error error =>
@@ -1905,7 +1905,7 @@ private def testStreamingWaitCancellationDuringRetryBackoff : IO Unit := do
   }
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (config := { pollIntervalMilliseconds := 100 }) (effects := effects)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
@@ -2002,7 +2002,7 @@ private def testStreamingCancellationRetainsCloseTimeouts : IO Unit := do
         wallTime := pure (timestampMilliseconds 0)
         sleepMilliseconds := fun _ => IO.sleep 0
       })
-    let shutdown ← Temporal.Cancellation.create
+    let shutdown ← Grpc.Cancellation.create
     let owner ← openStreamingOk executor shutdown
     let some workflowTime :=
         Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
@@ -2082,7 +2082,7 @@ private def testStreamingCancellationAfterBufferedCompletion : IO Unit := do
   let cases := #[(waitItem, true, "WAIT_CANCELLATION_COMPLETED"),
     (tryItem, false, "TRY_CANCEL"), (abandonItem, false, "ABANDON")]
   for (item, preservesPhysical, label) in cases do
-    let shutdown ← Temporal.Cancellation.create
+    let shutdown ← Grpc.Cancellation.create
     let owner ← openStreamingOk executor shutdown
     try
       match ← owner.submit workflowTime #[.execute item] with
@@ -2171,7 +2171,7 @@ private def testStreamingCancellationClockFailureJoinsBody : IO Unit := do
       wallTime := pure (timestampMilliseconds 0)
       sleepMilliseconds := fun _ => IO.sleep 0
     })
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
@@ -2244,7 +2244,7 @@ private def testStreamingOwnerFailureIsStickyAndJoinsPeers : IO Unit := do
   }
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (effects := effects)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
@@ -2298,7 +2298,7 @@ private def testStreamingOwnerRejectsDuplicateExecution : IO Unit := do
     pure (.ok input))
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (effects := fixedWallEffects)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
@@ -2354,7 +2354,7 @@ private def testStreamingOwnerReapsConsumedTaskHandles : IO Unit := do
     pure (.ok input))
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (effects := fixedWallEffects)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
@@ -2411,7 +2411,7 @@ private def testStreamingOwnerReapCloseRace : IO Unit := do
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
     | fail "test Workflow time was invalid"
   for _ in [0:64] do
-    let shutdown ← Temporal.Cancellation.create
+    let shutdown ← Grpc.Cancellation.create
     let owner ← openStreamingOk executor shutdown
     match ← owner.submit workflowTime #[.execute (indexedRequest 0 "race")] with
     | .ok () => pure ()
@@ -2452,7 +2452,7 @@ private def testStreamingOwnerReapCloseRace : IO Unit := do
 private def testStreamingOwnerShutdownWakesWaiter : IO Unit := do
   let executor := LocalActivity.BatchExecutor.ofRegistry
     LocalActivity.Registry.empty (effects := fixedWallEffects)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   try
     let waiter ← IO.asTask
@@ -2495,7 +2495,7 @@ private def testStreamingOwnerCloseSurvivesCallerCancellation : IO Unit := do
     pure (.ok input))
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (effects := fixedWallEffects)
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let owner ← openStreamingOk executor shutdown
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
@@ -2562,7 +2562,7 @@ private def testBatchRunsConcurrentlyInObservedOrder : IO Unit := do
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
     | fail "test Workflow time was invalid"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (effects := fixedWallEffects)
   match ← executor.execute shutdown workflowTime #[first, second] with
@@ -2585,7 +2585,7 @@ private def testQueuedCancellationSkipsExecution : IO Unit := do
     beforeStart := fun _ => beforeStartCalls.atomically do modify (· + 1)
   })
   let admission ← createAdmission 1
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 123_000_000
     | fail "test Workflow time was invalid"
@@ -2691,7 +2691,7 @@ private def testBatchCompletionTimeUsesReportedAttemptRuntime : IO Unit := do
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 990_000_000
     | fail "test Workflow time was invalid"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (config := { pollIntervalMilliseconds := 100 }) (effects := effects)
   let completion ← match ← executor.execute shutdown workflowTime #[task] with
@@ -2733,7 +2733,7 @@ private def testBatchTimeoutFreezesRuntimeBeforeCleanup : IO Unit := do
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
     | fail "test Workflow time was invalid"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (config := { pollIntervalMilliseconds := 5 }) (effects := effects)
   let completion ← match ← executor.execute shutdown workflowTime #[task] with
@@ -2783,7 +2783,7 @@ private def testBatchScheduleCloseRetryUsesZeroRuntime : IO Unit := do
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
     | fail "test Workflow time was invalid"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (effects := effects)
   let completion ← match ← executor.execute shutdown workflowTime #[task] with
@@ -2823,7 +2823,7 @@ private def testBatchDurableBackoffPrecedesFutureScheduleClose : IO Unit := do
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
     | fail "test Workflow time was invalid"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (effects := effects)
   let completion ← match ← executor.execute shutdown workflowTime #[task] with
@@ -2850,7 +2850,7 @@ private def testBatchDurableBackoffPrecedesFutureScheduleClose : IO Unit := do
 
 private def testBatchPreCancelledFastPath : IO Unit := do
   let wallTimeCalled ← IO.mkRef false
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   shutdown.cancel
   let executor := LocalActivity.BatchExecutor.ofRegistry
     LocalActivity.Registry.empty (effects := {
@@ -2867,7 +2867,7 @@ private def testBatchPreCancelledFastPath : IO Unit := do
   | .ok _ => fail "pre-cancelled unknown activity produced a marker"
   expect (!(← wallTimeCalled.get))
     "pre-cancelled batch evaluated a fast path before shutdown"
-  let racedShutdown ← Temporal.Cancellation.create
+  let racedShutdown ← Grpc.Cancellation.create
   let racedExecutor := LocalActivity.BatchExecutor.ofRegistry
     LocalActivity.Registry.empty (effects := {
       wallTime := pure (timestampMilliseconds 0)
@@ -2920,7 +2920,7 @@ private def testBatchFailureCancelsAndJoinsPeers : IO Unit := do
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
     | fail "test Workflow time was invalid"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let executor := LocalActivity.BatchExecutor.ofRegistry registry
     (effects := effects)
   match ← executor.execute shutdown workflowTime #[peer, failing] with
@@ -2942,7 +2942,7 @@ private def testBatchOwnerCancellationJoinsBodies : IO Unit := do
   let some workflowTime :=
       Temporal.Workflow.Activation.WorkflowTimestamp.ofParts? 100 0
     | fail "test Workflow time was invalid"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let executor := LocalActivity.BatchExecutor.ofRegistry registry (effects := {
     nowMilliseconds := pure 0
     wallTime := pure (timestampMilliseconds 0)

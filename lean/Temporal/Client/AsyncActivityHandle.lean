@@ -85,7 +85,7 @@ private def resourceId (handle : Handle) : String :=
   s!"workflow:{handle.identity.workflowId}"
 
 def heartbeatRaw
-    (handle : Handle) (cancellation : Temporal.Cancellation)
+    (handle : Handle) (cancellation : Grpc.Cancellation)
     (details : Option Payloads := none) :
     IO (Except Error HeartbeatStatus) := do
   match ← handle.service.heartbeatActivityById cancellation {
@@ -105,7 +105,7 @@ def heartbeatRaw
   | .error error => pure (.error (.client error))
 
 def heartbeat
-    (handle : Handle) (cancellation : Temporal.Cancellation)
+    (handle : Handle) (cancellation : Grpc.Cancellation)
     (converter : Temporal.PayloadCodec.DataConverter Details)
     (details : Details) : IO (Except Error HeartbeatStatus) := do
   let encoded ← match converter.encode details with
@@ -114,7 +114,7 @@ def heartbeat
   handle.heartbeatRaw cancellation (some encoded)
 
 def completeRaw
-    (handle : Handle) (cancellation : Temporal.Cancellation)
+    (handle : Handle) (cancellation : Grpc.Cancellation)
     (result : Option Payloads := none) : IO (Except Error Unit) := do
   match ← handle.service.completeActivityById cancellation {
       «namespace» := handle.identity.temporalNamespace
@@ -129,7 +129,7 @@ def completeRaw
   | .error error => pure (.error (.client error))
 
 def complete
-    (handle : Handle) (cancellation : Temporal.Cancellation)
+    (handle : Handle) (cancellation : Grpc.Cancellation)
     (converter : Temporal.PayloadCodec.DataConverter Output)
     (result : Output) : IO (Except Error Unit) := do
   let encoded ← match converter.encode result with
@@ -142,7 +142,7 @@ Report an Activity failure. The returned array preserves any canonical
 server-side validation failures supplied by the response.
 -/
 def fail
-    (handle : Handle) (cancellation : Temporal.Cancellation)
+    (handle : Handle) (cancellation : Grpc.Cancellation)
     (failure : Temporal.Failure.View)
     (lastHeartbeatDetails : Option Payloads := none) :
     IO (Except Error (Array WireFailure)) := do
@@ -163,7 +163,7 @@ def fail
   | .error error => pure (.error (.client error))
 
 def reportCancellationRaw
-    (handle : Handle) (cancellation : Temporal.Cancellation)
+    (handle : Handle) (cancellation : Grpc.Cancellation)
     (details : Option Payloads := none) : IO (Except Error Unit) := do
   match ← handle.service.cancelActivityById cancellation {
       «namespace» := handle.identity.temporalNamespace
@@ -178,7 +178,7 @@ def reportCancellationRaw
   | .error error => pure (.error (.client error))
 
 def reportCancellation
-    (handle : Handle) (cancellation : Temporal.Cancellation)
+    (handle : Handle) (cancellation : Grpc.Cancellation)
     (converter : Temporal.PayloadCodec.DataConverter Details)
     (details : Details) : IO (Except Error Unit) := do
   let encoded ← match converter.encode details with
@@ -228,7 +228,7 @@ def ofService
   pure { identity, service, clientIdentity }
 
 def heartbeatRaw
-    (handle : TaskTokenHandle) (cancellation : Temporal.Cancellation)
+    (handle : TaskTokenHandle) (cancellation : Grpc.Cancellation)
     (details : Option Payloads := none) :
     IO (Except Error HeartbeatStatus) := do
   match ← handle.service.heartbeatActivity cancellation {
@@ -246,7 +246,7 @@ def heartbeatRaw
   | .error error => pure (.error (.client error))
 
 def heartbeat
-    (handle : TaskTokenHandle) (cancellation : Temporal.Cancellation)
+    (handle : TaskTokenHandle) (cancellation : Grpc.Cancellation)
     (converter : Temporal.PayloadCodec.DataConverter Details)
     (details : Details) : IO (Except Error HeartbeatStatus) := do
   let encoded ← match converter.encode details with
@@ -255,7 +255,7 @@ def heartbeat
   handle.heartbeatRaw cancellation (some encoded)
 
 def completeRaw
-    (handle : TaskTokenHandle) (cancellation : Temporal.Cancellation)
+    (handle : TaskTokenHandle) (cancellation : Grpc.Cancellation)
     (result : Option Payloads := none) : IO (Except Error Unit) := do
   match ← handle.service.completeActivity cancellation {
       task_token := handle.identity.taskToken
@@ -268,7 +268,7 @@ def completeRaw
   | .error error => pure (.error (.client error))
 
 def complete
-    (handle : TaskTokenHandle) (cancellation : Temporal.Cancellation)
+    (handle : TaskTokenHandle) (cancellation : Grpc.Cancellation)
     (converter : Temporal.PayloadCodec.DataConverter Output)
     (result : Output) : IO (Except Error Unit) := do
   let encoded ← match converter.encode result with
@@ -277,7 +277,7 @@ def complete
   handle.completeRaw cancellation (some encoded)
 
 def fail
-    (handle : TaskTokenHandle) (cancellation : Temporal.Cancellation)
+    (handle : TaskTokenHandle) (cancellation : Grpc.Cancellation)
     (failure : Temporal.Failure.View)
     (lastHeartbeatDetails : Option Payloads := none) :
     IO (Except Error (Array WireFailure)) := do
@@ -296,7 +296,7 @@ def fail
   | .error error => pure (.error (.client error))
 
 def reportCancellationRaw
-    (handle : TaskTokenHandle) (cancellation : Temporal.Cancellation)
+    (handle : TaskTokenHandle) (cancellation : Grpc.Cancellation)
     (details : Option Payloads := none) : IO (Except Error Unit) := do
   match ← handle.service.cancelActivity cancellation {
       task_token := handle.identity.taskToken
@@ -309,7 +309,7 @@ def reportCancellationRaw
   | .error error => pure (.error (.client error))
 
 def reportCancellation
-    (handle : TaskTokenHandle) (cancellation : Temporal.Cancellation)
+    (handle : TaskTokenHandle) (cancellation : Grpc.Cancellation)
     (converter : Temporal.PayloadCodec.DataConverter Details)
     (details : Details) : IO (Except Error Unit) := do
   let encoded ← match converter.encode details with

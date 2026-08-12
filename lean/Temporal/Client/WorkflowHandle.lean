@@ -532,7 +532,7 @@ an exact run before the typed Update handle is constructed.
 -/
 def startUpdate
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (update : UpdateDefinition Input Output)
     (input : Input)
     (options : UpdateOptions)
@@ -643,7 +643,7 @@ selector can observe a later unrelated execution after Workflow-ID reuse.
 -/
 def queryTyped
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (query : QueryDefinition QueryInput QueryResult)
     (input : QueryInput)
     (options : QueryOptions := {}) :
@@ -674,7 +674,7 @@ def queryTyped
 
 def query
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (name : String)
     (input : QueryInput)
     (inputCodec : Temporal.Payloads.Codec QueryInput)
@@ -798,7 +798,7 @@ def delete (handle : Handle Result) : IO (Except Error Unit) := do
 
 /-- Long-poll one fast-forward outcome on this handle's exact result run. -/
 def pollTimeSkipping
-    (handle : Handle Result) (cancellation : Temporal.Cancellation)
+    (handle : Handle Result) (cancellation : Grpc.Cancellation)
     (fastForwardId : String) : IO (Except Error TimeSkippingPollResponse) := do
   match validateRequestText .fastForwardId fastForwardId with
   | .error error => return .error error
@@ -929,7 +929,7 @@ private def historyRequest
 /-- Fetch one normalized canonical page from this handle's exact result run. -/
 def fetchHistoryPage
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (nextPageToken : ByteArray := ByteArray.empty)
     (options : HistoryPageOptions := {}) :
     IO (Except Error Temporal.WorkflowClient.HistoryPage) := do
@@ -942,7 +942,7 @@ def fetchHistoryPage
 
 private partial def fetchHistoryFrom
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (options : HistoryOptions)
     (pageNumber : Nat)
     (nextPageToken : ByteArray)
@@ -963,7 +963,7 @@ private partial def fetchHistoryFrom
 /-- Collect this handle's exact run History under an explicit page bound. -/
 def fetchHistory
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (options : HistoryOptions := {}) :
     IO (Except Error (Array Temporal.WorkflowClient.HistoryEvent)) := do
   if options.maximumPages == 0 then
@@ -989,7 +989,7 @@ private def reverseHistoryRequest
 /-- Fetch one newest-to-oldest page from this handle's exact result run. -/
 def fetchReverseHistoryPage
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (nextPageToken : ByteArray := ByteArray.empty)
     (options : ReverseHistoryPageOptions := {}) :
     IO (Except Error Temporal.WorkflowClient.ReverseHistoryPage) := do
@@ -1002,7 +1002,7 @@ def fetchReverseHistoryPage
 
 private partial def fetchReverseHistoryFrom
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (options : ReverseHistoryOptions)
     (pageNumber : Nat)
     (nextPageToken : ByteArray)
@@ -1024,7 +1024,7 @@ private partial def fetchReverseHistoryFrom
 /-- Collect this exact run's History newest-to-oldest under a page bound. -/
 def fetchReverseHistory
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (options : ReverseHistoryOptions := {}) :
     IO (Except Error (Array Temporal.WorkflowClient.HistoryEvent)) := do
   if options.maximumPages == 0 then
@@ -1051,7 +1051,7 @@ to the bounded service wait and caller cancellation.
 -/
 def poll
     (handle : UpdateHandle Output)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (waitFor : Option UpdateWaitStage := some .completed) :
     IO (Except Error (UpdateObservation Output)) := do
   match Identity.validate .clientIdentity handle.clientIdentity with
@@ -1078,7 +1078,7 @@ def poll
 /-- Await and decode this Update's terminal outcome across bounded Poll RPCs. -/
 partial def result
     (handle : UpdateHandle Output)
-    (cancellation : Temporal.Cancellation) :
+    (cancellation : Grpc.Cancellation) :
     IO (Except Error (UpdateOutcome Output)) := do
   match ← handle.poll cancellation (some .completed) with
   | .error error => pure (.error error)
@@ -1104,7 +1104,7 @@ cancellation capability.
 -/
 def executeUpdate
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (update : UpdateDefinition Input Output)
     (input : Input)
     (options : UpdateOptions) :
@@ -1184,7 +1184,7 @@ private def failedOutcome
 
 private partial def poll
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (options : ResultOptions)
     (nextPageToken : ByteArray)
     (emptyPages : Nat)
@@ -1259,7 +1259,7 @@ cycles are rejected. No host sleep or additional connection owner is used.
 -/
 def result
     (handle : Handle Result)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (options : ResultOptions := {}) : IO (Except Error (Outcome Result)) :=
   poll handle cancellation options ByteArray.empty 0
     [handle.identity.runId]

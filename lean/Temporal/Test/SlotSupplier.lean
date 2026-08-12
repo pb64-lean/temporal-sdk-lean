@@ -24,7 +24,7 @@ private def testFixedCapacityAndCancellation : IO Unit := do
     | fail "fixed supplier rejected its second slot"
   expect ((← supplier.tryReserve context).isNone)
     "fixed supplier exceeded its capacity"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let blocked ← IO.asTask (supplier.reserve context cancellation)
     Task.Priority.dedicated
   IO.sleep 10
@@ -129,7 +129,7 @@ private def testFixedSizeTuner : IO Unit := do
     "fixed-size tuner accepted an unusable work-kind capacity"
 
 private def testResourceReservationCancellation : IO Unit := do
-  let sleeping ← Temporal.Cancellation.create
+  let sleeping ← Grpc.Cancellation.create
   let some supplier ← resourceBased {
       minimumSlots := 0
       maximumSlots := 1
@@ -140,13 +140,13 @@ private def testResourceReservationCancellation : IO Unit := do
       memoryUsage := pure 0.9
       sleepMilliseconds := fun _ cancellation => do
         sleeping.cancel
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
     }
     | fail "resource supplier rejected cancellation test options"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let blocked ← IO.asTask (supplier.reserve context cancellation)
     Task.Priority.dedicated
-  Temporal.Cancellation.wait sleeping
+  Grpc.Cancellation.wait sleeping
   cancellation.cancel
   match ← IO.wait blocked with
   | .ok none => pure ()

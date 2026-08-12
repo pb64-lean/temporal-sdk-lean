@@ -3,7 +3,7 @@ import Coresdk.WorkflowCommands.workflow_commands
 import Std.Sync.Mutex
 import Std.Time.DateTime.Timestamp
 import Temporal.Activity
-import Temporal.Cancellation
+import Grpc.Cancellation
 import Temporal.Identifiers
 import Temporal.Payloads
 import Temporal.Worker.LocalActivityAdmission
@@ -72,7 +72,7 @@ confirms cancellation. Returning success or another failure preserves that
 actual terminal result for WAIT.
 -/
 abbrev Handler (Input Output : Type) :=
-  Input → Context → Temporal.Cancellation →
+  Input → Context → Grpc.Cancellation →
     IO (Except Temporal.Payloads.ActivityError Output)
 
 private inductive AttemptResult where
@@ -95,7 +95,7 @@ private def codecFailure (failureType context : String) : Failure :=
 
 private structure Entry where
   name : String
-  run : Context → Temporal.Cancellation → Array Payload → IO AttemptResult
+  run : Context → Grpc.Cancellation → Array Payload → IO AttemptResult
 
 /-- Registration failures are local configuration errors, not task failures. -/
 inductive RegistrationError where
@@ -600,9 +600,9 @@ private inductive ControlCause where
 deriving BEq, DecidableEq
 
 private def controlCause
-    (shutdown : Temporal.Cancellation)
-    (batchAbort : Option Temporal.Cancellation)
-    (requestCancel : Option Temporal.Cancellation := none) :
+    (shutdown : Grpc.Cancellation)
+    (batchAbort : Option Grpc.Cancellation)
+    (requestCancel : Option Grpc.Cancellation := none) :
     IO ControlCause := do
   if ← shutdown.isCancelled then
     pure .owner
@@ -635,9 +635,9 @@ private inductive AttemptLeaseResult where
 private def acquireAttemptLease
     (admission :
       Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
-    (batchAbort : Option Temporal.Cancellation)
-    (requestCancel : Option Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
+    (batchAbort : Option Grpc.Cancellation)
+    (requestCancel : Option Grpc.Cancellation)
     (request : Request) :
     IO (Except Error
       AttemptLeaseResult) := do
@@ -688,23 +688,23 @@ private def joinBody
           "Local Activity body raised an IO exception") true)
 
 private def cancelAndJoin
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (task : Task (Except IO.Error AttemptResult)) : IO Unit := do
   cancellation.cancel
   IO.cancel task
   discard <| joinBody task
 
 private def cancellationRequested
-    (shutdown : Temporal.Cancellation)
-    (batchAbort : Option Temporal.Cancellation) : IO Bool := do
+    (shutdown : Grpc.Cancellation)
+    (batchAbort : Option Grpc.Cancellation) : IO Bool := do
   pure ((← controlCause shutdown batchAbort) != .running)
 
 private partial def waitForBody
     (effects : Effects)
-    (shutdown : Temporal.Cancellation)
-    (batchAbort : Option Temporal.Cancellation)
-    (requestCancel : Option Temporal.Cancellation)
-    (cancellation : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
+    (batchAbort : Option Grpc.Cancellation)
+    (requestCancel : Option Grpc.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (task : Task (Except IO.Error AttemptResult))
     (scheduledAt startedAt : Nat)
     (timeouts : ValidatedTimeouts)
@@ -843,9 +843,9 @@ private inductive DelayResult where
 
 private partial def waitForRetry
     (effects : Effects)
-    (shutdown : Temporal.Cancellation)
-    (batchAbort : Option Temporal.Cancellation)
-    (requestCancel : Option Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
+    (batchAbort : Option Grpc.Cancellation)
+    (requestCancel : Option Grpc.Cancellation)
     (scheduledAt : Nat)
     (scheduleToClose : Option Nat)
     (remainingDelay pollMilliseconds : Nat) : IO (Except Error DelayResult) := do
@@ -897,9 +897,9 @@ private partial def executeAttempts
     (entry : Entry)
     (admission :
       Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
-    (batchAbort : Option Temporal.Cancellation)
-    (requestCancel : Option Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
+    (batchAbort : Option Grpc.Cancellation)
+    (requestCancel : Option Grpc.Cancellation)
     (request : Request)
     (validated : ValidatedRequest)
     (config : Config)
@@ -959,8 +959,8 @@ private partial def executeAttempts
       let contextRequest := { request with attempt }
       let context : Context := { request := contextRequest, attempt }
       let allocated : Except IO.Error
-          (Temporal.Cancellation × Task (Except IO.Error AttemptResult)) ← try
-        let cancellation ← Temporal.Cancellation.create
+          (Grpc.Cancellation × Task (Except IO.Error AttemptResult)) ← try
+        let cancellation ← Grpc.Cancellation.create
         let task ← IO.asTask
           (entry.run context cancellation request.arguments)
             Task.Priority.dedicated
@@ -1023,9 +1023,9 @@ private partial def retryOrBackoff
     (entry : Entry)
     (admission :
       Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
-    (batchAbort : Option Temporal.Cancellation)
-    (requestCancel : Option Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
+    (batchAbort : Option Grpc.Cancellation)
+    (requestCancel : Option Grpc.Cancellation)
     (request : Request)
     (validated : ValidatedRequest)
     (config : Config)
@@ -1088,9 +1088,9 @@ private def executeWithWorkflowTime
     (registry : Registry)
     (admission :
       Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
-    (batchAbort : Option Temporal.Cancellation)
-    (requestCancel : Option Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
+    (batchAbort : Option Grpc.Cancellation)
+    (requestCancel : Option Grpc.Cancellation)
     (request : Request)
     (config : Config)
     (effects : Effects)
@@ -1151,7 +1151,7 @@ private def executeWithWorkflowTime
 
 def execute
     (registry : Registry)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (request : Request)
     (config : Config := {})
     (effects : Effects := {}) : IO (Except Error Completion) :=
@@ -1175,7 +1175,7 @@ private inductive BatchOutcome where
 
 private structure OwnedBatchTask where
   gate : IO.Promise (Option Unit)
-  settled : Temporal.Cancellation
+  settled : Grpc.Cancellation
   task : Task (Except IO.Error Unit)
   settlementTask : Task Unit
 
@@ -1184,7 +1184,7 @@ private structure StreamingOwnedTask where
   request : Request
   workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp
   origin : ExecutionOrigin
-  requestCancel : Temporal.Cancellation
+  requestCancel : Grpc.Cancellation
   owned : OwnedBatchTask
 
 private structure StreamingPublication where
@@ -1268,7 +1268,7 @@ private structure StreamingState where
   closing : Bool := false
   closed : Bool := false
   closeError : Option Error := none
-  wake : Temporal.Cancellation
+  wake : Grpc.Cancellation
 
 private def StreamingState.snapshot (state : StreamingState) : StreamingSnapshot := {
   acceptedSequences := state.acceptedSequences
@@ -1293,14 +1293,14 @@ structure StreamingOwner where
   private mk ::
   private registry : Registry
   private admission : Option Temporal.Worker.LocalActivityAdmission.Admission
-  private shutdown : Temporal.Cancellation
+  private shutdown : Grpc.Cancellation
   private config : Config
   private effects : Effects
-  private abort : Temporal.Cancellation
+  private abort : Grpc.Cancellation
   private state : Std.Mutex StreamingState
   /-- Serializes allocation against the close snapshot without running bodies. -/
   private submissions : Std.Mutex Unit
-  private closeDone : Temporal.Cancellation
+  private closeDone : Grpc.Cancellation
 
 /--
 Worker-owned execution for either a direct Local Activity suspension or one
@@ -1311,12 +1311,12 @@ structure BatchExecutor where
   private mk ::
   private runBatch :
     Option Temporal.Worker.LocalActivityAdmission.Admission →
-      Temporal.Cancellation →
+      Grpc.Cancellation →
       Temporal.Workflow.Activation.WorkflowTimestamp →
       Array Work → IO (Except Error (Array Completion))
   private openStreaming :
     Option Temporal.Worker.LocalActivityAdmission.Admission →
-      Temporal.Cancellation → IO (Except Error StreamingOwner)
+      Grpc.Cancellation → IO (Except Error StreamingOwner)
 
 namespace StreamingOwner
 
@@ -1331,7 +1331,7 @@ private def currentError? (owner : StreamingOwner) : IO (Option Error) :=
 
 private def publishFailure
     (owner : StreamingOwner) (error : Error) : IO Unit := do
-  let freshWake ← Temporal.Cancellation.create
+  let freshWake ← Grpc.Cancellation.create
   let (wake, won) ← owner.state.atomically do
     let state ← get
     if state.closing || state.firstError.isSome then
@@ -1360,7 +1360,7 @@ private def shutdownFailure?
 private def publishCompletion
     (owner : StreamingOwner) (completion : Completion)
     (reapSequence : Option UInt32 := none) : IO Unit := do
-  let freshWake ← Temporal.Cancellation.create
+  let freshWake ← Grpc.Cancellation.create
   let (wake, published) ← owner.state.atomically do
     let state ← get
     if state.closing || state.firstError.isSome then
@@ -1377,7 +1377,7 @@ private def publishCompletion
 private def settleTask
     (owner : StreamingOwner) (sequence : UInt32)
     (result : Except Error Completion) : IO Unit := do
-  let freshWake ← Temporal.Cancellation.create
+  let freshWake ← Grpc.Cancellation.create
   let (wake, publish, abort) ← owner.state.atomically do
     let state ← get
     let inFlight := state.inFlight - 1
@@ -1437,7 +1437,7 @@ private def executeRequest
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (origin : ExecutionOrigin)
     (request : Request)
-    (requestCancel : Temporal.Cancellation)
+    (requestCancel : Grpc.Cancellation)
     (gate : IO.Promise (Option Unit)) : IO Unit := do
   let some (some ()) ← IO.wait gate.result? | return ()
   let result : Except Error Completion ← try
@@ -1458,8 +1458,8 @@ private def allocateTask
     (request : Request) : IO (Except Error StreamingOwnedTask) := do
   let allocated : Except IO.Error StreamingOwnedTask ← try
     let gate : IO.Promise (Option Unit) ← IO.Promise.new
-    let settled ← Temporal.Cancellation.create
-    let requestCancel ← Temporal.Cancellation.create
+    let settled ← Grpc.Cancellation.create
+    let requestCancel ← Grpc.Cancellation.create
     let task ← IO.asTask
       (executeRequest owner workflowTime origin request requestCancel gate)
       Task.Priority.default
@@ -1600,9 +1600,9 @@ private def applyAfterStartCancellation
       match ← cancelBeforeStart owner.effects workflowTime target.origin request with
       | .ok completion => pure (some completion)
       | .error error => return .error (← owner.recordFailure error)
-  let freshWake ← Temporal.Cancellation.create
+  let freshWake ← Grpc.Cancellation.create
   let applied : Except Error
-      (Temporal.Cancellation × Option Temporal.Cancellation × Bool) ←
+      (Grpc.Cancellation × Option Grpc.Cancellation × Bool) ←
       owner.state.atomically do
     let state ← get
     match state.firstError with
@@ -1681,7 +1681,7 @@ private def applyAfterStartCancellation
   | .ok (wake, signal, published) =>
       signal.forM (·.cancel)
       if published then
-        let readyWake ← Temporal.Cancellation.create
+        let readyWake ← Grpc.Cancellation.create
         let publishingWake ← owner.state.atomically do
           let state ← get
           set { state with controlPublishing := false, wake := readyWake }
@@ -1826,7 +1826,7 @@ private inductive Observation where
   | completion
       (completion : Completion) (task : Option StreamingOwnedTask)
   | closed
-  | wait (wake : Temporal.Cancellation)
+  | wait (wake : Grpc.Cancellation)
 
 private inductive LifecycleView where
   | active
@@ -1987,7 +1987,7 @@ def waitUntil
 private inductive TrackingObservation where
   | settled
   | closed
-  | wait (wake : Temporal.Cancellation)
+  | wait (wake : Grpc.Cancellation)
 
 private def observeTracking
     (owner : StreamingOwner) : IO (Except Error TrackingObservation) :=
@@ -2055,13 +2055,13 @@ def requestCancellationOfAll (owner : StreamingOwner) : IO Unit := do
   for cancellation in cancellations do cancellation.cancel
 
 private inductive CloseDecision where
-  | owner (tasks : Array StreamingOwnedTask) (wake : Temporal.Cancellation)
+  | owner (tasks : Array StreamingOwnedTask) (wake : Grpc.Cancellation)
   | wait
   | done (error : Option Error)
 
 private def claimClose (owner : StreamingOwner) : IO CloseDecision :=
   owner.submissions.atomically do
-    let freshWake ← Temporal.Cancellation.create
+    let freshWake ← Grpc.Cancellation.create
     owner.state.atomically do
       let state ← get
       if state.closed then
@@ -2143,12 +2143,12 @@ def snapshot (owner : StreamingOwner) : IO StreamingSnapshot := do
 private def create
     (registry : Registry) (config : Config) (effects : Effects)
     (admission : Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation) : IO (Except Error StreamingOwner) := do
+    (shutdown : Grpc.Cancellation) : IO (Except Error StreamingOwner) := do
   if let some error := configError? config then return .error error
   if ← shutdown.isCancelled then return .error .shutdown
-  let abort ← Temporal.Cancellation.create
-  let wake ← Temporal.Cancellation.create
-  let closeDone ← Temporal.Cancellation.create
+  let abort ← Grpc.Cancellation.create
+  let wake ← Grpc.Cancellation.create
+  let closeDone ← Grpc.Cancellation.create
   let state ← Std.Mutex.new ({ wake } : StreamingState)
   let submissions ← Std.Mutex.new ()
   pure (.ok {
@@ -2187,12 +2187,12 @@ private def executeBatchRequest
       Option Temporal.Worker.LocalActivityAdmission.Admission)
     (config : Config)
     (effects : Effects)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (origin : ExecutionOrigin)
     (request : Request)
     (outcomes : Std.Mutex (Array BatchOutcome))
-    (batchAbort : Temporal.Cancellation) : IO Unit := do
+    (batchAbort : Grpc.Cancellation) : IO Unit := do
   let result : Except Error Completion ← try
     executeWithWorkflowTime registry admission shutdown (some batchAbort) none
       request config effects (some workflowTime) (some origin)
@@ -2213,7 +2213,7 @@ private def executeOwnedBatch
     (effects : Effects)
     (admission :
       Option Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (work : Array Work) : IO (Except Error (Array Completion)) := do
   if work.isEmpty then
@@ -2241,7 +2241,7 @@ private def executeOwnedBatch
     | .cancelAfterStart _ =>
         return .error (.invalidRequest
           "post-handoff Local Activity cancellation requires a retained stream")
-  let batchAbort ← Temporal.Cancellation.create
+  let batchAbort ← Grpc.Cancellation.create
   let outcomes ← Std.Mutex.new immediate
   let tasks ← IO.mkRef (#[] : Array OwnedBatchTask)
   let mut allocationFailure := false
@@ -2252,7 +2252,7 @@ private def executeOwnedBatch
         let allocated : Except IO.Error
             OwnedBatchTask ← try
           let gate : IO.Promise (Option Unit) ← IO.Promise.new
-          let settled ← Temporal.Cancellation.create
+          let settled ← Grpc.Cancellation.create
           let gateResult := gate.result?
           let action : IO Unit := do
             let some (some ()) ← IO.wait gateResult
@@ -2324,7 +2324,7 @@ def ofRegistry
 /-- Open one run-local completion stream without shared Worker admission. -/
 def openStream
     (executor : BatchExecutor)
-    (shutdown : Temporal.Cancellation) :
+    (shutdown : Grpc.Cancellation) :
     IO (Except Error StreamingOwner) :=
   executor.openStreaming none shutdown
 
@@ -2332,14 +2332,14 @@ def openStream
 def openStreamWithAdmission
     (executor : BatchExecutor)
     (admission : Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation) :
+    (shutdown : Grpc.Cancellation) :
     IO (Except Error StreamingOwner) :=
   executor.openStreaming (some admission) shutdown
 
 /-- Execute Engine-owned Local Activity work, including queued cancellation. -/
 def executeWork
     (executor : BatchExecutor)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (work : Array Work) : IO (Except Error (Array Completion)) :=
   executor.runBatch none shutdown workflowTime work
@@ -2347,7 +2347,7 @@ def executeWork
 /-- Execute one exact Engine suspension under the Worker's shutdown owner. -/
 def execute
     (executor : BatchExecutor)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (requests : Array Request) : IO (Except Error (Array Completion)) :=
   executeWork executor shutdown workflowTime
@@ -2360,7 +2360,7 @@ owner. Cancellation-before-start items never acquire from that owner.
 def executeWithAdmissionWork
     (executor : BatchExecutor)
     (admission : Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (work : Array Work) : IO (Except Error (Array Completion)) :=
   executor.runBatch (some admission) shutdown workflowTime work
@@ -2372,7 +2372,7 @@ admission shared by every normal and sticky Workflow poller.
 def executeWithAdmission
     (executor : BatchExecutor)
     (admission : Temporal.Worker.LocalActivityAdmission.Admission)
-    (shutdown : Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
     (workflowTime : Temporal.Workflow.Activation.WorkflowTimestamp)
     (requests : Array Request) : IO (Except Error (Array Completion)) :=
   executeWithAdmissionWork executor admission shutdown workflowTime

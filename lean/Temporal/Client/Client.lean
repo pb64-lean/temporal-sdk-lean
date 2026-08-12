@@ -1248,7 +1248,7 @@ private def nextRequestId (handle : ScheduleHandle) : IO (Except Error String) :
   else pure (.error .requestIdGeneration)
 
 def describe
-    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation) :
+    (handle : ScheduleHandle) (cancellation : Grpc.Cancellation) :
     IO (Except Error ScheduleDescription) := do
   match ← handle.service.describeSchedule cancellation {
       «namespace» := handle.temporalNamespace
@@ -1259,7 +1259,7 @@ def describe
 
 /-- Ask Temporal to calculate matching action times in `[startTime, endTime)`. -/
 def matchingTimes
-    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (handle : ScheduleHandle) (cancellation : Grpc.Cancellation)
     (startTime endTime : Timestamp) : IO (Except Error (Array Timestamp)) := do
   match ← handle.service.listScheduleMatchingTimes cancellation {
       «namespace» := handle.temporalNamespace
@@ -1271,7 +1271,7 @@ def matchingTimes
   | .error error => pure (.error (.schedule error))
 
 def update
-    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (handle : ScheduleHandle) (cancellation : Grpc.Cancellation)
     (options : ScheduleUpdateOptions) : IO (Except Error Unit) := do
   let requestId ← match ← handle.nextRequestId with
     | .ok requestId => pure requestId
@@ -1290,7 +1290,7 @@ def update
   | .error error => pure (.error (.schedule error))
 
 def patch
-    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (handle : ScheduleHandle) (cancellation : Grpc.Cancellation)
     (patch : SchedulePatch) : IO (Except Error Unit) := do
   let requestId ← match ← handle.nextRequestId with
     | .ok requestId => pure requestId
@@ -1306,29 +1306,29 @@ def patch
   | .error error => pure (.error (.schedule error))
 
 def pause
-    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (handle : ScheduleHandle) (cancellation : Grpc.Cancellation)
     (note : String) : IO (Except Error Unit) :=
   handle.patch cancellation { pause := note }
 
 def unpause
-    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (handle : ScheduleHandle) (cancellation : Grpc.Cancellation)
     (note : String) : IO (Except Error Unit) :=
   handle.patch cancellation { unpause := note }
 
 def trigger
-    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (handle : ScheduleHandle) (cancellation : Grpc.Cancellation)
     (request : _root_.temporal.api.schedule.v1.TriggerImmediatelyRequest := {}) :
     IO (Except Error Unit) :=
   handle.patch cancellation { trigger_immediately := some request }
 
 def backfill
-    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation)
+    (handle : ScheduleHandle) (cancellation : Grpc.Cancellation)
     (requests : Array _root_.temporal.api.schedule.v1.BackfillRequest) :
     IO (Except Error Unit) :=
   handle.patch cancellation { backfill_request := requests }
 
 def delete
-    (handle : ScheduleHandle) (cancellation : Temporal.Cancellation) :
+    (handle : ScheduleHandle) (cancellation : Grpc.Cancellation) :
     IO (Except Error Unit) := do
   match ← handle.service.deleteSchedule cancellation {
       «namespace» := handle.temporalNamespace
@@ -1426,7 +1426,7 @@ def getScheduleHandle
 
 /-- Create one durable Schedule and retain its initial conflict token. -/
 def createSchedule
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : ScheduleCreateOptions) : IO (Except Error CreatedSchedule) := do
   let handle ← match client.scheduleHandle options.scheduleId with
     | .ok handle => pure handle
@@ -2035,7 +2035,7 @@ private def standaloneActivityHandle
 /-- Start a typed namespace-scoped Activity and return an exact-run handle. -/
 def startStandaloneActivity
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (activity : Temporal.Activity.Definition Input Output)
     (input : Input)
     (options : StandaloneActivityOptions) :
@@ -2078,7 +2078,7 @@ def startStandaloneActivity
 /-- Replay exactly the immutable request retained by an uncertain Activity Start. -/
 def replayStandaloneActivityStart
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (activity : Temporal.Activity.Definition Input Output)
     (request : Temporal.WorkflowClient.StartActivityExecutionRequest) :
     IO (Except Error (StandaloneActivityStartResult Output)) := do
@@ -2174,7 +2174,7 @@ private def standaloneNexusOperationHandle
 
 /-- Start a typed namespace-scoped Nexus operation and return an exact-run handle. -/
 def startStandaloneNexusOperation
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (definition : Temporal.Nexus.Definition Input Output) (input : Input)
     (options : StandaloneNexusOperationOptions) :
     IO (Except Error (StandaloneNexusOperationStartResult Output)) := do
@@ -2213,7 +2213,7 @@ def startStandaloneNexusOperation
 
 /-- Replay exactly the immutable request retained by an uncertain Nexus Start. -/
 def replayStandaloneNexusOperationStart
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (definition : Temporal.Nexus.Definition Input Output)
     (request : Temporal.WorkflowClient.StartNexusOperationExecutionRequest) :
     IO (Except Error (StandaloneNexusOperationStartResult Output)) := do
@@ -2290,7 +2290,7 @@ private def validateBatchOperation
 
 /-- Start a validated Batch Operation and return its durable job handle. -/
 def startBatchOperation
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : StartBatchOperationOptions) :
     IO (Except Error BatchOperationHandle) := do
   match validateBatchOperation options with
@@ -2328,7 +2328,7 @@ private def validateWorkflowRuleSpec
 
 /-- Create one durable Workflow Rule with an SDK-generated idempotency key. -/
 def createWorkflowRule
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : CreateWorkflowRuleOptions) : IO (Except Error CreatedWorkflowRule) := do
   match validateWorkflowRuleSpec options.spec with
   | .error error => return .error error
@@ -2359,7 +2359,7 @@ def createWorkflowRule
 
 /-- Evaluate an inline Workflow Rule specification against one Workflow execution. -/
 def triggerWorkflowRuleSpec
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (execution : WorkflowExecution) (spec : WorkflowRuleSpec) :
     IO (Except Error Bool) := do
   unless Temporal.Identifiers.isSafeNonBlank execution.workflow_id &&
@@ -2381,7 +2381,7 @@ namespace StandaloneActivityHandle
 
 def describe
     (handle : StandaloneActivityHandle Output)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (includeInput := false) (includeOutcome := false)
     (includeHeartbeatDetails := false) (includeLastFailure := false) :
     IO (Except Error ActivityExecutionDescription) := do
@@ -2405,7 +2405,7 @@ def describe
 
 def result
     (handle : StandaloneActivityHandle Output)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (failureLimits : Temporal.Failure.Limits := Temporal.Failure.defaultLimits) :
     IO (Except Error (StandaloneActivityOutcome Output)) := do
   match ← handle.service.pollActivityExecution cancellation {
@@ -2436,7 +2436,7 @@ private def controlRequestId
 
 def requestCancel
     (handle : StandaloneActivityHandle Output)
-    (cancellation : Temporal.Cancellation) (reason : String := "") :
+    (cancellation : Grpc.Cancellation) (reason : String := "") :
     IO (Except Error Unit) := do
   let requestId ← match ← controlRequestId handle with
     | .ok value => pure value
@@ -2454,7 +2454,7 @@ def requestCancel
 
 def terminate
     (handle : StandaloneActivityHandle Output)
-    (cancellation : Temporal.Cancellation) (reason : String := "") :
+    (cancellation : Grpc.Cancellation) (reason : String := "") :
     IO (Except Error Unit) := do
   let requestId ← match ← controlRequestId handle with
     | .ok value => pure value
@@ -2472,7 +2472,7 @@ def terminate
 
 def delete
     (handle : StandaloneActivityHandle Output)
-    (cancellation : Temporal.Cancellation) : IO (Except Error Unit) := do
+    (cancellation : Grpc.Cancellation) : IO (Except Error Unit) := do
   match ← handle.service.deleteActivityExecution cancellation {
       «namespace» := handle.identity.temporalNamespace
       activity_id := handle.identity.activityId
@@ -2499,7 +2499,7 @@ private def mutationRequestId
 /-- Pause the exact standalone Activity run with one generated idempotency key. -/
 def pause
     (handle : StandaloneActivityHandle Output)
-    (cancellation : Temporal.Cancellation) (reason : String := "") :
+    (cancellation : Grpc.Cancellation) (reason : String := "") :
     IO (Except Error Unit) := do
   match validateReason reason with
   | .error error => return .error error
@@ -2522,7 +2522,7 @@ def pause
 /-- Unpause the exact standalone Activity run with optional retry jitter. -/
 def unpause
     (handle : StandaloneActivityHandle Output)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (options : StandaloneActivityUnpauseOptions := {}) :
     IO (Except Error Unit) := do
   match validateReason options.reason with
@@ -2550,7 +2550,7 @@ def unpause
 /-- Reset attempts and timeouts for the exact standalone Activity run. -/
 def reset
     (handle : StandaloneActivityHandle Output)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (options : StandaloneActivityResetOptions := {}) :
     IO (Except Error Unit) := do
   match validateJitter options.jitter with
@@ -2622,7 +2622,7 @@ private def validateOptionsUpdate
 /-- Update or restore mutable options on the exact standalone Activity run. -/
 def updateExecutionOptions
     (handle : StandaloneActivityHandle Output)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (update : ActivityExecutionOptionsUpdate) :
     IO (Except Error UpdateActivityExecutionOptionsResponse) := do
   let (activityOptions, updateMask, restoreOriginal) ← match update with
@@ -2655,7 +2655,7 @@ namespace StandaloneNexusOperationHandle
 
 def describe
     (handle : StandaloneNexusOperationHandle Output)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (includeInput := false) (includeOutcome := false)
     (longPollToken : ByteArray := ByteArray.empty) :
     IO (Except Error NexusOperationExecutionDescription) := do
@@ -2679,7 +2679,7 @@ def describe
 /-- Poll the exact operation run through terminal closure and decode its outcome. -/
 def result
     (handle : StandaloneNexusOperationHandle Output)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (failureLimits : Temporal.Failure.Limits := Temporal.Failure.defaultLimits) :
     IO (Except Error (StandaloneNexusOperationOutcome Output)) := do
   match ← handle.service.pollNexusOperationExecution cancellation {
@@ -2714,7 +2714,7 @@ private def controlRequestId
 
 def requestCancel
     (handle : StandaloneNexusOperationHandle Output)
-    (cancellation : Temporal.Cancellation) (reason : String := "") :
+    (cancellation : Grpc.Cancellation) (reason : String := "") :
     IO (Except Error Unit) := do
   match validateReason reason with
   | .error error => return .error error
@@ -2735,7 +2735,7 @@ def requestCancel
 
 def terminate
     (handle : StandaloneNexusOperationHandle Output)
-    (cancellation : Temporal.Cancellation) (reason : String := "") :
+    (cancellation : Grpc.Cancellation) (reason : String := "") :
     IO (Except Error Unit) := do
   match validateReason reason with
   | .error error => return .error error
@@ -2756,7 +2756,7 @@ def terminate
 
 def delete
     (handle : StandaloneNexusOperationHandle Output)
-    (cancellation : Temporal.Cancellation) : IO (Except Error Unit) := do
+    (cancellation : Grpc.Cancellation) : IO (Except Error Unit) := do
   match ← handle.service.deleteNexusOperationExecution cancellation {
       «namespace» := handle.identity.temporalNamespace
       operation_id := handle.identity.operationId
@@ -2771,7 +2771,7 @@ namespace BatchOperationHandle
 
 def describe
     (handle : BatchOperationHandle)
-    (cancellation : Temporal.Cancellation) :
+    (cancellation : Grpc.Cancellation) :
     IO (Except Error BatchOperationDescription) := do
   match ← handle.service.describeBatchOperation cancellation {
       «namespace» := handle.temporalNamespace
@@ -2784,7 +2784,7 @@ def describe
 
 def stop
     (handle : BatchOperationHandle)
-    (cancellation : Temporal.Cancellation) (reason : String) :
+    (cancellation : Grpc.Cancellation) (reason : String) :
     IO (Except Error Unit) := do
   unless Temporal.Identifiers.isSafeNonBlank reason do
     return .error (.invalidBatchOperationOptions "Batch stop reason is invalid")
@@ -2802,7 +2802,7 @@ end BatchOperationHandle
 namespace WorkflowRuleHandle
 
 def describe
-    (handle : WorkflowRuleHandle) (cancellation : Temporal.Cancellation) :
+    (handle : WorkflowRuleHandle) (cancellation : Grpc.Cancellation) :
     IO (Except Error WorkflowRule) := do
   match ← handle.service.describeWorkflowRule cancellation {
       «namespace» := handle.temporalNamespace
@@ -2816,7 +2816,7 @@ def describe
       else pure (.error .invalidWorkflowRuleDescription)
 
 def delete
-    (handle : WorkflowRuleHandle) (cancellation : Temporal.Cancellation) :
+    (handle : WorkflowRuleHandle) (cancellation : Grpc.Cancellation) :
     IO (Except Error Unit) := do
   match ← handle.service.deleteWorkflowRule cancellation {
       «namespace» := handle.temporalNamespace
@@ -2826,7 +2826,7 @@ def delete
   | .error error => pure (.error (.workflowRule error))
 
 def trigger
-    (handle : WorkflowRuleHandle) (cancellation : Temporal.Cancellation)
+    (handle : WorkflowRuleHandle) (cancellation : Grpc.Cancellation)
     (execution : WorkflowExecution) : IO (Except Error Bool) := do
   unless Temporal.Identifiers.isSafeNonBlank execution.workflow_id do
     return .error (.invalidWorkflowRuleOptions "Workflow execution is invalid")
@@ -3107,7 +3107,7 @@ replays across a possible Workflow lifecycle boundary.
 -/
 def startUpdateWithStartWorkflow
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (workflow : WorkflowDefinition Input WorkflowResult)
     (workflowInput : Input)
     (update : Temporal.WorkflowHandle.UpdateDefinition UpdateInput UpdateResult)
@@ -3291,7 +3291,7 @@ field generated from the pinned Temporal API.
 -/
 def listWorkflowExecutionsPage
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (options : WorkflowListPageOptions := {})
     (nextPageToken : ByteArray := ByteArray.empty) :
     IO (Except Error ListWorkflowExecutionsResponse) := do
@@ -3309,7 +3309,7 @@ def listWorkflowExecutionsPage
 
 private partial def collectWorkflowExecutionPages
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (options : WorkflowListOptions)
     (nextPageToken : ByteArray)
     (pagesFetched : Nat)
@@ -3339,7 +3339,7 @@ issued, and the same caller-owned cancellation capability owns every page.
 -/
 def listWorkflowExecutions
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (options : WorkflowListOptions := {}) :
     IO (Except Error (Array WorkflowExecutionInfo)) := do
   if options.maximumPages = 0 then
@@ -3355,7 +3355,7 @@ List one page from a namespace's archived Workflow visibility store. Page
 tokens are opaque and must be returned unchanged to the Temporal service.
 -/
 def listArchivedWorkflowExecutionsPage
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : WorkflowListPageOptions := {})
     (nextPageToken : ByteArray := ByteArray.empty) :
     IO (Except Error ListArchivedWorkflowExecutionsResponse) := do
@@ -3372,7 +3372,7 @@ def listArchivedWorkflowExecutionsPage
   | .error error => pure (.error (.visibility error))
 
 private partial def collectArchivedWorkflowExecutionPages
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : WorkflowListOptions) (nextPageToken : ByteArray)
     (pagesFetched : Nat) (accumulated : Array WorkflowExecutionInfo) :
     IO (Except Error (Array WorkflowExecutionInfo)) := do
@@ -3395,7 +3395,7 @@ visibility is a distinct service surface from the active visibility store. At
 most `maximumPages` RPCs are issued.
 -/
 def listArchivedWorkflowExecutions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : WorkflowListOptions := {}) :
     IO (Except Error (Array WorkflowExecutionInfo)) := do
   if options.maximumPages == 0 then
@@ -3415,7 +3415,7 @@ number of matching executions.
 -/
 def countWorkflowExecutions
     (client : Client)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (query : String := "") :
     IO (Except Error CountWorkflowExecutionsResponse) := do
   match ← client.service.countWorkflowExecutions cancellation {
@@ -3432,7 +3432,7 @@ private def activityPageSize (pageSize : Nat) : Except Error Int32 := do
 
 /-- Fetch one canonical standalone Activity visibility page. -/
 def listActivityExecutionsPage
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : ActivityListPageOptions := {})
     (nextPageToken : ByteArray := ByteArray.empty) :
     IO (Except Error ListActivityExecutionsResponse) := do
@@ -3449,7 +3449,7 @@ def listActivityExecutionsPage
   | .error error => pure (.error (.activity error))
 
 private partial def collectActivityExecutionPages
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : ActivityListOptions) (nextPageToken : ByteArray)
     (pagesFetched : Nat)
     (accumulated : Array
@@ -3470,7 +3470,7 @@ private partial def collectActivityExecutionPages
 
 /-- Collect a bounded standalone Activity visibility listing. -/
 def listActivityExecutions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : ActivityListOptions := {}) :
     IO (Except Error (Array
       _root_.temporal.api.activity.v1.ActivityExecutionListInfo)) := do
@@ -3484,7 +3484,7 @@ def listActivityExecutions
 
 /-- Count standalone Activities matching one visibility query. -/
 def countActivityExecutions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (query : String := "") : IO (Except Error CountActivityExecutionsResponse) := do
   match ← client.service.countActivityExecutions cancellation {
       «namespace» := client.config.temporalNamespace
@@ -3500,7 +3500,7 @@ private def nexusOperationPageSize (pageSize : Nat) : Except Error Int32 := do
 
 /-- Fetch one canonical Nexus operation visibility page. -/
 def listNexusOperationExecutionsPage
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : NexusOperationListPageOptions := {})
     (nextPageToken : ByteArray := ByteArray.empty) :
     IO (Except Error ListNexusOperationExecutionsResponse) := do
@@ -3517,7 +3517,7 @@ def listNexusOperationExecutionsPage
   | .error error => pure (.error (.nexusOperation error))
 
 private partial def collectNexusOperationExecutionPages
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : NexusOperationListOptions) (nextPageToken : ByteArray)
     (pagesFetched : Nat)
     (accumulated : Array
@@ -3538,7 +3538,7 @@ private partial def collectNexusOperationExecutionPages
 
 /-- Collect a bounded Nexus operation visibility listing. -/
 def listNexusOperationExecutions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : NexusOperationListOptions := {}) :
     IO (Except Error (Array
       _root_.temporal.api.nexus.v1.NexusOperationExecutionListInfo)) := do
@@ -3552,7 +3552,7 @@ def listNexusOperationExecutions
 
 /-- Count Nexus operations matching one visibility query. -/
 def countNexusOperationExecutions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (query : String := "") :
     IO (Except Error CountNexusOperationExecutionsResponse) := do
   match ← client.service.countNexusOperationExecutions cancellation {
@@ -3568,7 +3568,7 @@ private def batchOperationPageSize (pageSize : Nat) : Except Error Int32 := do
   pure (Int32.ofInt (Int.ofNat pageSize))
 
 def listBatchOperationsPage
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : BatchOperationListPageOptions := {})
     (nextPageToken : ByteArray := ByteArray.empty) :
     IO (Except Error ListBatchOperationsResponse) := do
@@ -3584,7 +3584,7 @@ def listBatchOperationsPage
   | .error error => pure (.error (.batchOperation error))
 
 private partial def collectBatchOperationPages
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : BatchOperationListOptions) (nextPageToken : ByteArray)
     (pagesFetched : Nat)
     (accumulated : Array _root_.temporal.api.batch.v1.BatchOperationInfo) :
@@ -3602,7 +3602,7 @@ private partial def collectBatchOperationPages
       response.next_page_token (pagesFetched + 1) accumulated
 
 def listBatchOperations
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : BatchOperationListOptions := {}) :
     IO (Except Error (Array _root_.temporal.api.batch.v1.BatchOperationInfo)) := do
   if options.maximumPages == 0 then
@@ -3614,7 +3614,7 @@ def listBatchOperations
         ByteArray.empty 0 #[]
 
 def listWorkflowRulesPage
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (nextPageToken : ByteArray := ByteArray.empty) :
     IO (Except Error Temporal.WorkflowClient.ListWorkflowRulesResponse) := do
   match ← client.service.listWorkflowRules cancellation {
@@ -3625,7 +3625,7 @@ def listWorkflowRulesPage
   | .error error => pure (.error (.workflowRule error))
 
 private partial def collectWorkflowRulePages
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (maximumPages : Nat) (nextPageToken : ByteArray) (pagesFetched : Nat)
     (accumulated : Array WorkflowRule) :
     IO (Except Error (Array WorkflowRule)) := do
@@ -3641,7 +3641,7 @@ private partial def collectWorkflowRulePages
       response.next_page_token (pagesFetched + 1) accumulated
 
 def listWorkflowRules
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : WorkflowRuleListOptions := {}) :
     IO (Except Error (Array WorkflowRule)) := do
   if options.maximumPages == 0 then
@@ -3650,7 +3650,7 @@ def listWorkflowRules
     ByteArray.empty 0 #[]
 
 def registerNamespace
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : RegisterNamespaceRequest) : IO (Except Error Unit) := do
   unless Temporal.Identifiers.isSafeNonBlank request.«namespace» do
     return .error (.invalidNamespaceManagementRequest "Namespace name is invalid")
@@ -3666,7 +3666,7 @@ private def namespaceDescriptionMatches
     else info.id == request.id
 
 private def describeNamespaceRequest
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : Temporal.WorkflowClient.DescribeNamespaceRequest) :
     IO (Except Error NamespaceDescription) := do
   match ← client.service.describeNamespace cancellation request with
@@ -3677,7 +3677,7 @@ private def describeNamespaceRequest
         "Namespace Describe response does not match its selector"))
 
 def describeNamespace
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (name : String) (weakConsistency := false) :
     IO (Except Error NamespaceDescription) := do
   unless Temporal.Identifiers.isSafeNonBlank name do
@@ -3687,7 +3687,7 @@ def describeNamespace
   }
 
 def describeNamespaceById
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (id : String) (weakConsistency := false) :
     IO (Except Error NamespaceDescription) := do
   unless Temporal.Identifiers.isSafeNonBlank id do
@@ -3700,7 +3700,7 @@ private def namespacePageSize (pageSize : Nat) : Except Error Int32 := do
   pure (Int32.ofInt (Int.ofNat pageSize))
 
 def listNamespacesPage
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : NamespaceListPageOptions := {})
     (nextPageToken : ByteArray := ByteArray.empty) :
     IO (Except Error Temporal.WorkflowClient.ListNamespacesResponse) := do
@@ -3716,7 +3716,7 @@ def listNamespacesPage
   | .error error => pure (.error (.namespaceManagement error))
 
 private partial def collectNamespacePages
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : NamespaceListOptions) (nextPageToken : ByteArray)
     (pagesFetched : Nat) (accumulated : Array NamespaceDescription) :
     IO (Except Error (Array NamespaceDescription)) := do
@@ -3735,7 +3735,7 @@ private partial def collectNamespacePages
       (pagesFetched + 1) accumulated
 
 def listNamespaces
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : NamespaceListOptions := {}) :
     IO (Except Error (Array NamespaceDescription)) := do
   if options.maximumPages == 0 then
@@ -3745,7 +3745,7 @@ def listNamespaces
   | .ok _ => collectNamespacePages client cancellation options ByteArray.empty 0 #[]
 
 def updateNamespace
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : UpdateNamespaceRequest) : IO (Except Error UpdateNamespaceResponse) := do
   unless Temporal.Identifiers.isSafeNonBlank request.«namespace» do
     return .error (.invalidNamespaceManagementRequest "Namespace name is invalid")
@@ -3755,7 +3755,7 @@ def updateNamespace
 
 /-- Invoke Temporal's legacy Namespace deprecation operation. -/
 def deprecateNamespace
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (name : String) (securityToken : String := "") : IO (Except Error Unit) := do
   unless Temporal.Identifiers.isSafeNonBlank name do
     return .error (.invalidNamespaceManagementRequest "Namespace name is invalid")
@@ -3766,28 +3766,28 @@ def deprecateNamespace
   | .error error => pure (.error (.namespaceManagement error))
 
 def getClusterInfo
-    (client : Client) (cancellation : Temporal.Cancellation) :
+    (client : Client) (cancellation : Grpc.Cancellation) :
     IO (Except Error ClusterInfo) := do
   match ← client.service.getClusterInfo cancellation with
   | .ok response => pure (.ok response)
   | .error error => pure (.error (.clusterMetadata error))
 
 def getSystemInfo
-    (client : Client) (cancellation : Temporal.Cancellation) :
+    (client : Client) (cancellation : Grpc.Cancellation) :
     IO (Except Error SystemInfo) := do
   match ← client.service.getSystemInfo cancellation with
   | .ok response => pure (.ok response)
   | .error error => pure (.error (.clusterMetadata error))
 
 def getSearchAttributes
-    (client : Client) (cancellation : Temporal.Cancellation) :
+    (client : Client) (cancellation : Grpc.Cancellation) :
     IO (Except Error SearchAttributeCatalog) := do
   match ← client.service.getSearchAttributes cancellation with
   | .ok response => pure (.ok response)
   | .error error => pure (.error (.clusterMetadata error))
 
 def describeTaskQueue
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (taskQueue : String)
     (taskQueueType : TaskQueueType := Temporal.Proto.taskQueueTypeWorkflow)
     (reportStats := false) (reportConfig := false) :
@@ -3805,7 +3805,7 @@ def describeTaskQueue
   | .error error => pure (.error (.taskQueue error))
 
 def listTaskQueuePartitions
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (taskQueue : String) : IO (Except Error TaskQueuePartitions) := do
   unless Temporal.Identifiers.isSafeNonBlank taskQueue do
     return .error (.invalidTaskQueueOptions "Task Queue name is invalid")
@@ -3817,7 +3817,7 @@ def listTaskQueuePartitions
   | .error error => pure (.error (.taskQueue error))
 
 def updateTaskQueueConfig
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (request : UpdateTaskQueueConfigRequest) :
     IO (Except Error UpdateTaskQueueConfigResponse) := do
   unless Temporal.Identifiers.isSafeNonBlank request.task_queue do
@@ -3844,7 +3844,7 @@ private def workerSelector (workerInstanceKey : String) : WorkerSelector := {
 }
 
 def fetchWorkerConfig
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (workerInstanceKey resourceId reason : String) : IO (Except Error WorkerConfig) := do
   unless Temporal.Identifiers.isSafeNonBlank workerInstanceKey &&
       Temporal.Identifiers.isSafeNonBlank resourceId &&
@@ -3864,7 +3864,7 @@ def fetchWorkerConfig
       else pure (.error .invalidWorkerConfigOutcome)
 
 def updateWorkerConfig
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (workerInstanceKey resourceId reason : String) (config : WorkerConfig)
     (updatePaths : Array String) : IO (Except Error WorkerConfig) := do
   unless Temporal.Identifiers.isSafeNonBlank workerInstanceKey &&
@@ -3894,7 +3894,7 @@ def updateWorkerConfig
 
 /-- Publish one canonical heartbeat snapshot for a Worker grouping. -/
 def recordWorkerHeartbeat
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (resourceId : String) (heartbeats : Array WorkerHeartbeat) :
     IO (Except Error Unit) := do
   unless Temporal.Identifiers.isSafeNonBlank resourceId do
@@ -3921,7 +3921,7 @@ private def workerPageSize (pageSize : Nat) : Except Error Int32 := do
   pure (Int32.ofInt (Int.ofNat pageSize))
 
 def listWorkersPage
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : WorkerListPageOptions := {})
     (nextPageToken : ByteArray := ByteArray.empty) :
     IO (Except Error Temporal.WorkflowClient.ListWorkersResponse) := do
@@ -3939,7 +3939,7 @@ def listWorkersPage
   | .error error => pure (.error (.workerVisibility error))
 
 private partial def collectWorkerPages
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : WorkerListOptions) (nextPageToken : ByteArray)
     (pagesFetched : Nat) (accumulated : Array WorkerListInfo) :
     IO (Except Error (Array WorkerListInfo)) := do
@@ -3959,7 +3959,7 @@ private partial def collectWorkerPages
       (pagesFetched + 1) accumulated
 
 def listWorkers
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : WorkerListOptions := {}) : IO (Except Error (Array WorkerListInfo)) := do
   if options.maximumPages == 0 then
     return .error (.invalidWorkerPageLimit options.maximumPages)
@@ -3968,7 +3968,7 @@ def listWorkers
   | .ok _ => collectWorkerPages client cancellation options ByteArray.empty 0 #[]
 
 def describeWorker
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (workerInstanceKey : String) : IO (Except Error WorkerInfo) := do
   unless Temporal.Identifiers.isSafeNonBlank workerInstanceKey do
     return .error .invalidWorkerDescription
@@ -3984,7 +3984,7 @@ def describeWorker
       else pure (.error .invalidWorkerDescription)
 
 def countWorkers
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (query : String := "") (includeSystemWorkers := false) :
     IO (Except Error WorkerCountResponse) := do
   match ← client.service.countWorkers cancellation {
@@ -4002,7 +4002,7 @@ private def schedulePageSize (pageSize : Nat) : Except Error Int32 := do
 
 /-- Fetch one Schedule visibility page, preserving its opaque token. -/
 def listSchedulesPage
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : ScheduleListPageOptions := {})
     (nextPageToken : ByteArray := ByteArray.empty) :
     IO (Except Error ListSchedulesResponse) := do
@@ -4019,7 +4019,7 @@ def listSchedulesPage
   | .error error => pure (.error (.schedule error))
 
 private partial def collectSchedulePages
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : ScheduleListOptions) (nextPageToken : ByteArray)
     (pagesFetched : Nat) (accumulated : Array ScheduleListEntry) :
     IO (Except Error (Array ScheduleListEntry)) := do
@@ -4038,7 +4038,7 @@ private partial def collectSchedulePages
 
 /-- Collect Schedule visibility pages under one cancellation capability. -/
 def listSchedules
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : ScheduleListOptions := {}) :
     IO (Except Error (Array ScheduleListEntry)) := do
   if options.maximumPages == 0 then
@@ -4049,7 +4049,7 @@ def listSchedules
 
 /-- Count Schedules matching one Temporal Visibility Query Language expression. -/
 def countSchedules
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (query : String := "") : IO (Except Error CountSchedulesResponse) := do
   match ← client.service.countSchedules cancellation {
       «namespace» := client.config.temporalNamespace
@@ -4066,7 +4066,7 @@ private def validateWorkerBuildId (buildId : String) : Except Error Unit :=
 
 /-- Create a modern Worker Deployment with an SDK-generated idempotency key. -/
 def createWorkerDeployment
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName : String) :
     IO (Except Error Temporal.WorkflowClient.CreateWorkerDeploymentResponse) := do
   match validateWorkerDeploymentName deploymentName with
@@ -4085,7 +4085,7 @@ def createWorkerDeployment
   | .error error => pure (.error (.workerDeployment error))
 
 def describeWorkerDeployment
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName : String) :
     IO (Except Error Temporal.WorkflowClient.DescribeWorkerDeploymentResponse) := do
   match validateWorkerDeploymentName deploymentName with
@@ -4100,7 +4100,7 @@ def describeWorkerDeployment
 
 /-- Fetch one Worker Deployment page while preserving its opaque token. -/
 def listWorkerDeploymentsPage
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (pageSize : Nat := 1000)
     (nextPageToken : ByteArray := ByteArray.empty) :
     IO (Except Error Temporal.WorkflowClient.ListWorkerDeploymentsResponse) := do
@@ -4115,7 +4115,7 @@ def listWorkerDeploymentsPage
   | .error error => pure (.error (.workerDeployment error))
 
 private partial def collectWorkerDeploymentPages
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : WorkerDeploymentListOptions) (nextPageToken : ByteArray)
     (pagesFetched : Nat) (accumulated : Array WorkerDeploymentSummary) :
     IO (Except Error (Array WorkerDeploymentSummary)) := do
@@ -4134,7 +4134,7 @@ private partial def collectWorkerDeploymentPages
 
 /-- Collect Worker Deployments under a bounded opaque-token pagination loop. -/
 def listWorkerDeployments
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (options : WorkerDeploymentListOptions := {}) :
     IO (Except Error (Array WorkerDeploymentSummary)) := do
   if options.maximumPages == 0 then
@@ -4144,7 +4144,7 @@ def listWorkerDeployments
   collectWorkerDeploymentPages client cancellation options ByteArray.empty 0 #[]
 
 def setWorkerDeploymentCurrentVersion
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName buildId : String) (conflictToken : ByteArray)
     (ignoreMissingTaskQueues : Bool := false)
     (allowNoPollers : Bool := false) : IO (Except Error ByteArray) := do
@@ -4167,7 +4167,7 @@ def setWorkerDeploymentCurrentVersion
   | .error error => pure (.error (.workerDeployment error))
 
 def setWorkerDeploymentRampingVersion
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName buildId : String) (percentage : Float32)
     (conflictToken : ByteArray) (ignoreMissingTaskQueues : Bool := false)
     (allowNoPollers : Bool := false) : IO (Except Error ByteArray) := do
@@ -4200,7 +4200,7 @@ private def workerDeploymentVersion
 }
 
 def createWorkerDeploymentVersion
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName buildId : String)
     (computeConfig : Option _root_.temporal.api.compute.v1.ComputeConfig := none) :
     IO (Except Error Unit) := do
@@ -4224,7 +4224,7 @@ def createWorkerDeploymentVersion
   | .error error => pure (.error (.workerDeployment error))
 
 def describeWorkerDeploymentVersion
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName buildId : String) (reportTaskQueueStats : Bool := false) :
     IO (Except Error Temporal.WorkflowClient.DescribeWorkerDeploymentVersionResponse) := do
   match validateWorkerDeploymentName deploymentName with
@@ -4242,7 +4242,7 @@ def describeWorkerDeploymentVersion
   | .error error => pure (.error (.workerDeployment error))
 
 def deleteWorkerDeploymentVersion
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName buildId : String) (skipDrainage : Bool := false) :
     IO (Except Error Unit) := do
   match validateWorkerDeploymentName deploymentName with
@@ -4261,7 +4261,7 @@ def deleteWorkerDeploymentVersion
   | .error error => pure (.error (.workerDeployment error))
 
 def deleteWorkerDeployment
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName : String) : IO (Except Error Unit) := do
   match validateWorkerDeploymentName deploymentName with
   | .error error => return .error error
@@ -4276,7 +4276,7 @@ def deleteWorkerDeployment
 
 /-- Set the manager to this Client (`none`) or to an explicit identity (`some`). -/
 def setWorkerDeploymentManager
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName : String) (managerIdentity : Option String := none)
     (conflictToken : ByteArray := ByteArray.empty) : IO (Except Error ByteArray) := do
   match validateWorkerDeploymentName deploymentName with
@@ -4299,7 +4299,7 @@ def setWorkerDeploymentManager
   | .error error => pure (.error (.workerDeployment error))
 
 def updateWorkerDeploymentVersionMetadata
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName buildId : String)
     (update : WorkerDeploymentVersionMetadataUpdate) :
     IO (Except Error WorkerDeploymentVersionMetadata) := do
@@ -4334,7 +4334,7 @@ private def deploymentComputeValidationRequest
 }
 
 def validateWorkerDeploymentVersionComputeConfig
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName buildId : String)
     (update : WorkerDeploymentVersionComputeConfigUpdate) : IO (Except Error Unit) := do
   match validateWorkerDeploymentName deploymentName with
@@ -4349,7 +4349,7 @@ def validateWorkerDeploymentVersionComputeConfig
   | .error error => pure (.error (.workerDeployment error))
 
 def updateWorkerDeploymentVersionComputeConfig
-    (client : Client) (cancellation : Temporal.Cancellation)
+    (client : Client) (cancellation : Grpc.Cancellation)
     (deploymentName buildId : String)
     (update : WorkerDeploymentVersionComputeConfigUpdate) : IO (Except Error Unit) := do
   match validateWorkerDeploymentName deploymentName with
@@ -4377,7 +4377,7 @@ def executeWorkflow
     (workflow : WorkflowDefinition Input Result)
     (input : Input)
     (options : WorkflowOptions)
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (resultOptions : Temporal.WorkflowHandle.ResultOptions := {}) :
     IO (Except Error (ExecuteResult Result)) := do
   match ← client.startWorkflow workflow input options with

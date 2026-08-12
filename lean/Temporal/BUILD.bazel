@@ -74,12 +74,6 @@ lean_library(
 )
 
 lean_library(
-    name = "cancellation",
-    srcs = ["Cancellation.lean"],
-    strip_module_prefix = "lean",
-)
-
-lean_library(
     name = "identifiers",
     srcs = ["Identifiers.lean"],
     strip_module_prefix = "lean",

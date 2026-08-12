@@ -17,7 +17,7 @@ def main : IO Unit := do
   let some limiter ←
       Temporal.Worker.ActivityRateLimiter.Limiter.create 2.0 effects
     | throw (IO.userError "valid Activity rate was rejected")
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expect (← limiter.wait cancellation)
     "the first Activity start was unexpectedly delayed or canceled"
   expect (← limiter.wait cancellation)

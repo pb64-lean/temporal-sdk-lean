@@ -196,7 +196,7 @@ private def runExample
                       s!"'{evidence.requestId}': {repr error}"
         IO.println s!"started workflow {workflowId} (run {handle.identity.runId})"
 
-        let cancellation ← Temporal.Cancellation.create
+        let cancellation ← Grpc.Cancellation.create
         let outcome ← try
           let initialStatus ← expect "querying Workflow status" <|
             ← handle.queryTyped cancellation statusQuery ()

@@ -1,4 +1,4 @@
-import Temporal.Cancellation
+import Grpc.Cancellation
 import Temporal.Worker.Client
 import Temporal.Worker.WorkerCommands
 import Std.Sync.Mutex
@@ -31,7 +31,7 @@ structure Effects where
 private abbrev PollTask := Task (Except IO.Error Unit)
 
 private structure Generation where
-  cancellation : Temporal.Cancellation
+  cancellation : Grpc.Cancellation
   readiness : IO.Promise (Option Unit)
   task : PollTask
 
@@ -149,7 +149,7 @@ private def handle (manager : Manager) (task : NexusTask) : IO Unit := do
   manager.complete task response
 
 private partial def loop
-    (manager : Manager) (cancellation : Temporal.Cancellation)
+    (manager : Manager) (cancellation : Grpc.Cancellation)
     (readiness : IO.Promise (Option Unit)) : IO Unit := do
   if ← cancellation.isCancelled then return
   readiness.resolve (some ())
@@ -177,7 +177,7 @@ def acquire (manager : Manager) : IO (Option Lease) :=
     let generation? ← match state.generation with
       | some generation => pure (some generation)
       | none => do
-          let cancellation ← Temporal.Cancellation.create
+          let cancellation ← Grpc.Cancellation.create
           let readiness : IO.Promise (Option Unit) ← IO.Promise.new
           let task? : Except IO.Error PollTask ← try
             pure (Except.ok (← IO.asTask (manager.loop cancellation readiness)

@@ -484,7 +484,7 @@ is ambiguous, every byte-equivalent replay must use plain Start because the
 original cancellation capability may already be set.
 -/
 private def testCancellationOnlyOnInitialAttempt : IO Unit := do
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let cancellableStarts ← IO.mkRef (0 : Nat)
   let plainStarts ← IO.mkRef (0 : Nat)
   let sleeps ← IO.mkRef (0 : Nat)
@@ -499,7 +499,7 @@ private def testCancellationOnlyOnInitialAttempt : IO Unit := do
       else
         pure (.ok (validOutcome "run-after-plain-replay" firstRunId))
     startWithCancellation := fun observed request => do
-      expect (← Temporal.Cancellation.same observed cancellation)
+      expect (← Grpc.Cancellation.same observed cancellation)
         "initial Start received a different cancellation capability"
       expectEq request.request_id validRequest.request_id
         "cancellable initial Start changed request identity"

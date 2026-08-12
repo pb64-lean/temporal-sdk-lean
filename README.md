@@ -56,10 +56,11 @@ environment variables.
 
 ## Implemented so far
 
-The layers present today are the transport stack (endpoint refinement, DNS
-resolution, trust anchors, and the invariant-checked shared gRPC channel with typed
-unary calls), generated canonical WorkflowService bindings, payload and
-recursive Failure conversion, and typed clients with exact-start ownership. The
+The layers present today build on the `Grpc` managed-channel runtime (endpoint
+refinement, DNS resolution, trust anchors, and the invariant-checked shared
+channel with typed unary calls), adding generated canonical WorkflowService
+bindings, payload and recursive Failure conversion, and typed clients with
+exact-start ownership. The
 high-level Client and Workflow handles cover start, result polling across
 linked runs, atomic Signal-With-Start, Signals, Queries, Workflow Update
 start/poll/execute, cancellation, termination, pause/unpause, exact-run
@@ -850,7 +851,7 @@ Use `Temporal.Client.Connection.create` when a process needs the high-level
 Client without running a Worker. Its `AccessProvider` is consulted once per
 acquisition for the endpoint, namespace, default Task Queue, Client identity,
 deadline, credentials, and message ceilings. Rotating credentials belong in a
-`Temporal.Transport.CallCredentials.ofProvider` value supplied through
+`Grpc.CallCredentials.ofProvider` value supplied through
 `Access.credentials`; that provider is consulted for calls, while connection
 identity remains pinned.
 
@@ -873,13 +874,13 @@ distinguishes owner-free failures from retained cleanup custody. Acquiring a
 Worker connection returns `Temporal.Worker.Connection.Error`
 (provider/validation/initialization failures); closing it settles a
 `Temporal.Worker.Connection.ConnectionCloseError`, which wraps the
-lower-level `Temporal.Transport.CloseError` of whichever shared channel
+lower-level `Grpc.CloseError` of whichever shared channel
 failed (the generic channel owner beneath the transport has its own
-`Temporal.Transport.ChannelOwner.OwnerCloseError`).  Individual RPCs fail
-with `Temporal.Transport.CallError` — note the two distinct constructors
+`Grpc.ChannelOwner.OwnerCloseError`).  Individual RPCs fail
+with `Grpc.CallError` — note the two distinct constructors
 `actionFailed` (a leased channel action threw) and `callActionFailed` (a
 call-level action failed after cleanup, mapped from
-`Temporal.Transport.Call.Error.actionFailed`) — which the worker client
+`Grpc.UnaryCall.Error.actionFailed`) — which the worker client
 wraps as `Temporal.WorkerClient.Error`.  The running worker reports
 `Temporal.Worker.Runtime.Error` (phase plus optional client error), activity
 payload decoding reports `Temporal.Payloads.Error`, activity bodies fail

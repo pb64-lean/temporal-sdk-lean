@@ -72,9 +72,9 @@ private def completedPage (value : String) :
 
 private structure Captured where
   requests : Array Temporal.WorkflowClient.HistoryRequest := #[]
-  cancellations : Array Temporal.Cancellation := #[]
+  cancellations : Array Grpc.Cancellation := #[]
   reverseRequests : Array Temporal.WorkflowClient.ReverseHistoryRequest := #[]
-  reverseCancellations : Array Temporal.Cancellation := #[]
+  reverseCancellations : Array Grpc.Cancellation := #[]
   signals : Array Temporal.WorkflowClient.SignalRequest := #[]
   cancelRequests : Array Temporal.WorkflowClient.CancelRequest := #[]
   terminations : Array Temporal.WorkflowClient.TerminateRequest := #[]
@@ -85,7 +85,7 @@ private structure Captured where
   optionUpdates : Array Temporal.WorkflowClient.UpdateOptionsRequest := #[]
   descriptions : Array Temporal.WorkflowClient.DescribeRequest := #[]
   queries : Array Temporal.WorkflowClient.QueryRequest := #[]
-  queryCancellations : Array Temporal.Cancellation := #[]
+  queryCancellations : Array Grpc.Cancellation := #[]
 
 private structure Harness where
   captured : IO.Ref Captured
@@ -254,7 +254,7 @@ private def testPaginationAndCancellation : IO Unit := do
   ]
   let handle : Handle String :=
     Handle.ofService h.service (← identity) stringCodec
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectCompleted (← handle.result cancellation) "terminal-value"
     "paginated result"
 
@@ -279,7 +279,7 @@ private def testPaginationAndCancellation : IO Unit := do
   expect (captured.cancellations.size == 3)
     "pagination changed the cancellation count"
   for observed in captured.cancellations do
-    expect (← Temporal.Cancellation.same observed cancellation)
+    expect (← Grpc.Cancellation.same observed cancellation)
       "pagination substituted the caller's cancellation capability"
 
 private def testFullHistoryPagination : IO Unit := do
@@ -292,7 +292,7 @@ private def testFullHistoryPagination : IO Unit := do
   ]
   let handle : Handle String :=
     Handle.ofService h.service (← identity) stringCodec
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let events ← match ← handle.fetchHistory cancellation {
       pageSize := 17
       maximumPages := 2
@@ -314,7 +314,7 @@ private def testFullHistoryPagination : IO Unit := do
         request.skip_archival && exact)
       "full History collection changed its exact canonical selector"
   for observed in captured.cancellations do
-    expect (← Temporal.Cancellation.same observed cancellation)
+    expect (← Grpc.Cancellation.same observed cancellation)
       "full History collection substituted its cancellation capability"
 
   let bounded ← harness [] [] [
@@ -322,7 +322,7 @@ private def testFullHistoryPagination : IO Unit := do
   ]
   let boundedHandle : Handle String :=
     Handle.ofService bounded.service (← identity) stringCodec
-  match ← boundedHandle.fetchHistory (← Temporal.Cancellation.create) {
+  match ← boundedHandle.fetchHistory (← Grpc.Cancellation.create) {
       maximumPages := 1 } with
   | .error (.historyPageLimitExceeded 1) => pure ()
   | .error error => fail s!"History page bound returned {repr error}"
@@ -331,12 +331,12 @@ private def testFullHistoryPagination : IO Unit := do
   let invalid ← harness []
   let invalidHandle : Handle String :=
     Handle.ofService invalid.service (← identity) stringCodec
-  match ← invalidHandle.fetchHistory (← Temporal.Cancellation.create) {
+  match ← invalidHandle.fetchHistory (← Grpc.Cancellation.create) {
       pageSize := 0 } with
   | .error (.invalidHistoryPageSize 0) => pure ()
   | .error error => fail s!"zero History page size returned {repr error}"
   | .ok _ => fail "zero History page size was accepted"
-  match ← invalidHandle.fetchHistory (← Temporal.Cancellation.create) {
+  match ← invalidHandle.fetchHistory (← Grpc.Cancellation.create) {
       maximumPages := 0 } with
   | .error (.invalidHistoryPageLimit 0) => pure ()
   | .error error => fail s!"zero History page bound returned {repr error}"
@@ -354,7 +354,7 @@ private def testReverseHistoryPagination : IO Unit := do
   ]
   let handle : Handle String :=
     Handle.ofService h.service (← identity) stringCodec
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let events ← match ← handle.fetchReverseHistory cancellation {
       pageSize := 11
       maximumPages := 2
@@ -375,7 +375,7 @@ private def testReverseHistoryPagination : IO Unit := do
             execution.run_id == "run-1")
       "reverse History changed its exact canonical selector"
   for observed in captured.reverseCancellations do
-    expect (← Temporal.Cancellation.same observed cancellation)
+    expect (← Grpc.Cancellation.same observed cancellation)
       "reverse History substituted the caller cancellation"
 
   let bounded ← harness [] [] [] [
@@ -383,7 +383,7 @@ private def testReverseHistoryPagination : IO Unit := do
   ]
   let boundedHandle : Handle String :=
     Handle.ofService bounded.service (← identity) stringCodec
-  match ← boundedHandle.fetchReverseHistory (← Temporal.Cancellation.create) {
+  match ← boundedHandle.fetchReverseHistory (← Grpc.Cancellation.create) {
       maximumPages := 1 } with
   | .error (.historyPageLimitExceeded 1) => pure ()
   | .error error => fail s!"reverse History page bound returned {repr error}"
@@ -392,12 +392,12 @@ private def testReverseHistoryPagination : IO Unit := do
   let invalid ← harness []
   let invalidHandle : Handle String :=
     Handle.ofService invalid.service (← identity) stringCodec
-  match ← invalidHandle.fetchReverseHistory (← Temporal.Cancellation.create) {
+  match ← invalidHandle.fetchReverseHistory (← Grpc.Cancellation.create) {
       pageSize := 0 } with
   | .error (.invalidHistoryPageSize 0) => pure ()
   | .error error => fail s!"zero reverse History page size returned {repr error}"
   | .ok _ => fail "zero reverse History page size was accepted"
-  match ← invalidHandle.fetchReverseHistory (← Temporal.Cancellation.create) {
+  match ← invalidHandle.fetchReverseHistory (← Grpc.Cancellation.create) {
       maximumPages := 0 } with
   | .error (.invalidHistoryPageLimit 0) => pure ()
   | .error error => fail s!"zero reverse History bound returned {repr error}"
@@ -415,7 +415,7 @@ private def testContinueAsNew : IO Unit := do
   let followed ← harness [continuedPage "run-2", completedPage "followed"]
   let followedHandle : Handle String :=
     Handle.ofService followed.service (← identity) stringCodec
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   expectCompleted (← followedHandle.result cancellation) "followed"
     "Continue-As-New following"
   let followedRequests := (← followed.captured.get).requests
@@ -485,7 +485,7 @@ private def testLinkedRunsAndCycles : IO Unit := do
   let linkedHandle : Handle String :=
     Handle.ofService linked.service (← identity) stringCodec
   expectCompleted
-    (← linkedHandle.result (← Temporal.Cancellation.create))
+    (← linkedHandle.result (← Grpc.Cancellation.create))
     "final-result" "linked retry/cron result"
   let linkedRequests := (← linked.captured.get).requests
   expect (linkedRequests.map
@@ -507,14 +507,14 @@ private def testLinkedRunsAndCycles : IO Unit := do
   let currentOnlyHandle : Handle String :=
     Handle.ofService currentOnly.service (← identity) stringCodec
   expectCompleted
-    (← currentOnlyHandle.result (← Temporal.Cancellation.create) {
+    (← currentOnlyHandle.result (← Grpc.Cancellation.create) {
       followRunChain := false
     }) "current" "disabled linked-run following"
 
   let sameRun ← harness [continuedPage "run-1"]
   let sameRunHandle : Handle String :=
     Handle.ofService sameRun.service (← identity) stringCodec
-  match ← sameRunHandle.result (← Temporal.Cancellation.create) with
+  match ← sameRunHandle.result (← Grpc.Cancellation.create) with
   | .error (.runChainCycle "run-1") => pure ()
   | .error error => fail s!"same-run chain cycle returned {repr error}"
   | .ok _ => fail "same-run chain cycle was accepted"
@@ -532,7 +532,7 @@ private def testLinkedRunsAndCycles : IO Unit := do
   ]
   let cyclicHandle : Handle String :=
     Handle.ofService cyclic.service (← identity) stringCodec
-  match ← cyclicHandle.result (← Temporal.Cancellation.create) with
+  match ← cyclicHandle.result (← Grpc.Cancellation.create) with
   | .error (.runChainCycle "run-1") => pure ()
   | .error error => fail s!"A-to-B-to-A run cycle returned {repr error}"
   | .ok _ => fail "A-to-B-to-A run cycle was accepted"
@@ -548,7 +548,7 @@ private def testEmptyCompletedResult : IO Unit := do
   }]
   let handle : Handle Unit :=
     Handle.ofService h.service (← identity) unitCodec
-  match ← handle.result (← Temporal.Cancellation.create) with
+  match ← handle.result (← Grpc.Cancellation.create) with
   | .ok (.completed ()) => pure ()
   | .ok _ => fail "empty Workflow result mapped to the wrong outcome"
   | .error error => fail s!"empty Workflow result failed: {repr error}"
@@ -583,7 +583,7 @@ private def testStructuredFailure : IO Unit := do
   }]
   let handle : Handle String :=
     Handle.ofService h.service (← identity) stringCodec
-  match ← handle.result (← Temporal.Cancellation.create) with
+  match ← handle.result (← Grpc.Cancellation.create) with
   | .ok (.failed view) =>
       expect (view.«message» == "workflow failed" &&
           view.source == "temporal-server" &&
@@ -624,7 +624,7 @@ private def testTypedErrors : IO Unit := do
   let repeatedHandle : Handle String :=
     Handle.ofService repeated.service (← identity) stringCodec
   expectCompleted
-    (← repeatedHandle.result (← Temporal.Cancellation.create))
+    (← repeatedHandle.result (← Grpc.Cancellation.create))
     "after-repeated-token" "repeated opaque page token"
   expect ((← repeated.captured.get).requests.map (·.next_page_token) ==
       #[ByteArray.empty, repeatedToken, repeatedToken])
@@ -636,7 +636,7 @@ private def testTypedErrors : IO Unit := do
   ]
   let boundedHandle : Handle String :=
     Handle.ofService bounded.service (← identity) stringCodec
-  match ← boundedHandle.result (← Temporal.Cancellation.create) {
+  match ← boundedHandle.result (← Grpc.Cancellation.create) {
       maxEmptyPages := 2
     } with
   | .error (.paginationLimitExceeded 2) => pure ()
@@ -664,7 +664,7 @@ private def testTypedErrors : IO Unit := do
   }]
   let malformedHandle : Handle String :=
     Handle.ofService malformed.service (← identity) stringCodec
-  match ← malformedHandle.result (← Temporal.Cancellation.create) with
+  match ← malformedHandle.result (← Grpc.Cancellation.create) with
   | .error (.failureDecoding (.missingIdentity .activityId)) => pure ()
   | .error error => fail s!"malformed failure returned {repr error}"
   | .ok _ => fail "malformed failure tree was accepted"
@@ -679,7 +679,7 @@ private def testTypedErrors : IO Unit := do
   }]
   let undecodableHandle : Handle String :=
     Handle.ofService undecodable.service (← identity) stringCodec
-  match ← undecodableHandle.result (← Temporal.Cancellation.create) with
+  match ← undecodableHandle.result (← Grpc.Cancellation.create) with
   | .error (.resultDecoding (.payloadCount "Workflow result" 1 0)) => pure ()
   | .error error => fail s!"result decoding returned {repr error}"
   | .ok _ => fail "empty result bypassed its typed codec"
@@ -706,7 +706,7 @@ private def testTypedQuery : IO Unit := do
   ]
   let handle : Handle String :=
     Handle.ofService answered.service (← identity) stringCodec
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← handle.query cancellation "state" "query-input"
       stringCodec stringCodec { rejectCondition := .notOpen } with
   | .ok value =>
@@ -719,7 +719,7 @@ private def testTypedQuery : IO Unit := do
     "typed Query issued the wrong fake-service call count"
   let some observedCancellation := captured.queryCancellations[0]?
     | fail "typed Query lost the captured cancellation capability"
-  expect (← Temporal.Cancellation.same
+  expect (← Grpc.Cancellation.same
       observedCancellation cancellation)
     "typed Query substituted the caller's cancellation capability"
   let request := captured.queries[0]!
@@ -746,7 +746,7 @@ private def testTypedQuery : IO Unit := do
   ]
   let rejectedHandle : Handle String :=
     Handle.ofService rejected.service (← identity) stringCodec
-  match ← rejectedHandle.query (← Temporal.Cancellation.create)
+  match ← rejectedHandle.query (← Grpc.Cancellation.create)
       "state" "input" stringCodec stringCodec with
   | .error (.queryRejected status) =>
       expect (status ==
@@ -763,7 +763,7 @@ private def testTypedQuery : IO Unit := do
   let undecodable ← harness [] [.ok (.answered {})]
   let undecodableHandle : Handle String :=
     Handle.ofService undecodable.service (← identity) stringCodec
-  match ← undecodableHandle.query (← Temporal.Cancellation.create)
+  match ← undecodableHandle.query (← Grpc.Cancellation.create)
       "state" "input" stringCodec stringCodec with
   | .error (.queryDecoding
       (.payloadCount "Workflow result" 1 0)) => pure ()
@@ -793,7 +793,7 @@ private def testPayloadCodecContracts : IO Unit := do
     outputCodec := stringCodec
     payloadCodecs := envelopeChain
   }
-  match ← handle.queryTyped (← Temporal.Cancellation.create)
+  match ← handle.queryTyped (← Grpc.Cancellation.create)
       query "query-input" with
   | .ok "available" => pure ()
   | .ok value => fail s!"codec-aware Query returned {value}"
@@ -818,7 +818,7 @@ private def testQueryValidationAndClientError : IO Unit := do
   let invalid ← harness []
   let invalidHandle : Handle String :=
     Handle.ofService invalid.service (← identity) stringCodec
-  match ← invalidHandle.query (← Temporal.Cancellation.create)
+  match ← invalidHandle.query (← Grpc.Cancellation.create)
       " " "input" stringCodec stringCodec with
   | .error (.invalidRequest .queryName _) => pure ()
   | .error error => fail s!"invalid Query name returned {repr error}"
@@ -829,7 +829,7 @@ private def testQueryValidationAndClientError : IO Unit := do
   let rejecting ← harness [] [.error .invalidQueryResponse]
   let rejectingHandle : Handle String :=
     Handle.ofService rejecting.service (← identity) stringCodec
-  match ← rejectingHandle.query (← Temporal.Cancellation.create)
+  match ← rejectingHandle.query (← Grpc.Cancellation.create)
       "state" "input" stringCodec stringCodec with
   | .error (.client .invalidQueryResponse) => pure ()
   | .error error => fail s!"Query client error changed: {repr error}"
@@ -992,12 +992,12 @@ private def testCurrentChainLifecycleRequests : IO Unit := do
     | .ok handle => pure handle
     | .error error => fail s!"current-chain handle failed: {repr error}"
 
-  expectCompleted (← handle.result (← Temporal.Cancellation.create))
+  expectCompleted (← handle.result (← Grpc.Cancellation.create))
     "chain-result" "current-chain result anchor"
   match ← handle.signal "ready" "chain-signal" "signal-input" stringCodec with
   | .ok () => pure ()
   | .error error => fail s!"current-chain Signal failed: {repr error}"
-  match ← handle.query (← Temporal.Cancellation.create) "state" "query-input"
+  match ← handle.query (← Grpc.Cancellation.create) "state" "query-input"
       stringCodec stringCodec with
   | .ok "chain-query" => pure ()
   | .ok value => fail s!"current-chain Query returned {value}"
@@ -1182,7 +1182,7 @@ private def testTimeSkippingPoll : IO Unit := do
   }
   let handle : Handle String :=
     Handle.ofService service (← identity) stringCodec
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← handle.pollTimeSkipping cancellation "fast-forward-1" with
   | .ok response => do
       expect (response.fast_forward_info.any (fun info =>

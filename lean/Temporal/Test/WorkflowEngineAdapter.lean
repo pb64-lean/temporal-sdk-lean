@@ -765,7 +765,7 @@ private def testDrivenLocalActivityAdaptation : IO Unit := do
       Temporal.Worker.LocalActivityAdmission.Admission.create 1 with
     | .ok admission => pure admission
     | .error error => fail s!"Local Activity admission failed: {repr error}"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let some handle := installed.handleWithContext?
     | fail "Workflow Engine omitted its Runtime context callback"
   let reply ← match ← handle {
@@ -899,7 +899,7 @@ private def testExpiredHeartbeatConsumesQueuedCancellation : IO Unit := do
   }
   let some start := installed.startRetainedWithContext?
     | fail "queued cancellation fixture omitted retained execution"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let started ← match ← start {
       task := heartbeatInitialTask
       shutdown
@@ -987,7 +987,7 @@ private def testLocalActivityObservesWorkerShutdown : IO Unit := do
   }
   let some handle := installed.handleWithContext?
     | fail "Workflow Engine handler omitted its shutdown-aware callback"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let task ← IO.asTask (handle { task := currentTask, shutdown })
     Task.Priority.dedicated
   awaitSignal entered
@@ -1123,7 +1123,7 @@ private def testRetainedLocalActivityHeartbeat : IO Unit := do
   }
   let some start := installed.startRetainedWithContext?
     | fail "heartbeat handler omitted contextual retained start"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let started ← match ← start { task := heartbeatInitialTask, shutdown } with
     | .ok started => pure started
     | .error _ => fail "Local Activity heartbeat start failed"
@@ -1197,7 +1197,7 @@ private def testTryCancelPhysicalTrackingHeartbeats : IO Unit := do
   }
   let some start := installed.startRetainedWithContext?
     | fail "TRY_CANCEL fixture omitted retained execution"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let started ← match ← start {
       task := heartbeatInitialTask
       shutdown
@@ -1304,7 +1304,7 @@ private def testTerminalReplyDoesNotWaitForTryTracking : IO Unit := do
   }
   let some start := installed.startRetainedWithContext?
     | fail "terminal TRY fixture omitted retained execution"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let started ← match ← start {
       task := heartbeatInitialTask
       shutdown
@@ -1367,7 +1367,7 @@ private def testTerminalPromptlyCancelsAcceptedExecution : IO Unit := do
   }
   let some start := installed.startRetainedWithContext?
     | fail "terminal accepted-execution fixture omitted retained execution"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let started ← match ← start {
       task := heartbeatInitialTask
       shutdown
@@ -1432,7 +1432,7 @@ private def testAbandonDoesNotTrackPhysically : IO Unit := do
   }
   let some start := installed.startRetainedWithContext?
     | fail "ABANDON fixture omitted retained execution"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let started ← match ← start {
       task := heartbeatInitialTask
       shutdown
@@ -1506,7 +1506,7 @@ private def testWaitCancellationRemainsEngineSuspended : IO Unit := do
   }
   let some start := installed.startRetainedWithContext?
     | fail "WAIT fixture omitted retained execution"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let started ← match ← start {
       task := heartbeatInitialTask
       shutdown
@@ -1604,7 +1604,7 @@ private def testRuntimeRetainsHeartbeatOwnerAcrossStickyPoll : IO Unit := do
         pure (.ok (some heartbeatInitialTask))
       else
         normalRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error pollCancelled)
     else
       let call ← stickyCalls.modifyGet fun value => (value, value + 1)
@@ -1613,12 +1613,12 @@ private def testRuntimeRetainsHeartbeatOwnerAcrossStickyPoll : IO Unit := do
         pure (.ok (some heartbeatIncrementalTask))
       else
         stickyRepoll.resolve (some ())
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error pollCancelled)
   let service : WorkerService := {
     pollWorkflowTask := pollWorkflow
     pollActivityTask := fun cancellation _ => do
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error pollCancelled)
     completeWorkflowTask := fun request => do
       let index ← completions.modifyGet fun requests =>
@@ -1721,7 +1721,7 @@ private def testDrivenRetainedLocalActivityTransactionality : IO Unit := do
   }
   let some start := installed.startRetainedWithContext?
     | fail "driven handler omitted contextual retained start"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let started ← match ← start { task := currentTask, shutdown } with
     | .ok started => pure started
     | .error _ => fail "driven retained Local Activity start failed"

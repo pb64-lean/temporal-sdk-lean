@@ -42,9 +42,9 @@ private partial def awaitAtLeast
     awaitAtLeast counter minimum (attemptsRemaining - 1)
 
 private def service
-    (pollWorkflow : Temporal.Cancellation → WorkflowRequest →
+    (pollWorkflow : Grpc.Cancellation → WorkflowRequest →
       IO (Except ClientError (Option WorkflowResponse)))
-    (pollActivity : Temporal.Cancellation → ActivityRequest →
+    (pollActivity : Grpc.Cancellation → ActivityRequest →
       IO (Except ClientError (Option ActivityResponse))) : Service := {
   pollWorkflowTask := pollWorkflow
   pollActivityTask := pollActivity
@@ -120,7 +120,7 @@ private def testWorkflowControlUpdateRoutesNextPoll : IO Unit := do
     if call == 0 then
       pure (.ok (some (controlOnlyWorkflowResponse "workflow-group")))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let workerService := service pollWorkflow
     (fun _ _ => fail "a Workflow-only worker polled Activities")
@@ -155,7 +155,7 @@ private def testActivityControlUpdateRoutesNextPoll : IO Unit := do
     if call == 0 then
       pure (.ok (some (controlOnlyActivityResponse "activity-group")))
     else
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let workerService := service
     (fun _ _ => fail "an Activity-only worker polled Workflows") pollActivity
@@ -194,7 +194,7 @@ private def testNormalAndStickyRoutingAreIndependent : IO Unit := do
       if call == 0 then
         pure (.ok (some (controlOnlyWorkflowResponse "normal-group")))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     else if queue.kind == Temporal.Proto.taskQueueKindSticky then
       stickyGroups.modify (·.push request.poller_group_id)
@@ -202,7 +202,7 @@ private def testNormalAndStickyRoutingAreIndependent : IO Unit := do
       if call == 0 then
         pure (.ok (some (controlOnlyWorkflowResponse "sticky-group")))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     else
       fail "sticky routing poll used an unknown task-queue kind"
@@ -249,7 +249,7 @@ private def testGenerationDescriptionSeedsFirstWorkflowPoll : IO Unit := do
   let pollWorkflow := fun cancellation request => do
     requestedGroups.modify (·.push request.poller_group_id)
     calls.modify (· + 1)
-    Temporal.Cancellation.wait cancellation
+    Grpc.Cancellation.wait cancellation
     pure (.error cancelled)
   let base := service pollWorkflow
     (fun _ _ => fail "a Workflow-only generation polled Activities")
@@ -305,7 +305,7 @@ private def testSeededActivityGroupsOwnSeparatePollers : IO Unit := do
   let pollActivity := fun cancellation request => do
     requestedGroups.modify (·.push request.poller_group_id)
     calls.modify (· + 1)
-    Temporal.Cancellation.wait cancellation
+    Grpc.Cancellation.wait cancellation
     pure (.error cancelled)
   let base := service
     (fun _ _ => fail "an Activity-only generation polled Workflows")
@@ -375,7 +375,7 @@ private def testHighestRoutingVersionSurvivesReconnect : IO Unit := do
       else
         secondGroups.modify (·.push request.poller_group_id)
         secondCalls.modify (· + 1)
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     let base := service pollWorkflow
       (fun _ _ => fail "a Workflow-only reconnect generation polled Activities")

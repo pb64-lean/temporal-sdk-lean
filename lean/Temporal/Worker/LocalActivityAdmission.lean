@@ -1,6 +1,6 @@
 import Std.Async
 import Std.Sync.Mutex
-import Temporal.Cancellation
+import Grpc.Cancellation
 import Temporal.Worker.ActivityRateLimiter
 import Temporal.Worker.SlotSupplier
 
@@ -77,7 +77,7 @@ deriving BEq, Repr
 
 private structure Waiter where
   ticket : Nat
-  wake : Temporal.Cancellation
+  wake : Grpc.Cancellation
 
 private structure State where
   capacity : Nat
@@ -121,9 +121,9 @@ structure Lease where
   private supplierLease : Option Temporal.Worker.SlotSupplier.Lease
 
 private def cancellationRequested
-    (shutdown : Temporal.Cancellation)
-    (abort : Option Temporal.Cancellation)
-    (requestCancel : Option Temporal.Cancellation := none) : IO Bool := do
+    (shutdown : Grpc.Cancellation)
+    (abort : Option Grpc.Cancellation)
+    (requestCancel : Option Grpc.Cancellation := none) : IO Bool := do
   if ← shutdown.isCancelled then
     pure true
   else
@@ -149,10 +149,10 @@ private inductive WaitEvent where
 private def taskCancellationPollMilliseconds : Nat := 25
 
 private def waitForNotification
-    (wake : Temporal.Cancellation)
-    (shutdown : Temporal.Cancellation)
-    (abort : Option Temporal.Cancellation)
-    (requestCancel : Option Temporal.Cancellation := none) :
+    (wake : Grpc.Cancellation)
+    (shutdown : Grpc.Cancellation)
+    (abort : Option Grpc.Cancellation)
+    (requestCancel : Option Grpc.Cancellation := none) :
     IO (Except Error Unit) := do
   let selected : Except IO.Error WaitEvent ← try
     let poll ← (Sleep.mk (Std.Time.Millisecond.Offset.ofNat
@@ -188,18 +188,18 @@ private inductive AcquireDecision where
   | failed (error : Error)
 
 private inductive ClaimDecision where
-  | acquired (leaseId : Nat) (wakeNext : Option Temporal.Cancellation)
-  | wait (wake : Temporal.Cancellation)
+  | acquired (leaseId : Nat) (wakeNext : Option Grpc.Cancellation)
+  | wait (wake : Grpc.Cancellation)
   | closed
   | failed (error : Error)
 
 private structure Withdrawal where
-  removed : Temporal.Cancellation
-  wakeNext : Option Temporal.Cancellation
+  removed : Grpc.Cancellation
+  wakeNext : Option Grpc.Cancellation
   resolveDrained : Bool
 
 private structure ReleaseEffects where
-  wakeNext : Option Temporal.Cancellation
+  wakeNext : Option Grpc.Cancellation
   resolveDrained : Bool
 
 private def releaseLease (lease : Lease) : IO (Except Error Unit) := do
@@ -268,7 +268,7 @@ def heartbeatMetrics (admission : Admission) : IO MetricsSnapshot :=
     (snapshot, { snapshot with intervalProcessed := 0, intervalFailed := 0 })
 
 private def begin (admission : Admission) : IO AcquireDecision := do
-  let wake ← Temporal.Cancellation.create
+  let wake ← Grpc.Cancellation.create
   admission.state.atomically do
     let state ← get
     if !state.valid || state.capacity != admission.capacity then
@@ -373,7 +373,7 @@ private inductive TicketResult where
   | failed (error : Error) (queued : Bool)
 
 private def watchReservationCancellation
-    (source combined : Temporal.Cancellation) : IO Unit := do
+    (source combined : Grpc.Cancellation) : IO Unit := do
   discard <| (Std.Async.Selectable.one #[
     Std.Async.Selectable.case source.selector fun _ => pure (),
     Std.Async.Selectable.case combined.selector fun _ => pure ()
@@ -381,13 +381,13 @@ private def watchReservationCancellation
   combined.cancel
 
 private def reserveSupplier
-    (admission : Admission) (shutdown : Temporal.Cancellation)
-    (abort requestCancel : Option Temporal.Cancellation) :
+    (admission : Admission) (shutdown : Grpc.Cancellation)
+    (abort requestCancel : Option Grpc.Cancellation) :
     IO (Except Error (Option Temporal.Worker.SlotSupplier.Lease)) := do
   let some supplier := admission.slotSupplier | return .ok none
   let issued ← admission.state.atomically do
     pure (← get).activeLeaseIds.size
-  let combined ← Temporal.Cancellation.create
+  let combined ← Grpc.Cancellation.create
   let mut watchers : Array (Task (Except IO.Error Unit)) := #[]
   for source in #[some shutdown, abort, requestCancel] do
     if let some source := source then
@@ -417,9 +417,9 @@ private def reserveSupplier
 
 private partial def awaitTicket
     (admission : Admission)
-    (shutdown : Temporal.Cancellation)
-    (abort : Option Temporal.Cancellation)
-    (requestCancel : Option Temporal.Cancellation)
+    (shutdown : Grpc.Cancellation)
+    (abort : Option Grpc.Cancellation)
+    (requestCancel : Option Grpc.Cancellation)
     (supplierLease : Option Temporal.Worker.SlotSupplier.Lease)
     (ticket : Nat) : IO TicketResult := do
   if (← IO.checkCanceled) ||
@@ -454,9 +454,9 @@ the queued ticket is removed before this operation returns without a lease.
 -/
 def acquire
     (admission : Admission)
-    (shutdown : Temporal.Cancellation)
-    (abort : Option Temporal.Cancellation := none)
-    (requestCancel : Option Temporal.Cancellation := none)
+    (shutdown : Grpc.Cancellation)
+    (abort : Option Grpc.Cancellation := none)
+    (requestCancel : Option Grpc.Cancellation := none)
     (slotInfo : Option Temporal.Worker.SlotSupplier.SlotInfo := none) :
     IO (Except Error Lease) := do
   if (← IO.checkCanceled) ||
@@ -528,7 +528,7 @@ Stop new admission and wake every queued caller. Existing leases retain exact
 release authority; `awaitDrained` observes their eventual settlement.
 -/
 def close (admission : Admission) : IO (Except Error Unit) := do
-  let result : Except Error (Array Temporal.Cancellation × Bool) ←
+  let result : Except Error (Array Grpc.Cancellation × Bool) ←
       admission.state.atomically do
     let state ← get
     if !state.valid || state.capacity != admission.capacity then
@@ -573,7 +573,7 @@ def registeredWakeWaiters (admission : Admission) : IO Nat := do
   let mut total := 0
   for waiter in waiters do
     total := total +
-      (← Temporal.Cancellation.TestSupport.registeredWaiters waiter.wake)
+      (← Grpc.Cancellation.TestSupport.registeredWaiters waiter.wake)
   pure total
 
 end TestSupport

@@ -14,7 +14,7 @@ private def awaitSignal (signal : IO.Promise (Option Unit)) : IO Unit := do
     | fail "Nexus runtime signal was dropped"
 
 private def baseService
-    (pollNexus : Temporal.Cancellation →
+    (pollNexus : Grpc.Cancellation →
       Temporal.WorkerClient.PollNexusRequest →
       IO (Except Temporal.WorkerClient.Error
         (Option Temporal.WorkerClient.PollNexusResponse))) :
@@ -121,7 +121,7 @@ private def testRuntimeDispatchAndSettlement : IO Unit := do
       }))
     else
       repolled.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       pure (.error cancelled)
   let service := {
     baseService poll with
@@ -240,7 +240,7 @@ private def testServerAdvisedNexusPollerScaling : IO Unit := do
         let next := current + 1
         (next, next)
       if active == 3 then scaled.resolve (some ())
-      Temporal.Cancellation.wait cancellation
+      Grpc.Cancellation.wait cancellation
       blocked.modify (· - 1)
       pure (.error cancelled)
   let runtime := Temporal.Worker.Runtime.Runtime.createForTest

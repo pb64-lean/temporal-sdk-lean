@@ -78,7 +78,7 @@ private def testActivityAndNexusContexts : IO Unit := do
     sink := { emit := fun event => events.modify (·.push event) }
     minimumLevel := .debug
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let activity : Temporal.Worker.Runtime.ActivityContext := {
     task := {}
     shutdown := cancellation

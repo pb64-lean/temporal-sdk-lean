@@ -1,4 +1,4 @@
-import Temporal.Cancellation
+import Grpc.Cancellation
 import Temporal.Api.Nexusservices.Workerservice.V1.request_response
 import Temporal.Api.Worker.V1.message
 import Std.Sync.Mutex
@@ -30,7 +30,7 @@ deriving BEq, Repr
 private structure Entry where
   id : Nat
   taskToken : ByteArray
-  cancellation : Temporal.Cancellation
+  cancellation : Grpc.Cancellation
 
 private structure State where
   nextId : Nat := 1
@@ -54,7 +54,7 @@ private def tokenRegistered (entries : List Entry) (taskToken : ByteArray) : Boo
   entries.any fun entry => entry.taskToken == taskToken
 
 private def cancellationFor?
-    (entries : List Entry) (taskToken : ByteArray) : Option Temporal.Cancellation :=
+    (entries : List Entry) (taskToken : ByteArray) : Option Grpc.Cancellation :=
   match entries with
   | [] => none
   | entry :: rest =>
@@ -68,7 +68,7 @@ rejected rather than made ambiguous across concurrently running Workers.
 def register
     (registry : Registry)
     (taskToken : ByteArray)
-    (cancellation : Temporal.Cancellation) :
+    (cancellation : Grpc.Cancellation) :
     IO (Except RegistrationError Registration) :=
   registry.state.atomically do
     if taskToken.isEmpty then

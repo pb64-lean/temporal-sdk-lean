@@ -84,7 +84,7 @@ immutable request cannot be substituted or ignored at this proof boundary.
 inductive InitialCall where
   | plain
   | withCancellation
-      (cancellation : Temporal.Cancellation)
+      (cancellation : Grpc.Cancellation)
 
 /-- Whether an eager task has already been transferred out of each OK response. -/
 inductive StartMode where

@@ -134,7 +134,7 @@ private def runWorkflow
         delivered.set true
         pure (.ok (some task))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     pollActivityTask := fun _ _ =>
       fail "a Workflow-only deployment test polled Activities"
@@ -212,7 +212,7 @@ private def runActivity
         delivered.set true
         pure (.ok (some activityTask))
       else
-        Temporal.Cancellation.wait cancellation
+        Grpc.Cancellation.wait cancellation
         pure (.error cancelled)
     completeWorkflowTask := fun _ => pure (.ok {})
     failWorkflowTask := fun _ => pure (.ok ())
@@ -245,7 +245,7 @@ private def runActivity
         | .error error =>
             return .error s!"could not request test heartbeat: {repr error}"
         | .ok () => pure ()
-        Temporal.Cancellation.wait context.cancellation
+        Grpc.Cancellation.wait context.cancellation
       pure (.ok reply)
   }
   let configured := Temporal.Worker.Runtime.Runtime.createForTest service

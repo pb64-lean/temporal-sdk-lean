@@ -18,7 +18,7 @@ private def awaitSignal (signal : IO.Promise (Option Unit)) : IO Unit := do
     | fail "test signal was dropped"
 
 private def pollerService
-    (pollNexusTask : Temporal.Cancellation →
+    (pollNexusTask : Grpc.Cancellation →
       Temporal.WorkerClient.PollNexusRequest →
       IO (Except Temporal.WorkerClient.Error
         (Option Temporal.WorkerClient.PollNexusResponse)))
@@ -40,7 +40,7 @@ private def pollerService
 
 private def testRegisterCancelAndUnregister : IO Unit := do
   let registry ← Registry.create
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let registration ← match ← registry.register (token "task-1") cancellation with
     | .ok registration => pure registration
     | .error error => fail s!"registration failed: {repr error}"
@@ -58,8 +58,8 @@ private def testRegisterCancelAndUnregister : IO Unit := do
 
 private def testRejectsInvalidRegistrations : IO Unit := do
   let registry ← Registry.create
-  let first ← Temporal.Cancellation.create
-  let duplicate ← Temporal.Cancellation.create
+  let first ← Grpc.Cancellation.create
+  let duplicate ← Grpc.Cancellation.create
   match ← registry.register ByteArray.empty first with
   | .error .emptyTaskToken => pure ()
   | .error error => fail s!"empty task token changed error: {repr error}"
@@ -80,8 +80,8 @@ private def testRejectsInvalidRegistrations : IO Unit := do
 
 private def testCanonicalBatchExecutionPreservesOrder : IO Unit := do
   let registry ← Registry.create
-  let first ← Temporal.Cancellation.create
-  let untouched ← Temporal.Cancellation.create
+  let first ← Grpc.Cancellation.create
+  let untouched ← Grpc.Cancellation.create
   let firstRegistration ← match ← registry.register (token "first") first with
     | .ok registration => pure registration
     | .error error => fail s!"batch registration failed: {repr error}"
@@ -110,7 +110,7 @@ private def testCanonicalBatchExecutionPreservesOrder : IO Unit := do
 
 private def testSharedPollerExecutesCanonicalNexusTask : IO Unit := do
   let registry ← Registry.create
-  let activityCancellation ← Temporal.Cancellation.create
+  let activityCancellation ← Grpc.Cancellation.create
   let registration ←
     match ← registry.register (token "activity-token") activityCancellation with
     | .ok registration => pure registration

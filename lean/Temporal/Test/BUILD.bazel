@@ -21,13 +21,6 @@ lean_test(
     strip_module_prefix = "lean",
 )
 
-lean_library(
-    name = "fixtures",
-    testonly = True,
-    srcs = ["Fixtures.lean"],
-    strip_module_prefix = "lean",
-)
-
 lean_test(
     name = "json_test",
     srcs = ["Json.lean"],
@@ -583,61 +576,6 @@ lean_test(
 )
 
 lean_test(
-    name = "endpoint_test",
-    srcs = ["Endpoint.lean"],
-    deps = ["//lean/Temporal/Transport:endpoint"],
-    strip_module_prefix = "lean",
-)
-
-lean_test(
-    name = "channel_lease_test",
-    srcs = ["ChannelLease.lean"],
-    deps = ["//lean/Temporal/Transport:channel_lease"],
-    strip_module_prefix = "lean",
-)
-
-lean_test(
-    name = "channel_owner_test",
-    srcs = ["ChannelOwner.lean"],
-    deps = ["//lean/Temporal/Transport:channel_owner"],
-    strip_module_prefix = "lean",
-)
-
-lean_test(
-    name = "call_test",
-    srcs = ["Call.lean"],
-    deps = ["//lean/Temporal/Transport:call"],
-    strip_module_prefix = "lean",
-)
-
-lean_test(
-    name = "resolver_test",
-    srcs = ["Resolver.lean"],
-    deps = ["//lean/Temporal/Net:resolver"],
-    strip_module_prefix = "lean",
-    target_compatible_with = select({
-        "//:linux": [],
-        "//:macos": [],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
-)
-
-lean_test(
-    name = "trust_anchors_test",
-    srcs = ["TrustAnchors.lean"],
-    deps = [
-        ":fixtures",
-        "//lean/Temporal/Net:trust_anchors",
-    ],
-    strip_module_prefix = "lean",
-    target_compatible_with = select({
-        "//:linux": [],
-        "//:macos": [],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
-)
-
-lean_test(
     name = "identifiers_test",
     srcs = ["Identifiers.lean"],
     deps = ["//lean/Temporal:identifiers"],
@@ -791,21 +729,6 @@ lean_test(
     srcs = ["NexusRuntime.lean"],
     deps = ["//lean/Temporal/Worker:runtime"],
     strip_module_prefix = "lean",
-)
-
-lean_test(
-    name = "channel_test",
-    srcs = ["Channel.lean"],
-    deps = [
-        ":fixtures",
-        "//lean/Temporal/Transport:channel",
-    ],
-    strip_module_prefix = "lean",
-    target_compatible_with = select({
-        "//:linux": [],
-        "//:macos": [],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
 )
 
 lean_test(

@@ -38,7 +38,7 @@ private structure Harness where
 
 private def encodeResponse
     (method : Grpc.MethodName) (h : Harness) :
-    IO (Except Temporal.Transport.CallError ByteArray) := do
+    IO (Except Grpc.CallError ByteArray) := do
   if method == Temporal.Proto.describeNamespaceMethod then
     let pagination ← h.workflowTaskCompletionPagination.get
     let completionLimit ← h.workflowTaskCompletionSizeLimitError.get
@@ -154,7 +154,7 @@ private def Harness.client (h : Harness) : Client :=
         | .error _ => return .error .requestEncoding
       h.requests.modify (·.push bytes)
       if let some signal := cancellation then
-        Temporal.Cancellation.cancel signal
+        Grpc.Cancellation.cancel signal
       match ← encodeResponse method h with
       | .error error => pure (.error error)
       | .ok response =>
@@ -347,7 +347,7 @@ private def testSdkMetadataCapabilityUsesWorkerInvoker : IO Unit := do
 private def testWorkerMethodsAndOwnership : IO Unit := do
   let h ← harness
   let client := Harness.client h
-  let workflowCancellation ← Temporal.Cancellation.create
+  let workflowCancellation ← Grpc.Cancellation.create
   match ← pollWorkflowTask client workflowCancellation workflowPollRequest with
   | .ok (some response) =>
       expect (response.task_token == ByteArray.mk #[1, 2])
@@ -356,7 +356,7 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
   expect (← workflowCancellation.isCancelled)
     "workflow poll did not carry the exact cancellation capability"
 
-  let activityCancellation ← Temporal.Cancellation.create
+  let activityCancellation ← Grpc.Cancellation.create
   match ← pollActivityTask client activityCancellation activityPollRequest with
   | .ok (some response) =>
       expect (response.task_token == ByteArray.mk #[3, 4])
@@ -365,7 +365,7 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
   expect (← activityCancellation.isCancelled)
     "activity poll did not carry the exact cancellation capability"
 
-  let nexusCancellation ← Temporal.Cancellation.create
+  let nexusCancellation ← Grpc.Cancellation.create
   match ← pollNexusTask client nexusCancellation nexusPollRequest with
   | .ok (some response) =>
       expect (response.task_token == ByteArray.mk #[5, 6] &&
@@ -463,7 +463,7 @@ private def testWorkerMethodsAndOwnership : IO Unit := do
         "activity heartbeat lost the cancellation response"
   | .error error => fail s!"activity heartbeat failed: {repr error}"
 
-  let historyCancellation ← Temporal.Cancellation.create
+  let historyCancellation ← Grpc.Cancellation.create
   match ← getHistoryPage client historyCancellation {
       «namespace» := "default"
       execution := some {
@@ -696,7 +696,7 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
   let h ← harness
   let client := Harness.client h
   h.workflowResponse.set {}
-  match ← pollWorkflowTask client (← Temporal.Cancellation.create)
+  match ← pollWorkflowTask client (← Grpc.Cancellation.create)
       workflowPollRequest with
   | .ok none => pure ()
   | _ => fail "empty workflow long poll fabricated a task"
@@ -706,7 +706,7 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
       poller_groups := #[{ id := "group-b", weight := 2.0 }]
     }
   }
-  match ← pollWorkflowTask client (← Temporal.Cancellation.create)
+  match ← pollWorkflowTask client (← Grpc.Cancellation.create)
       workflowPollRequest with
   | .ok (some response) =>
       expect (response.task_token.isEmpty &&
@@ -716,7 +716,7 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
   h.workflowResponse.set {
     poller_scaling_decision := some { poll_request_delta_suggestion := 2 }
   }
-  match ← pollWorkflowTask client (← Temporal.Cancellation.create)
+  match ← pollWorkflowTask client (← Grpc.Cancellation.create)
       workflowPollRequest with
   | .ok (some response) =>
       expect (response.task_token.isEmpty &&
@@ -725,7 +725,7 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
         "workflow poll discarded its scaling-only response"
   | _ => fail "workflow poll discarded a scaling-only response"
   h.workflowResponse.set { task_token := ByteArray.mk #[1] }
-  match ← pollWorkflowTask client (← Temporal.Cancellation.create)
+  match ← pollWorkflowTask client (← Grpc.Cancellation.create)
       workflowPollRequest with
   | .ok (some response) =>
       expect (response.task_token == ByteArray.mk #[1])
@@ -735,7 +735,7 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
   | _ => fail "token-bearing workflow response was discarded"
 
   h.activityResponse.set {}
-  match ← pollActivityTask client (← Temporal.Cancellation.create)
+  match ← pollActivityTask client (← Grpc.Cancellation.create)
       activityPollRequest with
   | .ok none => pure ()
   | _ => fail "empty activity long poll fabricated a task"
@@ -745,7 +745,7 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
       poller_groups := #[{ id := "group-c", weight := 3.0 }]
     }
   }
-  match ← pollActivityTask client (← Temporal.Cancellation.create)
+  match ← pollActivityTask client (← Grpc.Cancellation.create)
       activityPollRequest with
   | .ok (some response) =>
       expect (response.task_token.isEmpty &&
@@ -755,7 +755,7 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
   h.activityResponse.set {
     poller_scaling_decision := some { poll_request_delta_suggestion := -1 }
   }
-  match ← pollActivityTask client (← Temporal.Cancellation.create)
+  match ← pollActivityTask client (← Grpc.Cancellation.create)
       activityPollRequest with
   | .ok (some response) =>
       expect (response.task_token.isEmpty &&
@@ -764,7 +764,7 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
         "activity poll discarded its scaling-only response"
   | _ => fail "activity poll discarded a scaling-only response"
   h.activityResponse.set { task_token := ByteArray.mk #[2] }
-  match ← pollActivityTask client (← Temporal.Cancellation.create)
+  match ← pollActivityTask client (← Grpc.Cancellation.create)
       activityPollRequest with
   | .ok (some response) =>
       expect (response.task_token == ByteArray.mk #[2])
@@ -776,7 +776,7 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
   h.nexusResponse.set {
     poller_scaling_decision := some { poll_request_delta_suggestion := 2 }
   }
-  match ← pollNexusTask client (← Temporal.Cancellation.create)
+  match ← pollNexusTask client (← Grpc.Cancellation.create)
       nexusPollRequest with
   | .ok (some response) =>
       expect (response.task_token.isEmpty &&
@@ -787,7 +787,7 @@ private def testEmptyPollsAndTokenBearingResponses : IO Unit := do
 
 private def testRecordWorkerHeartbeatUsesCanonicalRpc : IO Unit := do
   let h ← harness
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← recordWorkerHeartbeat (Harness.client h) cancellation {
       «namespace» := "default"
       identity := "worker-1"
@@ -870,7 +870,7 @@ private def testProtocolFieldNumbersAndPeerStatus : IO Unit := do
   let peer := Client.ofTrustedInvoker {
     invoke := fun _ _ _ _ _ _ => pure (.error (.rpc status))
   }
-  match ← pollWorkflowTask peer (← Temporal.Cancellation.create)
+  match ← pollWorkflowTask peer (← Grpc.Cancellation.create)
       workflowPollRequest with
   | .error error =>
       expectEq error.peerStatus? (some status)

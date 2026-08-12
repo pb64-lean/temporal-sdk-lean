@@ -62,10 +62,10 @@ private def expectValid
   pure snapshot
 
 private partial def waitForCancellationWaiter
-    (cancellation : Temporal.Cancellation)
+    (cancellation : Grpc.Cancellation)
     (remaining : Nat := 1000) : IO Unit := do
   let registered ←
-    Temporal.Cancellation.TestSupport.registeredWaiters cancellation
+    Grpc.Cancellation.TestSupport.registeredWaiters cancellation
   if 0 < registered then
     pure ()
   else if remaining == 0 then
@@ -228,7 +228,7 @@ private def testSameRunWaitsAndReacquires : IO Unit := do
 
 private def testCancelledAcquisitionNeverReserves : IO Unit := do
   let cache ← create 1
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   shutdown.cancel
   match ← cache.beginOwnedWithCancellation shutdown runA with
   | .ok .closed => pure ()
@@ -253,7 +253,7 @@ private def testOwnedWaiterWakesForShutdownWithoutOwnership : IO Unit := do
   let cache ← create 1
   commitVacant cache runA "session-a"
   let owner ← acquireOwned cache runA
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let waiter ← IO.asTask
     (cache.beginOwnedWithCancellation shutdown runA)
     Task.Priority.dedicated
@@ -267,7 +267,7 @@ private def testOwnedWaiterWakesForShutdownWithoutOwnership : IO Unit := do
   | .ok (.error error) =>
       fail s!"shutdown-aware owned waiter failed: {repr error}"
   | .error _ => fail "shutdown-aware owned waiter task raised"
-  expect ((← Temporal.Cancellation.TestSupport.registeredWaiters shutdown) == 0)
+  expect ((← Grpc.Cancellation.TestSupport.registeredWaiters shutdown) == 0)
     "settled owned waiter remained registered on shutdown"
   let during ← expectValid cache "owned waiter shutdown"
   expect (during.available.isEmpty && during.busy == #[runA] &&
@@ -285,7 +285,7 @@ private def testActiveOwnedWaiterStillReacquires : IO Unit := do
   let cache ← create 1
   commitVacant cache runA "session-a"
   let owner ← acquireOwned cache runA
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let waiter ← IO.asTask
     (cache.beginOwnedWithCancellation shutdown runA)
     Task.Priority.dedicated
@@ -304,7 +304,7 @@ private def testActiveOwnedWaiterStillReacquires : IO Unit := do
     "active cancellation-aware waiter lost the prior session"
   expect (!(← shutdown.isCancelled))
     "cache acquisition consumed its caller's active shutdown signal"
-  expect ((← Temporal.Cancellation.TestSupport.registeredWaiters shutdown) == 0)
+  expect ((← Grpc.Cancellation.TestSupport.registeredWaiters shutdown) == 0)
     "reacquired waiter remained registered on shutdown"
   match ← acquired.lease.commitOwned "session-a-2" with
   | .ok evicted =>
@@ -319,7 +319,7 @@ private def testExistingWaiterShutdownBeatsLeaseWake : IO Unit := do
     | .ok (.acquired acquisition) => pure acquisition
     | .ok _ => fail "existing owner did not acquire the cached session"
     | .error error => fail s!"existing owner acquisition failed: {repr error}"
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let waiter ← IO.asTask
     (cache.beginExistingWithCancellation shutdown runA)
     Task.Priority.dedicated
@@ -336,7 +336,7 @@ private def testExistingWaiterShutdownBeatsLeaseWake : IO Unit := do
   | .ok (.error error) =>
       fail s!"shutdown-aware existing waiter failed: {repr error}"
   | .error _ => fail "shutdown-aware existing waiter task raised"
-  expect ((← Temporal.Cancellation.TestSupport.registeredWaiters shutdown) == 0)
+  expect ((← Grpc.Cancellation.TestSupport.registeredWaiters shutdown) == 0)
     "settled existing waiter remained registered on shutdown"
   let restored ← expectValid cache "existing waiter shutdown"
   expect (restored.available == #[runA] && restored.busy.isEmpty)

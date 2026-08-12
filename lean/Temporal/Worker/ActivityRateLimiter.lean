@@ -1,4 +1,4 @@
-import Temporal.Cancellation
+import Grpc.Cancellation
 import Std.Sync.Mutex
 
 /-!
@@ -60,7 +60,7 @@ def Limiter.waitUntil (limiter : Limiter) (cancelled : IO Bool) : IO Bool := do
 
 /-- Reserve the next start instant and wait for it, or stop on cancellation. -/
 def Limiter.wait
-    (limiter : Limiter) (cancellation : Temporal.Cancellation) : IO Bool := do
+    (limiter : Limiter) (cancellation : Grpc.Cancellation) : IO Bool := do
   limiter.waitUntil cancellation.isCancelled
 
 end Temporal.Worker.ActivityRateLimiter

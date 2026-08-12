@@ -27,7 +27,7 @@ private structure Captured where
   tokenCompletions : Array Temporal.WorkflowClient.CompleteActivityRequest := #[]
   tokenFailures : Array Temporal.WorkflowClient.FailActivityRequest := #[]
   tokenCancellations : Array Temporal.WorkflowClient.CancelActivityRequest := #[]
-  cancellationCapabilities : Array Temporal.Cancellation := #[]
+  cancellationCapabilities : Array Grpc.Cancellation := #[]
 
 private def baseService : Temporal.WorkflowClient.Service := {
   start := fun _ => pure (.error .invalidStartResponse)
@@ -105,7 +105,7 @@ private def testTypedHandle : IO Unit := do
       "workflow-1" "run-1" "activity-1" with
     | .ok handle => pure handle
     | .error error => fail s!"could not create Activity handle: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let converter := Temporal.PayloadCodec.DataConverter.ofCodec stringCodec
   let heartbeat ← match ← handle.heartbeat cancellation converter "progress" with
     | .ok status => pure status
@@ -153,7 +153,7 @@ private def testTypedHandle : IO Unit := do
       request.resource_id) "cancellation lost exact Activity routing"
   expect (requests.cancellationCapabilities.size == 4)
     "handle did not propagate caller cancellation"
-  Temporal.Cancellation.cancel cancellation
+  Grpc.Cancellation.cancel cancellation
   for observed in requests.cancellationCapabilities do
     expect (← observed.isCancelled)
       "handle substituted the caller's cancellation capability"
@@ -188,7 +188,7 @@ private def testTaskTokenHandle : IO Unit := do
   let handle ← match client.asyncActivityHandleForTaskToken token "workflow-1" with
     | .ok handle => pure handle
     | .error error => fail s!"could not create token Activity handle: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let converter := Temporal.PayloadCodec.DataConverter.ofCodec stringCodec
   let status ← match ← handle.heartbeat cancellation converter "progress" with
     | .ok status => pure status
@@ -237,7 +237,7 @@ private def testTaskTokenHandle : IO Unit := do
     "Client-side completion fabricated Worker deployment ownership"
   expect (requests.cancellationCapabilities.size == 4)
     "task-token handle lost caller cancellation"
-  Temporal.Cancellation.cancel cancellation
+  Grpc.Cancellation.cancel cancellation
   for observed in requests.cancellationCapabilities do
     expect (← observed.isCancelled)
       "task-token handle substituted caller cancellation"
@@ -282,7 +282,7 @@ private def testLowLevelRouting : IO Unit := do
       | .error _ => pure (.error .responseDecoding)
       | .ok bytes => pure <| decode bytes |>.mapError fun _ => .responseDecoding
   }
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let common : Temporal.WorkflowClient.HeartbeatActivityByIdRequest := {
     «namespace» := "default"
     workflow_id := "workflow-1"
@@ -424,7 +424,7 @@ private def testValidationAndErrors : IO Unit := do
     } identity "client" with
     | .ok handle => pure handle
     | .error error => fail s!"rejecting handle failed: {repr error}"
-  let cancellation ← Temporal.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   match ← rejecting.heartbeatRaw cancellation with
   | .error (.client .invalidHistoryResponse) => pure ()
   | .error error => fail s!"client error changed: {repr error}"

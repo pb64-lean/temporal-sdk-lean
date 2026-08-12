@@ -35,7 +35,7 @@ private def targetDetail (value : ByteArray) : AnyDetail := {
 
 private def rpcError
     (outerCode : Grpc.Code) (details : Option ByteArray) :
-    Temporal.Transport.CallError :=
+    Grpc.CallError :=
   .rpc (Grpc.Status.error outerCode "peer failure") details
 
 private def classified

@@ -109,8 +109,8 @@ private def testActivityRejection : IO Unit := do
   }
   let handlers := intercept (baseHandlers workflowCalls activityCalls)
     #[rejectActivity]
-  let shutdown ← Temporal.Cancellation.create
-  let cancellation ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
+  let cancellation ← Grpc.Cancellation.create
   let context : ActivityContext := {
     task := {}
     shutdown
@@ -131,7 +131,7 @@ private def testContextAwareRetainedCoverage : IO Unit := do
   let handlers := intercept (baseHandlers workflowCalls activityCalls) #[
     recording "trace" events,
   ]
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let context : WorkflowTaskContext := { task := {}, shutdown }
   let some start := handlers.startRetainedWithContext?
     | fail "interception removed shutdown-aware retained start"
@@ -174,7 +174,7 @@ private def testLocalActivityCoverage : IO Unit := do
     recording "outer" events,
     recording "inner" events,
   ]
-  let shutdown ← Temporal.Cancellation.create
+  let shutdown ← Grpc.Cancellation.create
   let request : Temporal.Worker.LocalActivity.Request := {
     seq := 1
     activity_id := "intercepted-local"
