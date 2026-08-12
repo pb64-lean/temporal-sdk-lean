@@ -7,4 +7,14 @@ common --lockfile_mode=error
 build --macos_minimum_os=13.0
 build --host_macos_minimum_os=13.0
 
+# Build against sibling checkouts of the gRPC runtime instead of the pinned
+# release archives: bazel test //... --config=local-deps
+#
+# grpc_lean_protobuf keeps its archive override even here: this repository
+# patches that module's codegen plugin (see MODULE.bazel), and Bazel path
+# overrides cannot apply patches, so a sibling-path override of the plugin
+# module would generate uncompilable bindings for the Temporal API schemas.
+build:local-deps --override_module=rules_lean_grpc=../grpc-lean
+build:local-deps --override_module=grpc_lean_protobuf_binary=../grpc-lean/third_party/Lean-zh/binary
+
 test --test_output=errors
