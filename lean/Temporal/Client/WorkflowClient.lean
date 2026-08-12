@@ -3739,6 +3739,19 @@ structure Service where
       ReverseHistoryRequest → IO (Except Error ReverseHistoryPage) :=
       fun _ _ => pure (.error (.transport .channelClosed))
 
+/--
+Namespace-pinned owner for one exact WorkflowService action. Production
+implementations retain one transport generation, verify the namespace's
+immutable server identity, and only then expose that generation's service to
+the action. The higher-rank callback prevents the service capability from
+escaping its generation.
+-/
+structure ServiceScope where
+  temporalNamespace : String
+  run : {Result : Type} →
+    (Service → IO (Except Error Result)) →
+      IO (Except Error Result)
+
 def Client.service (client : Client) : Service := {
   start := WorkflowClient.start client
   startWithCancellation := WorkflowClient.startWithCancellation client

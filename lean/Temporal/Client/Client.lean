@@ -270,6 +270,14 @@ inductive Error where
   | workerConfig (error : ClientError)
   | clusterMetadata (error : ClientError)
   | exactStart (error : ClientError)
+  | preparedStartExternalStorageUnsupported
+  | preparedStartEncoding
+  | preparedStartMalformed
+  | preparedStartTooLarge (maximumBytes actualBytes : Nat)
+  | preparedStartNoncanonical
+  | preparedStartNamespaceMismatch
+  | preparedStartWorkflowTypeMismatch
+  | preparedStartInputMissing
   | workflowStartReconciliationInProgress
   | workflowStartReconciliationComplete
   | signalWithStart (error : ClientError)
@@ -1057,6 +1065,47 @@ inductive StartResult (Result : Type) where
   /-- Opaque replay custody for the exact validated Start. -/
   | uncertain (evidence : WorkflowStartUncertainty Result)
 
+/--
+An immutable, typed, network-free Workflow Start prepared for persistence.
+The raw request and converters remain private so callers can persist or replay
+the exact canonical bytes but cannot record-update the ownership evidence.
+-/
+structure PreparedWorkflowStart (Input Result : Type) where
+  private mk ::
+  private request : StartRequest
+  private originalInput : Input
+  private workflow : WorkflowDefinition Input Result
+
+namespace PreparedWorkflowStart
+
+def input (prepared : PreparedWorkflowStart Input Result) : Input :=
+  prepared.originalInput
+
+def workflowId (prepared : PreparedWorkflowStart Input Result) : String :=
+  prepared.request.workflow_id
+
+def requestId (prepared : PreparedWorkflowStart Input Result) : String :=
+  prepared.request.request_id
+
+/-- Deterministic protobuf bytes suitable for durable custody. -/
+def encode (prepared : PreparedWorkflowStart Input Result) : Except Error ByteArray :=
+  _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encodeWithOptions
+      Protobuf.Encoding.EncodeOptions.withDeterministic prepared.request
+    |>.mapError fun _ => .preparedStartEncoding
+
+end PreparedWorkflowStart
+
+/-- Initial submission of a prepared request either confirms a handle or leaves
+the caller's prepared value as the exact replay capability. -/
+inductive PreparedStartResult (Result : Type) where
+  | confirmed (handle : Temporal.WorkflowHandle.Handle Result)
+  | uncertain
+
+/-- One durable replay observation for a prepared request. -/
+inductive PreparedReplayResult (Result : Type) where
+  | confirmed (handle : Temporal.WorkflowHandle.Handle Result)
+  | notRecoverableNow
+
 abbrev EagerWorkflowTask :=
   _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse
 
@@ -1344,6 +1393,7 @@ structure Client where
   private mk ::
   config : Config
   private service : Service
+  private pinnedNamespaceIdentity : Option String
   private startOwner :
     StartRequest →
       IO (Except ClientError Temporal.ExactStart.StartOwnership)
@@ -1356,7 +1406,7 @@ structure Client where
 
 private def trustedScope
     (service : Service) (temporalNamespace : String) :
-    Temporal.ExactStart.Scope := {
+    Temporal.WorkflowClient.ServiceScope := {
   temporalNamespace
   run := fun action => action service
 }
@@ -1365,7 +1415,7 @@ private def productionScope
     (client : WireClient)
     (temporalNamespace expectedNamespaceIdentity : String)
     (interceptors : Array Temporal.ClientInterceptor.Interceptor) :
-    Temporal.ExactStart.Scope := {
+    Temporal.WorkflowClient.ServiceScope := {
   temporalNamespace
   run := fun action => do
     match ← client.withServiceGeneration fun rawService => do
@@ -1381,6 +1431,56 @@ private def productionScope
     | .ok result => pure result
     | .error error => pure (.error (.transport error))
 }
+
+private def runScopedUpdate
+    (scope : Temporal.WorkflowClient.ServiceScope)
+    (action : Service →
+      IO (Except Temporal.WorkflowClient.UpdateError Result)) :
+    IO (Except Temporal.WorkflowClient.UpdateError Result) := do
+  match ← scope.run fun service => do pure (.ok (← action service)) with
+  | .error error => pure (.error (.client error))
+  | .ok result => pure result
+
+/--
+Project the handle-facing WorkflowService surface through the namespace-pinned
+scope. Update calls retain their richer error channels by carrying the inner
+result through the ordinary Client-error scope.
+-/
+private def scopedHandleService
+    (scope : Temporal.WorkflowClient.ServiceScope)
+    (fallback : Service) : Service :=
+  {
+    fallback with
+    signal := fun request => scope.run fun service => service.signal request
+    query := fun cancellation request =>
+      scope.run fun service => service.query cancellation request
+    requestCancel := fun request =>
+      scope.run fun service => service.requestCancel request
+    terminate := fun request => scope.run fun service => service.terminate request
+    reset := fun request => scope.run fun service => service.reset request
+    delete := fun request => scope.run fun service => service.delete request
+    pause := fun request => scope.run fun service => service.pause request
+    unpause := fun request => scope.run fun service => service.unpause request
+    updateOptions := fun request =>
+      scope.run fun service => service.updateOptions request
+    pollWorkflowExecutionTimeSkipping := fun cancellation request =>
+      scope.run fun service =>
+        service.pollWorkflowExecutionTimeSkipping cancellation request
+    describeDetailed := fun request =>
+      scope.run fun service => service.describeDetailed request
+    getHistoryPage := fun cancellation request =>
+      scope.run fun service => service.getHistoryPage cancellation request
+    getReverseHistoryPage := fun cancellation request =>
+      scope.run fun service => service.getReverseHistoryPage cancellation request
+    getClosePage := fun cancellation request =>
+      scope.run fun service => service.getClosePage cancellation request
+    updateWorkflowExecution := fun cancellation request =>
+      runScopedUpdate scope fun service =>
+        service.updateWorkflowExecution cancellation request
+    pollWorkflowExecutionUpdate := fun cancellation request =>
+      runScopedUpdate scope fun service =>
+        service.pollWorkflowExecutionUpdate cancellation request
+  }
 
 namespace Client
 
@@ -1461,11 +1561,12 @@ def ofService
   config.validate
   let service := Temporal.ClientInterceptor.intercept service interceptors
   let scope := trustedScope service config.temporalNamespace
-  pure (.mk config service
+  let scopedService := scopedHandleService scope service
+  pure (.mk config scopedService none
     (fun request => Temporal.ExactStart.startWithOwnership
       scope startEffects .plain request)
     (fun mode decorate request =>
-      let decorated : Temporal.ExactStart.Scope := {
+      let decorated : Temporal.WorkflowClient.ServiceScope := {
         temporalNamespace := scope.temporalNamespace
         run := fun action => scope.run fun scopedService =>
           action (decorate scopedService)
@@ -1501,12 +1602,13 @@ def createWithNamespaceProbe
   let finish (wire : WireClient) : Client :=
     let scope := productionScope wire config.temporalNamespace
       namespaceIdentity interceptors
-    let service := Temporal.ClientInterceptor.intercept wire.service interceptors
-    .mk config service
+    let rawService := Temporal.ClientInterceptor.intercept wire.service interceptors
+    let service := scopedHandleService scope rawService
+    .mk config service (some namespaceIdentity)
       (fun request => Temporal.ExactStart.startWithOwnership
         scope startEffects .plain request)
       (fun mode decorate request =>
-        let decorated : Temporal.ExactStart.Scope := {
+        let decorated : Temporal.WorkflowClient.ServiceScope := {
           temporalNamespace := scope.temporalNamespace
           run := fun action => scope.run fun scopedService =>
             action (decorate scopedService)
@@ -2843,6 +2945,147 @@ end WorkflowRuleHandle
 
 namespace Client
 
+/-- Immutable namespace ID retained by a production-probed Client. Trusted
+fake-service Clients deliberately return `none`. -/
+def namespaceIdentity? (client : Client) : Option String :=
+  client.pinnedNamespaceIdentity
+
+/--
+Prepare one typed ordinary Workflow Start without issuing an RPC. Defaults,
+request identity, and input conversion are frozen exactly once in the retained
+request.
+-/
+def prepareWorkflowStart
+    (client : Client)
+    (workflow : WorkflowDefinition Input Result)
+    (input : Input)
+    (options : WorkflowOptions) :
+    IO (Except Error (PreparedWorkflowStart Input Result)) := do
+  if client.config.externalStorage.isSome then
+    return .error .preparedStartExternalStorageUnsupported
+  let taskQueue ← match client.validateStart workflow options with
+    | .ok value => pure value
+    | .error error => return .error error
+  let requestId ← match ← client.nextRequestId with
+    | .ok value => pure value
+    | .error error => return .error error
+  let request ← match
+      client.startRequest workflow options taskQueue requestId input with
+    | .ok request => pure request
+    | .error error => return .error error
+  let validationScope := trustedScope client.service client.config.temporalNamespace
+  match Temporal.ExactStart.validateOrdinaryRequest validationScope request with
+  | .error error => pure (.error (.exactStart error))
+  | .ok () => pure (.ok (.mk request input workflow))
+
+private def restoredRequestShape
+    (client : Client)
+    (workflow : WorkflowDefinition Input Result)
+    (request : StartRequest) : Except Error Unit := do
+  unless request.«namespace» == client.config.temporalNamespace do
+    throw .preparedStartNamespaceMismatch
+  unless request.workflow_type.any (·.name == workflow.name) do
+    throw .preparedStartWorkflowTypeMismatch
+  unless Temporal.Identifiers.isSafeNonBlank request.identity do
+    throw (.exactStart .invalidStartResponse)
+  let some queue := request.task_queue
+    | throw (.exactStart .invalidStartResponse)
+  unless Temporal.Identifiers.isSafeNonBlank queue.name &&
+      queue.kind == Temporal.Proto.taskQueueKindNormal &&
+      queue.normal_name.isEmpty do
+    throw (.exactStart .invalidStartResponse)
+  unless request.workflow_execution_timeout.isSome &&
+      request.workflow_run_timeout.isSome &&
+      request.workflow_task_timeout.isSome &&
+      request.header.isSome &&
+      (request.cron_schedule.isEmpty == request.workflow_start_delay.isSome) do
+    throw (.exactStart .invalidStartResponse)
+  let validationScope := trustedScope client.service client.config.temporalNamespace
+  Temporal.ExactStart.validateOrdinaryRequest validationScope request
+    |>.mapError Error.exactStart
+
+/--
+Restore one canonical prepared Start from bounded durable bytes. Decoding is
+followed by deterministic re-encoding, request-shape validation, and typed
+input decoding before a replay capability is returned.
+-/
+def restoreWorkflowStart
+    (client : Client)
+    (workflow : WorkflowDefinition Input Result)
+    (encoded : ByteArray)
+    (maximumBytes : Nat) :
+    Except Error (PreparedWorkflowStart Input Result) := do
+  if encoded.size > maximumBytes then
+    throw (.preparedStartTooLarge maximumBytes encoded.size)
+  if client.config.externalStorage.isSome then
+    throw .preparedStartExternalStorageUnsupported
+  Config.validateField .workflowType workflow.name
+  let request ←
+    _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode
+        encoded
+      |>.mapError fun _ => Error.preparedStartMalformed
+  let canonical ←
+    _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encodeWithOptions
+        Protobuf.Encoding.EncodeOptions.withDeterministic request
+      |>.mapError fun _ => Error.preparedStartEncoding
+  unless canonical == encoded do
+    throw .preparedStartNoncanonical
+  restoredRequestShape client workflow request
+  let some payloads := request.input
+    | throw .preparedStartInputMissing
+  let input ← workflow.inputConverter.decode payloads
+    |>.mapError Error.payloadCodec
+  pure (.mk request input workflow)
+
+private def handleFromPreparedChain
+    (client : Client)
+    (prepared : PreparedWorkflowStart Input Result)
+    (chain : Temporal.ExactStart.WorkflowChain) :
+    Except Error (Temporal.WorkflowHandle.Handle Result) := do
+  let identity ← Temporal.WorkflowHandle.Identity.ofExecution
+    client.config.temporalNamespace chain.current
+    |>.mapError Error.handle
+  Temporal.WorkflowHandle.Handle.ofServiceForChainWithConverter
+      client.service identity chain.firstRunId
+      prepared.workflow.resultConverter client.config.identity
+    |>.mapError Error.handle
+
+/-- Submit the exact request retained by a prepared Start. -/
+def startPreparedWorkflow
+    (client : Client)
+    (prepared : PreparedWorkflowStart Input Result) :
+    IO (Except Error (PreparedStartResult Result)) := do
+  if client.config.externalStorage.isSome then
+    return .error .preparedStartExternalStorageUnsupported
+  match restoredRequestShape client prepared.workflow prepared.request with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match ← client.startOwner prepared.request with
+  | .error error => pure (.error (.exactStart error))
+  | .ok (.uncertain _) => pure (.ok .uncertain)
+  | .ok (.confirmed chain) =>
+      match handleFromPreparedChain client prepared chain with
+      | .ok handle => pure (.ok (.confirmed handle))
+      | .error error => pure (.error error)
+
+/-- Replay and reconcile the exact request retained by a prepared Start. -/
+def replayPreparedWorkflowStart
+    (client : Client)
+    (prepared : PreparedWorkflowStart Input Result) :
+    IO (Except Error (PreparedReplayResult Result)) := do
+  if client.config.externalStorage.isSome then
+    return .error .preparedStartExternalStorageUnsupported
+  match restoredRequestShape client prepared.workflow prepared.request with
+  | .error error => return .error error
+  | .ok () => pure ()
+  match ← client.replayStart prepared.request with
+  | .absent => pure (.ok .notRecoverableNow)
+  | .unresolved error => pure (.error (.exactStart error))
+  | .confirmed chain =>
+      match handleFromPreparedChain client prepared chain with
+      | .ok handle => pure (.ok (.confirmed handle))
+      | .error error => pure (.error error)
+
 /--
 Start one typed Workflow through the exact-start ownership proof.  An
 ambiguous Start is a successful custody transfer containing the immutable
@@ -2860,7 +3103,8 @@ def startWorkflow
   let requestId ← match ← client.nextRequestId with
     | .ok value => pure value
     | .error error => return .error error
-  let request ← match client.startRequest workflow options taskQueue requestId input with
+  let request ← match
+      client.startRequest workflow options taskQueue requestId input with
     | .ok request => pure request
     | .error error => return .error error
   match ← client.startOwner request with
@@ -3220,6 +3464,32 @@ def getWorkflowHandleWithConverter
     | .error error => throw (.handle error)
   pure <| Temporal.WorkflowHandle.Handle.ofServiceWithConverter
     client.service identity resultConverter client.config.identity
+
+/--
+Recover a typed current-chain handle from already-persisted exact run and
+first-run evidence. No RPC is issued; every later handle RPC uses this Client's
+namespace-pinned service scope.
+-/
+def getWorkflowHandleForChainWithConverter
+    (client : Client)
+    (workflowId currentRunId firstRunId : String)
+    (resultConverter : Temporal.PayloadCodec.DataConverter Result) :
+    Except Error (Temporal.WorkflowHandle.Handle Result) := do
+  let identity ← Temporal.WorkflowHandle.Identity.create
+      client.config.temporalNamespace workflowId currentRunId
+    |>.mapError Error.handle
+  Temporal.WorkflowHandle.Handle.ofServiceForChainWithConverter
+      client.service identity firstRunId resultConverter client.config.identity
+    |>.mapError Error.handle
+
+/-- Recover a chain handle using the result converter of a typed definition. -/
+def getWorkflowHandleForChain
+    (client : Client)
+    (workflowId currentRunId firstRunId : String)
+    (workflow : WorkflowDefinition Input Result) :
+    Except Error (Temporal.WorkflowHandle.Handle Result) :=
+  client.getWorkflowHandleForChainWithConverter workflowId currentRunId
+    firstRunId workflow.resultConverter
 
 private def currentWorkflowDescription
     (client : Client) (workflowId : String) :

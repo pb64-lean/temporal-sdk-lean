@@ -73,9 +73,10 @@ structure Driver where
   /-- Stable implementation type published through Worker visibility. -/
   type : String
   /--
-  Store one exact batch. Until prepared-wire Start custody is implemented,
-  exact-Start reconciliation can submit the same logical payload more than
-  once; implementations must make such duplicate stores harmless.
+  Store one exact batch. Ordinary exact-Start reconciliation can submit the
+  same logical payload more than once, so implementations must make such
+  duplicate stores harmless. Durable prepared Starts reject external storage
+  because their canonical request bytes cannot change between attempts.
   -/
   store : StoreContext → Array Payload → IO (Except String (Array Claim))
   retrieve : Array Claim → IO (Except String (Array Payload))

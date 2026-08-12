@@ -2019,6 +2019,193 @@ private def testUncertainStartPropagation : IO Unit := do
   expect ((← ids.calls.get) == 1 && (← sleeps.get) == 2)
     "exact Start ambiguity regenerated the request ID or changed retry delays"
 
+private def testPreparedWorkflowStart : IO Unit := do
+  let preparingHarness ← harness []
+  let preparingIds ← generator ["prepared-request"]
+  let preparingClient ← makeClient preparingHarness preparingIds
+    (effects (← IO.mkRef 0) 1)
+  let original : LaunchInput := { name := "durable", count := 42 }
+  let prepared ← match ← preparingClient.prepareWorkflowStart workflow original {
+      workflowId := "workflow-prepared"
+    } with
+    | .ok prepared => pure prepared
+    | .error error => fail s!"prepared Start construction failed: {repr error}"
+  expect ((← preparingIds.calls.get) == 1 &&
+      (← preparingHarness.captured.get).starts.isEmpty)
+    "preparing a Start issued an RPC or allocated the request ID more than once"
+  expect (prepared.input == original &&
+      prepared.workflowId == "workflow-prepared" &&
+      prepared.requestId == "prepared-request")
+    "prepared Start lost its typed input or durable identity"
+  let encoded ← match prepared.encode with
+    | .ok encoded => pure encoded
+    | .error error => fail s!"prepared Start encoding failed: {repr error}"
+  match prepared.encode with
+  | .ok encodedAgain =>
+      expect (encodedAgain == encoded)
+        "prepared Start encoding was not deterministic"
+  | .error error => fail s!"second prepared Start encoding failed: {repr error}"
+
+  let recoveringHarness ← harness [
+    started "run-prepared" "workflow-prepared" "run-prepared"
+  ]
+  let recoveringIds ← generator []
+  let recoveringClient ← match Client.ofService recoveringHarness.service
+      { config with
+        defaultTaskQueue := "recovery-private-queue"
+        identity := "recovery-client@test"
+      } recoveringIds.generator with
+    | .ok client => pure client
+    | .error error => fail s!"recovery Client construction failed: {repr error}"
+  let restored ← match recoveringClient.restoreWorkflowStart workflow encoded
+      encoded.size with
+    | .ok restored => pure restored
+    | .error error => fail s!"prepared Start restoration failed: {repr error}"
+  expect (restored.input == original)
+    "prepared Start restoration changed its typed input"
+  let handle ← match ← recoveringClient.startPreparedWorkflow restored with
+    | .ok (.confirmed handle) => pure handle
+    | .ok .uncertain => fail "successful prepared Start became uncertain"
+    | .error error => fail s!"prepared Start submission failed: {repr error}"
+  expect (handle.identity.runId == "run-prepared" &&
+      handle.firstRunId == some "run-prepared")
+    "prepared Start confirmation lost its exact chain evidence"
+  let captured ← recoveringHarness.captured.get
+  let some submitted := captured.starts[0]?
+    | fail "prepared Start did not reach the service"
+  expect (submitted.identity == "lean-client@test" &&
+      submitted.task_queue.any (·.name == "payments-default") &&
+      (← encodeStart submitted) == encoded)
+    "restoration rebuilt the request with the recovery Client defaults"
+  expect ((← recoveringIds.calls.get) == 0)
+    "restoration or submission allocated a new request ID"
+  match recoveringClient.restoreWorkflowStart workflow encoded (encoded.size - 1) with
+  | .error (.preparedStartTooLarge _ _) => pure ()
+  | .error error => fail s!"oversized restore returned {repr error}"
+  | .ok _ => fail "oversized prepared Start was restored"
+  let decoded ← match
+      _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode
+        encoded with
+    | .ok request => pure request
+    | .error _ => fail "canonical prepared bytes did not decode"
+  let encodeMutated : StartRequest → IO ByteArray := fun request => do
+    match
+        _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encodeWithOptions
+          Protobuf.Encoding.EncodeOptions.withDeterministic request with
+    | .ok bytes => pure bytes
+    | .error _ => fail "mutated prepared request did not encode"
+  let wrongNamespace ← encodeMutated { decoded with «namespace» := "other" }
+  match recoveringClient.restoreWorkflowStart workflow wrongNamespace
+      wrongNamespace.size with
+  | .error .preparedStartNamespaceMismatch => pure ()
+  | .error error => fail s!"namespace mismatch returned {repr error}"
+  | .ok _ => fail "prepared Start crossed namespaces"
+  let eager ← encodeMutated { decoded with request_eager_execution := true }
+  match recoveringClient.restoreWorkflowStart workflow eager eager.size with
+  | .error (.exactStart .invalidStartResponse) => pure ()
+  | .error error => fail s!"eager prepared restore returned {repr error}"
+  | .ok _ => fail "ordinary prepared Start accepted eager execution"
+  match recoveringClient.restoreWorkflowStart
+      { workflow with name := "DifferentWorkflow" } encoded encoded.size with
+  | .error .preparedStartWorkflowTypeMismatch => pure ()
+  | .error error => fail s!"workflow-type mismatch returned {repr error}"
+  | .ok _ => fail "prepared Start was restored under another Workflow type"
+  let storage ← match Temporal.ExternalStorage.Config.create #[] with
+    | .ok storage => pure storage
+    | .error error => fail s!"empty external storage failed: {repr error}"
+  let storageIds ← generator ["must-not-be-allocated"]
+  let storageClient ← match Client.ofService preparingHarness.service
+      { config with externalStorage := some storage } storageIds.generator with
+    | .ok client => pure client
+    | .error error => fail s!"external-storage Client failed: {repr error}"
+  match ← storageClient.prepareWorkflowStart workflow original {
+      workflowId := "workflow-storage"
+    } with
+  | .error .preparedStartExternalStorageUnsupported => pure ()
+  | .error error => fail s!"prepared external storage returned {repr error}"
+  | .ok _ => fail "prepared Start accepted per-attempt external storage"
+  expect ((← storageIds.calls.get) == 0)
+    "unsupported prepared external storage allocated a request ID"
+
+private def testPreparedWorkflowReplay : IO Unit := do
+  let h ← harness [
+    .error unavailable,
+    started "run-prepared-replay" "workflow-prepared-replay"
+      "run-prepared-replay"
+  ]
+  let ids ← generator ["prepared-replay-request"]
+  let client ← makeClient h ids (effects (← IO.mkRef 0) 1)
+  let prepared ← match ← client.prepareWorkflowStart workflow
+      { name := "replay", count := 3 }
+      { workflowId := "workflow-prepared-replay" } with
+    | .ok prepared => pure prepared
+    | .error error => fail s!"prepared replay construction failed: {repr error}"
+  match ← client.startPreparedWorkflow prepared with
+  | .ok .uncertain => pure ()
+  | .ok (.confirmed _) => fail "ambiguous prepared Start fabricated a handle"
+  | .error error => fail s!"ambiguous prepared Start escaped as {repr error}"
+  let handle ← match ← client.replayPreparedWorkflowStart prepared with
+    | .ok (.confirmed handle) => pure handle
+    | .ok .notRecoverableNow => fail "prepared replay fabricated absence"
+    | .error error => fail s!"prepared replay failed: {repr error}"
+  expect (handle.identity.runId == "run-prepared-replay")
+    "prepared replay returned the wrong handle"
+  let captured ← h.captured.get
+  expect (captured.starts.size == 2 &&
+      (← encodeStart captured.starts[0]!) ==
+        (← encodeStart captured.starts[1]!) &&
+      (← ids.calls.get) == 1)
+    "prepared replay changed the frozen bytes or regenerated identity"
+
+private def testProductionHandleNamespaceScope : IO Unit := do
+  let observedIdentity ← IO.mkRef "namespace-id"
+  let probes ← IO.mkRef 0
+  let signals ← IO.mkRef 0
+  let wire := Temporal.WorkflowClient.Client.ofTrustedInvoker {
+    invoke := fun method _ decode _ _ _ => do
+      let response ←
+        if method == Temporal.Proto.describeNamespaceMethod then do
+          probes.modify (· + 1)
+          pure <| _root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode {
+            namespace_info := some {
+              name := "payments"
+              id := ← observedIdentity.get
+            }
+          } |>.mapError fun _ => Grpc.CallError.responseDecoding
+        else if method == Temporal.Proto.signalWorkflowExecutionMethod then do
+          signals.modify (· + 1)
+          pure <| _root_.temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse.encode {}
+            |>.mapError fun _ => Grpc.CallError.responseDecoding
+        else
+          pure (.error Grpc.CallError.actionFailed)
+      match response with
+      | .error error => pure (.error error)
+      | .ok bytes => pure <| decode bytes |>.mapError fun _ => .responseDecoding
+  }
+  let ids ← generator []
+  let client ← match ← Client.createWithNamespaceProbe wire config ids.generator
+      (fun _ => pure (.ok "namespace-id")) with
+    | .ok client => pure client
+    | .error error => fail s!"production-scoped Client failed: {repr error}"
+  let handle ← match client.getWorkflowHandle "scope-workflow" "scope-run"
+      resultCodec with
+    | .ok handle => pure handle
+    | .error error => fail s!"production-scoped handle failed: {repr error}"
+  match ← handle.signal "scope-signal" "scope-request-1"
+      { summary := "first" } resultCodec with
+  | .ok () => pure ()
+  | .error error => fail s!"namespace-scoped Signal failed: {repr error}"
+  expect ((← probes.get) == 1 && (← signals.get) == 1)
+    "handle Signal did not probe once before its mutation"
+  observedIdentity.set "drifted-namespace-id"
+  match ← handle.signal "scope-signal" "scope-request-2"
+      { summary := "second" } resultCodec with
+  | .error (.client .invalidNamespaceResponse) => pure ()
+  | .error error => fail s!"namespace drift returned {repr error}"
+  | .ok () => fail "namespace drift admitted a handle mutation"
+  expect ((← probes.get) == 2 && (← signals.get) == 1)
+    "namespace drift was detected after the mutation boundary"
+
 private def testReplayWorkflowStart : IO Unit := do
   let h ← harness [
     .error unavailable,
@@ -3666,6 +3853,9 @@ def run : IO Unit := do
   testUpdateWithStartConstructionAndHandles
   testUpdateWithStartUncertaintyAndErrors
   testUncertainStartPropagation
+  testPreparedWorkflowStart
+  testPreparedWorkflowReplay
+  testProductionHandleNamespaceScope
   testReplayWorkflowStart
   testReplayWorkflowStartNotRecoverable
   testSignalWithStartErrorCustody

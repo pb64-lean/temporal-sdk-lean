@@ -55,32 +55,30 @@ http_archive(
 bazel_dep(name = "rules_lean_grpc", version = "0.1.0")
 archive_override(
     module_name = "rules_lean_grpc",
-    integrity = "sha256-yhiigSLFT9nTT9V/j1KX/dWCs3rCYThZJIAoOGO9xvE=",
-    strip_prefix = "grpc-lean-bc00bc826e7071f79814ceaaf11cb619611ee44b",
+    integrity = "sha256-kA6OhrA/9kSY8RRbu8rVLNNkOtm5DPznM9k4lLbTWYo=",
+    strip_prefix = "grpc-lean-8f19348908359c2611813705b2f88563a7db38c4",
     urls = [
-        "https://github.com/pb64-lean/grpc-lean/archive/bc00bc826e7071f79814ceaaf11cb619611ee44b.tar.gz",
+        "https://github.com/pb64-lean/grpc-lean/archive/8f19348908359c2611813705b2f88563a7db38c4.tar.gz",
     ],
 )
 
 bazel_dep(name = "grpc_lean_protobuf", version = "0.1.0")
 archive_override(
     module_name = "grpc_lean_protobuf",
-    integrity = "sha256-yhiigSLFT9nTT9V/j1KX/dWCs3rCYThZJIAoOGO9xvE=",
-    patch_strip = 1,
-    patches = ["//bazel:grpc_lean_protobuf_temporal_api.patch"],
-    strip_prefix = "grpc-lean-bc00bc826e7071f79814ceaaf11cb619611ee44b/third_party/Lean-zh/protobuf",
+    integrity = "sha256-kA6OhrA/9kSY8RRbu8rVLNNkOtm5DPznM9k4lLbTWYo=",
+    strip_prefix = "grpc-lean-8f19348908359c2611813705b2f88563a7db38c4/third_party/Lean-zh/protobuf",
     urls = [
-        "https://github.com/pb64-lean/grpc-lean/archive/bc00bc826e7071f79814ceaaf11cb619611ee44b.tar.gz",
+        "https://github.com/pb64-lean/grpc-lean/archive/8f19348908359c2611813705b2f88563a7db38c4.tar.gz",
     ],
 )
 
 bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.1.0")
 archive_override(
     module_name = "grpc_lean_protobuf_binary",
-    integrity = "sha256-yhiigSLFT9nTT9V/j1KX/dWCs3rCYThZJIAoOGO9xvE=",
-    strip_prefix = "grpc-lean-bc00bc826e7071f79814ceaaf11cb619611ee44b/third_party/Lean-zh/binary",
+    integrity = "sha256-kA6OhrA/9kSY8RRbu8rVLNNkOtm5DPznM9k4lLbTWYo=",
+    strip_prefix = "grpc-lean-8f19348908359c2611813705b2f88563a7db38c4/third_party/Lean-zh/binary",
     urls = [
-        "https://github.com/pb64-lean/grpc-lean/archive/bc00bc826e7071f79814ceaaf11cb619611ee44b.tar.gz",
+        "https://github.com/pb64-lean/grpc-lean/archive/8f19348908359c2611813705b2f88563a7db38c4.tar.gz",
     ],
 )
 

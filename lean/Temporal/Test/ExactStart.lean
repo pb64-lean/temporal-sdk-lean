@@ -263,7 +263,7 @@ private def inertService
 
 private def scope
     (service : Service)
-    (scopeNamespace : String := temporalNamespace) : Scope := {
+    (scopeNamespace : String := temporalNamespace) : ServiceScope := {
   temporalNamespace := scopeNamespace
   run := fun action => action service
 }
@@ -617,7 +617,7 @@ unresolved replay result; it never leaks the exception past its API boundary.
 -/
 private def testThrowingScopeIsFailClosed : IO Unit := do
   let invocations ← IO.mkRef (0 : Nat)
-  let throwingScope : Scope := {
+  let throwingScope : ServiceScope := {
     temporalNamespace
     run := fun _ => do
       invocations.modify (· + 1)

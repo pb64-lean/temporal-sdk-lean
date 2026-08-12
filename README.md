@@ -119,9 +119,11 @@ restores original payload order and cardinality. Placement policy receives the
 available Workflow or standalone-Activity identity. References fail closed when
 their driver is absent, including on Workers configured without storage, and
 settlement maps failures to the corresponding Workflow Task, Activity, or Nexus
-failure boundary. During this experimental release, exact-Start reconciliation
-can submit the same logical payload to storage more than once, so Start-facing
-drivers must make duplicate stores harmless; prepared-wire custody is deferred.
+failure boundary. Ordinary exact-Start reconciliation can submit the same
+logical payload to storage more than once, so Start-facing drivers must make
+duplicate stores harmless. Durable prepared Starts deliberately reject an
+external-storage configuration: their deterministically encoded canonical
+request must remain byte-identical across process recovery.
 `Temporal.Client.Connection` acquires and exactly owns the
 single reconnecting transport beneath an ordinary high-level Client, including
 the initial namespace-identity probe and compensating cleanup if that probe
@@ -148,6 +150,13 @@ is an intentional ambiguity boundary: a transport failure can leave the
 server outcome unknown, so operation-specific reconciliation APIs retain
 frozen typed evidence where available instead of expanding retry eligibility
 heuristically.
+`prepareWorkflowStart` freezes the canonical request and typed input without an
+RPC, allocating its request ID exactly once. `PreparedWorkflowStart.encode`
+provides deterministic durable bytes; `restoreWorkflowStart` applies a
+caller-selected byte bound, canonical re-encoding, namespace/type checks, and
+typed input decoding before returning an opaque capability. Initial submission
+and recovery replay always use those exact bytes and return a fenced typed
+handle only after exact-start reconciliation confirms the chain.
 An uncertain ordinary Workflow Start returns opaque `WorkflowStartUncertainty`
 custody. Its `replay` method closes over the exact validated request, originating
 service owner, and result converter; the result is an exact typed handle, a

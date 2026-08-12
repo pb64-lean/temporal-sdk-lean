@@ -412,6 +412,10 @@ returned handle. It does not follow a later Continue-As-New or retry run.
 def pinToResultRun (handle : Handle Result) : Handle Result :=
   { handle with operationRunId := some handle.identity.runId }
 
+/-- Immutable first-run mutation fence retained by a chain handle. -/
+def firstRunId (handle : Handle Result) : Option String :=
+  handle.firstExecutionRunId
+
 private def operationExecution (handle : Handle Result) :
     _root_.temporal.api.common.v1.WorkflowExecution := {
   workflow_id := handle.identity.workflowId

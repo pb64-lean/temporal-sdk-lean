@@ -168,6 +168,8 @@ structure Owner where
   config : Temporal.Client.Config
   /-- Canonical scheme/host/effective-port identity; contains no credentials. -/
   endpointIdentity : String
+  /-- Immutable server-generated identity of `config.temporalNamespace`. -/
+  namespaceIdentity : String
   maxSendMessageBytes : Nat
   maxReceiveMessageBytes : Nat
   /-- Validated plugin identities in declaration order. -/
@@ -334,11 +336,15 @@ def createWithHooks
     | Except.error _ =>
         return .error (← cleanupFailedInitialization
           .namespaceProbeRaised channel hooks)
+  let some namespaceIdentity := client.namespaceIdentity?
+    | return .error (← cleanupFailedInitialization
+        (.client (.exactStart .invalidNamespaceResponse)) channel hooks)
   pure (.ok {
     client
     service := workflowClient.service
     config := clientConfig
     endpointIdentity := configuration.endpoint.canonicalIdentity
+    namespaceIdentity
     maxSendMessageBytes := configuration.maxSendMessageBytes
     maxReceiveMessageBytes := configuration.maxReceiveMessageBytes
     pluginNames := plugins.map (fun plugin => plugin.name)

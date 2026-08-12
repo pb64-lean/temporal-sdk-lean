@@ -975,6 +975,15 @@ def waitCancellation :
     StatefulWorkflow Shared Activation.WorkflowCancellation :=
   ⟨fun next => .waitCancellation next⟩
 
+/--
+Abort deterministic task processing at a malformed-data boundary. This fails
+the current Workflow Task and never emits a Workflow application-failure
+command; it is the raw counterpart used when an application must perform
+atomic admission before decoding an external payload.
+-/
+def abortMalformed (detail : String) : StatefulWorkflow Shared α :=
+  ⟨fun _ => .abort (.malformedData detail)⟩
+
 def fail (failure : Activation.Failure) : StatefulWorkflow Shared α :=
   ⟨fun _next => .fail failure⟩
 

@@ -115,6 +115,9 @@ private def testSuccessfulAcquisitionAndClose : IO Unit := do
       "per-call credentials did not reach the transport"
     expectEq owner.endpointIdentity "http://127.0.0.1:1"
       "owner lost its canonical endpoint identity"
+    expectEq owner.namespaceIdentity
+      "00000000-0000-0000-0000-000000000001"
+      "owner lost its probed immutable namespace identity"
     expectEq owner.maxSendMessageBytes configuredSend
       "owner lost its outbound message ceiling"
     expectEq owner.maxReceiveMessageBytes configuredReceive

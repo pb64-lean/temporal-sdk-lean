@@ -1,4 +1,5 @@
 import Temporal.Identifiers
+import Temporal.Client.Client
 import Temporal.Client.WorkflowClient
 import Temporal.Worker.Client
 import Temporal.Worker.WorkerCommandPoller
@@ -226,6 +227,20 @@ structure Owner where
   close :
     IO (Except Grpc.CloseError Unit)
 
+/-- Construction controls for a high-level Client façade over the Worker's
+already-owned workflow channel. -/
+structure ClientFacadeOptions where
+  requestIds : Temporal.Client.RequestIdGenerator :=
+    Temporal.Client.RequestIdGenerator.random
+  startEffects : Temporal.ExactStart.Effects :=
+    Temporal.Client.defaultStartEffects
+  interceptors : Array Temporal.ClientInterceptor.Interceptor := #[]
+
+/-- A typed Client and the immutable namespace identity proved while creating it. -/
+structure ClientFacade where
+  client : Temporal.Client.Client
+  namespaceIdentity : String
+
 private def observeRequestedUntil
     (channel : Grpc.ManagedChannel Grpc.Client.Connection)
     (deadline : Nat)
@@ -291,6 +306,31 @@ def Owner.withWorkflowGeneration
   let client :=
     Temporal.WorkflowClient.Client.ofManagedChannel owner.workflowChannel
   client.withServiceGeneration action
+
+/--
+Create a namespace-pinned high-level Client over the Worker's existing private
+workflow channel. This performs the initial namespace probe but allocates no
+channel and leaves the long-lived worker channel untouched.
+-/
+def Owner.clientFacade
+    (owner : Owner)
+    (options : ClientFacadeOptions := {}) :
+    IO (Except Temporal.Client.Error ClientFacade) := do
+  let wire :=
+    Temporal.WorkflowClient.Client.ofManagedChannel owner.workflowChannel
+  let config : Temporal.Client.Config := {
+    temporalNamespace := owner.temporalNamespace
+    defaultTaskQueue := owner.taskQueue
+    identity := owner.identity
+    externalStorage := none
+  }
+  match ← Temporal.Client.Client.create wire config options.requestIds
+      options.startEffects options.interceptors with
+  | .error error => pure (.error error)
+  | .ok client =>
+      let some namespaceIdentity := client.namespaceIdentity?
+        | return .error (.exactStart .invalidNamespaceResponse)
+      pure (.ok { client, namespaceIdentity })
 
 /--
 Run the complete worker owner on one exact retained connection generation.

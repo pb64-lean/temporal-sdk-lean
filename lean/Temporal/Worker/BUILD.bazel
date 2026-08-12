@@ -143,6 +143,7 @@ lean_library(
         ":client",
         ":worker_command_poller",
         "//lean/Temporal:identifiers",
+        "//lean/Temporal/Client:client",
         "//lean/Temporal/Client:workflow_client",
         "@rules_lean_grpc//:grpc_lean",
     ],

@@ -28,6 +28,7 @@ fabricated ownership proof.
 namespace Temporal.ExactStart
 
 abbrev Service := Temporal.WorkflowClient.Service
+abbrev ServiceScope := Temporal.WorkflowClient.ServiceScope
 abbrev ClientError := Temporal.WorkflowClient.Error
 abbrev Execution := Temporal.WorkflowClient.Execution
 abbrev StartOutcome := Temporal.WorkflowClient.StartOutcome
@@ -44,13 +45,6 @@ abbrev HistoryRequest :=
 Run one compound action under the caller's exact namespace/connection proof.
 The service capability cannot be stored by this module or escape the callback.
 -/
-structure Scope where
-  /-- Namespace name whose immutable server identity is proved by `run`. -/
-  temporalNamespace : String
-  run : {Result : Type} →
-    (Service → IO (Except ClientError Result)) →
-      IO (Except ClientError Result)
-
 structure Effects where
   sleepMs : Nat → IO Unit
   maximumAttempts : Nat := 3
@@ -58,7 +52,7 @@ structure Effects where
 
 /-- A raised scope may follow a committed Start, so collapse it to ambiguity. -/
 private def runScoped
-    (scope : Scope)
+    (scope : ServiceScope)
     (action : Service → IO (Except ClientError Result)) :
     IO (Except ClientError Result) := do
   try
@@ -277,10 +271,20 @@ private def successfulStartIsFenced
     evidenceStableVersioningOverride request.versioning_override
 
 private def requestMatchesScope
-    (mode : StartMode) (scope : Scope) (request : StartRequest) : Bool :=
+    (mode : StartMode) (scope : ServiceScope) (request : StartRequest) : Bool :=
   validIdentifier scope.temporalNamespace &&
     request.«namespace» == scope.temporalNamespace &&
     successfulStartIsFenced mode request
+
+/--
+Validate an ordinary immutable Start request without performing any RPC. This
+is the admission check used by durable prepared-start restoration before the
+request can be replayed through the ownership proof.
+-/
+def validateOrdinaryRequest
+    (scope : ServiceScope) (request : StartRequest) : Except ClientError Unit := do
+  unless requestMatchesScope .ordinary scope request do
+    throw .invalidStartResponse
 
 private def chainFromStart
     (mode : StartMode) (request : StartRequest) (outcome : StartOutcome) :
@@ -518,7 +522,7 @@ private inductive Reconciliation where
   | unresolved (error : ClientError)
 
 private def reconcile
-    (scope : Scope) (request : StartRequest) : IO Reconciliation := do
+    (scope : ServiceScope) (request : StartRequest) : IO Reconciliation := do
   let result ← runScoped scope fun service =>
     service.describeDetailed (describeRequest request)
   match result with
@@ -535,7 +539,7 @@ Prove that an `ALREADY_EXISTS`-described chain belongs to this exact immutable
 request.  Both request-ID and event-1 checks are pinned to the stable first run.
 -/
 private def certifyFencedChain
-    (scope : Scope) (request : StartRequest) (chain : WorkflowChain) :
+    (scope : ServiceScope) (request : StartRequest) (chain : WorkflowChain) :
     IO (Except ClientError WorkflowChain) := do
   let described ← runScoped scope fun service =>
     service.describeDetailed (describeRequest request chain.firstRunId)
@@ -563,7 +567,7 @@ prove that the original Start never committed. A bare post-timeout Describe is
 never consulted as absence evidence.
 -/
 private def describeAfterReplayFence
-    (scope : Scope) (request : StartRequest) : IO ReplayFence := do
+    (scope : ServiceScope) (request : StartRequest) : IO ReplayFence := do
   match ← reconcile scope request with
   | .found chain =>
       match ← certifyFencedChain scope request chain with
@@ -574,7 +578,7 @@ private def describeAfterReplayFence
 
 /-- Replay retained uncertain ownership.  This action is always uncancelled. -/
 def replayUncertainStart
-    (scope : Scope) (request : StartRequest) : IO ReplayFence := do
+    (scope : ServiceScope) (request : StartRequest) : IO ReplayFence := do
   unless requestMatchesScope .ordinary scope request do
     return .unresolved .invalidStartResponse
   let result ← runScoped scope fun service => service.start request
@@ -589,7 +593,7 @@ def replayUncertainStart
 
 private partial def startWithOwnershipFrom
     (mode : StartMode)
-    (scope : Scope)
+    (scope : ServiceScope)
     (effects : Effects)
     (initialCall : InitialCall)
     (request : StartRequest)
@@ -640,7 +644,7 @@ used once; every retry uses plain `Service.start` under a fresh exact scope.
 -/
 def startWithOwnershipMode
     (mode : StartMode)
-    (scope : Scope)
+    (scope : ServiceScope)
     (effects : Effects)
     (initialCall : InitialCall)
     (request : StartRequest) :
@@ -651,7 +655,7 @@ def startWithOwnershipMode
 
 /-- Acquire ordinary non-eager exact Start ownership. -/
 def startWithOwnership
-    (scope : Scope)
+    (scope : ServiceScope)
     (effects : Effects)
     (initialCall : InitialCall)
     (request : StartRequest) :
