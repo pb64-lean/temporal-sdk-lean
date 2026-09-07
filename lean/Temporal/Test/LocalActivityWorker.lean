@@ -1561,7 +1561,10 @@ private def testStreamingWaitCancellationPreservesActualResult : IO Unit := do
     let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
     let cancellationObserved : IO.Promise (Option Unit) ← IO.Promise.new
     let releaseBody : IO.Promise (Option Unit) ← IO.Promise.new
-    let clock ← IO.mkRef (100 : Nat)
+    -- Polling reads overlap the controller's clock advance. A plain IO.Ref
+    -- getter in the pinned runtime can restore its old value over a concurrent
+    -- setter, so serialize every clock access to preserve logical time.
+    let clock ← Std.Mutex.new (100 : Nat)
     let registry ← register (handler := fun input _ cancellation => do
       bodyEntered.resolve (some ())
       while !(← cancellation.isCancelled) do IO.sleep 0
@@ -1577,10 +1580,10 @@ private def testStreamingWaitCancellationPreservesActualResult : IO Unit := do
     let executor := LocalActivity.BatchExecutor.ofRegistry registry
       (config := { pollIntervalMilliseconds := 1 })
       (effects := {
-        nowMilliseconds := clock.get
+        nowMilliseconds := clock.atomically get
         wallTime := pure (timestampMilliseconds 0)
         sleepMilliseconds := fun _ => IO.sleep 0
-        beforeStart := fun _ => clock.set 140
+        beforeStart := fun _ => clock.atomically do set 140
       })
     let shutdown ← Grpc.Cancellation.create
     let owner ← openStreamingOk executor shutdown
@@ -1600,7 +1603,7 @@ private def testStreamingWaitCancellationPreservesActualResult : IO Unit := do
       | .ok () => pure ()
       | .error error => fail s!"WAIT {label} cancellation failed: {repr error}"
       awaitSignal cancellationObserved
-      clock.set 150
+      clock.atomically do set 150
       releaseBody.resolve (some ())
       let completion ← awaitPolledStreamingCompletion owner
         s!"WAIT post-cancellation {label}"
@@ -2667,22 +2670,22 @@ private def testQueuedCancellationSkipsExecution : IO Unit := do
   closeAdmission admission
 
 private def testBatchCompletionTimeUsesReportedAttemptRuntime : IO Unit := do
-  let clock ← IO.mkRef (0 : Nat)
+  let clock ← Std.Mutex.new (0 : Nat)
   let registry ← register (handler := fun input context _ => do
     if context.attempt == 1 then
-      clock.modify (· + 40)
+      clock.atomically do modify (· + 40)
       pure (.error (retryingFailureAfter "RetryOnce" 5))
     else
-      clock.modify (· + 25)
+      clock.atomically do modify (· + 25)
       pure (.ok input))
   let effects : LocalActivity.Effects := {
-    nowMilliseconds := clock.get
+    nowMilliseconds := clock.atomically get
     wallTime := pure (timestampMilliseconds 0)
     sleepMilliseconds := fun milliseconds => do
-      if milliseconds == 5 then clock.modify (· + milliseconds)
+      if milliseconds == 5 then clock.atomically do modify (· + milliseconds)
       IO.sleep 0
     beforeStart := fun attempt =>
-      if attempt == 2 then clock.modify (· + 10) else pure ()
+      if attempt == 2 then clock.atomically do modify (· + 10) else pure ()
   }
   let task := {
     request with
@@ -2710,12 +2713,12 @@ private def testBatchCompletionTimeUsesReportedAttemptRuntime : IO Unit := do
     "completion time did not use final-attempt monotonic runtime"
 
 private def testBatchTimeoutFreezesRuntimeBeforeCleanup : IO Unit := do
-  let clock ← IO.mkRef (0 : Nat)
+  let clock ← Std.Mutex.new (0 : Nat)
   let joined ← IO.mkRef false
   let registry ← register (handler := fun input _ cancellation => do
     while !(← cancellation.isCancelled) do
       IO.sleep 0
-    clock.modify (· + 1000)
+    clock.atomically do modify (· + 1000)
     joined.set true
     pure (.ok input))
   let task := {
@@ -2724,10 +2727,10 @@ private def testBatchTimeoutFreezesRuntimeBeforeCleanup : IO Unit := do
       retry_policy := some (retryPolicy (maximumAttempts := 1))
   }
   let effects : LocalActivity.Effects := {
-    nowMilliseconds := clock.get
+    nowMilliseconds := clock.atomically get
     wallTime := pure (timestampMilliseconds 0)
     sleepMilliseconds := fun milliseconds => do
-      clock.modify (· + milliseconds)
+      clock.atomically do modify (· + milliseconds)
       IO.sleep 0
   }
   let some workflowTime :=
@@ -2745,7 +2748,7 @@ private def testBatchTimeoutFreezesRuntimeBeforeCleanup : IO Unit := do
   expect ((timeoutType? completion).map (·.toInt32) == some (1 : Int32))
     "timeout batch changed the timeout type"
   expect (← joined.get) "timeout batch returned before cancellation cleanup"
-  expectEq (← clock.get) 1005
+  expectEq (← clock.atomically get) 1005
     "timeout cleanup did not exercise the delayed clock path"
   let some completeTime := completion.data.complete_time
     | fail "timeout batch omitted deterministic completion time"
