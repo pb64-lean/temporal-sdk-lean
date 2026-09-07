@@ -14,21 +14,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux:
+  hygiene:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 10
 
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-
-      - name: Install Nix
-        uses: cachix/install-nix-action@630ae543ea3a38a9a4166f03376c02c50f408342
-
-      - name: Install Bazelisk
-        uses: bazelbuild/setup-bazelisk@b39c379c82683a5f25d34f0d062761f62693e0b2
 
       - name: Check repository hygiene
         shell: bash
@@ -74,6 +68,23 @@ jobs:
             git diff --check "$empty_tree" HEAD
           fi
 
+  # Pull requests keep their hosted execution boundary. Trusted main pushes
+  # and manual runs share the organization's warm Nix and Bazel caches.
+  linux:
+    if: github.event_name == 'pull_request'
+    needs: hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@630ae543ea3a38a9a4166f03376c02c50f408342
+
+      - name: Install Bazelisk
+        uses: bazelbuild/setup-bazelisk@b39c379c82683a5f25d34f0d062761f62693e0b2
+
       - name: Build public SDK and quickstart
         run: bazel build //lean:temporal //examples/quickstart --jobs=4
 
@@ -94,3 +105,11 @@ jobs:
 
       - name: Verify immutable lockfile
         run: git diff --exit-code -- MODULE.bazel.lock
+
+  trusted:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: hygiene
+    uses: pb64-lean/.github/.github/workflows/bazel-ci.yml@main
+    with:
+      extra_args: --nocache_test_results --lockfile_mode=error --test_timeout=180
+      post_bazel: build //lean:temporal //examples/quickstart --lockfile_mode=error

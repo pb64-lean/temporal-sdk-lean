@@ -1060,19 +1060,33 @@ private def testNonStickyShutdownNotification : IO Unit := do
 private def testWorkerHeartbeatPublishesCacheOccupancy : IO Unit := do
   let initial := workflowTask #[0xf1, 0x00, 0x01] #[1] 0 1
   let incremental := workflowTask #[0xf2, 0x00, 0x02] #[2] 1 2
-  let polls ← IO.mkRef (0 : Nat)
+  let normalPolls ← IO.mkRef (0 : Nat)
+  let stickyPolls ← IO.mkRef (0 : Nat)
+  let normalRepoll : IO.Promise (Option Unit) ← IO.Promise.new
   let occupied : IO.Promise (Option Unit) ← IO.Promise.new
   let observed ← IO.mkRef (#[] : Array (Int32 × Int32 × Int32))
   let workerService := service
-    (fun cancellation _ => do
-      let poll ← polls.modifyGet fun count => (count, count + 1)
-      if poll == 0 then
-        pure (.ok (some initial))
-      else if poll == 1 then
-        pure (.ok (some incremental))
+    (fun cancellation request => do
+      let some queue := request.task_queue
+        | return .error (.transport .actionFailed)
+      -- Both queue kinds must complete a poll before their heartbeat metadata
+      -- can be observed. A shared counter lets one poller consume both tasks.
+      if queue.kind == Temporal.Proto.taskQueueKindNormal then
+        let poll ← normalPolls.modifyGet fun count => (count, count + 1)
+        if poll == 0 then
+          return .ok (some initial)
+        normalRepoll.resolve (some ())
+      else if queue.kind == Temporal.Proto.taskQueueKindSticky then
+        let poll ← stickyPolls.modifyGet fun count => (count, count + 1)
+        if poll == 0 then
+          -- The initial session must be committed before a delta may use it,
+          -- including when the sticky poller starts first.
+          awaitSignal normalRepoll
+          return .ok (some incremental)
       else
-        Grpc.Cancellation.wait cancellation
-        pure (.error cancelled))
+        return .error (.transport .actionFailed)
+      Grpc.Cancellation.wait cancellation
+      pure (.error cancelled))
     (fun _ => pure (.ok {}))
     (recordWorkerHeartbeat := fun _ request => do
       for heartbeat in request.worker_heartbeat do
