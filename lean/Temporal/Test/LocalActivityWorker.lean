@@ -1614,9 +1614,9 @@ private def testStreamingWaitCancellationPreservesActualResult : IO Unit := do
           "WAIT cancellation overwrote the failed body result"
       let some completeTime := completion.data.complete_time
         | fail s!"WAIT {label} completion omitted Workflow time"
-      expect (completeTime.seconds == 100 &&
-          completeTime.nanos == 133_000_000)
-        "WAIT cancellation used schedule age instead of attempt runtime"
+      expectEq (completeTime.seconds, completeTime.nanos)
+        ((100 : Int64), (133_000_000 : Int32))
+        s!"WAIT {label} cancellation used schedule age instead of attempt runtime"
       let settled ← owner.snapshot
       expect (settled.valid && settled.taskCount == 0 && settled.inFlight == 0)
         s!"WAIT {label} retained settled task ownership"
