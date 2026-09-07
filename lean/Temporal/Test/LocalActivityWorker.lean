@@ -1983,13 +1983,15 @@ private def testStreamingCancellationRetainsCloseTimeouts : IO Unit := do
   ]
   for (label, policy, waitsForPhysicalResult) in cases do
     let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
-    let cancellationSeen ← IO.mkRef false
+    -- This flag advances the synthetic clock from the handler while the
+    -- executor polls it, so reads and writes must share the same mutex.
+    let cancellationSeen ← Std.Mutex.new false
     let joined ← IO.mkRef false
     let registry ← register (handler := fun input _ cancellation => do
       bodyEntered.resolve (some ())
       try
         while !(← cancellation.isCancelled) do IO.sleep 0
-        cancellationSeen.set true
+        cancellationSeen.atomically do set true
         -- Ignore Workflow cancellation while remaining cooperative with the
         -- executor's task cancellation when the close timeout expires.
         while !(← IO.checkCanceled) do IO.sleep 0
@@ -2000,7 +2002,7 @@ private def testStreamingCancellationRetainsCloseTimeouts : IO Unit := do
       (config := { pollIntervalMilliseconds := 1 })
       (effects := {
         nowMilliseconds := do
-          let seen ← cancellationSeen.get
+          let seen ← cancellationSeen.atomically get
           pure (if seen then 5 else 0)
         wallTime := pure (timestampMilliseconds 0)
         sleepMilliseconds := fun _ => IO.sleep 0
@@ -2158,7 +2160,7 @@ private def testStreamingCancellationAfterBufferedCompletion : IO Unit := do
 private def testStreamingCancellationClockFailureJoinsBody : IO Unit := do
   let bodyEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let joined ← IO.mkRef false
-  let failClock ← IO.mkRef false
+  let failClock ← Std.Mutex.new false
   let registry ← register (handler := fun input _ cancellation => do
     bodyEntered.resolve (some ())
     while !(← cancellation.isCancelled) do IO.sleep 0
@@ -2168,7 +2170,7 @@ private def testStreamingCancellationClockFailureJoinsBody : IO Unit := do
     (config := { pollIntervalMilliseconds := 1 })
     (effects := {
       nowMilliseconds := do
-        if ← failClock.get then
+        if ← failClock.atomically get then
           throw (IO.userError "clock unavailable")
         pure 0
       wallTime := pure (timestampMilliseconds 0)
@@ -2189,7 +2191,7 @@ private def testStreamingCancellationClockFailureJoinsBody : IO Unit := do
     | .error error =>
         fail s!"clock-failure execution submission failed: {repr error}"
     awaitSignal bodyEntered
-    failClock.set true
+    failClock.atomically do set true
     match ← owner.submit workflowTime #[.cancelAfterStart item] with
     | .ok () => pure ()
     | .error error =>
