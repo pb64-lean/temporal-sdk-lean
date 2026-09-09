@@ -1,0 +1,57 @@
+"""Optional source-workspace bridge; the Temporal SDK core remains independent."""
+module(name = "temporal_otel_integration", version = "0.1.0")
+bazel_dep(name = "rules_lean", version = "0.1.0")
+archive_override(
+    module_name = "rules_lean",
+    integrity = "sha256-R04+5hNuca2KRdLDQDnQ68hZYjpKcw6p6kz/aU/fmAc=",
+    strip_prefix = "rules_lean-fbc2dd0626da1dee86348ff4841798ea8c8cbb34",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/fbc2dd0626da1dee86348ff4841798ea8c8cbb34.tar.gz"],
+)
+bazel_dep(name = "temporal-sdk-lean", version = "0.1.0")
+local_path_override(module_name = "temporal-sdk-lean", path = "../..")
+bazel_dep(name = "otel-lean", version = "0.1.0")
+local_path_override(module_name = "otel-lean", path = "../../../otel-lean")
+bazel_dep(name = "rules_lean_grpc", version = "0.1.0")
+archive_override(
+    module_name = "rules_lean_grpc",
+    integrity = "sha256-kA6OhrA/9kSY8RRbu8rVLNNkOtm5DPznM9k4lLbTWYo=",
+    strip_prefix = "grpc-lean-8f19348908359c2611813705b2f88563a7db38c4",
+    urls = ["https://github.com/pb64-lean/grpc-lean/archive/8f19348908359c2611813705b2f88563a7db38c4.tar.gz"],
+)
+bazel_dep(name = "http2-lean", version = "0.1.0", repo_name = "http2_lean")
+archive_override(
+    module_name = "http2-lean",
+    integrity = "sha256-JkQPBLVdgICr3ZWYejr6iDQ1aYHHYS5VEFK9IOkgGeY=",
+    strip_prefix = "http2-lean-4dfaa5686ccdc3e90251d7146496a9708d2752d1",
+    urls = ["https://github.com/pb64-lean/http2-lean/archive/4dfaa5686ccdc3e90251d7146496a9708d2752d1.tar.gz"],
+)
+bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
+archive_override(
+    module_name = "tls13-lean",
+    integrity = "sha256-W6VNTV0VPqdD0dpevOy776+k0IuzN4pc7w+ogdyDGZQ=",
+    strip_prefix = "tls13-lean-f6c2fcca3ac6f8ddf1fe1cb04dbeb37ae6a8fc49",
+    urls = ["https://github.com/pb64-lean/tls13-lean/archive/f6c2fcca3ac6f8ddf1fe1cb04dbeb37ae6a8fc49.tar.gz"],
+)
+bazel_dep(name = "grpc_lean_protobuf", version = "0.1.0")
+archive_override(
+    module_name = "grpc_lean_protobuf",
+    integrity = "sha256-kA6OhrA/9kSY8RRbu8rVLNNkOtm5DPznM9k4lLbTWYo=",
+    strip_prefix = "grpc-lean-8f19348908359c2611813705b2f88563a7db38c4/third_party/Lean-zh/protobuf",
+    urls = ["https://github.com/pb64-lean/grpc-lean/archive/8f19348908359c2611813705b2f88563a7db38c4.tar.gz"],
+)
+bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.1.0")
+archive_override(
+    module_name = "grpc_lean_protobuf_binary",
+    integrity = "sha256-kA6OhrA/9kSY8RRbu8rVLNNkOtm5DPznM9k4lLbTWYo=",
+    strip_prefix = "grpc-lean-8f19348908359c2611813705b2f88563a7db38c4/third_party/Lean-zh/binary",
+    urls = ["https://github.com/pb64-lean/grpc-lean/archive/8f19348908359c2611813705b2f88563a7db38c4.tar.gz"],
+)
+lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
+lean.nix_toolchain(
+    name = "lean4",
+    attr = "lean4_upstream_std",
+    nix_file = "@rules_lean//:nixpkgs.nix",
+    nix_file_deps = ["@rules_lean//:nixpkgs.json"],
+)
+use_repo(lean, "lean4_toolchain")
+register_toolchains("@lean4_toolchain//:all")

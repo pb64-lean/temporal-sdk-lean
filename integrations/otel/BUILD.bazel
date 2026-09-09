@@ -1,0 +1,20 @@
+load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
+package(default_visibility = ["//visibility:public"])
+lean_library(
+    name = "otel",
+    srcs = ["Temporal/OpenTelemetry.lean"],
+    deps = [
+        "@otel-lean//lean/OpenTelemetry:context",
+        "@otel-lean//lean/OpenTelemetry:instrumentation",
+        "@temporal-sdk-lean//lean/Temporal:context_propagation",
+        "@temporal-sdk-lean//lean/Temporal:payloads",
+        "@temporal-sdk-lean//lean/Temporal:logging",
+        "@temporal-sdk-lean//lean/Temporal:telemetry",
+    ],
+)
+lean_test(
+    name = "otel_test",
+    srcs = ["Test.lean"],
+    deps = [":otel", "@otel-lean//lean/OpenTelemetry/SDK:metrics", "@otel-lean//lean/OpenTelemetry/SDK:trace"],
+    size = "small",
+)
