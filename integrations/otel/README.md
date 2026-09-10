@@ -1,6 +1,6 @@
 # Optional OpenTelemetry integration
 
-`Temporal.OpenTelemetry` composes the existing SDK boundaries:
+`Temporal.OpenTelemetry` provides OpenTelemetry adapters for the SDK:
 
 - `propagator`: canonical JSON string Payloads and existing Header collision
   policies; pure extraction and Workflow interception remain replay-safe.
@@ -16,8 +16,6 @@ this adapter does not infer false start/end pairs. Use the invocation wrapper
 for duration spans and the existing callbacks for operation counters.
 
 From any directory run `bash path/to/temporal-sdk-lean/integrations/otel/test.sh`.
-The separate module leaves the core SDK dependency graph and CI unchanged. Its
-portable sibling overrides validate the exact new unpublished OTel API; the
-runner prints checkout paths/commits, forces exact Temporal/OTel sources, and
-checks the lockfile. Replace these workspace overrides with immutable release
-pins only after the new API is published.
+This optional Bazel module builds against sibling SDK and OTel source checkouts.
+The runner prints checkout paths and commits, selects those sources, and checks
+the lockfile. Applications should pin immutable dependency revisions.
