@@ -1,6 +1,10 @@
-import Coresdk.ActivityResult.activity_result
-import Coresdk.WorkflowActivation.workflow_activation
-import Temporal.Proto.Wire
+module
+
+public import Coresdk.ActivityResult.activity_result
+public import Coresdk.WorkflowActivation.workflow_activation
+public import Temporal.Proto.Wire
+
+public section
 
 /-!
 # Workflow activation boundary
@@ -148,7 +152,7 @@ deriving BEq, DecidableEq, Repr
 
 namespace EventId
 
-instance : Inhabited EventId where
+@[no_expose] instance : Inhabited EventId where
   default := .mk 1
 
 def ofInt64? (value : Int64) : Option EventId :=
@@ -183,7 +187,7 @@ def minimumSeconds : Int64 := -62135596800
 /-- Maximum seconds accepted by `google.protobuf.Timestamp` (year 9999). -/
 def maximumSeconds : Int64 := 253402300799
 
-instance : Inhabited WorkflowTimestamp where
+@[no_expose] instance : Inhabited WorkflowTimestamp where
   default := .mk 0 0
 
 def ofParts? (seconds : Int64) (nanos : Int32) : Option WorkflowTimestamp :=

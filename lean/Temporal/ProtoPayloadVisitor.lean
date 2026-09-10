@@ -1,6 +1,10 @@
-import Temporal.Payloads
-import Grpc.Services.Reflection
-import Protobuf.Internal.Desc
+module
+
+public import Temporal.Payloads
+public import Grpc.Services.Reflection
+public import Protobuf.Internal.Desc
+
+public section
 
 /-!
 # Schema-guided Temporal payload traversal

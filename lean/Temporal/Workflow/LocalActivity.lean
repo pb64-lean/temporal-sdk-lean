@@ -1,9 +1,13 @@
-import Coresdk.ActivityResult.activity_result
-import Coresdk.ExternalData.external_data
-import Coresdk.WorkflowCommands.workflow_commands
-import Temporal.Json
-import Temporal.Payloads
-import Temporal.Workflow.History
+module
+
+public import Coresdk.ActivityResult.activity_result
+public import Coresdk.ExternalData.external_data
+public import Coresdk.WorkflowCommands.workflow_commands
+public import Temporal.Json
+public import Temporal.Payloads
+public import Temporal.Workflow.History
+
+public section
 
 /-!
 # Core-compatible Local Activity markers

@@ -9,6 +9,7 @@ exports_files([
     "SECURITY.md",
     "SUPPORT.md",
     "lean-toolchain",
+    "protobuf_phases.patch",
 ])
 
 config_setting(

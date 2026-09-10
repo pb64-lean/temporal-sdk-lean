@@ -1,5 +1,9 @@
-import Temporal.Workflow.Activation
-import Temporal.Workflow.Random
+module
+
+public import Temporal.Workflow.Activation
+public import Temporal.Workflow.Random
+
+public section
 
 /-!
 # Deterministic Workflow fiber scheduler

@@ -1,7 +1,11 @@
-import Temporal.Workflow.Replay
-import Temporal.Workflow.SdkMetadata
-import Temporal.Workflow.SemanticHistory
-import Temporal.Workflow.TaskChunk
+module
+
+public import Temporal.Workflow.Replay
+public import Temporal.Workflow.SdkMetadata
+public import Temporal.Workflow.SemanticHistory
+public import Temporal.Workflow.TaskChunk
+
+public section
 
 /-!
 # Scripted command-replay harness

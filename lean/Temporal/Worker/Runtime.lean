@@ -1,29 +1,33 @@
-import Temporal.Activity
-import Temporal.Client.Client
-import Temporal.Identifiers
-import Temporal.Logging
-import Temporal.Payloads
-import Temporal.ExternalStorage
-import Temporal.ProtoPayloadVisitor
-import Temporal.Worker.Capabilities
-import Temporal.Worker.ActivityRateLimiter
-import Temporal.Worker.Connection
-import Temporal.Worker.Liveness
-import Temporal.Worker.LocalActivityAdmission
-import Temporal.Worker.Nexus
-import Temporal.Worker.PollerGroups
-import Temporal.Worker.PollerScaling
-import Temporal.Worker.SlotSupplier
-import Temporal.Worker.WorkflowCache
-import Temporal.Worker.WorkflowTaskCompletion
-import Temporal.Worker.WorkerCommands
-import Temporal.Worker.WorkerCommandPoller
-import Temporal.Workflow.QueryBoundary
-import Temporal.Workflow.SdkMetadata
-import Temporal.Workflow.TaskFailure
-import Std.Sync.Mutex
-import Std.Async.System
-import Std.Time
+module
+
+public import Temporal.Activity
+public import Temporal.Client.Client
+public import Temporal.Identifiers
+public import Temporal.Logging
+public import Temporal.Payloads
+public import Temporal.ExternalStorage
+public import Temporal.ProtoPayloadVisitor
+public import Temporal.Worker.Capabilities
+public import Temporal.Worker.ActivityRateLimiter
+public import Temporal.Worker.Connection
+public import Temporal.Worker.Liveness
+public import Temporal.Worker.LocalActivityAdmission
+public import Temporal.Worker.Nexus
+public import Temporal.Worker.PollerGroups
+public import Temporal.Worker.PollerScaling
+public import Temporal.Worker.SlotSupplier
+public import Temporal.Worker.WorkflowCache
+public import Temporal.Worker.WorkflowTaskCompletion
+public import Temporal.Worker.WorkerCommands
+public import Temporal.Worker.WorkerCommandPoller
+public import Temporal.Workflow.QueryBoundary
+public import Temporal.Workflow.SdkMetadata
+public import Temporal.Workflow.TaskFailure
+public import Std.Sync.Mutex
+public import Std.Async.System
+public import Std.Time
+
+public section
 
 /-!
 # Owned Temporal worker poll supervisor
@@ -979,13 +983,6 @@ def validSuccessor
 
 end ActivitySupervisorSnapshot
 
-private def systemMemoryUsage : IO Float32 := do
-  let total := UInt64.toNat (← Std.Internal.UV.System.totalMemory)
-  let free := UInt64.toNat (← Std.Internal.UV.System.freeMemory)
-  if total == 0 then return 0.0
-  let used := total - min total free
-  pure (used.toFloat32 / total.toFloat32)
-
 structure Effects where
   sleepMs : Nat → IO Unit := fun milliseconds =>
     IO.sleep (UInt32.ofNat milliseconds)
@@ -1003,7 +1000,12 @@ structure Effects where
   workerDockerEnvironment : IO Bool :=
     System.FilePath.pathExists "/.dockerenv"
   /-- Current host memory utilization normalized to the canonical [0, 1] range. -/
-  workerHostMemoryUsage : IO Float32 := systemMemoryUsage
+  workerHostMemoryUsage : IO Float32 := do
+    let total := UInt64.toNat (← Std.Internal.UV.System.totalMemory)
+    let free := UInt64.toNat (← Std.Internal.UV.System.freeMemory)
+    if total == 0 then return 0.0
+    let used := total - min total free
+    pure (used.toFloat32 / total.toFloat32)
   /-- Cumulative per-core CPU times used to derive canonical host utilization. -/
   workerCPUInfo : IO (Array Std.Async.System.CPUInfo) :=
     Std.Async.System.getCPUInfo
@@ -2852,7 +2854,7 @@ private def validCommand (command : Command) : Bool :=
   | _ => false
 
 private def validCoreUsedFlags (flags : Array UInt32) : Bool :=
-  flags.eraseDups.size == flags.size &&
+  flags.allDiff &&
     flags.all Temporal.Workflow.SdkMetadata.isSupportedCoreFlag
 
 private def updateAcceptanceTypeUrl : String :=
@@ -3129,8 +3131,8 @@ private def validRecordedUpdateLifecycle
     (completions : Array RecordedUpdateCompletion) : Bool :=
   let acceptanceIds := acceptances.map (·.updateId)
   let completionIds := completions.map (·.updateId)
-  acceptanceIds.eraseDups.size == acceptanceIds.size &&
-    completionIds.eraseDups.size == completionIds.size &&
+  acceptanceIds.allDiff &&
+    completionIds.allDiff &&
     completions.all fun completion =>
       (acceptances.filter fun acceptance =>
         acceptance.updateId == completion.updateId &&
@@ -3179,15 +3181,15 @@ private def validProtocolMessageCorrelation
     recordedAcceptances.size == recordedAcceptanceEvents.size &&
     recordedCompletions.size == recordedCompletionEvents.size &&
     validRecordedUpdateLifecycle recordedAcceptances recordedCompletions &&
-    inboundMessageIds.eraseDups.size == inboundMessageIds.size &&
-    inboundProtocolIds.eraseDups.size == inboundProtocolIds.size &&
+    inboundMessageIds.allDiff &&
+    inboundProtocolIds.allDiff &&
     inbound.all (fun request =>
       (reply.messages.filter (admitsUpdate request)).size == 1) &&
     reply.messages.all (fun envelope =>
       !isUpdateAdmission envelope ||
         (inbound.filter fun request => admitsUpdate request envelope).size == 1) &&
-    messageIds.eraseDups.size == messageIds.size &&
-    commandIds.eraseDups.size == commandIds.size &&
+    messageIds.allDiff &&
+    commandIds.allDiff &&
     commandIds.all (fun messageId => messageIds.contains messageId) &&
     validUpdateCommandLifecycle reply.messages openRecordedUpdates.toList
       commandIds.toList &&
@@ -6838,7 +6840,7 @@ private def Runtime.startPinned (runtime : Runtime) : IO (Except Error Owner) :=
         admitted.isEmpty ||
           (admitted.any fun workflowType =>
             !Temporal.Identifiers.isSafeNonBlank workflowType) ||
-        admitted.eraseDups.size != admitted.size
+        !admitted.allDiff
   let invalidSticky :=
     match runtime.sticky with
     | none => false
@@ -7653,7 +7655,7 @@ private def Runtime.startUnlogged (runtime : Runtime) : IO (Except Error Owner) 
   if names.any (fun name => !Temporal.Identifiers.isSafeNonBlank name) ||
       runtime.plugins.any (fun plugin => !plugin.version.isEmpty &&
         !Temporal.Identifiers.isSafeNonBlank plugin.version) ||
-      names.eraseDups.size != names.size then
+      !names.allDiff then
     return .error (.localFailure .configuration
       "Temporal Worker plugin names or versions are invalid, or names are duplicated")
   let runtime ← if runtime.workerInstanceKey.isEmpty then

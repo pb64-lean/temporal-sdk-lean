@@ -1,5 +1,9 @@
-import Temporal.Worker.Runtime
-import Temporal.Worker.LocalActivity
+module
+
+public import Temporal.Worker.Runtime
+public import Temporal.Worker.LocalActivity
+
+public section
 
 /-!
 # Worker execution interceptors

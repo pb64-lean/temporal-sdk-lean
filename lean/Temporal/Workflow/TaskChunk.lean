@@ -1,4 +1,8 @@
-import Temporal.Workflow.History
+module
+
+public import Temporal.Workflow.History
+
+public section
 
 /-!
 # Logical Workflow Task chunks

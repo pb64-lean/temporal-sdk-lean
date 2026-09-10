@@ -1,5 +1,9 @@
-import Grpc.ManagedChannel
-import Temporal.Proto.WorkerWire
+module
+
+public import Grpc.ManagedChannel
+public import Temporal.Proto.WorkerWire
+
+public section
 
 /-!
 # Typed Temporal worker client

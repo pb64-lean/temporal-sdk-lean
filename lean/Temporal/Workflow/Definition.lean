@@ -1,4 +1,8 @@
-import Temporal.PayloadCodec
+module
+
+public import Temporal.PayloadCodec
+
+public section
 
 /-!
 # Typed Workflow definition

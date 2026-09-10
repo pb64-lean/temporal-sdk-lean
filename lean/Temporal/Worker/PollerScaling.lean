@@ -1,5 +1,9 @@
-import Temporal.Proto.WorkerWire
-import Std.Sync.Mutex
+module
+
+public import Temporal.Proto.WorkerWire
+public import Std.Sync.Mutex
+
+public section
 
 /-!
 # Server-advised poller scaling

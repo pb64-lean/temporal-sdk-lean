@@ -1,4 +1,8 @@
-import Temporal.Workflow.History
+module
+
+public import Temporal.Workflow.History
+
+public section
 
 /-!
 # Semantic validation for Temporal Event History

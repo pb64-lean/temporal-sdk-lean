@@ -1,7 +1,11 @@
-import Temporal.Workflow.Machine.Store
-import Temporal.Workflow.CancellationScope
-import Temporal.Workflow.Scheduler
-import Temporal.Logging
+module
+
+public import Temporal.Workflow.Machine.Store
+public import Temporal.Workflow.CancellationScope
+public import Temporal.Workflow.Scheduler
+public import Temporal.Logging
+
+public section
 
 /-!
 # Deterministic Workflow machine actions

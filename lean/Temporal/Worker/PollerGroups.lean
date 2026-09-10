@@ -1,5 +1,9 @@
-import Temporal.Proto.WorkerWire
-import Std.Sync.Mutex
+module
+
+public import Temporal.Proto.WorkerWire
+public import Std.Sync.Mutex
+
+public section
 
 /-!
 # Poller-group routing
@@ -366,14 +370,6 @@ private def State.release
     throw (.invariantViolation "poller-group release")
   pure candidate
 
-/-- Production entropy kept outside the routing mutex. -/
-private def randomTicket : IO Nat := do
-  let bytes ← IO.getRandomBytes 64
-  let mut ticket := 0
-  for byte in bytes do
-    ticket := ticket * 256 + byte.toNat
-  pure ticket
-
 namespace Router
 
 /--
@@ -382,7 +378,13 @@ group list. Tests may inject a deterministic raw ticket source; production uses
 host entropy.
 -/
 def create
-    (maxPollerCount : Nat) (ticketSource : IO Nat := randomTicket) : IO Router := do
+    (maxPollerCount : Nat)
+    (ticketSource : IO Nat := do
+      let bytes ← IO.getRandomBytes 64
+      let mut ticket := 0
+      for byte in bytes do
+        ticket := ticket * 256 + byte.toNat
+      pure ticket) : IO Router := do
   pure (.mk (← Std.Mutex.new { maxPollerCount }) ticketSource)
 
 /-- Apply a valid snapshot only when its version is strictly newer. -/

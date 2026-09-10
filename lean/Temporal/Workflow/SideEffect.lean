@@ -1,7 +1,11 @@
-import Temporal.Payloads
-import Temporal.Workflow.Activation
-import Temporal.Workflow.Command
-import Temporal.Workflow.History
+module
+
+public import Temporal.Payloads
+public import Temporal.Workflow.Activation
+public import Temporal.Workflow.Command
+public import Temporal.Workflow.History
+
+public section
 
 /-!
 # Deterministic side-effect marker format

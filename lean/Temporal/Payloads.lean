@@ -1,5 +1,9 @@
-import Temporal.Json
-import Temporal.Proto.Wire
+module
+
+public import Temporal.Json
+public import Temporal.Proto.Wire
+
+public section
 
 /-!
 # Temporal payload envelope and conversion helpers

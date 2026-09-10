@@ -1,5 +1,9 @@
-import Temporal.Api.History.V1.message
-import Temporal.Workflow.Engine
+module
+
+public import Temporal.Api.History.V1.message
+public import Temporal.Workflow.Engine
+
+public section
 
 /-!
 # Bounded protobuf ingestion for closed Workflow replay

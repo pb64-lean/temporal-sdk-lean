@@ -1,7 +1,11 @@
-import Grpc.Cancellation
-import Temporal.Api.Nexusservices.Workerservice.V1.request_response
-import Temporal.Api.Worker.V1.message
-import Std.Sync.Mutex
+module
+
+public import Grpc.Cancellation
+public import Temporal.Api.Nexusservices.Workerservice.V1.request_response
+public import Temporal.Api.Worker.V1.message
+public import Std.Sync.Mutex
+
+public section
 
 /-!
 # Inbound Worker Command routing

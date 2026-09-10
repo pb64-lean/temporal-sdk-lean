@@ -1,6 +1,10 @@
-import Temporal.Identifiers
-import Temporal.Proto.Wire
-import Temporal.Workflow.API
+module
+
+public import Temporal.Identifiers
+public import Temporal.Proto.Wire
+public import Temporal.Workflow.API
+
+public section
 
 /-!
 # Context propagation

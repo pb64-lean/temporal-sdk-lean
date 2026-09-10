@@ -1,13 +1,17 @@
-import Temporal.Identifiers
-import Temporal.Workflow.CancellationScope
-import Temporal.Workflow.EventJobs
-import Temporal.Workflow.Machine.Activity
-import Temporal.Workflow.Machine.Child
-import Temporal.Workflow.Machine.External
-import Temporal.Workflow.Machine.LocalActivity
-import Temporal.Workflow.Machine.Nexus
-import Temporal.Workflow.Machine.Terminal
-import Temporal.Workflow.Machine.Timer
+module
+
+public import Temporal.Identifiers
+public import Temporal.Workflow.CancellationScope
+public import Temporal.Workflow.EventJobs
+public import Temporal.Workflow.Machine.Activity
+public import Temporal.Workflow.Machine.Child
+public import Temporal.Workflow.Machine.External
+public import Temporal.Workflow.Machine.LocalActivity
+public import Temporal.Workflow.Machine.Nexus
+public import Temporal.Workflow.Machine.Terminal
+public import Temporal.Workflow.Machine.Timer
+
+public section
 
 /-!
 # Deterministic Workflow operation store
@@ -126,7 +130,7 @@ structure Store where
   localCancellations : List (Nat × Activation.WorkflowCancellation)
   lastHistoryEventId : Option Activation.EventId
   lastWorkflowTaskCompletedEventId : Option Activation.EventId
-  localActivityActivation : Option LocalActivityActivation
+  private localActivityActivation : Option LocalActivityActivation
   pendingLocalActivityCancellations : Array Activation.OperationSeq
   /-- Replay cancellation actions retained in their original action order. -/
   replayLocalActivityCancellations : Array Activation.OperationSeq

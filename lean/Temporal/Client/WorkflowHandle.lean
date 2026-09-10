@@ -1,9 +1,13 @@
-import Temporal.Client.WorkflowClient
-import Temporal.Failure
-import Temporal.Identifiers
-import Temporal.Payloads
-import Temporal.PayloadCodec
-import Temporal.Workflow.Definition
+module
+
+public import Temporal.Client.WorkflowClient
+public import Temporal.Failure
+public import Temporal.Identifiers
+public import Temporal.Payloads
+public import Temporal.PayloadCodec
+public import Temporal.Workflow.Definition
+
+public section
 
 /-!
 # Typed Workflow handles and terminal results

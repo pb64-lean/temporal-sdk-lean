@@ -1,8 +1,12 @@
-import Std.Async
-import Std.Sync.Mutex
-import Grpc.Cancellation
-import Temporal.Worker.ActivityRateLimiter
-import Temporal.Worker.SlotSupplier
+module
+
+public import Std.Async
+public import Std.Sync.Mutex
+public import Grpc.Cancellation
+public import Temporal.Worker.ActivityRateLimiter
+public import Temporal.Worker.SlotSupplier
+
+public section
 
 /-!
 # Local Activity admission

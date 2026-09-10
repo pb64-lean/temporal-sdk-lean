@@ -165,6 +165,12 @@ def run : IO Unit := do
   }
   let firstConcurrent := concurrentDriver "acme:concurrent-1"
   let secondConcurrent := concurrentDriver "acme:concurrent-2"
+  let visibilityConfig ← match Temporal.ExternalStorage.Config.create
+      #[firstConcurrent, driver, secondConcurrent] (some fun _ _ => pure none) with
+    | .ok config => pure config
+    | .error error => fail s!"driver visibility fixture was rejected: {repr error}"
+  expect (visibilityConfig.driverTypes == #["ConcurrentMemoryDriver", "MemoryDriver"])
+    "driver visibility did not retain the first occurrence of each type in registration order"
   let concurrentConfig ← match Temporal.ExternalStorage.Config.create
       #[firstConcurrent, secondConcurrent]
       (some fun _ payload => pure <| some <|

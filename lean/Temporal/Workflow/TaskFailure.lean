@@ -1,8 +1,12 @@
-import Temporal.Failure
-import Temporal.Proto.WorkerWire
-import Temporal.Workflow.Deterministic
-import Temporal.Workflow.Engine
-import Temporal.Workflow.Replayer
+module
+
+public import Temporal.Failure
+public import Temporal.Proto.WorkerWire
+public import Temporal.Workflow.Deterministic
+public import Temporal.Workflow.Engine
+public import Temporal.Workflow.Replayer
+
+public section
 
 /-!
 # Workflow Task processing failures

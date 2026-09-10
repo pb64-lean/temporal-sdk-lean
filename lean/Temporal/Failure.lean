@@ -1,5 +1,9 @@
-import Temporal.Identifiers
-import Temporal.Proto.Wire
+module
+
+public import Temporal.Identifiers
+public import Temporal.Proto.Wire
+
+public section
 
 /-!
 # Typed Temporal failures

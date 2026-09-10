@@ -1,7 +1,11 @@
-import Grpc.Cancellation
-import Temporal.Worker.Client
-import Temporal.Worker.WorkerCommands
-import Std.Sync.Mutex
+module
+
+public import Grpc.Cancellation
+public import Temporal.Worker.Client
+public import Temporal.Worker.WorkerCommands
+public import Std.Sync.Mutex
+
+public section
 
 /-!
 # Shared Worker Command poller

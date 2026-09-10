@@ -1,8 +1,12 @@
-import Temporal.Workflow.Action
-import Temporal.Workflow.Engine
-import Temporal.Workflow.Scheduler
-import Temporal.Payloads
-import Temporal.Api.Sdk.V1.workflow_metadata
+module
+
+public import Temporal.Workflow.Action
+public import Temporal.Workflow.Engine
+public import Temporal.Workflow.Scheduler
+public import Temporal.Payloads
+public import Temporal.Api.Sdk.V1.workflow_metadata
+
+public section
 
 /-!
 # Deterministic Workflow frontend adapter

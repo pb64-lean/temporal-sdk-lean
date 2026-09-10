@@ -1,8 +1,12 @@
-import Temporal.Proto.WorkerWire
-import Grpc.Cancellation
-import Temporal.Identifiers
-import Temporal.Logging
-import Temporal.Nexus
+module
+
+public import Temporal.Proto.WorkerWire
+public import Grpc.Cancellation
+public import Temporal.Identifiers
+public import Temporal.Logging
+public import Temporal.Nexus
+
+public section
 
 /-!
 # Nexus Worker dispatch

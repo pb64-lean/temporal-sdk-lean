@@ -1,5 +1,9 @@
-import Lean.Data.Json.Printer
-import Temporal.Payloads
+module
+
+public import Lean.Data.Json.Printer
+public import Temporal.Payloads
+
+public section
 
 /-!
 # Default Temporal payload codecs

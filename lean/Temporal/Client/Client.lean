@@ -1,10 +1,14 @@
-import Temporal.Client.AsyncActivityHandle
-import Temporal.Client.ExactStart
-import Temporal.Client.Interceptor
-import Temporal.Client.WorkflowHandle
-import Temporal.Activity
-import Temporal.Nexus
-import Temporal.Workflow.Definition
+module
+
+public import Temporal.Client.AsyncActivityHandle
+public import Temporal.Client.ExactStart
+public import Temporal.Client.Interceptor
+public import Temporal.Client.WorkflowHandle
+public import Temporal.Activity
+public import Temporal.Nexus
+public import Temporal.Workflow.Definition
+
+public section
 
 /-!
 # High-level Temporal Client façade

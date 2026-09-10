@@ -1,5 +1,9 @@
-import Temporal.Proto.Wire
-import Temporal.Workflow.Command
+module
+
+public import Temporal.Proto.Wire
+public import Temporal.Workflow.Command
+
+public section
 
 /-!
 # Terminal Workflow state machine

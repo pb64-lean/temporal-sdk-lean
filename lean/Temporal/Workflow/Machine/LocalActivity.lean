@@ -1,5 +1,9 @@
-import Temporal.Identifiers
-import Temporal.Workflow.LocalActivity
+module
+
+public import Temporal.Identifiers
+public import Temporal.Workflow.LocalActivity
+
+public section
 
 /-!
 # Local Activity state machine

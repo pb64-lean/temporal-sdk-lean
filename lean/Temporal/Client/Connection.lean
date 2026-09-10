@@ -1,6 +1,10 @@
-import Temporal.Client.Client
-import Temporal.Client.WorkflowClient
-import Grpc.ManagedChannel
+module
+
+public import Temporal.Client.Client
+public import Temporal.Client.WorkflowClient
+public import Grpc.ManagedChannel
+
+public section
 
 /-!
 # High-level Client connection owner
@@ -229,7 +233,7 @@ private def refinedConfiguration
 private def validPlugins (plugins : Array Plugin) : Bool :=
   let names := plugins.map (fun plugin => plugin.name)
   names.all Temporal.Identifiers.isSafeNonBlank &&
-    names.eraseDups.size == names.size
+    names.allDiff
 
 private def configureAccess
     (plugins : Array Plugin) (initial : Access) : Except Error Access :=

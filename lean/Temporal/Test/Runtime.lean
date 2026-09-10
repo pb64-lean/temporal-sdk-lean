@@ -1,4 +1,7 @@
-import Temporal.Worker.Runtime
+module
+
+import all Temporal.Worker.Runtime
+meta import Temporal.Worker.Runtime
 
 namespace Temporal.Test.Runtime
 
@@ -10230,5 +10233,5 @@ def main : IO Unit := do
 
 end Temporal.Test.Runtime
 
-def main : IO Unit :=
+public def main : IO Unit :=
   Temporal.Test.Runtime.main

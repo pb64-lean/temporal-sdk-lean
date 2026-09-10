@@ -1,7 +1,11 @@
-import Temporal.Client.WorkflowClient
-import Temporal.Failure
-import Temporal.Identifiers
-import Temporal.PayloadCodec
+module
+
+public import Temporal.Client.WorkflowClient
+public import Temporal.Failure
+public import Temporal.Identifiers
+public import Temporal.PayloadCodec
+
+public section
 
 /-!
 # Asynchronous Activity completion handles

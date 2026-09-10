@@ -1,7 +1,11 @@
-import Coresdk.WorkflowCommands.workflow_commands
-import Temporal.Identifiers
-import Temporal.Proto.WorkerWire
-import Temporal.Workflow.Patch
+module
+
+public import Coresdk.WorkflowCommands.workflow_commands
+public import Temporal.Identifiers
+public import Temporal.Proto.WorkerWire
+public import Temporal.Workflow.Patch
+
+public section
 
 /-!
 # Typed Workflow command intents

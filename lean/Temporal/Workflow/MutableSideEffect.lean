@@ -1,8 +1,12 @@
-import Temporal.Identifiers
-import Temporal.Payloads
-import Temporal.Workflow.Activation
-import Temporal.Workflow.Command
-import Temporal.Workflow.History
+module
+
+public import Temporal.Identifiers
+public import Temporal.Payloads
+public import Temporal.Workflow.Activation
+public import Temporal.Workflow.Command
+public import Temporal.Workflow.History
+
+public section
 
 /-!
 # Mutable Side Effect marker format

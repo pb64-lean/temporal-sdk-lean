@@ -1,6 +1,10 @@
-import Coresdk.ChildWorkflow.child_workflow
-import Temporal.Workflow.Activation
-import Temporal.Workflow.Command
+module
+
+public import Coresdk.ChildWorkflow.child_workflow
+public import Temporal.Workflow.Activation
+public import Temporal.Workflow.Command
+
+public section
 
 /-!
 # Child Workflow operation machine

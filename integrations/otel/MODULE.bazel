@@ -14,6 +14,8 @@ local_path_override(module_name = "otel-lean", path = "../../../otel-lean")
 bazel_dep(name = "rules_lean_grpc", version = "0.1.0")
 archive_override(
     module_name = "rules_lean_grpc",
+    patches = ["//:protobuf_phases.patch"],
+    patch_strip = 1,
     integrity = "sha256-kA6OhrA/9kSY8RRbu8rVLNNkOtm5DPznM9k4lLbTWYo=",
     strip_prefix = "grpc-lean-8f19348908359c2611813705b2f88563a7db38c4",
     urls = ["https://github.com/pb64-lean/grpc-lean/archive/8f19348908359c2611813705b2f88563a7db38c4.tar.gz"],
@@ -35,6 +37,8 @@ archive_override(
 bazel_dep(name = "grpc_lean_protobuf", version = "0.1.0")
 archive_override(
     module_name = "grpc_lean_protobuf",
+    patches = ["//:protobuf_phases.patch"],
+    patch_strip = 4,
     integrity = "sha256-kA6OhrA/9kSY8RRbu8rVLNNkOtm5DPznM9k4lLbTWYo=",
     strip_prefix = "grpc-lean-8f19348908359c2611813705b2f88563a7db38c4/third_party/Lean-zh/protobuf",
     urls = ["https://github.com/pb64-lean/grpc-lean/archive/8f19348908359c2611813705b2f88563a7db38c4.tar.gz"],

@@ -1,9 +1,13 @@
-import Temporal.Identifiers
-import Temporal.Worker.LocalActivity
-import Temporal.Worker.Runtime
-import Temporal.Workflow.API
-import Temporal.Workflow.Definition
-import Temporal.Workflow.TaskFailure
+module
+
+public import Temporal.Identifiers
+public import Temporal.Worker.LocalActivity
+public import Temporal.Worker.Runtime
+public import Temporal.Workflow.API
+public import Temporal.Workflow.Definition
+public import Temporal.Workflow.TaskFailure
+
+public section
 
 /-!
 # Live Workflow Engine adapter

@@ -1,4 +1,8 @@
-import Lean.Data.Json.Parser
+module
+
+public import Lean.Data.Json.Parser
+
+public section
 
 /-!
 # Strict JSON decoding

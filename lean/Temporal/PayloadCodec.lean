@@ -1,6 +1,10 @@
-import Temporal.Identifiers
-import Temporal.ExternalStorage
-import Temporal.Payloads
+module
+
+public import Temporal.Identifiers
+public import Temporal.ExternalStorage
+public import Temporal.Payloads
+
+public section
 
 /-!
 # Payload codec pipelines

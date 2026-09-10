@@ -1,8 +1,12 @@
-import Temporal.Identifiers
-import Temporal.Client.Client
-import Temporal.Client.WorkflowClient
-import Temporal.Worker.Client
-import Temporal.Worker.WorkerCommandPoller
+module
+
+public import Temporal.Identifiers
+public import Temporal.Client.Client
+public import Temporal.Client.WorkflowClient
+public import Temporal.Worker.Client
+public import Temporal.Worker.WorkerCommandPoller
+
+public section
 
 /-!
 # Worker connection owner

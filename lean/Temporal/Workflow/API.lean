@@ -1,18 +1,22 @@
-import Temporal.Activity
-import Temporal.Failure
-import Temporal.Identifiers
-import Temporal.Logging
-import Temporal.Memo
-import Temporal.Nexus
-import Temporal.Payloads
-import Temporal.PayloadCodec
-import Temporal.SearchAttributes
-import Temporal.Workflow.CancellationScope
-import Temporal.Workflow.Deterministic
-import Temporal.Workflow.Definition
-import Temporal.Workflow.ProtoReplay
-import Temporal.Workflow.MutableSideEffect
-import Temporal.Workflow.SideEffect
+module
+
+public import Temporal.Activity
+public import Temporal.Failure
+public import Temporal.Identifiers
+public import Temporal.Logging
+public import Temporal.Memo
+public import Temporal.Nexus
+public import Temporal.Payloads
+public import Temporal.PayloadCodec
+public import Temporal.SearchAttributes
+public import Temporal.Workflow.CancellationScope
+public import Temporal.Workflow.Deterministic
+public import Temporal.Workflow.Definition
+public import Temporal.Workflow.ProtoReplay
+public import Temporal.Workflow.MutableSideEffect
+public import Temporal.Workflow.SideEffect
+
+public section
 
 namespace Temporal.Workflow
 

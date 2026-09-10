@@ -1,6 +1,10 @@
-import Std.Async
-import Std.Sync.Mutex
-import Grpc.Cancellation
+module
+
+public import Std.Async
+public import Std.Sync.Mutex
+public import Grpc.Cancellation
+
+public section
 
 /-!
 # Transactional Workflow session cache

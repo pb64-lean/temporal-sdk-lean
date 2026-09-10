@@ -1,7 +1,11 @@
-import Temporal.Workflow.Command
-import Temporal.Workflow.LocalActivity
-import Temporal.Workflow.Patch
-import Temporal.Workflow.SdkMetadata
+module
+
+public import Temporal.Workflow.Command
+public import Temporal.Workflow.LocalActivity
+public import Temporal.Workflow.Patch
+public import Temporal.Workflow.SdkMetadata
+
+public section
 
 /-!
 # Recorded command matching

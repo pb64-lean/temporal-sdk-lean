@@ -1,7 +1,11 @@
-import Temporal.Payloads
-import Temporal.Proto.WorkerWire
-import Temporal.Workflow.Activation
-import Temporal.Workflow.History
+module
+
+public import Temporal.Payloads
+public import Temporal.Proto.WorkerWire
+public import Temporal.Workflow.Activation
+public import Temporal.Workflow.History
+
+public section
 
 /-!
 # Workflow code-evolution markers
@@ -73,7 +77,7 @@ def sanitizeVersionSearchAttribute
     attributes
 
 private def sortedPatchIds (ids : Array String) : Array String :=
-  (ids.eraseDups.toList.mergeSort fun left right =>
+  (ids.toList.eraseDups.mergeSort fun left right =>
     compare left right == Ordering.lt).toArray
 
 /-- Core-compatible cumulative patch visibility data, bounded below 2 KiB. -/

@@ -1,14 +1,18 @@
-import Coresdk.ActivityResult.activity_result
-import Coresdk.WorkflowCommands.workflow_commands
-import Std.Sync.Mutex
-import Std.Time.DateTime.Timestamp
-import Temporal.Activity
-import Grpc.Cancellation
-import Temporal.Identifiers
-import Temporal.Payloads
-import Temporal.Worker.LocalActivityAdmission
-import Temporal.Workflow.Activation
-import Temporal.Workflow.LocalActivity
+module
+
+public import Coresdk.ActivityResult.activity_result
+public import Coresdk.WorkflowCommands.workflow_commands
+public import Std.Sync.Mutex
+public import Std.Time.DateTime.Timestamp
+public import Temporal.Activity
+public import Grpc.Cancellation
+public import Temporal.Identifiers
+public import Temporal.Payloads
+public import Temporal.Worker.LocalActivityAdmission
+public import Temporal.Workflow.Activation
+public import Temporal.Workflow.LocalActivity
+
+public section
 
 /-!
 # Local Activity execution
@@ -239,27 +243,23 @@ structure Config where
   /-- Largest backoff slept inside this Workflow Task; larger values are durable. -/
   maxBackoffMilliseconds : Nat := 60_000
 
-private def systemSleepMilliseconds (milliseconds : Nat) : IO Unit := do
-  let sleeper ← (Std.Async.Sleep.mk
-    (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
-  discard <| (Std.Async.Selectable.one #[
-    Std.Async.Selectable.case sleeper.selector fun _ => pure ()
-  ]).block
-
-private def systemWallTime : IO Timestamp := do
-  let current ← Std.Time.Timestamp.now
-  let totalNanoseconds := current.toNanosecondsSinceUnixEpoch.val
-  pure {
-    seconds := Int64.ofInt (totalNanoseconds.ediv 1_000_000_000)
-    nanos := Int32.ofInt (totalNanoseconds.emod 1_000_000_000)
-  }
-
 /-- Replaceable clock and scheduling seams used by deterministic executor tests. -/
 structure Effects where
   nowMilliseconds : IO Nat := IO.monoMsNow
   /-- Real UTC wall time is used only for durable marker timestamps. -/
-  wallTime : IO Timestamp := systemWallTime
-  sleepMilliseconds : Nat → IO Unit := systemSleepMilliseconds
+  wallTime : IO Timestamp := do
+    let current ← Std.Time.Timestamp.now
+    let totalNanoseconds := current.toNanosecondsSinceUnixEpoch.val
+    pure {
+      seconds := Int64.ofInt (totalNanoseconds.ediv 1_000_000_000)
+      nanos := Int32.ofInt (totalNanoseconds.emod 1_000_000_000)
+    }
+  sleepMilliseconds : Nat → IO Unit := fun milliseconds => do
+    let sleeper ← (Std.Async.Sleep.mk
+      (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
+    discard <| (Std.Async.Selectable.one #[
+      Std.Async.Selectable.case sleeper.selector fun _ => pure ()
+    ]).block
   /--
   Marker completion time. There is deliberately no host-wall-clock fallback:
   the Worker adapter supplies Workflow Task start time plus monotonic runtime,
@@ -1231,18 +1231,14 @@ namespace StreamingSnapshot
 
 /-- Accepted identities are unique and all retained execution counts are bounded. -/
 def valid (snapshot : StreamingSnapshot) : Bool :=
-  snapshot.acceptedSequences.eraseDups.size ==
-      snapshot.acceptedSequences.size &&
+  snapshot.acceptedSequences.allDiff &&
     snapshot.acceptedSequences.all (· != 0) &&
     snapshot.bufferedSequences.all snapshot.acceptedSequences.contains &&
-    snapshot.cancellationSequences.eraseDups.size ==
-      snapshot.cancellationSequences.size &&
+    snapshot.cancellationSequences.allDiff &&
     snapshot.cancellationSequences.all snapshot.acceptedSequences.contains &&
-    snapshot.suppressedSequences.eraseDups.size ==
-      snapshot.suppressedSequences.size &&
+    snapshot.suppressedSequences.allDiff &&
     snapshot.suppressedSequences.all snapshot.cancellationSequences.contains &&
-    snapshot.heartbeatSequences.eraseDups.size ==
-      snapshot.heartbeatSequences.size &&
+    snapshot.heartbeatSequences.allDiff &&
     snapshot.heartbeatSequences.all snapshot.suppressedSequences.contains &&
     decide (snapshot.inFlight <= snapshot.taskCount) &&
     (!snapshot.closed || snapshot.closing) &&
@@ -1487,8 +1483,7 @@ private def allocateTask
 private def invalidSequenceBatch? (requests : Array Request) : Option Error :=
   if requests.any (fun request => request.seq == 0) then
     some (.invalidRequest "Local Activity stream sequence must be positive")
-  else if (requests.map (fun (request : Request) => request.seq)).eraseDups.size !=
-      requests.size then
+  else if !(requests.map (fun (request : Request) => request.seq)).allDiff then
     some (.invalidRequest
       "Local Activity stream submission repeated a sequence")
   else

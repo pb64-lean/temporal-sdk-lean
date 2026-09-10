@@ -1,6 +1,10 @@
-import Coresdk.WorkflowCommands.workflow_commands
-import Temporal.Workflow.Activation
-import Temporal.Workflow.Command
+module
+
+public import Coresdk.WorkflowCommands.workflow_commands
+public import Temporal.Workflow.Activation
+public import Temporal.Workflow.Command
+
+public section
 
 /-!
 # Activity operation state machine

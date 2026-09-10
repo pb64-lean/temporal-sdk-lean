@@ -1,7 +1,11 @@
-import Coresdk.Nexus.nexus
-import Coresdk.WorkflowActivation.workflow_activation
-import Temporal.Workflow.Activation
-import Temporal.Workflow.Command
+module
+
+public import Coresdk.Nexus.nexus
+public import Coresdk.WorkflowActivation.workflow_activation
+public import Temporal.Workflow.Activation
+public import Temporal.Workflow.Command
+
+public section
 
 /-!
 # Nexus operation machine

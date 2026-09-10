@@ -1,5 +1,9 @@
-import Temporal.Proto.WorkerWire
-import Temporal.Workflow.SdkMetadata
+module
+
+public import Temporal.Proto.WorkerWire
+public import Temporal.Workflow.SdkMetadata
+
+public section
 
 /-!
 # Worker protocol capability advertisement

@@ -1,6 +1,10 @@
-import Google.Rpc.status
-import Temporal.Api.Errordetails.V1.message
-import Grpc.ManagedChannel
+module
+
+public import Google.Rpc.status
+public import Temporal.Api.Errordetails.V1.message
+public import Grpc.ManagedChannel
+
+public section
 
 /-!
 # Temporal RPC error details

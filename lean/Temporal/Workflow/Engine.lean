@@ -1,16 +1,20 @@
-import Temporal.Workflow.ActivationBuilder
-import Temporal.Workflow.Command
-import Temporal.Workflow.Machine.Store
-import Temporal.Workflow.MutableSideEffect
-import Temporal.Workflow.Patch
-import Temporal.Workflow.QueryBoundary
-import Temporal.Workflow.Replay
-import Temporal.Workflow.SdkMetadata
-import Temporal.Workflow.SemanticHistory
-import Temporal.Workflow.SideEffect
-import Temporal.Workflow.TaskChunk
-import Temporal.Workflow.UpdateBoundary
-import Temporal.Logging
+module
+
+public import Temporal.Workflow.ActivationBuilder
+public import Temporal.Workflow.Command
+public import Temporal.Workflow.Machine.Store
+public import Temporal.Workflow.MutableSideEffect
+public import Temporal.Workflow.Patch
+public import Temporal.Workflow.QueryBoundary
+public import Temporal.Workflow.Replay
+public import Temporal.Workflow.SdkMetadata
+public import Temporal.Workflow.SemanticHistory
+public import Temporal.Workflow.SideEffect
+public import Temporal.Workflow.TaskChunk
+public import Temporal.Workflow.UpdateBoundary
+public import Temporal.Logging
+
+public section
 
 /-!
 # Pure Workflow engine

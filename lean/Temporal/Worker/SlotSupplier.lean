@@ -1,5 +1,9 @@
-import Grpc.Cancellation
-import Std.Sync.Mutex
+module
+
+public import Grpc.Cancellation
+public import Std.Sync.Mutex
+
+public section
 
 /-!
 # Worker slot suppliers
@@ -196,22 +200,18 @@ structure ResourceOptions where
   targetCpuUsage : Float
   targetMemoryUsage : Float
 
-private def cancellableSleepMilliseconds
-    (milliseconds : Nat) (cancellation : Grpc.Cancellation) : IO Unit := do
-  let sleeper ← (Std.Async.Sleep.mk
-    (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
-  discard <| (Std.Async.Selectable.one #[
-    Std.Async.Selectable.case sleeper.selector fun _ => pure (),
-    Std.Async.Selectable.case cancellation.selector fun _ => pure ()
-  ]).block
-
 structure ResourceEffects where
   cpuUsage : IO Float
   memoryUsage : IO Float
   nowMilliseconds : IO Nat := IO.monoMsNow
   /-- Retry delay; custom implementations must return when canceled. -/
-  sleepMilliseconds : Nat → Grpc.Cancellation → IO Unit :=
-    cancellableSleepMilliseconds
+  sleepMilliseconds : Nat → Grpc.Cancellation → IO Unit := fun milliseconds cancellation => do
+    let sleeper ← (Std.Async.Sleep.mk
+      (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
+    discard <| (Std.Async.Selectable.one #[
+      Std.Async.Selectable.case sleeper.selector fun _ => pure (),
+      Std.Async.Selectable.case cancellation.selector fun _ => pure ()
+    ]).block
 
 private structure ResourceState where
   nextId : Nat := 1

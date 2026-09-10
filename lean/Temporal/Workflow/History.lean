@@ -1,4 +1,8 @@
-import Temporal.Proto.WorkerWire
+module
+
+public import Temporal.Proto.WorkerWire
+
+public section
 
 /-!
 # Workflow Task history normalization

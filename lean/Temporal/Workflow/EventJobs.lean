@@ -1,6 +1,10 @@
-import Temporal.Workflow.Activation
-import Temporal.Workflow.History
-import Temporal.Workflow.Random
+module
+
+public import Temporal.Workflow.Activation
+public import Temporal.Workflow.History
+public import Temporal.Workflow.Random
+
+public section
 
 /-!
 # Direct History jobs

@@ -1,4 +1,8 @@
-import Temporal.Proto.Wire
+module
+
+public import Temporal.Proto.Wire
+
+public section
 
 /-!
 # Structured SDK logging

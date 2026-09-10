@@ -1,6 +1,10 @@
-import Temporal.Workflow.Activation
-import Temporal.Workflow.History
-import Temporal.Workflow.TaskChunk
+module
+
+public import Temporal.Workflow.Activation
+public import Temporal.Workflow.History
+public import Temporal.Workflow.TaskChunk
+
+public section
 
 /-!
 # Workflow activation construction

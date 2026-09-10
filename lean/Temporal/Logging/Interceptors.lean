@@ -1,6 +1,10 @@
-import Temporal.Logging
-import Temporal.Client.Interceptor
-import Temporal.Worker.Interceptor
+module
+
+public import Temporal.Logging
+public import Temporal.Client.Interceptor
+public import Temporal.Worker.Interceptor
+
+public section
 
 /-!
 # Logging interceptor adapters

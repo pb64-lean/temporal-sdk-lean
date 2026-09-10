@@ -1,7 +1,11 @@
-import Temporal.Identifiers
-import Temporal.Payloads
-import Temporal.Proto.WorkerWire
-import Temporal.Workflow.Activation
+module
+
+public import Temporal.Identifiers
+public import Temporal.Payloads
+public import Temporal.Proto.WorkerWire
+public import Temporal.Workflow.Activation
+
+public section
 
 /-!
 # Workflow query activation and completion boundary

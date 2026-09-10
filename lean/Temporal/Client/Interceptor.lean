@@ -1,4 +1,8 @@
-import Temporal.Client.WorkflowClient
+module
+
+public import Temporal.Client.WorkflowClient
+
+public section
 
 /-!
 # Client RPC interceptors

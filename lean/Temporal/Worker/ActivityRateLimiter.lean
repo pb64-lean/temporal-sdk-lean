@@ -1,5 +1,9 @@
-import Grpc.Cancellation
-import Std.Sync.Mutex
+module
+
+public import Grpc.Cancellation
+public import Std.Sync.Mutex
+
+public section
 
 /-!
 # Worker-local Activity start-rate limiting

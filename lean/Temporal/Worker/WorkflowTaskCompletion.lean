@@ -1,6 +1,10 @@
-import Temporal.Proto.WorkerWire
-import Temporal.Worker.Client
-import Temporal.Worker.RpcDetails
+module
+
+public import Temporal.Proto.WorkerWire
+public import Temporal.Worker.Client
+public import Temporal.Worker.RpcDetails
+
+public section
 
 /-!
 # Workflow Task completion pagination

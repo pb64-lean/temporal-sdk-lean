@@ -1,5 +1,9 @@
-import Temporal.Identifiers
-import Temporal.Payloads
+module
+
+public import Temporal.Identifiers
+public import Temporal.Payloads
+
+public section
 
 /-!
 # Typed Workflow Memo values

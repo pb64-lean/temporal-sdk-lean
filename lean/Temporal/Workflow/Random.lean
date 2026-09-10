@@ -1,4 +1,8 @@
-import Temporal.Identifiers
+module
+
+public import Temporal.Identifiers
+
+public section
 
 /-!
 # Deterministic Workflow randomness

@@ -1,76 +1,78 @@
-import Temporal.Json
-import Temporal.Logging
-import Temporal.Logging.Interceptors
-import Temporal.Memo
-import Temporal.Nexus
-import Temporal.Activity
-import Temporal.ContextPropagation
-import Temporal.ExternalStorage
-import Temporal.Failure
-import Temporal.Identifiers
-import Temporal.Proto.Wire
-import Temporal.Proto.WorkerWire
-import Temporal.Payloads
-import Temporal.Payloads.Default
-import Temporal.PayloadCodec
-import Temporal.ProtoPayloadVisitor
-import Temporal.SearchAttributes
-import Temporal.Telemetry
-import Temporal.Telemetry.Prometheus
-import Temporal.Client.WorkflowClient
-import Temporal.Client.AsyncActivityHandle
-import Temporal.Client.WorkflowHandle
-import Temporal.Client.ExactStart
-import Temporal.Client.Interceptor
-import Temporal.Client.Client
-import Temporal.Client.Connection
-import Temporal.Worker.Client
-import Temporal.Worker.Capabilities
-import Temporal.Worker.Liveness
-import Temporal.Worker.Nexus
-import Temporal.Worker.Interceptor
-import Temporal.Worker.Connection
-import Temporal.Worker.LocalActivity
-import Temporal.Worker.PollerGroups
-import Temporal.Worker.Runtime
-import Temporal.Worker.SlotSupplier
-import Temporal.Worker.WorkflowCache
-import Temporal.Worker.WorkflowEngine
-import Temporal.Worker.WorkflowTaskCompletion
-import Temporal.Worker.WorkerCommands
-import Temporal.Worker.WorkerCommandPoller
-import Temporal.Workflow.Activation
-import Temporal.Workflow.ActivationBuilder
-import Temporal.Workflow.API
-import Temporal.Workflow.Action
-import Temporal.Workflow.CancellationScope
-import Temporal.Workflow.Command
-import Temporal.Workflow.Deterministic
-import Temporal.Workflow.Definition
-import Temporal.Workflow.Engine
-import Temporal.Workflow.EventJobs
-import Temporal.Workflow.History
-import Temporal.Workflow.LocalActivity
-import Temporal.Workflow.Machine.Activity
-import Temporal.Workflow.Machine.Child
-import Temporal.Workflow.Machine.External
-import Temporal.Workflow.Machine.Nexus
-import Temporal.Workflow.Machine.Store
-import Temporal.Workflow.Machine.Terminal
-import Temporal.Workflow.Machine.Timer
-import Temporal.Workflow.MutableSideEffect
-import Temporal.Workflow.Patch
-import Temporal.Workflow.ProtoReplay
-import Temporal.Workflow.QueryBoundary
-import Temporal.Workflow.Replay
-import Temporal.Workflow.Replayer
-import Temporal.Workflow.Scheduler
-import Temporal.Workflow.SdkMetadata
-import Temporal.Workflow.SemanticHistory
-import Temporal.Workflow.SideEffect
-import Temporal.Workflow.TaskChunk
-import Temporal.Workflow.TaskFailure
-import Temporal.Workflow.UpdateBoundary
+module
+
+public import Temporal.Json
+public import Temporal.Logging
+public import Temporal.Logging.Interceptors
+public import Temporal.Memo
+public import Temporal.Nexus
+public import Temporal.Activity
+public import Temporal.ContextPropagation
+public import Temporal.ExternalStorage
+public import Temporal.Failure
+public import Temporal.Identifiers
+public import Temporal.Proto.Wire
+public import Temporal.Proto.WorkerWire
+public import Temporal.Payloads
+public import Temporal.Payloads.Default
+public import Temporal.PayloadCodec
+public import Temporal.ProtoPayloadVisitor
+public import Temporal.SearchAttributes
+public import Temporal.Telemetry
+public import Temporal.Telemetry.Prometheus
+public import Temporal.Client.WorkflowClient
+public import Temporal.Client.AsyncActivityHandle
+public import Temporal.Client.WorkflowHandle
+public import Temporal.Client.ExactStart
+public import Temporal.Client.Interceptor
+public import Temporal.Client.Client
+public import Temporal.Client.Connection
+public import Temporal.Worker.Client
+public import Temporal.Worker.Capabilities
+public import Temporal.Worker.Liveness
+public import Temporal.Worker.Nexus
+public import Temporal.Worker.Interceptor
+public import Temporal.Worker.Connection
+public import Temporal.Worker.LocalActivity
+public import Temporal.Worker.PollerGroups
+public import Temporal.Worker.Runtime
+public import Temporal.Worker.SlotSupplier
+public import Temporal.Worker.WorkflowCache
+public import Temporal.Worker.WorkflowEngine
+public import Temporal.Worker.WorkflowTaskCompletion
+public import Temporal.Worker.WorkerCommands
+public import Temporal.Worker.WorkerCommandPoller
+public import Temporal.Workflow.Activation
+public import Temporal.Workflow.ActivationBuilder
+public import Temporal.Workflow.API
+public import Temporal.Workflow.Action
+public import Temporal.Workflow.CancellationScope
+public import Temporal.Workflow.Command
+public import Temporal.Workflow.Deterministic
+public import Temporal.Workflow.Definition
+public import Temporal.Workflow.Engine
+public import Temporal.Workflow.EventJobs
+public import Temporal.Workflow.History
+public import Temporal.Workflow.LocalActivity
+public import Temporal.Workflow.Machine.Activity
+public import Temporal.Workflow.Machine.Child
+public import Temporal.Workflow.Machine.External
+public import Temporal.Workflow.Machine.Nexus
+public import Temporal.Workflow.Machine.Store
+public import Temporal.Workflow.Machine.Terminal
+public import Temporal.Workflow.Machine.Timer
+public import Temporal.Workflow.MutableSideEffect
+public import Temporal.Workflow.Patch
+public import Temporal.Workflow.ProtoReplay
+public import Temporal.Workflow.QueryBoundary
+public import Temporal.Workflow.Replay
+public import Temporal.Workflow.Replayer
+public import Temporal.Workflow.Scheduler
+public import Temporal.Workflow.SdkMetadata
+public import Temporal.Workflow.SemanticHistory
+public import Temporal.Workflow.SideEffect
+public import Temporal.Workflow.TaskChunk
+public import Temporal.Workflow.TaskFailure
+public import Temporal.Workflow.UpdateBoundary
 
 /-!
 # Temporal

@@ -1,5 +1,9 @@
-import Temporal.Client.Interceptor
-import Temporal.Worker.Interceptor
+module
+
+public import Temporal.Client.Interceptor
+public import Temporal.Worker.Interceptor
+
+public section
 
 /-!
 # Structured SDK telemetry

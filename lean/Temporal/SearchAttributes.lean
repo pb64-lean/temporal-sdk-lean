@@ -1,6 +1,10 @@
-import Std.Time.Format
-import Temporal.Identifiers
-import Temporal.Payloads
+module
+
+public import Std.Time.Format
+public import Temporal.Identifiers
+public import Temporal.Payloads
+
+public section
 
 /-!
 # Typed Search Attributes

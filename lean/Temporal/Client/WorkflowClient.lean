@@ -1,11 +1,15 @@
-import Google.Rpc.status
-import Temporal.Api.Errordetails.V1.message
-import Temporal.Proto.Wire
-import Temporal.Proto.WorkerWire
-import Temporal.ExternalStorage
-import Temporal.ProtoPayloadVisitor
-import Grpc.ManagedChannel
-import Std.Async
+module
+
+public import Google.Rpc.status
+public import Temporal.Api.Errordetails.V1.message
+public import Temporal.Proto.Wire
+public import Temporal.Proto.WorkerWire
+public import Temporal.ExternalStorage
+public import Temporal.ProtoPayloadVisitor
+public import Grpc.ManagedChannel
+public import Std.Async
+
+public section
 
 /-!
 # Typed Temporal WorkflowService client
@@ -532,7 +536,7 @@ private def optionalEncodedEqual
       | _, _ => false
   | _, _ => false
 
-instance : BEq StartOutcome where
+@[no_expose] instance : BEq StartOutcome where
   beq left right :=
     left.workflowId == right.workflowId && left.runId == right.runId &&
       left.firstExecutionRunId == right.firstExecutionRunId &&
@@ -855,37 +859,31 @@ def disabled : RpcRetryPolicy :=
 
 end RpcRetryPolicy
 
-private def productionRetrySleep
-    (milliseconds : Nat)
-    (cancellation : Option Grpc.Cancellation) : IO Bool := do
-  match cancellation with
-  | none =>
-      IO.sleep (UInt32.ofNat milliseconds)
-      pure true
-  | some cancellation =>
-      let sleeper ← (Std.Async.Sleep.mk
-        (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
-      (Std.Async.Selectable.one #[
-        Std.Async.Selectable.case sleeper.selector fun _ => pure true,
-        Std.Async.Selectable.case cancellation.selector fun _ => pure false
-      ]).block
-
-private def productionRetryJitter (baseMilliseconds : Nat) : IO Nat := do
-  if baseMilliseconds < 5 then return baseMilliseconds
-  let spread := max 1 (baseMilliseconds / 5)
-  let ticket ← try
-      let bytes ← IO.getRandomBytes 8
-      pure <| bytes.foldl (fun value byte => value * 256 + byte.toNat) 0
-    catch _ =>
-      IO.monoMsNow
-  pure (baseMilliseconds - spread + ticket % (2 * spread + 1))
-
 /-- Replaceable host effects for deterministic retry tests. -/
 structure RpcRetryEffects where
   nowMilliseconds : IO Nat := IO.monoMsNow
   sleepMilliseconds : Nat → Option Grpc.Cancellation → IO Bool :=
-    productionRetrySleep
-  jitterMilliseconds : Nat → IO Nat := productionRetryJitter
+    fun milliseconds cancellation => do
+      match cancellation with
+      | none =>
+          IO.sleep (UInt32.ofNat milliseconds)
+          pure true
+      | some cancellation =>
+          let sleeper ← (Std.Async.Sleep.mk
+            (Std.Time.Millisecond.Offset.ofNat milliseconds)).block
+          (Std.Async.Selectable.one #[
+            Std.Async.Selectable.case sleeper.selector fun _ => pure true,
+            Std.Async.Selectable.case cancellation.selector fun _ => pure false
+          ]).block
+  jitterMilliseconds : Nat → IO Nat := fun baseMilliseconds => do
+    if baseMilliseconds < 5 then return baseMilliseconds
+    let spread := max 1 (baseMilliseconds / 5)
+    let ticket ← try
+        let bytes ← IO.getRandomBytes 8
+        pure <| bytes.foldl (fun value byte => value * 256 + byte.toNat) 0
+      catch _ =>
+        IO.monoMsNow
+    pure (baseMilliseconds - spread + ticket % (2 * spread + 1))
 
 namespace Client
 

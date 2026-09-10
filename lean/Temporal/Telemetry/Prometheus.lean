@@ -1,5 +1,9 @@
-import Temporal.Telemetry
-import Std.Sync.Mutex
+module
+
+public import Temporal.Telemetry
+public import Std.Sync.Mutex
+
+public section
 
 /-!
 # Prometheus telemetry exporter

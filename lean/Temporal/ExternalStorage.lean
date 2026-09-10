@@ -1,7 +1,12 @@
-import Temporal.Identifiers
-import Temporal.Json
-import Temporal.Payloads
-import Temporal.Api.Sdk.V1.external_storage
+module
+
+public import Lean.Data.Json.Printer
+public import Temporal.Identifiers
+public import Temporal.Json
+public import Temporal.Payloads
+public import Temporal.Api.Sdk.V1.external_storage
+
+public section
 
 /-!
 # Canonical external-storage payload references
@@ -93,12 +98,12 @@ def defaultPayloadSizeThreshold : Nat := 256 * 1024
 private def Config.driverIdentities (config : Config) : Array (String × String) :=
   config.drivers.map fun driver => (driver.name, driver.type)
 
-instance : BEq Config where
+@[no_expose] instance : BEq Config where
   beq left right :=
     left.payloadSizeThreshold == right.payloadSizeThreshold &&
       left.driverIdentities == right.driverIdentities
 
-instance : Repr Config where
+@[no_expose] instance : Repr Config where
   reprPrec config _ :=
     repr s!"ExternalStorage.Config(drivers := {repr config.driverIdentities}, payloadSizeThreshold := {config.payloadSizeThreshold})"
 
@@ -129,7 +134,8 @@ def create
   pure { drivers, selector, payloadSizeThreshold }
 
 def driverTypes (config : Config) : Array String :=
-  config.drivers.map (·.type) |>.eraseDups
+  config.drivers.foldl (init := Array.emptyWithCapacity config.drivers.size) fun types driver =>
+    if types.contains driver.type then types else types.push driver.type
 
 end Config
 
