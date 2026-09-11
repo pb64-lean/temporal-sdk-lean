@@ -1,8 +1,6 @@
 load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["protobuf_phases.patch"])
-
 lean_library(
     name = "otel",
     srcs = ["Temporal/OpenTelemetry.lean"],
