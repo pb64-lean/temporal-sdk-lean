@@ -10,7 +10,12 @@ archive_override(
 bazel_dep(name = "temporal-sdk-lean", version = "0.1.0")
 local_path_override(module_name = "temporal-sdk-lean", path = "../..")
 bazel_dep(name = "otel-lean", version = "0.1.0")
-local_path_override(module_name = "otel-lean", path = "../../../otel-lean")
+archive_override(
+    module_name = "otel-lean",
+    integrity = "sha256-HjeTOW3r9lJKNH8B2joseN1M8nikanNpgr+Br8/Guic=",
+    strip_prefix = "otel-lean-de0a943f81e7c2be911dea226c66d72a75858711",
+    urls = ["https://github.com/pb64-lean/otel-lean/archive/de0a943f81e7c2be911dea226c66d72a75858711.tar.gz"],
+)
 bazel_dep(name = "rules_lean_grpc", version = "0.2.0")
 archive_override(
     module_name = "rules_lean_grpc",

@@ -16,6 +16,7 @@ this adapter does not infer false start/end pairs. Use the invocation wrapper
 for duration spans and the existing callbacks for operation counters.
 
 From any directory run `bash path/to/temporal-sdk-lean/integrations/otel/test.sh`.
-This optional Bazel module builds against sibling SDK and OTel source checkouts.
-The runner prints checkout paths and commits, selects those sources, and checks
-the lockfile. Applications should pin immutable dependency revisions.
+The integration builds against the enclosing Temporal SDK checkout and the public
+`otel-lean` archive pinned in `MODULE.bazel`. The runner prints the SDK checkout
+path and commit, checks the lockfile, and runs the integration tests.
+Applications should pin immutable dependency revisions.
