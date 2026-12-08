@@ -2141,7 +2141,7 @@ private def testAsyncUpdateDoesNotDeferRootTerminal : IO Unit := do
     "explicit abandon policy emitted an unfinished-handler warning"
 
 
-private def testAsynchronousWorkflowUpdate : IO Unit := do
+private def testAsynchronousWorkflowUpdateCompletion : IO Unit := do
   let admitted ← activateAsyncUpdate "set-status"
   expect (admitted.updateResults.size == 1 &&
       admitted.state.pendingUpdates.length == 1 &&
@@ -2203,6 +2203,7 @@ private def testAsynchronousWorkflowUpdate : IO Unit := do
   | .failed failure =>
       fail s!"post-Update query failed: {failure.«message»}"
 
+private def testAsynchronousWorkflowUpdateFailureAndReplay : IO Unit := do
   let rejected ← activateAsyncUpdate "reject"
   expect (rejected.updateResults.size == 1 &&
       rejected.state.pendingUpdates.isEmpty)
@@ -8737,7 +8738,8 @@ def runTests : IO Unit := do
   testSynchronousWorkflowUpdate
   testTypedUpdateConversionFailures
   testCurrentUpdateInfo
-  testAsynchronousWorkflowUpdate
+  testAsynchronousWorkflowUpdateCompletion
+  testAsynchronousWorkflowUpdateFailureAndReplay
   testWorkflowHandlerDrain
   testAsyncSignalHandlers
   testTypedAsyncUpdateReplayValidation

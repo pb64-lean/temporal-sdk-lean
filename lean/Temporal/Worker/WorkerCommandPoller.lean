@@ -142,7 +142,7 @@ private def handle (manager : Manager) (task : NexusTask) : IO Unit := do
   let some (.start_operation start) := request.variant
     | manager.report "Temporal returned a non-start Worker Command request"
       return
-  let payload := start.payload.map (·.data) |>.getD ByteArray.empty
+  let payload := start.payloadD.data
   let decoded :=
     _root_.temporal.api.nexusservices.workerservice.v1.ExecuteCommandsRequest.decode
       payload

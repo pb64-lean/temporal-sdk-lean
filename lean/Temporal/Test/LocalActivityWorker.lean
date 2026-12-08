@@ -2383,7 +2383,7 @@ private def testStreamingOwnerReapsConsumedTaskHandles : IO Unit := do
             awaitPolledStreamingCompletion owner
               "stream handle-reaping polled completion"
         observed := observed.push completion.data.seq
-      expectEq observed.eraseDups.size 8
+      expect (decide observed.toList.Nodup)
         "stream handle-reaping batch repeated a completion"
       let snapshot ← owner.snapshot
       expect (snapshot.valid && snapshot.taskCount == 0 &&

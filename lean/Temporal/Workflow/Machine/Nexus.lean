@@ -403,7 +403,7 @@ private def applyCompleted
     #[]
   else
     #[resultJob machine (some sourceEventId)
-      (.completed (attributes.result.getD {}))]
+      (.completed attributes.resultD)]
   pure {
     machine := {
       machine with

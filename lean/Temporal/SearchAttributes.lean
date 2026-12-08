@@ -141,14 +141,14 @@ def doubleKey (name : String) : Except Error (Key Float) :=
     | _ => throw (.invalidValue name)
 
 /-- An ISO-8601 Datetime Search Attribute key. -/
-def datetimeKey (name : String) : Except Error (Key Std.Time.ZonedDateTime) :=
+def datetimeKey (name : String) : Except Error (Key Std.Time.DateTime) :=
   key name "Datetime"
     (fun value => pure (Temporal.Payloads.jsonString
       value.toLeanDateTimeWithZoneString)) fun
     | .string value =>
-        (Std.Time.ZonedDateTime.fromLeanDateTimeWithZoneString
+        (Std.Time.DateTime.fromLeanDateTimeWithZoneString
           (normalizeDatetimeFraction value) <|>
-          Std.Time.ZonedDateTime.fromISO8601String value).mapError fun _ =>
+          Std.Time.DateTime.fromISO8601String value).mapError fun _ =>
             .invalidValue name
     | _ => throw (.invalidValue name)
 

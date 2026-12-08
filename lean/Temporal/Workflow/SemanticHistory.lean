@@ -32,8 +32,6 @@ inductive Error where
   | duplicateWorkflowStart (eventId : Int64)
   | unspecifiedEventType (eventId : Int64)
   | missingExpectedAttributes (eventId : Int64) (eventType : Int32)
-  | conflictingKnownAttributes
-      (eventId : Int64) (eventType : Int32) (attributeCount : Nat)
   | unexpectedKnownAttributes
       (eventId : Int64) (eventType : Int32) (attributeCount : Nat)
   | unknownEventIsNotIgnorable (eventId : Int64) (eventType : Int32)

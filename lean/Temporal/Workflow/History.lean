@@ -381,7 +381,7 @@ def normalizeIncrementalQuerySnapshot
       task.previous_started_event_id >= continuation.startedEventId do
     throw (.invalidReplayFrontier task.previous_started_event_id
       task.started_event_id)
-  let events := task.history.map (·.events) |>.getD #[]
+  let events := task.historyD.events
   if events.isEmpty then
     unless task.previous_started_event_id == continuation.startedEventId do
       throw (.previousStartedEventMismatch task.previous_started_event_id

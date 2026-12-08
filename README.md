@@ -19,16 +19,17 @@ Bazel is the canonical build system:
 bazel build //lean:temporal
 ```
 
-Lake provides a project model for Lean language servers and editor tooling.
+Lake builds the JSON and identifier modules for editor tooling. Run `lake build`
+with the Lean 4.35.0 toolchain selected by `lean-toolchain`.
 
 ### Development prerequisites
 
-The Bazel build provisions its Lean toolchain through the build rules' Nix
-integration, so Bazel 8.5 (normally through Bazelisk) and Nix must be available
-on the host. All non-registry source dependencies, including the canonical
-Temporal API schema, are immutable integrity-checked archives. A standalone
-checkout contains the complete dependency declaration and lockfile needed by
-the build.
+Bazel provisions Lean 4.35.0 through the shared `rules_lean` Nix toolchain.
+The build requires Bazel 8.5 (normally through Bazelisk) and Nix on the host.
+It uses `grpc-lean` v0.2.0 to generate Lean structures and gRPC methods from
+the pinned Temporal schemas. All non-registry source dependencies, including
+the canonical Temporal API schema, are immutable integrity-checked archives.
+A standalone checkout contains the dependency declarations and lockfile.
 
 Run the complete local verification suite with:
 

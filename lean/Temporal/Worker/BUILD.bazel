@@ -68,7 +68,6 @@ lean_library(
     srcs = ["Liveness.lean"],
     deps = [
         "//lean/Temporal/Proto:worker_wire",
-        "@grpc_lean_protobuf//:protobuf",
         "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",

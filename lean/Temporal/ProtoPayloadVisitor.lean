@@ -2,7 +2,7 @@ module
 
 public import Temporal.Payloads
 public import Grpc.Services.Reflection
-public import Protobuf.Internal.Desc
+public import Protobuf.Google.descriptor
 
 public section
 
@@ -47,8 +47,8 @@ private def normalizeName (name : String) : String :=
 private partial def collectMessage
     (pathPrefix : String) (descriptor : google.protobuf.DescriptorProto)
     (messages : Std.HashMap String Message) : Std.HashMap String Message :=
-  let name := if pathPrefix.isEmpty then descriptor.name.getD ""
-    else s!"{pathPrefix}.{descriptor.name.getD ""}"
+  let name := if pathPrefix.isEmpty then descriptor.nameD
+    else s!"{pathPrefix}.{descriptor.nameD}"
   let fields := descriptor.field.foldl (init := {}) fun fields field =>
     if field.type == some .TYPE_MESSAGE then
       match field.number, field.type_name with
@@ -71,12 +71,12 @@ def Schema.create (files : Array FileDescriptor) : Except Error Schema := do
     let descriptor ← google.protobuf.FileDescriptorProto.decode
         file.fileDescriptorProto
       |>.mapError fun error => .invalidDescriptor file.name (toString error)
-    let packageName := descriptor.package.getD ""
+    let packageName := descriptor.packageD
     for messageDescriptor in descriptor.message_type do
       messages := collectMessage packageName messageDescriptor messages
     for service in descriptor.service do
-      let serviceName := if packageName.isEmpty then service.name.getD ""
-        else s!"{packageName}.{service.name.getD ""}"
+      let serviceName := if packageName.isEmpty then service.nameD
+        else s!"{packageName}.{service.nameD}"
       for method in service.method do
         if let some methodName := method.name then
           if let some inputType := method.input_type then

@@ -448,7 +448,7 @@ typed registry codecs and low-level handlers observe the same explicit empty
 value; the operation is idempotent for direct registry dispatch.
 -/
 private def canonicalizeActivityInput (task : ActivityTask) : ActivityTask :=
-  { task with input := some (task.input.getD {}) }
+  { task with input := some task.inputD }
 
 /--
 Settlement for a body interrupted locally (worker shutdown) without any
@@ -793,7 +793,7 @@ def dispatch
   let reply ← try
     let task := canonicalizeActivityInput context.task
     let context := { context with task }
-    let input := task.input.getD {}
+    let input := task.inputD
     match task.activity_type with
     | none => pure (failureReply "Temporal activity omitted its type")
     | some activity =>
@@ -1626,9 +1626,9 @@ private def workflowLogMetadata
   temporalNamespace := runtime.temporalNamespace
   taskQueue := runtime.taskQueue
   workerIdentity := runtime.identity
-  workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
-  runId := task.workflow_execution.map (·.run_id) |>.getD ""
-  workflowType := task.workflow_type.map (·.name) |>.getD ""
+  workflowId := task.workflow_executionD.workflow_id
+  runId := task.workflow_executionD.run_id
+  workflowType := task.workflow_typeD.name
   workflowTaskAttempt := task.attempt.toNatClampNeg
 }
 
@@ -1643,11 +1643,11 @@ private def activityLogger
     temporalNamespace := runtime.temporalNamespace
     taskQueue := runtime.taskQueue
     workerIdentity := runtime.identity
-    workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
-    runId := task.workflow_execution.map (·.run_id) |>.getD ""
-    workflowType := task.workflow_type.map (·.name) |>.getD ""
+    workflowId := task.workflow_executionD.workflow_id
+    runId := task.workflow_executionD.run_id
+    workflowType := task.workflow_typeD.name
     activityId := task.activity_id
-    activityType := task.activity_type.map (·.name) |>.getD ""
+    activityType := task.activity_typeD.name
     activityRunId := task.activity_run_id
     activityAttempt := task.attempt.toNatClampNeg
   }
@@ -3150,7 +3150,7 @@ private def validProtocolMessageCorrelation
   let commandIds := protocolCommandMessageIds reply.commands
   let liveInbound := task.messages.filterMap
     (inboundUpdate? task.started_event_id)
-  let currentAdmittedEvents := task.history.map (·.events) |>.getD #[]
+  let currentAdmittedEvents := task.historyD.events
     |>.filter fun event =>
       event.event_id > task.previous_started_event_id &&
         (task.started_event_id <= 0 || event.event_id <= task.started_event_id) &&
@@ -3160,7 +3160,7 @@ private def validProtocolMessageCorrelation
   let inbound := liveInbound ++ durableInbound
   let inboundMessageIds := inbound.map (·.messageId)
   let inboundProtocolIds := inbound.map (·.protocolInstanceId)
-  let historyEvents := task.history.map (·.events) |>.getD #[]
+  let historyEvents := task.historyD.events
   let recordedAcceptanceEvents := historyEvents.filter fun event =>
     event.event_type == .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
   let recordedCompletionEvents := historyEvents.filter fun event =>
@@ -3371,7 +3371,7 @@ private def failExternalStorageWorkflowLease
 initialize workflowPayloadSchema :
     Except String Temporal.ProtoPayloadVisitor.Schema ← pure (
   Temporal.ProtoPayloadVisitor.Schema.create
-      _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«service_files»
+      _root_.Temporal.Api.Workflowservice.V1.FileDescriptors.service_files
     |>.mapError fun error => s!"Temporal API payload schema is invalid: {repr error}")
 
 private def visitApiPayloadBytes
@@ -3438,9 +3438,9 @@ private def storeWorkflowCompletionPayloads
   let context : Temporal.ExternalStorage.StoreContext := {
     target := some (.workflow {
       temporalNamespace := runtime.temporalNamespace
-      workflowType := task.workflow_type.map (·.name) |>.getD ""
-      workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
-      runId := task.workflow_execution.map (·.run_id) |>.getD ""
+      workflowType := task.workflow_typeD.name
+      workflowId := task.workflow_executionD.workflow_id
+      runId := task.workflow_executionD.run_id
     })
   }
   let visitorForContext
@@ -3460,7 +3460,7 @@ private def storeWorkflowCompletionPayloads
                 temporalNamespace := if attributes.«namespace».isEmpty then
                     runtime.temporalNamespace
                   else attributes.«namespace»
-                workflowType := attributes.workflow_type.map (·.name) |>.getD ""
+                workflowType := attributes.workflow_typeD.name
                 workflowId := attributes.workflow_id
               })
             }
@@ -3473,8 +3473,8 @@ private def storeWorkflowCompletionPayloads
                 temporalNamespace := if attributes.«namespace».isEmpty then
                     runtime.temporalNamespace
                   else attributes.«namespace»
-                workflowId := attributes.execution.map (·.workflow_id) |>.getD ""
-                runId := attributes.execution.map (·.run_id) |>.getD ""
+                workflowId := attributes.executionD.workflow_id
+                runId := attributes.executionD.run_id
               })
             }
           | .error _ => none
@@ -3485,8 +3485,8 @@ private def storeWorkflowCompletionPayloads
               target := some (.workflow {
                 temporalNamespace := runtime.temporalNamespace
                 workflowType := attributes.workflow_type.map (·.name) |>.getD <|
-                  task.workflow_type.map (·.name) |>.getD ""
-                workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
+                  task.workflow_typeD.name
+                workflowId := task.workflow_executionD.workflow_id
               })
             }
           | .error _ => none
@@ -3509,7 +3509,7 @@ private def activityStoreContext
   | some execution => {
       target := some (.workflow {
         temporalNamespace := runtime.temporalNamespace
-        workflowType := task.workflow_type.map (·.name) |>.getD ""
+        workflowType := task.workflow_typeD.name
         workflowId := execution.workflow_id
         runId := execution.run_id
       })
@@ -3517,7 +3517,7 @@ private def activityStoreContext
   | none => {
       target := some (.activity {
         temporalNamespace := runtime.temporalNamespace
-        activityType := task.activity_type.map (·.name) |>.getD ""
+        activityType := task.activity_typeD.name
         activityId := task.activity_id
         runId := task.activity_run_id
       })
@@ -3696,7 +3696,7 @@ private def validateWorkflowTaskSdkMetadata
     Except Temporal.Workflow.TaskFailure.TaskFailure
       Temporal.Workflow.SdkMetadata.Ledger :=
   match Temporal.Workflow.SdkMetadata.Ledger.empty.observeEvents
-      (task.history.map (·.events) |>.getD #[]) with
+      task.historyD.events with
   | .ok ledger => pure ledger
   | .error error => throw (sdkMetadataTaskFailure error)
 
@@ -3715,7 +3715,7 @@ private def historyPageEvents
     throw (.localFailure .workflowHistory
       "Temporal returned both structured and raw History")
   if response.raw_history.isEmpty then
-    return response.history.map (·.events) |>.getD #[]
+    return response.historyD.events
   let mut events : Array _root_.temporal.api.history.v1.HistoryEvent := #[]
   for blob in response.raw_history do
     unless blob.encoding_type == Temporal.Proto.encodingTypeProto3 do
@@ -3863,8 +3863,8 @@ private def fetchHistoryFromStart
       firstEvents first.next_page_token 1 false with
     | .ok fetched => pure fetched
     | .error error => return .error error
-  let fetched := fetchedTask.history.map (·.events) |>.getD #[]
-  let tail := task.history.map (·.events) |>.getD #[]
+  let fetched := fetchedTask.historyD.events
+  let tail := task.historyD.events
   let merged ← match mergeHistoryFromStart fetched tail with
     | .ok merged => pure merged
     | .error error => return .error error
@@ -3923,7 +3923,7 @@ private def completeWorkflowLease
     | some ledger => pure ledger
     | none =>
         match Temporal.Workflow.SdkMetadata.Ledger.empty.observeEvents
-            (task.history.map (·.events) |>.getD #[]) with
+            task.historyD.events with
         | .ok ledger => pure ledger
         | .error error =>
             return .error (.safeToSettle (.localFailure .workflowResponse
@@ -4177,7 +4177,7 @@ private def handleActivityTask
       (.failed { «message» := primary.detail })
     return .error primary
   if !standalone then
-    let workflowType := task.workflow_type.map (·.name) |>.getD ""
+    let workflowType := task.workflow_typeD.name
     if let some admitted := runtime.handlers.supportedWorkflowTypes then
       if !admitted.contains workflowType then
         let detail :=
@@ -4264,10 +4264,10 @@ private def ActivitySupervisor.submitReserved
         "Temporal activity worker stopped before execution"
   | .admitted slot =>
       let marked ← slot.supplierLease.markUsed {
-        typeName := task.activity_type.map (·.name) |>.getD ""
+        typeName := task.activity_typeD.name
         taskQueue := supervisor.runtime.taskQueue
-        workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
-        runId := task.workflow_execution.map (·.run_id) |>.getD ""
+        workflowId := task.workflow_executionD.workflow_id
+        runId := task.workflow_executionD.run_id
         activityId := task.activity_id
       }
       unless marked do
@@ -4447,8 +4447,7 @@ private def prepareEagerWorkflowCompletion
         else
           let sameTaskQueue := attributes.task_queue.any fun taskQueue =>
             taskQueue.name == runtime.taskQueue
-          let activityType :=
-            attributes.activity_type.map (·.name) |>.getD ""
+          let activityType := attributes.activity_typeD.name
           let uniqueActivityId := !attributes.activity_id.isEmpty &&
             activityIdCounts.get? attributes.activity_id == some 1
           let eligible := runtime.handlers.pollerMode.pollsActivity &&
@@ -5127,10 +5126,10 @@ private def workflowLoopAdmitted
           | .ok () => return .error error
           | .error cleanup => return .error cleanup
       let marked ← slotLease.markUsed {
-        typeName := task.workflow_type.map (·.name) |>.getD ""
+        typeName := task.workflow_typeD.name
         taskQueue := runtime.taskQueue
-        workflowId := task.workflow_execution.map (·.workflow_id) |>.getD ""
-        runId := task.workflow_execution.map (·.run_id) |>.getD ""
+        workflowId := task.workflow_executionD.workflow_id
+        runId := task.workflow_executionD.run_id
       }
       unless marked do
         let error := Error.localFailure .supervisor
@@ -5160,7 +5159,7 @@ private def workflowLoopAdmitted
         | .ok () =>
             return ← continuePoll .clear
         | .error cleanup => return .error cleanup
-      let initialEvents := task.history.map (·.events) |>.getD #[]
+      let initialEvents := task.historyD.events
       let task ← match ← fetchHistoryPages runtime signals task initialEvents
           task.next_page_token 0 with
         | .ok task => pure task
@@ -5183,7 +5182,7 @@ private def workflowLoopAdmitted
               return ← continuePoll .clear
           | .error cleanup => return .error cleanup
       | .ok _ => pure ()
-      let workflowType := task.workflow_type.map (·.name) |>.getD ""
+      let workflowType := task.workflow_typeD.name
       if let some admitted := runtime.handlers.supportedWorkflowTypes then
         if !admitted.contains workflowType then
           let detail := "Temporal delivered an unsupported workflow type"
@@ -5328,7 +5327,7 @@ private def workflowLoopAdmitted
         | .ok response =>
             let eagerSettlement ← handleEagerActivityTasks activities
               task.workflow_execution
-              (task.workflow_type.map (·.name) |>.getD "")
+              task.workflow_typeD.name
               (response.reset_history_event_id == 0)
               eagerCompletion.reservations response.activity_tasks
             let followupSettlement ← containUnexpectedFollowupWorkflowTask
@@ -5420,7 +5419,7 @@ private def workflowLoopAdmitted
               "Temporal returned task data for an intermediate Workflow Task completion page"
             let eagerSettlement ← handleEagerActivityTasks activities
               task.workflow_execution
-              (task.workflow_type.map (·.name) |>.getD "") false
+              task.workflow_typeD.name false
               eagerCompletion.reservations response.activity_tasks
             let originalReturned := response.workflow_task.any fun followup =>
               followup.task_token == task.task_token

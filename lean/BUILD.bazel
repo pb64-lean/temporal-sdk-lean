@@ -81,8 +81,6 @@ lean_library(
         "//lean/Temporal/Workflow:terminal_machine",
         "//lean/Temporal/Workflow:timer_machine",
         "//lean/Temporal/Workflow:update_boundary",
-        "@grpc_lean_protobuf//:protobuf",
-        "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",
     target_compatible_with = select({

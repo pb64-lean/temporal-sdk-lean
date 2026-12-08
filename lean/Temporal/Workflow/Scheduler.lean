@@ -1590,7 +1590,7 @@ private def registerOperation
         if (findKnownOperation scheduler seq kind).isSome then
           scheduler.knownOperations
         else
-          scheduler.knownOperations ++ [{ seq, kind }]
+          scheduler.knownOperations ++ [{ seq := seq, kind }]
       pure {
         scheduler with
         knownOperations

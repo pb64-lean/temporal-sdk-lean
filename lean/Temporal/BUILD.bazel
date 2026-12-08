@@ -95,8 +95,6 @@ lean_library(
     deps = [
         ":json",
         "//lean/Temporal/Proto:wire",
-        "@grpc_lean_protobuf//:protobuf",
-        "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",
 )
@@ -124,7 +122,7 @@ lean_library(
     srcs = ["ProtoPayloadVisitor.lean"],
     deps = [
         ":payloads",
-        "@grpc_lean_protobuf//:protobuf",
+        "@grpc_lean_protobuf//Protobuf/Google:descriptor",
         "@rules_lean_grpc//:grpc_lean",
     ],
     strip_module_prefix = "lean",

@@ -150,31 +150,14 @@ open when there is no terminal intent, or pending on its sole final intent.
 def prepare (commands : Array Intent) : Except Error State :=
   prepareList 0 none commands.toList
 
-private def eventFamily? (eventType : EventType) : Option CloseFamily :=
-  if eventType == Temporal.Proto.eventWorkflowExecutionCompleted then
-    some .completed
-  else if eventType == Temporal.Proto.eventWorkflowExecutionFailed then
-    some .failed
-  else if eventType == Temporal.Proto.eventWorkflowExecutionCanceled then
-    some .canceled
-  else if eventType == Temporal.Proto.eventWorkflowExecutionContinuedAsNew then
-    some .continuedAsNew
-  else if eventType == Temporal.Proto.eventWorkflowExecutionTimedOut then
-    some .timedOut
-  else if eventType == Temporal.Proto.eventWorkflowExecutionTerminated then
-    some .terminated
-  else
-    none
-
-private def terminalAttributeCount (event : Event) : Nat :=
-  match event.attributes with
-  | some (.workflow_execution_completed_event_attributes _)
-  | some (.workflow_execution_failed_event_attributes _)
-  | some (.workflow_execution_canceled_event_attributes _)
-  | some (.workflow_execution_continued_as_new_event_attributes _)
-  | some (.workflow_execution_timed_out_event_attributes _)
-  | some (.workflow_execution_terminated_event_attributes _) => 1
-  | _ => 0
+private def eventFamily? : EventType → Option CloseFamily
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED => some .completed
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_FAILED => some .failed
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED => some .canceled
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW => some .continuedAsNew
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT => some .timedOut
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED => some .terminated
+  | _ => none
 
 private structure RecordedTerminal where
   family : CloseFamily
@@ -185,40 +168,19 @@ private def recordedTerminal?
     (event : Event) : Except Error (Option RecordedTerminal) := do
   let some family := eventFamily? event.event_type
     | pure none
-  unless terminalAttributeCount event == 1 do
-    throw (.malformedRecordedTerminal event.event_id family)
-  let workflowTaskCompletedEventId ← match family with
-    | .completed =>
-        let some (.workflow_execution_completed_event_attributes attributes) :=
-            event.attributes
-          | throw (.malformedRecordedTerminal event.event_id family)
+  let workflowTaskCompletedEventId ← match family, event.attributes with
+    | .completed, some (.workflow_execution_completed_event_attributes attributes) =>
         pure (some attributes.workflow_task_completed_event_id)
-    | .failed =>
-        let some (.workflow_execution_failed_event_attributes attributes) :=
-            event.attributes
-          | throw (.malformedRecordedTerminal event.event_id family)
+    | .failed, some (.workflow_execution_failed_event_attributes attributes) =>
         pure (some attributes.workflow_task_completed_event_id)
-    | .canceled =>
-        let some (.workflow_execution_canceled_event_attributes attributes) :=
-            event.attributes
-          | throw (.malformedRecordedTerminal event.event_id family)
+    | .canceled, some (.workflow_execution_canceled_event_attributes attributes) =>
         pure (some attributes.workflow_task_completed_event_id)
-    | .continuedAsNew =>
-        let some
-            (.workflow_execution_continued_as_new_event_attributes attributes) :=
-            event.attributes
-          | throw (.malformedRecordedTerminal event.event_id family)
+    | .continuedAsNew, some (.workflow_execution_continued_as_new_event_attributes attributes) =>
         pure (some attributes.workflow_task_completed_event_id)
-    | .timedOut =>
-        let some (.workflow_execution_timed_out_event_attributes _) :=
-            event.attributes
-          | throw (.malformedRecordedTerminal event.event_id family)
+    | .timedOut, some (.workflow_execution_timed_out_event_attributes _)
+    | .terminated, some (.workflow_execution_terminated_event_attributes _) =>
         pure none
-    | .terminated =>
-        let some (.workflow_execution_terminated_event_attributes _) :=
-            event.attributes
-          | throw (.malformedRecordedTerminal event.event_id family)
-        pure none
+    | _, _ => throw (.malformedRecordedTerminal event.event_id family)
   pure (some {
     family := family
     eventId := event.event_id

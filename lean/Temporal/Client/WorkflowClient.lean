@@ -1110,7 +1110,7 @@ private def externalStorageSchema :
     Except Temporal.ProtoPayloadVisitor.Error
       Temporal.ProtoPayloadVisitor.Schema :=
   Temporal.ProtoPayloadVisitor.Schema.create
-    _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«service_files»
+    _root_.Temporal.Api.Workflowservice.V1.FileDescriptors.service_files
 
 private def visitExternalPayloadBytes
     (schema : Temporal.ProtoPayloadVisitor.Schema)
@@ -3152,7 +3152,7 @@ private def historyEventsOf
     throw .invalidHistoryResponse
   if response.raw_history.isEmpty then
     pure {
-      events := response.history.map (·.events) |>.getD #[]
+      events := response.historyD.events
       fromRawHistory := false
     }
   else
@@ -3209,7 +3209,7 @@ def getReverseHistoryPage
       none (some cancellation) request with
   | .error error => pure (.error error)
   | .ok response => pure (.ok {
-      events := response.history.map (·.events) |>.getD #[]
+      events := response.historyD.events
       nextPageToken := response.next_page_token
     })
 
@@ -3243,91 +3243,52 @@ def getStartEvidence
     | return .error .invalidHistoryResponse
   pure (.ok event)
 
-private def present : Option α → Nat
-  | some _ => 1
-  | none => 0
-
-private def closeAttributeCount (event : HistoryEvent) : Nat :=
-  match event.attributes with
-  | some (.workflow_execution_completed_event_attributes _)
-  | some (.workflow_execution_failed_event_attributes _)
-  | some (.workflow_execution_timed_out_event_attributes _)
-  | some (.workflow_execution_canceled_event_attributes _)
-  | some (.workflow_execution_terminated_event_attributes _)
-  | some (.workflow_execution_continued_as_new_event_attributes _) => 1
-  | _ => 0
-
 private def closeEventOf (event : HistoryEvent) : Except Error CloseEvent := do
-  if event.event_id <= 0 || closeAttributeCount event != 1 then
+  if event.event_id <= 0 then
     throw .invalidHistoryResponse
-  if event.event_type == Temporal.Proto.eventWorkflowExecutionCompleted then
-    let attributes ← match event.attributes with
-      | some (.workflow_execution_completed_event_attributes attributes) =>
-          pure attributes
-      | none => throw .invalidHistoryResponse
-      | _ => throw .invalidHistoryResponse
+  match event.event_type, event.attributes with
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+      some (.workflow_execution_completed_event_attributes attributes) =>
     pure (.completed {
-      result := attributes.result.getD {}
-      workflowTaskCompletedEventId :=
-        attributes.workflow_task_completed_event_id
+      result := attributes.resultD
+      workflowTaskCompletedEventId := attributes.workflow_task_completed_event_id
       newExecutionRunId := attributes.new_execution_run_id
     })
-  else if event.event_type == Temporal.Proto.eventWorkflowExecutionFailed then
-    let attributes ← match event.attributes with
-      | some (.workflow_execution_failed_event_attributes attributes) =>
-          pure attributes
-      | none => throw .invalidHistoryResponse
-      | _ => throw .invalidHistoryResponse
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+      some (.workflow_execution_failed_event_attributes attributes) =>
     let some failure := attributes.failure
       | throw .invalidHistoryResponse
     pure (.failed {
       failure
       retryState := attributes.retry_state.toInt32
-      workflowTaskCompletedEventId :=
-        attributes.workflow_task_completed_event_id
+      workflowTaskCompletedEventId := attributes.workflow_task_completed_event_id
       newExecutionRunId := attributes.new_execution_run_id
     })
-  else if event.event_type == Temporal.Proto.eventWorkflowExecutionTimedOut then
-    let some (.workflow_execution_timed_out_event_attributes attributes) :=
-        event.attributes
-      | throw .invalidHistoryResponse
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT,
+      some (.workflow_execution_timed_out_event_attributes attributes) =>
     pure (.timedOut {
       retryState := attributes.retry_state.toInt32
       newExecutionRunId := attributes.new_execution_run_id
     })
-  else if event.event_type == Temporal.Proto.eventWorkflowExecutionCanceled then
-    let some (.workflow_execution_canceled_event_attributes attributes) :=
-        event.attributes
-      | throw .invalidHistoryResponse
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED,
+      some (.workflow_execution_canceled_event_attributes attributes) =>
     pure (.canceled {
-      workflowTaskCompletedEventId :=
-        attributes.workflow_task_completed_event_id
+      workflowTaskCompletedEventId := attributes.workflow_task_completed_event_id
       details := attributes.details
     })
-  else if event.event_type == Temporal.Proto.eventWorkflowExecutionTerminated then
-    let attributes ← match event.attributes with
-      | some (.workflow_execution_terminated_event_attributes attributes) =>
-          pure attributes
-      | none => throw .invalidHistoryResponse
-      | _ => throw .invalidHistoryResponse
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
+      some (.workflow_execution_terminated_event_attributes attributes) =>
     pure (.terminated {
       reason := attributes.reason
       details := attributes.details
       identity := attributes.identity
     })
-  else if event.event_type ==
-      Temporal.Proto.eventWorkflowExecutionContinuedAsNew then
-    let runId ← match
-        event.attributes with
-      | some (.workflow_execution_continued_as_new_event_attributes attributes) =>
-          if attributes.new_execution_run_id.isEmpty then
-            throw .invalidHistoryResponse
-          else
-            pure attributes.new_execution_run_id
-      | _ => throw .invalidHistoryResponse
-    pure (.continuedAsNew runId)
-  else
-    throw .invalidHistoryResponse
+  | .EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW,
+      some (.workflow_execution_continued_as_new_event_attributes attributes) =>
+    if attributes.new_execution_run_id.isEmpty then
+      throw .invalidHistoryResponse
+    pure (.continuedAsNew attributes.new_execution_run_id)
+  | _, _ => throw .invalidHistoryResponse
 
 /--
 One server-side long poll for the close event. Local cancellation cancels and

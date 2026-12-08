@@ -1761,7 +1761,7 @@ def querySession
     Except (Error FrontendError) (Result State) := do
   unless task.next_page_token.isEmpty do
     throw (.incompleteHistory task.next_page_token.size)
-  let incrementalEvents := task.history.map (·.events) |>.getD #[]
+  let incrementalEvents := task.historyD.events
   validateSdkMetadata incrementalEvents
   validateSessionIdentity temporalNamespace task session
   let delivery ← match QueryBoundary.extract task with

@@ -35,7 +35,7 @@ private def testCanonicalTypes : IO Unit := do
   let datetime ← getOk "Datetime key failed" <| datetimeKey "DueAt"
   let keywordList ← getOk "KeywordList key failed" <|
     keywordListKey "Regions"
-  let dueAt ← match Std.Time.ZonedDateTime.fromISO8601String
+  let dueAt ← match Std.Time.DateTime.fromISO8601String
       "2026-08-11T09:30:00Z" with
     | .ok value => pure value
     | .error error => fail s!"test Datetime failed to parse: {error}"

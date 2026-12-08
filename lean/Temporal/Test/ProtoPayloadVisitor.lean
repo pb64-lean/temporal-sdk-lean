@@ -20,7 +20,7 @@ private def isMarked (value : Temporal.Payloads.Payload) : Bool :=
 
 def run : IO Unit := do
   let schema ← match Temporal.ProtoPayloadVisitor.Schema.create
-      _root_.«Temporal».«Api».«Workflowservice».«V1».FileDescriptors.«service_files» with
+      _root_.Temporal.Api.Workflowservice.V1.FileDescriptors.service_files with
     | .ok schema => pure schema
     | .error error => fail s!"schema creation failed: {repr error}"
   let calls ← IO.mkRef (#[] : Array Nat)

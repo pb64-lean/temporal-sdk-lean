@@ -418,7 +418,7 @@ def toProto (intent : Intent) : Except Error WireCommand := do
         attributes := some
           (.upsert_workflow_search_attributes_command_attributes {
             attributes with
-            search_attributes := some (attributes.search_attributes.getD {})
+            search_attributes := some attributes.search_attributesD
           })
       }
     | .modifyWorkflowProperties attributes => {
