@@ -92,6 +92,14 @@ def Schema.methodTypes?
 abbrev Visitor := Payloads → IO (Except String Payloads)
 abbrev ContextHook := String → ByteArray → Visitor → Visitor
 
+/-- Indexed values must remain inline for the server to index them. Scope the
+exception to the SearchAttributes subtree, including nested child commands. -/
+def storageHook (hook : ContextHook := fun _ _ visitor => visitor) : ContextHook :=
+  fun messageName bytes inherited =>
+    if messageName == "temporal.api.common.v1.SearchAttributes" then
+      fun payloads => pure (.ok payloads)
+    else hook messageName bytes inherited
+
 private def decodeWire
     (messageName : String) (bytes : ByteArray) : Except Error Protobuf.Encoding.Message := do
   let parsed := Binary.Get.run
@@ -115,7 +123,9 @@ private def visitPayloads
   if visited.payloads.size != payloads.payloads.size then
     return .error (.visitorCardinality messageName
       payloads.payloads.size visited.payloads.size)
-  pure <| _root_.temporal.api.common.v1.Payloads.encode visited
+  pure <| _root_.temporal.api.common.v1.Payloads.encodeWithOptions
+      Protobuf.Encoding.EncodeOptions.withDeterministic
+      { payloads with payloads := visited.payloads }
     |>.mapError fun error => .payloadDecode messageName (toString error)
 
 private def visitPayload
@@ -129,7 +139,8 @@ private def visitPayload
     | .error detail => return .error (.visitorFailure detail)
   if visited.payloads.size != 1 then
     return .error (.visitorCardinality messageName 1 visited.payloads.size)
-  pure <| _root_.temporal.api.common.v1.Payload.encode visited.payloads[0]!
+  pure <| _root_.temporal.api.common.v1.Payload.encodeWithOptions
+      Protobuf.Encoding.EncodeOptions.withDeterministic visited.payloads[0]!
     |>.mapError fun error => .payloadDecode messageName (toString error)
 
 private def anyTypeName? (wireMessage : Protobuf.Encoding.Message) : Option String := do

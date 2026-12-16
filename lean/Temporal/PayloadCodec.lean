@@ -116,7 +116,7 @@ def encode (chain : Chain) (payloads : Payloads) : Except Error Payloads := do
   let encoded ← chain.stages.foldlM
     (fun current stage => chain.applyStage .encode stage current)
     payloads.payloads
-  pure { payloads := encoded }
+  pure { payloads with payloads := encoded }
 
 /-- Decode in reverse declaration order. -/
 def decode (chain : Chain) (payloads : Payloads) : Except Error Payloads := do
@@ -124,7 +124,7 @@ def decode (chain : Chain) (payloads : Payloads) : Except Error Payloads := do
   let decoded ← chain.stages.reverse.foldlM
     (fun current stage => chain.applyStage .decode stage current)
     payloads.payloads
-  pure { payloads := decoded }
+  pure { payloads with payloads := decoded }
 
 end Chain
 

@@ -36,7 +36,11 @@ def run : IO Unit := do
   let request : _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest := {
     «namespace» := "default"
     workflow_id := "visitor-workflow"
-    input := some { payloads := #[payload "arg-1", payload "arg-2"] }
+    input := some {
+      payloads := #[payload "arg-1", payload "arg-2"]
+      «Unknown.Fields» := (Std.HashMap.emptyWithCapacity 1).insert 99
+        #[Protobuf.Encoding.ProtoVal.LEN "future-field".toUTF8]
+    }
     memo := some { fields := (({} : Std.HashMap String Temporal.Payloads.Payload)
       |>.insert "memo" (payload "memo")) }
     header := some { fields := (({} : Std.HashMap String Temporal.Payloads.Payload)
@@ -61,6 +65,8 @@ def run : IO Unit := do
   expect (decoded.input.any fun input =>
       input.payloads.size == 2 && input.payloads.all isMarked)
     "visitor missed repeated Workflow input Payloads"
+  expect (decoded.inputD.«Unknown.Fields».contains 99)
+    "a visitor replacing payloads dropped an unknown field from their wrapper"
   expect (decoded.memo.any fun memo => memo.fields.valuesArray.all isMarked)
     "visitor missed Memo map Payloads"
   expect (decoded.header.any fun header => header.fields.valuesArray.all isMarked)

@@ -3737,6 +3737,7 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
   let stored ← IO.mkRef (#[] : Array Temporal.Payloads.Payload)
   let storeContexts ← IO.mkRef (#[] : Array Temporal.ExternalStorage.StoreContext)
   let original := Temporal.Payloads.stringPayload "client-external-payload"
+  let indexed := { original with metadata := original.metadata.insert "type" "Keyword".toUTF8 }
   let driver : Temporal.ExternalStorage.Driver := {
     name := "acme:client-memory"
     type := "MemoryDriver"
@@ -3770,6 +3771,10 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
         | return .error .requestEncoding
       unless Temporal.ExternalStorage.isReference storedInput do
         return .error .requestEncoding
+      let some field := start.search_attributes.bind (·.indexed_fields.get? "Customer")
+        | return .error .requestEncoding
+      unless field.data == indexed.data && field.metadata == indexed.metadata do
+        return .error .requestEncoding
       let response ← match
           _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode {
             run_id := "run-client-storage"
@@ -3799,6 +3804,7 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
         workflow_type := some { name := "ExampleWorkflow" }
         task_queue := some { name := "queue-1" }
         input := some { payloads := #[original] }
+        search_attributes := some { indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert "Customer" indexed }
         identity := "client-1"
         request_id := "request-1"
         request_eager_execution := true
@@ -3810,8 +3816,10 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
     expect (restored.any fun payload => payload.data == original.data &&
         !Temporal.ExternalStorage.isReference payload)
       "Client did not retrieve an external payload from the Start response"
-    expect ((← stored.get).any fun payload => payload.data == original.data)
-      "Client did not store the outbound Start payload"
+    let submitted ← stored.get
+    expect (submitted.size == 1 && submitted[0]!.metadata == original.metadata &&
+        submitted[0]!.data == original.data)
+      "Client must store only the input, leaving indexed Search Attributes inline"
     expect ((← storeContexts.get).contains {
         target := some (.workflow {
           temporalNamespace := "default"
@@ -3823,6 +3831,40 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
   match wrapped with
   | .ok client => exercise client
   | .error error => fail s!"Client external storage wrapper failed: {repr error}"
+  let h ← harness
+  let .ok reference := Temporal.ExternalStorage.encodeReference {
+      driver_name := driver.name
+      claim_data := (Std.HashMap.emptyWithCapacity 1).insert "key" "client"
+    } 64 | fail "could not encode the raw history claim"
+  let batch := fun (id : Int64) => _root_.temporal.api.history.v1.History.encode {
+    events := #[{ completedEvent with
+      event_id := id
+      attributes := some (.workflow_execution_completed_event_attributes {
+        result := some { payloads := #[reference] }
+      })
+    }]
+  }
+  let .ok first := batch 23 | fail "could not encode the first history batch"
+  let .ok second := batch 24 | fail "could not encode the second history batch"
+  h.historyResponse.set {
+    raw_history := #[first, second].map fun data => {
+      encoding_type := Temporal.Proto.encodingTypeProto3, data
+    }
+    next_page_token := "next".toUTF8
+  }
+  let .ok historyClient := (Harness.client h).withExternalStorage storage {}
+    | fail "could not decorate raw history client"
+  let .ok page ← WorkflowClient.getHistoryPage historyClient
+      (← Grpc.Cancellation.create) startHistoryRequest
+    | fail "could not retrieve raw history"
+  expect (page.nextPageToken == "next".toUTF8 && page.events.map (·.event_id) == #[23, 24])
+    "external retrieval changed raw history batch order or pagination"
+  for event in page.events do
+    let some (.workflow_execution_completed_event_attributes attrs) := event.attributes
+      | fail "lost the raw history completion"
+    expect ((attrs.result.bind (·.payloads[0]?)).any fun value =>
+        value.data == original.data && value.metadata == original.metadata)
+      "raw history exposed an unresolved claim"
   let unresolved ← match Temporal.ExternalStorage.encodeReference {
       driver_name := "acme:absent"
       claim_data := ({} : Std.HashMap String String).insert "key" "missing"
@@ -3855,6 +3897,20 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
   let emptyStorage ← match Temporal.ExternalStorage.Config.create #[] with
     | .ok storage => pure storage
     | .error error => fail s!"empty Client storage config failed: {repr error}"
+  let .ok missingDriver := (Harness.client h).withExternalStorage emptyStorage {}
+    | fail "could not decorate driverless raw history client"
+  match ← WorkflowClient.getHistoryPage missingDriver (← Grpc.Cancellation.create) startHistoryRequest with
+  | .error (.transport .responseDecoding) => pure ()
+  | _ => fail "a raw history retrieval error was lost"
+  h.historyResponse.set {
+    raw_history := #[{
+      encoding_type := Temporal.Proto.encodingTypeProto3
+      data := ByteArray.mk #[0x0a, 0x02, 0x01]
+    }]
+  }
+  match ← WorkflowClient.getHistoryPage historyClient (← Grpc.Cancellation.create) startHistoryRequest with
+  | .error .invalidRawHistory => pure ()
+  | _ => fail "external retrieval changed the invalid raw history diagnostic"
   let driverless := Client.withExternalStorage driverlessRaw emptyStorage {
     target := some (.workflow { temporalNamespace := "default" })
   }

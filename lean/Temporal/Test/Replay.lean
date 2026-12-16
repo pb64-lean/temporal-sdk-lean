@@ -185,6 +185,22 @@ private def testUserMetadataMatching : IO Unit := do
       | .operationIdentityMismatch 5 0 .scheduleActivity "user_metadata" => true
       | _ => false)
     "removing command metadata during replay was accepted"
+  expectError (matchRecordedCommands #[.withUserMetadata metadata intent] 4 #[recorded])
+    (· == .invalidCommand 0 .nestedUserMetadata)
+    "a second metadata wrapper matched the recorded Activity"
+
+  let patch := Intent.withUserMetadata metadata
+    (.setPatchMarker { id := "optional", deprecated := true })
+  match matchRecordedCommands #[patch] 4 #[] with
+  | .ok #[] => pure ()
+  | _ => fail "a valid annotated patch was no longer optional"
+  let nested := Intent.withUserMetadata metadata patch
+  expectError (matchRecordedCommands #[nested] 4 #[])
+    (· == .invalidCommand 0 .nestedUserMetadata)
+    "a double-wrapped patch was skipped against empty history"
+  expectError (matchRecordedCommands #[nested, startTimer "t"] 4 #[timerStarted 5 4 "t"])
+    (· == .invalidCommand 0 .nestedUserMetadata)
+    "a double-wrapped patch was skipped before a recorded Timer"
 
 private def testDuplicateActivityIdsMatchPositionally : IO Unit := do
   let intents := #[
@@ -646,6 +662,19 @@ private def testUpdateProtocolCorrelationAcrossTasks : IO Unit := do
     "same-task Update replay did not retain its terminal tombstone"
   expect (immediate.updateLedger.completedRequestMessageIds == #["request-1"])
     "same-task Update replay did not retain its request-message tombstone"
+
+  let metadata : UserMetadata := { summary := some { data := "Update".toUTF8 } }
+  let annotated ← match matchRecordedCommandsWithLedger {} #[
+      .withUserMetadata metadata acceptanceIntent,
+      .withUserMetadata metadata completionIntent
+    ] 4 #[
+      { updateAccepted 5 3 "request-1" "update-1" with user_metadata := some metadata },
+      { updateCompleted 6 5 "update-1" with user_metadata := some metadata }
+    ] with
+    | .ok result => pure result
+    | .error error => fail s!"annotated Update replay failed: {repr error}"
+  expect (annotated == immediate)
+    "metadata changed Update matching or protocol ledger correlation"
 
   expectError (matchRecordedCommandsWithLedger accepted.updateLedger #[
       protocolIntent "request-2/accept"

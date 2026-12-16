@@ -580,6 +580,54 @@ private def testMutableSideEffectLedgerValidation : IO Unit := do
   | .error error => fail s!"unused Mutable Side Effect error changed: {repr error}"
   | .ok _ => fail "raw marker masked a deleted Mutable Side Effect call"
 
+private def testSummarizedRetainedSequence : IO Unit := do
+  let summary := "lookup"
+  let metadata : Command.UserMetadata := {
+    summary := some (Payloads.stringPayload summary)
+  }
+  let registration : Registered Unit String := {
+    inputCodec := unitCodec
+    resultCodec := stringCodec
+    workflow := fun _ => do
+      let first ← Workflow.sideEffect stringCodec (fun _ => "one")
+      let second ← Workflow.sideEffectWithOptions stringCodec
+        (fun _ => "two") { summary }
+      Workflow.quiesce
+      let third ← Workflow.sideEffectWithOptions stringCodec
+        (fun _ => "live-only") { summary }
+      Workflow.quiesce
+      pure s!"{first}|{second}|{third}"
+  }
+  let started ← getOk "summarized sticky session start failed" <|
+    Registered.startSession registration "payments" firstTask
+  -- The delta settles two live calls, then replays a committed third call.
+  let third := SideEffect.markerAttributes (stringCodec.encode "three")
+  let delta := task #[
+    workflowTaskCompleted 4 2 3,
+    sideEffectMarker 5 (stringCodec.encode "one"),
+    { sideEffectMarker 6 (stringCodec.encode "two") with
+      user_metadata := some metadata },
+    workflowTaskScheduled 7,
+    workflowTaskStarted 8 7 1_700_000_100,
+    workflowTaskCompleted 9 7 8,
+    { markerRecorded 10 9 third.marker_name third.details with
+      user_metadata := some metadata },
+    workflowTaskScheduled 11,
+    workflowTaskStarted 12 11 1_700_000_200
+  ] 8 12
+  let replayed ← getOk "summarized sticky marker sequencing failed" <|
+    Registered.advanceSession "payments" started.session delta
+  expect (replayed.matchedCommands.map (·.eventId) == #[5, 6, 10] &&
+      replayed.finalState.scheduler.map (·.nextSideEffectValue) == some 4)
+    "retained execution did not sequence the third marker after both live markers"
+  let some (Command.Intent.completeWorkflow completion) := replayed.completion.intents[0]?
+    | fail "summarized sticky replay omitted completion"
+  let some result := completion.result | fail "sticky replay omitted result"
+  match stringCodec.decode result with
+  | .ok value =>
+      expect (value == "one|two|three") "sticky replay lost the third recorded value"
+  | .error error => fail s!"sticky replay result was invalid: {repr error}"
+
 private def metadataWorkflow
     (sideSummary mutableSummary : String) (_ : Unit) : Workflow Unit := do
   let _ ← Workflow.sideEffectWithOptions stringCodec (fun _ => "fixed")
@@ -655,6 +703,7 @@ def runTests : IO Unit := do
   testInterleavedMutableSideEffectIds
   testMutableSideEffectLedgerValidation
   testSideEffectUserMetadata
+  testSummarizedRetainedSequence
   IO.println "Temporal deterministic side-effect marker tests passed"
 
 end Temporal.Test.WorkflowSideEffect

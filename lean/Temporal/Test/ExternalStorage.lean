@@ -80,10 +80,14 @@ def run : IO Unit := do
       (payloadSizeThreshold := 1) with
     | .ok config => pure config
     | .error error => fail s!"storage configuration failed: {repr error}"
-  let originals : Temporal.Payloads.Payloads := { payloads := #[
-    { data := ByteArray.mk #[1, 2, 3] },
-    { data := ByteArray.mk #[4, 5] }
-  ] }
+  let originals : Temporal.Payloads.Payloads := {
+    payloads := #[
+      { data := ByteArray.mk #[1, 2, 3] },
+      { data := ByteArray.mk #[4, 5] }
+    ]
+    «Unknown.Fields» := (Std.HashMap.emptyWithCapacity 1).insert 99
+      #[Protobuf.Encoding.ProtoVal.LEN "future-field".toUTF8]
+  }
   let references ← match ← Temporal.ExternalStorage.store config {
       target := some (.workflow {
         temporalNamespace := "default"
@@ -108,6 +112,8 @@ def run : IO Unit := do
     | .error error => fail s!"external retrieval failed: {repr error}"
   expect (samePayloads restored.payloads originals.payloads)
     "external storage did not restore exact Payload order and content"
+  expect (restored.«Unknown.Fields».contains 99)
+    "external storage dropped an unknown Payloads field"
   let stringCodec : Temporal.Payloads.Codec String := {
     encode := fun value => { payloads := #[Temporal.Payloads.stringPayload value] }
     decode := fun payloads => Temporal.Payloads.stringAt payloads.payloads 0 "value"

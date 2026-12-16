@@ -563,26 +563,31 @@ private def observeWorkflowStartLedger
     currentMemo := start.properties.memo.map (·.fields) |>.getD {}
   }
 
-private def isPatchMarkerIntent : Command.Intent → Bool
+private def isPatchMarkerIntent (intent : Command.Intent) : Bool :=
+  match intent.withoutUserMetadata with
   | .setPatchMarker _ => true
   | _ => false
 
-private def isSearchAttributesIntent : Command.Intent → Bool
+private def isSearchAttributesIntent (intent : Command.Intent) : Bool :=
+  match intent.withoutUserMetadata with
   | .upsertSearchAttributes _ => true
   | _ => false
 
-private def usesIdAndTypeChecks : Command.Intent → Bool
+private def usesIdAndTypeChecks (intent : Command.Intent) : Bool :=
+  match intent.withoutUserMetadata with
   | .scheduleActivity _ | .startChildWorkflow _ => true
   | _ => false
 
 private def liveSideEffectCount (commands : Array Command.Intent) : Nat :=
-  commands.foldl (fun count command => match command with
+  commands.foldl (fun count command => match command.withoutUserMetadata with
     | .recordMarker attributes =>
         if attributes.marker_name == SideEffect.markerName then count + 1
         else count
     | _ => count) 0
 
 private def sanitizeReservedPatchUpsert : Command.Intent → Command.Intent
+  | .withUserMetadata metadata intent =>
+      .withUserMetadata metadata (sanitizeReservedPatchUpsert intent)
   | .upsertSearchAttributes attributes =>
       .upsertSearchAttributes (Patch.sanitizeVersionSearchAttribute attributes)
   | intent => intent
@@ -600,7 +605,7 @@ private def observeSearchAttributeCommands
     (current : Std.HashMap String _root_.temporal.api.common.v1.Payload)
     (commands : Array Command.Intent) :
     Std.HashMap String _root_.temporal.api.common.v1.Payload :=
-  commands.foldl (fun current command => match command with
+  commands.foldl (fun current command => match command.withoutUserMetadata with
     | .upsertSearchAttributes attributes =>
         match attributes.search_attributes with
         | none => current
@@ -619,7 +624,7 @@ private def observeMemoCommands
     (current : Std.HashMap String _root_.temporal.api.common.v1.Payload)
     (commands : Array Command.Intent) :
     Std.HashMap String _root_.temporal.api.common.v1.Payload :=
-  commands.foldl (fun current command => match command with
+  commands.foldl (fun current command => match command.withoutUserMetadata with
     | .modifyWorkflowProperties attributes =>
         match attributes.upserted_memo with
         | none => current
@@ -681,7 +686,7 @@ private def materializeContinueAsNewDefaults
 
 private def recordPatchIds
     (ids : Array String) (commands : Array Command.Intent) : Array String :=
-  commands.foldl (fun ids command => match command with
+  commands.foldl (fun ids command => match command.withoutUserMetadata with
     | .setPatchMarker attributes =>
         if ids.contains attributes.id then ids else ids.push attributes.id
     | _ => ids) ids
@@ -694,7 +699,7 @@ private def deduplicatePatchMarkers
     (existingPatchIds : Array String)
     (commands : Array Command.Intent) : Array Command.Intent :=
   let deduplicated := commands.foldl
-    (fun (cursor : PatchDedupCursor) command => match command with
+    (fun (cursor : PatchDedupCursor) command => match command.withoutUserMetadata with
       | .setPatchMarker attributes =>
           if cursor.patchIds.contains attributes.id then
             cursor
@@ -718,7 +723,7 @@ private def encodeCurrentCommands
   let encoded ← intents.foldlM (fun (cursor : WireEncodingCursor) intent => do
     let command ← Command.toProto intent
     let cursor := { cursor with commands := cursor.commands.push command }
-    match intent with
+    match intent.withoutUserMetadata with
     | .setPatchMarker attributes =>
         let patchIds := if cursor.patchIds.contains attributes.id then
           cursor.patchIds

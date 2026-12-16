@@ -152,6 +152,12 @@ inductive Intent where
   | requestCancelNexusOperation
       (attributes : RequestCancelNexusOperationAttributes)
 
+/-- Inspect command semantics independently of the UI annotation. Validation,
+replay metadata checks and wire encoding still use the original intent. -/
+def Intent.withoutUserMetadata : Intent → Intent
+  | .withUserMetadata _ intent => intent.withoutUserMetadata
+  | intent => intent
+
 private def requireIdentity
     (identity : Identity) (value : String) : Except Error Unit := do
   if value.isEmpty then

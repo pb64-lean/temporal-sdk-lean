@@ -106,6 +106,7 @@ structure SignalEntry where
   machine : External.Signal.Machine
   commandId : String
   cancellationScope : CancellationScope := .inherit
+  userMetadata : Option Command.UserMetadata := none
 
 structure CancelEntry where
   machine : External.CancelRequest.Machine
@@ -759,7 +760,8 @@ private def createNexusUnbound
 private def createExternalSignalUnbound
     (store : Store)
     (attributes : Command.SignalExternalWorkflowAttributes)
-    (cancellationScope : CancellationScope := .inherit) :
+    (cancellationScope : CancellationScope)
+    (userMetadata : Option Command.UserMetadata) :
     Except Error Allocation := do
   let (store, seq) := allocate store
   let attributes := normalizeSignalAttributes seq attributes
@@ -776,6 +778,7 @@ private def createExternalSignalUnbound
         machine := machine
         commandId := attributes.control
         cancellationScope
+        userMetadata
       }
       commandPlan := store.commandPlan.push (.externalSignal seq)
     }
@@ -1164,10 +1167,11 @@ def createNexus
 def createExternalSignal
     (store : Store)
     (attributes : Command.SignalExternalWorkflowAttributes)
-    (cancellationScope : CancellationScope := .inherit) :
+    (cancellationScope : CancellationScope := .inherit)
+    (userMetadata : Option Command.UserMetadata := none) :
     Except Error Allocation :=
   bindCancellation cancellationScope <|
-    createExternalSignalUnbound store attributes cancellationScope
+    createExternalSignalUnbound store attributes cancellationScope userMetadata
 
 /-- Reserve one of the four language terminal intents in API-call order. -/
 def selectTerminal
@@ -1599,7 +1603,8 @@ private def materializeSignal
           entry with machine := step.machine
         }
       }
-      pure (enqueueJobs store step.jobs, step.commands)
+      pure (enqueueJobs store step.jobs,
+        attachUserMetadata entry.userMetadata step.commands)
   | .canceled => pure (store, #[])
   | _ => throw (.planStateMismatch .externalSignal seq)
 

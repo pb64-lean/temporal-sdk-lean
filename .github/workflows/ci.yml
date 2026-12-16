@@ -106,6 +106,26 @@ jobs:
       - name: Verify immutable lockfile
         run: git diff --exit-code -- MODULE.bazel.lock
 
+  otel:
+    needs: hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@630ae543ea3a38a9a4166f03376c02c50f408342
+
+      - name: Install Bazelisk
+        uses: bazelbuild/setup-bazelisk@b39c379c82683a5f25d34f0d062761f62693e0b2
+
+      - name: Test standalone OpenTelemetry integration
+        run: bash integrations/otel/test.sh
+
+      - name: Verify immutable integration lockfile
+        run: git diff --exit-code -- integrations/otel/MODULE.bazel.lock
+
   trusted:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: hygiene

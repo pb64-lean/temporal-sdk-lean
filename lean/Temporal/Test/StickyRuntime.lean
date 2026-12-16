@@ -108,12 +108,14 @@ private def runtime
     (service : Service)
     (handler : Temporal.Worker.Runtime.WorkflowTaskHandler)
     (workerHeartbeatsSupported : Bool := false)
-    (workerHeartbeatIntervalMilliseconds : Nat := 30000) :=
+    (workerHeartbeatIntervalMilliseconds : Nat := 30000)
+    (externalStorage : Option Temporal.ExternalStorage.Config := none) :=
   Temporal.Worker.Runtime.Runtime.createForTest service
     "default" "normal-queue" "worker-1"
     (Temporal.Worker.Runtime.Handlers.ofWorkflowHandler handler
       (some #["StickyWorkflow"]))
     (maxConcurrentWorkflowTasks := 2)
+    (externalStorage := externalStorage)
     (workerHeartbeatsSupported := workerHeartbeatsSupported)
     (workerHeartbeatIntervalMilliseconds :=
       workerHeartbeatIntervalMilliseconds)
@@ -898,12 +900,33 @@ private def testInvalidIncrementalReplyDropsRetainedOwner : IO Unit := do
   expectEq (← disposeCalls.get) 1
     "invalid incremental owner survived in cache until shutdown"
 
-private def testCacheMissFetchesFullHistoryAndHonorsServerReset : IO Unit := do
+private def testCacheMissFetchesFullHistoryAndHonorsServerReset
+    (driverAvailable : Bool) : IO Unit := do
+  let original := Temporal.Payloads.stringPayload "sticky input"
+  let driver : Temporal.ExternalStorage.Driver := {
+    name := "sticky:memory"
+    type := "MemoryDriver"
+    store := fun _ _ => pure (.error "unexpected store")
+    retrieve := fun claims =>
+      if claims.size == 1 && claims[0]!.get? "key" == some "input" then
+        pure (.ok #[original])
+      else pure (.error "unexpected claim")
+  }
+  let .ok storage := Temporal.ExternalStorage.Config.create #[driver]
+    | fail "could not configure sticky storage"
+  let .ok reference := Temporal.ExternalStorage.encodeReference {
+      driver_name := driver.name
+      claim_data := (Std.HashMap.emptyWithCapacity 1).insert "key" "input"
+    } 64 | fail "could not encode sticky input reference"
+  let failures ← IO.mkRef (#[] : Array FailureRequest)
   let partialTask := workflowTask #[0x11, 0x00, 0x12] #[2] 1 2
   let rawHistory ← match _root_.temporal.api.history.v1.History.encode {
       events := #[{
         event_id := 1
         event_type := Temporal.Proto.eventWorkflowExecutionStarted
+        attributes := some (.workflow_execution_started_event_attributes {
+          input := some { payloads := #[reference] }
+        })
       }]
     } with
     | .ok data => pure data
@@ -935,6 +958,14 @@ private def testCacheMissFetchesFullHistoryAndHonorsServerReset : IO Unit := do
       expectEq (task.history.map (·.events.map (·.event_id)))
         (some #[1, 2])
         "cache miss did not merge full History with the sticky tail"
+      let restored := task.historyD.events[0]?.bind fun event =>
+        match event.attributes with
+        | some (.workflow_execution_started_event_attributes attrs) =>
+            attrs.inputD.payloads[0]?
+        | _ => none
+      expect (restored.any fun value =>
+          value.data == original.data && value.metadata == original.metadata)
+        "sticky replay received an unresolved storage claim"
       expect (task.task_token == partialTask.task_token)
         "cache-miss recovery changed the original task token"
       pure (.ok {
@@ -975,10 +1006,27 @@ private def testCacheMissFetchesFullHistoryAndHonorsServerReset : IO Unit := do
     (reset := fun request => do
       resetRequests.modify (·.push request)
       pure (.ok ()))
-  let owner ← match ← (runtime workerService handler).start with
+    (failWorkflow := fun request => do
+      failures.modify (·.push request)
+      completed.resolve (some ())
+      pure (.ok ()))
+  let configured := runtime workerService handler
+    (externalStorage := if driverAvailable then some storage else none)
+  let owner ← match ← configured.start with
     | .ok owner => pure owner
     | .error error => fail s!"cache-miss worker start failed: {repr error}"
   awaitSignal completed
+  if !driverAvailable then
+    allowCompletion.resolve (some ())
+    awaitSignal stickyRepoll
+    let .ok () ← owner.close | fail "driverless cache miss stopped worker"
+    let #[failure] ← failures.get | fail "driverless cache miss did not fail exactly once"
+    expect (failure.task_token == partialTask.task_token &&
+        failure.cause == .WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE &&
+        (← startCalls.get) == 0 && (← rawCalls.get) == 0 && (← completionRequests.get).isEmpty)
+      "driverless cache miss reached application code or lost the failure cause"
+    return
+  expect (← failures.get).isEmpty "cached replay could not restore its input"
   expectEq (← resetRequests.get).size 0
     "routine cache miss reset stickiness instead of replaying the current task"
   allowCompletion.resolve (some ())
@@ -1132,7 +1180,8 @@ def run : IO Unit := do
   testCompletionFailureDisposesRetainedOwner
   testInvalidFreshReplyDisposesRetainedOwner
   testInvalidIncrementalReplyDropsRetainedOwner
-  testCacheMissFetchesFullHistoryAndHonorsServerReset
+  testCacheMissFetchesFullHistoryAndHonorsServerReset true
+  testCacheMissFetchesFullHistoryAndHonorsServerReset false
   testNonStickyShutdownNotification
   testWorkerHeartbeatPublishesCacheOccupancy
   IO.println "Temporal sticky Workflow runtime tests passed"

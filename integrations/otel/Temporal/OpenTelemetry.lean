@@ -89,4 +89,24 @@ def hostOperation (ops : Instrumentation.Operations) (operation : String)
     (context : Context) (action : Context → IO (Except ε α)) : IO (Except ε α) :=
   ops.runExcept "temporal" operation .client context action
 
+open Temporal.Worker.Runtime in
+/-- Trace one Activity invocation under its incoming Workflow parent. The
+handler receives the child context for further propagation. Both transport
+errors and unsuccessful terminal replies mark the span as failed, preserving
+the exact original reply for Worker settlement. -/
+def activityInterceptor (ops : Instrumentation.Operations)
+    (handler : Context → ActivityContext → IO (Except String ActivityReply))
+    (activity : ActivityContext) : IO (Except String ActivityReply) := do
+  let parent := (propagator.extract activity.task.header).toOption.getD {}
+  let result : Except (Except String ActivityReply) ActivityReply ←
+    ops.runExcept "temporal" "activity" .consumer parent fun child => do
+      let reply ← handler child activity
+      match reply with
+      | .ok value =>
+          if Temporal.Worker.Interceptor.activityOutcome value == .succeeded then
+            return .ok value
+          return .error reply
+      | .error _ => return .error reply
+  return match result with | .ok value => .ok value | .error reply => reply
+
 end Temporal.OpenTelemetry

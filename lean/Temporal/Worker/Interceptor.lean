@@ -55,15 +55,16 @@ private partial def invokeFrom
     (index : Nat)
     (operation : Operation)
     (reject : String → Err)
+    (classify : Result → Outcome)
     (action : IO (Except Err Result)) : IO (Except Err Result) := do
   let some interceptor := interceptors[index]?
     | action
   match ← safeBefore interceptor operation with
   | .error detail => pure (.error (reject detail))
   | .ok () =>
-      let result ← invokeFrom interceptors (index + 1) operation reject action
+      let result ← invokeFrom interceptors (index + 1) operation reject classify action
       safeAfter interceptor operation <|
-        match result with | .ok _ => .succeeded | .error _ => .failed
+        match result with | .ok reply => classify reply | .error _ => .failed
       pure result
 
 private def invoke
@@ -71,8 +72,14 @@ private def invoke
     (interceptors : Array Interceptor)
     (operation : Operation)
     (reject : String → Err)
-    (action : IO (Except Err Result)) : IO (Except Err Result) :=
-  invokeFrom interceptors 0 operation reject action
+    (action : IO (Except Err Result))
+    (classify : Result → Outcome := fun _ => .succeeded) : IO (Except Err Result) :=
+  invokeFrom interceptors 0 operation reject classify action
+
+/-- Successful dispatch may still carry a failed or canceled Activity. -/
+def activityOutcome : ActivityReply → Outcome
+  | .completed _ | .willCompleteAsync => .succeeded
+  | .failed _ | .canceled _ => .failed
 
 private def workflowReject (detail : String) : WorkflowHandlerError :=
   .message s!"Worker interceptor rejected Workflow execution: {detail}"
@@ -141,7 +148,7 @@ def intercept
   startRetained? := handlers.startRetained?.map fun start task =>
     invokeStart interceptors (start task)
   activity := fun context =>
-    invoke interceptors .activity activityReject (handlers.activity context)
+    invoke interceptors .activity activityReject (handlers.activity context) activityOutcome
   activityLivenessEffects := handlers.activityLivenessEffects
   workflowWithContext? := handlers.workflowWithContext?.map fun workflow context =>
     invoke interceptors .workflowTask workflowReject (workflow context)

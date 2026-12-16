@@ -2118,12 +2118,30 @@ private def testPreparedWorkflowStart : IO Unit := do
       { config with externalStorage := some storage } storageIds.generator with
     | .ok client => pure client
     | .error error => fail s!"external-storage Client failed: {repr error}"
-  match ← storageClient.prepareWorkflowStart workflow original {
-      workflowId := "workflow-storage"
-    } with
-  | .error .preparedStartExternalStorageUnsupported => pure ()
-  | .error error => fail s!"prepared external storage returned {repr error}"
-  | .ok _ => fail "prepared Start accepted per-attempt external storage"
+  let checkStorage := fun (client : Client) => do
+    let .error .preparedStartExternalStorageUnsupported ←
+        client.prepareWorkflowStart workflow original { workflowId := "workflow-storage" }
+      | fail "prepared Start accepted per-attempt external storage"
+    let .error .preparedStartExternalStorageUnsupported :=
+        client.restoreWorkflowStart workflow encoded encoded.size
+      | fail "restoration accepted per-attempt external storage"
+    let .error .preparedStartExternalStorageUnsupported ← client.startPreparedWorkflow prepared
+      | fail "submission accepted per-attempt external storage"
+    let .error .preparedStartExternalStorageUnsupported ← client.replayPreparedWorkflowStart prepared
+      | fail "replay accepted per-attempt external storage"
+    pure ()
+  checkStorage storageClient
+  let raw := Temporal.WorkflowClient.Client.ofTrustedInvoker {
+    invoke := fun _ _ _ _ _ _ => fail "unsupported prepared Start reached the wire"
+  }
+  let .ok decorated := raw.withExternalStorage storage {}
+    | fail "could not decorate the wire client"
+  let .ok () ← decorated.withRpcRetryPolicy.withGeneration fun pinned => do
+      let .ok client ← Client.createWithNamespaceProbe pinned config storageIds.generator
+          (fun _ => pure (.ok "namespace-id"))
+        | fail "could not create a client over an existing storage decorator"
+      checkStorage client
+    | fail "could not pin the decorated client"
   expect ((← storageIds.calls.get) == 0)
     "unsupported prepared external storage allocated a request ID"
 
@@ -2156,6 +2174,151 @@ private def testPreparedWorkflowReplay : IO Unit := do
         (← encodeStart captured.starts[1]!) &&
       (← ids.calls.get) == 1)
     "prepared replay changed the frozen bytes or regenerated identity"
+
+/-- Capture bytes below the production namespace scope and payload traversal. -/
+private def startWireClient
+    (ids : GeneratorHarness)
+    (respond : Grpc.MethodName → ByteArray → IO (Except Grpc.CallError ByteArray)) :
+    IO Client := do
+  let wire := Temporal.WorkflowClient.Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ _ request => do
+      let .ok bytes := encode request | return .error .requestEncoding
+      match ← respond method bytes with
+      | .error error => pure (.error error)
+      | .ok bytes => pure <| decode bytes |>.mapError fun _ => .responseDecoding
+  }
+  match ← Client.createWithNamespaceProbe wire config ids.generator
+      (fun _ => pure (.ok "namespace-id")) (effects (← IO.mkRef 0) 1) with
+  | .ok client => pure client
+  | .error error => fail s!"wire Client construction failed: {repr error}"
+
+private def namespaceBytes : Except Grpc.CallError ByteArray :=
+  _root_.temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode {
+    namespace_info := some { name := config.temporalNamespace, id := "namespace-id" }
+  } |>.mapError fun _ => .responseDecoding
+
+private def confirmedBytes : Except Grpc.CallError ByteArray :=
+  _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode {
+    started := true, run_id := "run-wire"
+  } |>.mapError fun _ => .responseDecoding
+
+private def testPreparedWireBytes : IO Unit := do
+  let starts ← IO.mkRef (#[] : Array ByteArray)
+  let ids ← generator ["prepared-wire-request"]
+  let client ← startWireClient ids fun method bytes => do
+    if method == Temporal.Proto.describeNamespaceMethod then return namespaceBytes
+    unless method == Temporal.Proto.startWorkflowExecutionMethod do
+      return .error .actionFailed
+    starts.modify (·.push bytes)
+    if (← starts.get).size == 1 then return .error .localDeadlineExceeded
+    return confirmedBytes
+  let richPayload := fun value =>
+    let payload := Temporal.Payloads.stringPayload value
+    { payload with
+      metadata := payload.metadata
+        |>.insert "zeta" "last".toUTF8
+        |>.insert "alpha" "first".toUTF8
+        |>.insert "version" "1".toUTF8 }
+  let richWorkflow : Temporal.Workflow.Definition RunResult RunResult := {
+    name := "PreparedWireWorkflow"
+    inputCodec := { resultCodec with
+      encode := fun input => {
+        payloads := #[richPayload input.summary]
+        «Unknown.Fields» := (Std.HashMap.emptyWithCapacity 1).insert 99
+          #[Protobuf.Encoding.ProtoVal.LEN "future-field".toUTF8]
+      } }
+    resultCodec
+  }
+  let header : Header := {
+    fields := (Std.HashMap.emptyWithCapacity 3)
+      |>.insert "trace" (richPayload "trace-value")
+      |>.insert "baggage" (richPayload "baggage-value")
+      |>.insert "origin" (richPayload "origin-value")
+  }
+  let prepared ← match ← client.prepareWorkflowStart richWorkflow
+      { summary := "wire-input" } { configuredWorkflowOptions with header := some header } with
+    | .ok prepared => pure prepared
+    | .error error => fail s!"wire preparation failed: {repr error}"
+  let .ok persisted := prepared.encode | fail "could not persist prepared Start"
+  let .ok decoded :=
+      _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode persisted
+    | fail "could not decode the persisted Start"
+  let .ok canonical :=
+      _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encodeWithOptions
+        Protobuf.Encoding.EncodeOptions.withDeterministic decoded
+    | fail "could not re-encode the persisted Start"
+  expect (canonical == persisted && decoded.headerD.fields.size == 3 &&
+      decoded.inputD.«Unknown.Fields».contains 99 &&
+      decoded.inputD.payloads[0]?.any (·.metadata.size == 4))
+    "prepared Start lost canonical header, input metadata or unknown Payloads fields"
+  match ← client.startPreparedWorkflow prepared with
+  | .ok .uncertain => pure ()
+  | _ => fail "lost Start acknowledgement did not retain prepared custody"
+  let restored ← match client.restoreWorkflowStart richWorkflow persisted persisted.size with
+    | .ok restored => pure restored
+    | .error error => fail s!"wire restoration failed: {repr error}"
+  match ← client.replayPreparedWorkflowStart restored with
+  | .ok (.confirmed handle) =>
+      expect (handle.identity.runId == "run-wire") "wrong prepared replay run"
+  | _ => fail "restored prepared Start did not confirm"
+  expect ((← starts.get) == #[persisted, persisted] && (← ids.calls.get) == 1)
+    "prepared Start bytes changed between persistence, submission and replay"
+
+private def testReplayNamespaceFailure : IO Unit := do
+  let .ok missing := _root_.temporal.api.errordetails.v1.NamespaceNotFoundFailure.encode {
+      «namespace» := config.temporalNamespace
+    } | fail "could not encode missing namespace"
+  let .ok details := _root_.google.rpc.Status.encode {
+      code := 5
+      details := #[{
+        type_url := "type.googleapis.com/temporal.api.errordetails.v1.NamespaceNotFoundFailure"
+        value := missing
+      }]
+    } | fail "could not encode Describe status"
+  let probes ← IO.mkRef 0
+  let starts ← IO.mkRef 0
+  let descriptions ← IO.mkRef 0
+  let ids ← generator ["namespace-replay"]
+  let client ← startWireClient ids fun method _ => do
+    if method == Temporal.Proto.describeNamespaceMethod then
+      probes.modify (· + 1)
+      match ← probes.get with
+      -- Validation before the fenced Describe, then before the next Start.
+      | 3 => return .error (.rpc (Grpc.Status.error .notFound "namespace absent"))
+      | 4 => return .error (.rpc (Grpc.Status.error .alreadyExists "namespace collision"))
+      | _ => return namespaceBytes
+    if method == Temporal.Proto.startWorkflowExecutionMethod then
+      starts.modify (· + 1)
+      match ← starts.get with
+      | 1 => return .error .localDeadlineExceeded
+      | 2 | 3 => return .error (.rpc (Grpc.Status.error .alreadyExists "workflow exists"))
+      | _ => return confirmedBytes
+    if method == Temporal.Proto.describeWorkflowExecutionMethod then
+      descriptions.modify (· + 1)
+      return .error (.rpc (Grpc.Status.error .notFound "not found") (some details))
+    return .error .actionFailed
+  let retained ← match ← client.startWorkflow workflow
+      { name := "namespace", count := 1 } { workflowId := "workflow-scoped" } with
+    | .ok (.uncertain evidence) => pure evidence
+    | _ => fail "lost Start acknowledgement did not retain evidence"
+  for code in #[Grpc.Code.notFound, Grpc.Code.alreadyExists] do
+    match ← retained.replay with
+    | .error (.exactStart (.transport (.rpc status _))) =>
+        expect (status.code == code) "namespace validation status changed"
+    | _ => fail "a namespace error consumed Start recovery evidence"
+    expect ((← starts.get) == 2 && (← descriptions.get) == 0)
+      "a namespace error crossed the workflow RPC boundary"
+  -- The namespace probe succeeds, then Describe itself loses the namespace.
+  match ← retained.replay with
+  | .error (.exactStart (.transport (.rpc status observed))) =>
+      expect (status.code == .notFound && observed == some details &&
+          (← descriptions.get) == 1) "Describe lost its typed namespace error"
+  | _ => fail "Describe treated a missing namespace as a missing workflow"
+  match ← retained.replay with
+  | .ok (.confirmed handle) =>
+      expect (handle.identity.runId == "run-wire" && (← starts.get) == 4 &&
+          (← ids.calls.get) == 1) "recovered Start lost its identity"
+  | _ => fail "recovery evidence was unusable when namespace validation recovered"
 
 private def testProductionHandleNamespaceScope : IO Unit := do
   let observedIdentity ← IO.mkRef "namespace-id"
@@ -2680,6 +2843,104 @@ private def testEagerWorkflowStartHandoff : IO Unit := do
   | .error error => fail s!"eager replay failed: {repr error}"
   expect ((← replayedTokens.get) == #["eager-workflow-token".toUTF8])
     "eager replay did not transfer the returned token exactly once"
+
+  let failedHarness ← harness [.ok outcome]
+  let failedClient ← makeClient failedHarness (← generator []) (effects (← IO.mkRef 0))
+  let unsettled ← IO.mkRef (#[] : Array ByteArray)
+  let failedHandoff : EagerWorkflowTaskHandoff := {
+    rejecting with
+    contain := fun task _ => do
+      unsettled.modify (·.push task.task_token)
+      pure (.error "settlement failed")
+  }
+  match ← failedClient.replayWorkflowEager workflow retained failedHandoff with
+  | .error (.exactStart (.interceptor detail)) =>
+      expect (detail ==
+          "eager Workflow Task handoff failed and containment was rejected: settlement failed")
+        "eager replay lost the containment diagnostic"
+  | _ => fail "eager replay hid a failed task containment"
+  expect ((← unsettled.get) == #[eagerTask.task_token] &&
+      (← failedHarness.captured.get).starts.size == 1)
+    "failed containment retried Start or lost the unsettled token"
+
+private def testEagerReplayCollision : IO Unit := do
+  let current : Temporal.WorkflowClient.Description := {
+    execution := { workflowId := "workflow-eager", runId := "run-current" }
+    firstRunId := "run-first"
+    status := Temporal.Proto.workflowExecutionStatusRunning.toInt32
+  }
+  let first : Temporal.WorkflowClient.Description := {
+    current with
+    execution := { current.execution with runId := "run-first" }
+    status := Temporal.Proto.workflowExecutionStatusCompleted.toInt32
+    requestIds := [("eager-request", {
+      eventType := Temporal.Proto.eventWorkflowExecutionStarted.toInt32
+      eventId := 1
+      buffered := false
+    })]
+  }
+  let h ← harness [.error unavailable, .error alreadyExists, .error alreadyExists]
+    (descriptionResults := [.ok current, .ok first, .ok current, .ok first])
+  let histories ← IO.mkRef (#[] : Array (Option String))
+  let service : Service := {
+    h.service with
+    getStartEvidence := fun request => do
+      histories.modify (·.push (request.execution.map (·.run_id)))
+      let original := (← h.captured.get).starts[0]!
+      let identity := if (← histories.get).size == 1 then "foreign" else original.identity
+      pure (.ok {
+        event_id := 1
+        event_type := Temporal.Proto.eventWorkflowExecutionStarted
+        attributes := some (.workflow_execution_started_event_attributes {
+          workflow_type := original.workflow_type
+          task_queue := original.task_queue
+          input := original.input
+          workflow_execution_timeout := original.workflow_execution_timeout
+          workflow_run_timeout := original.workflow_run_timeout
+          workflow_task_timeout := original.workflow_task_timeout
+          first_workflow_task_backoff := original.workflow_start_delay
+          header := original.header
+          identity
+          original_execution_run_id := "run-first"
+          first_execution_run_id := "run-first"
+          attempt := 1
+        })
+      })
+  }
+  let ids ← generator ["eager-request"]
+  let client ← match Client.ofService service config ids.generator
+      (effects (← IO.mkRef 0) 1) with
+    | .ok client => pure client
+    | .error error => fail s!"eager Client construction failed: {repr error}"
+  let handoff : EagerWorkflowTaskHandoff := {
+    temporalNamespace := config.temporalNamespace
+    taskQueue := config.defaultTaskQueue
+    accept := fun _ => fail "collision fabricated an eager task"
+    contain := fun _ _ => fail "collision fabricated a rejected task"
+  }
+  let retained ← match ← client.startWorkflowEager workflow
+      { name := "eager-collision", count := 1 } { workflowId := "workflow-eager" } handoff with
+    | .ok (.uncertain request) => pure request
+    | _ => fail "lost eager Start acknowledgement did not retain evidence"
+  let retained ← match ← client.replayWorkflowEager workflow retained handoff with
+    | .ok (.uncertain request) => pure request
+    | _ => fail "eager collision with foreign event 1 did not preserve ambiguity"
+  match ← client.replayWorkflowEager workflow retained handoff with
+  | .ok (.confirmed confirmation) =>
+      expect (confirmation.handle.identity.runId == "run-current" &&
+          confirmation.handle.firstRunId == some "run-first" &&
+          !confirmation.taskTransferred && confirmation.link.isNone)
+        "eager certification changed the chain or fabricated a task transfer"
+  | _ => fail "eager replay collision did not certify matching event 1"
+  let captured ← h.captured.get
+  expect (captured.starts.size == 3 && (← ids.calls.get) == 1 &&
+      (captured.descriptions.map fun request => request.execution.map (·.run_id)) ==
+        #[some "", some "run-first", some "", some "run-first"] &&
+      (← histories.get) == #[some "run-first", some "run-first"])
+    "eager replay did not certify the first run after each collision"
+  let initial ← encodeStart captured.starts[0]!
+  for request in captured.starts do
+    expect ((← encodeStart request) == initial) "eager collision changed the retained request"
 
 private def testStandaloneActivityLifecycle : IO Unit := do
   let h ← harness [started "unused"]
@@ -3855,6 +4116,8 @@ def run : IO Unit := do
   testUncertainStartPropagation
   testPreparedWorkflowStart
   testPreparedWorkflowReplay
+  testPreparedWireBytes
+  testReplayNamespaceFailure
   testProductionHandleNamespaceScope
   testReplayWorkflowStart
   testReplayWorkflowStartNotRecoverable
@@ -3863,6 +4126,7 @@ def run : IO Unit := do
   testCurrentWorkflowHandle
   testWorkerDeploymentManagement
   testEagerWorkflowStartHandoff
+  testEagerReplayCollision
   testStandaloneActivityLifecycle
   testStandaloneActivitySearchAttributeValidation
   testStandaloneNexusOperationLifecycle

@@ -93,45 +93,30 @@ def Propagator.workflowInterceptor
     (propagator : Propagator Context)
     (context : Context)
     (collisionPolicy : CollisionPolicy := .reject) :
-    Temporal.Workflow.Interceptor := {
-  outbound := fun action => match action with
-    | .createActivity seq policy attributes scope => do
-        let header ← propagator.inject context attributes.header collisionPolicy
-          |>.mapError fun error => s!"{repr error}"
-        pure (.createActivity seq policy { attributes with
-          header := some header
-        } scope)
-    | .createLocalActivity seq request scope => do
-        let headers ← injectFields propagator context request.headers
-          collisionPolicy
-        pure (.createLocalActivity seq { request with headers } scope)
-    | .createChild seq attributes scope cancellationType => do
-        let header ← propagator.inject context attributes.header collisionPolicy
-          |>.mapError fun error => s!"{repr error}"
-        pure (.createChild seq { attributes with header := some header }
-          scope cancellationType)
-    | .createChildPreservingControl seq attributes scope cancellationType => do
-        let header ← propagator.inject context attributes.header collisionPolicy
-          |>.mapError fun error => s!"{repr error}"
-        pure (.createChildPreservingControl seq {
-          attributes with header := some header
-        } scope cancellationType)
-    | .createExternalSignal seq attributes scope => do
-        let header ← propagator.inject context attributes.header collisionPolicy
-          |>.mapError fun error => s!"{repr error}"
-        pure (.createExternalSignal seq { attributes with header := some header }
-          scope)
-    | action => pure action
-  terminal := fun intent => match intent with
-    | .continueAsNew attributes => do
-        let header ← propagator.inject context attributes.header collisionPolicy
-          |>.mapError fun error => s!"{repr error}"
-        pure (.continueAsNew { attributes with header := some header })
-    | .continueAsNewRequest request => do
-        let headers ← injectFields propagator context request.headers
-          collisionPolicy
-        pure (.continueAsNewRequest { request with headers })
-    | intent => pure intent
-}
+    Temporal.Workflow.Interceptor :=
+  let injectHeader := fun header =>
+    propagator.inject context header collisionPolicy
+      |>.mapError fun error => s!"{repr error}"
+  {
+    outbound := fun action =>
+      Temporal.Workflow.Action.mapRequestsM action
+        (activity := fun attrs => do
+          pure { attrs with header := some (← injectHeader attrs.header) })
+        (localActivity := fun request => do
+          let headers ← injectFields propagator context request.headers collisionPolicy
+          pure { request with headers })
+        (child := fun attrs => do
+          pure { attrs with header := some (← injectHeader attrs.header) })
+        (signal := fun attrs => do
+          pure { attrs with header := some (← injectHeader attrs.header) })
+    terminal := fun intent => match intent with
+      | .continueAsNew attributes => do
+          let header ← injectHeader attributes.header
+          pure (.continueAsNew { attributes with header := some header })
+      | .continueAsNewRequest request => do
+          let headers ← injectFields propagator context request.headers collisionPolicy
+          pure (.continueAsNewRequest { request with headers })
+      | intent => pure intent
+  }
 
 end Temporal.ContextPropagation

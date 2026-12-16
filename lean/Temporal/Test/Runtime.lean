@@ -1617,6 +1617,7 @@ private def testWorkflowExternalStorageBoundaries : IO Unit := do
   let stored ← IO.mkRef (#[] : Array Temporal.Payloads.Payload)
   let storeContexts ← IO.mkRef (#[] : Array Temporal.ExternalStorage.StoreContext)
   let inputPayload := Temporal.Payloads.stringPayload "external-input"
+  let indexed := { inputPayload with metadata := inputPayload.metadata.insert "type" "Keyword".toUTF8 }
   let reference ← match Temporal.ExternalStorage.encodeReference {
       driver_name := "acme:worker-memory"
       claim_data := ({} : Std.HashMap String String).insert "key" "input"
@@ -1695,6 +1696,9 @@ private def testWorkflowExternalStorageBoundaries : IO Unit := do
           command_type := Temporal.Proto.commandStartChildWorkflowExecution
           attributes := some (.start_child_workflow_execution_command_attributes {
             workflow_id := "external-child"
+            search_attributes := some {
+              indexed_fields := (Std.HashMap.emptyWithCapacity 1).insert "Customer" indexed
+            }
             workflow_type := some { name := "ExternalChildWorkflow" }
             input := some {
               payloads := #[Temporal.Payloads.stringPayload "external-child-input"]
@@ -1720,6 +1724,15 @@ private def testWorkflowExternalStorageBoundaries : IO Unit := do
     | some (.complete_workflow_execution_command_attributes attributes) =>
         attributes.result.bind (·.payloads[0]?)
     | _ => none
+  let indexedResult := requests[0]!.commands[1]?.bind fun command =>
+    match command.attributes with
+    | some (.start_child_workflow_execution_command_attributes attributes) =>
+        attributes.search_attributes.bind (·.indexed_fields.get? "Customer")
+    | _ => none
+  expect (indexedResult.any fun value =>
+      value.data == indexed.data && value.metadata == indexed.metadata)
+    "Worker replaced indexed child Search Attributes with a storage reference"
+  expect ((← stored.get).size == 2) "Worker sent indexed Search Attributes to storage"
   expect (result.any Temporal.ExternalStorage.isReference)
     "Worker completion did not replace its result with an external reference"
   expect ((← stored.get).any fun value =>
@@ -1859,7 +1872,8 @@ private def testWorkflowExternalReferenceWithoutDriver : IO Unit := do
   | .error error => fail s!"driverless external Worker failed to close: {repr error}"
   let requests ← failures.get
   expect ((← handlerCalls.get) == 0 && requests.size == 1 &&
-      requests[0]!.cause == .WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE)
+      requests[0]!.cause == .WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE &&
+      requests[0]!.failureD.«message».contains "without a configured driver")
     "a driverless external reference reached Workflow application code"
 
 private def testActivityExternalStorageBoundaries : IO Unit := do
@@ -1957,6 +1971,111 @@ private def testActivityExternalStorageBoundaries : IO Unit := do
       })
     })
     "standalone Activity storage driver lost its execution target"
+
+private inductive ActivityBeforeDispatch where
+  | cancelBeforeOwner
+  | cancelDuringRetrieval
+  | shutdownDuringRetrieval
+  | missingDriver
+
+private def testActivityBeforeDispatch (scenario : ActivityBeforeDispatch) : IO Unit := do
+  let commands ← Temporal.Worker.WorkerCommands.Registry.create
+  let signals : Temporal.Worker.Runtime.StopSignals := {
+    shutdown := ← Grpc.Cancellation.create
+    workflowPoll := ← Grpc.Cancellation.create
+    activityPoll := ← Grpc.Cancellation.create
+    nexusPoll := ← Grpc.Cancellation.create
+  }
+  let .ok reference := Temporal.ExternalStorage.encodeReference {
+      driver_name := "acme:cancel"
+      claim_data := ({} : Std.HashMap String String).insert "key" "input"
+    } 64 | fail "could not encode the Activity input reference"
+  let task := match scenario with
+    | .cancelBeforeOwner => activityTask
+    | _ => { activityTask with input := some { payloads := #[reference] } }
+  let .ok storage := Temporal.ExternalStorage.Config.create #[{
+      name := "acme:cancel"
+      type := "MemoryDriver"
+      store := fun _ _ => fail "unexpected store during Activity cancellation"
+      retrieve := fun _ => do
+        match scenario with
+        | .cancelDuringRetrieval =>
+            expect (← commands.cancel task.task_token)
+              "the Activity token was not registered during retrieval"
+        | .shutdownDuringRetrieval => signals.stopBodies
+        | _ => fail "unexpected Activity retrieval"
+        pure (.ok #[Temporal.Payloads.stringPayload "input"])
+    }] | fail "could not configure Activity input retrieval"
+  let externalStorage := match scenario with
+    | .cancelDuringRetrieval | .shutdownDuringRetrieval => some storage
+    | _ => none
+  let calls ← IO.mkRef (0 : Nat)
+  let replies ← IO.mkRef (#[] : Array (ByteArray × Temporal.Worker.Runtime.ActivityReply))
+  let service : Service := {
+    baseService (fun _ _ => fail "unexpected Workflow poll")
+      (fun _ _ => fail "unexpected Activity poll") with
+    completeActivityTask := fun request => do
+      replies.modify (·.push (request.task_token, .completed request.result))
+      pure (.ok ())
+    failActivityTask := fun request => do
+      replies.modify (·.push (request.task_token, .failed request.failureD))
+      pure (.ok ())
+    cancelActivityTask := fun request => do
+      replies.modify (·.push (request.task_token, .canceled request.details))
+      pure (.ok ())
+  }
+  let activityOnly := {
+    handlers with
+    pollerMode := .activityOnly
+    activity := fun _ => do
+      calls.modify (· + 1)
+      pure (.ok (.completed none))
+  }
+  -- Hold the owner behind a gate until submission has returned.
+  let startOwner : IO.Promise (Option Unit) ← IO.Promise.new
+  let owner ← IO.mkRef (none : Option Temporal.Worker.Runtime.ActivityOwnedTask)
+  let effects : Temporal.Worker.Runtime.Effects := {
+    spawnActivity := fun action => do
+      let spawned ← IO.asTask (do
+        awaitSignal startOwner
+        action) Task.Priority.dedicated
+      owner.set (some spawned)
+      pure spawned
+  }
+  let configured := {
+    runtime service activityOnly effects (maxConcurrentActivities := 1)
+      (activitySlotSupplier := ← Temporal.Worker.SlotSupplier.fixed 1)
+      (externalStorage := externalStorage) with
+    workerCommands := some commands
+  }
+  let .ok supervisor ← Temporal.Worker.Runtime.ActivitySupervisor.create configured signals
+    | fail "could not create an Activity supervisor without a rate limiter"
+  let .ok () ← supervisor.submitReserved task (← supervisor.reserve)
+    | fail "could not submit the Activity"
+  let delivered ← match scenario with
+    | .cancelBeforeOwner => commands.cancel task.task_token
+    | _ => pure true
+  startOwner.resolve (some ())
+  let some spawned ← owner.get | fail "Activity submission did not spawn an owner"
+  -- Closing the supervisor also signals shutdown, so wait for the real outcome first.
+  discard <| IO.wait spawned
+  supervisor.requestClose
+  let .ok () ← supervisor.reap | fail "the Activity supervisor failed to drain"
+  expect delivered "the token was not registered when Activity submission returned"
+  expectEq (← calls.get) 0 "a canceled or unreadable Activity reached the handler"
+  expectEq (← commands.size) 0 "the Activity owner leaked its token"
+  expectEq (← supervisor.snapshot).owned 0 "the Activity owner leaked its slot"
+  let #[(token, reply)] ← replies.get | fail "the Activity did not settle exactly once"
+  expect (token == task.task_token) "the Activity settlement changed its task token"
+  match scenario, reply with
+  | .cancelBeforeOwner, .canceled none
+  | .cancelDuringRetrieval, .canceled none => pure ()
+  | .shutdownDuringRetrieval, .failed failure =>
+      expectWorkerShutdownFailure failure "shutdown during Activity retrieval"
+  | .missingDriver, .failed failure =>
+      expect (failure.«message».contains "external storage failure")
+        "a missing storage driver lost the Activity retrieval failure"
+  | _, _ => fail "the Activity lost its pre-dispatch failure or cancellation"
 
 private def testNexusExternalStorageBoundaries : IO Unit := do
   let delivered ← IO.mkRef false
@@ -2707,8 +2826,7 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
   let workflowExited : IO.Promise (Option Unit) ← IO.Promise.new
   let workflowCalls ← IO.mkRef (0 : Nat)
   let delivered ← IO.mkRef false
-  let handlerEntered : IO.Promise (Option Unit) ← IO.Promise.new
-  let handlerExited : IO.Promise (Option Unit) ← IO.Promise.new
+  let handlerCalls ← IO.mkRef (0 : Nat)
   let taskSettled : IO.Promise (Option Unit) ← IO.Promise.new
   let failedRequests ← IO.mkRef
     (#[] : Array
@@ -2737,17 +2855,18 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
       failedRequests.modify (·.push request)
       pure (.ok ())
   }
-  let blockingHandlers : Temporal.Worker.Runtime.Handlers := {
+  let testHandlers : Temporal.Worker.Runtime.Handlers := {
     handlers with
-    activity := fun context => do
-      handlerEntered.resolve (some ())
-      Grpc.Cancellation.wait context.cancellation
-      handlerExited.resolve (some ())
-      pure (.ok (.canceled none))
+    activity := fun _ => do
+      handlerCalls.modify (· + 1)
+      pure (.ok (.completed none))
   }
   let effects : Temporal.Worker.Runtime.Effects := {
     spawnActivity := fun action =>
       IO.asTask (do
+        -- The rejected claim stops bodies before interrupting the Workflow poll.
+        -- Run this published owner only once shutdown has won the race.
+        awaitSignal workflowExited
         let result ← action
         taskSettled.resolve (some ())
         pure result) Task.Priority.dedicated
@@ -2756,7 +2875,7 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
         candidate.claimedSequences.contains sequence &&
           !previous.claimedSequences.contains sequence)
   }
-  let owner ← match ← (runtime service blockingHandlers effects 1).start with
+  let owner ← match ← (runtime service testHandlers effects 1).start with
     | .ok owner => pure owner
     | .error error =>
         fail s!"rejected-claim worker start failed: {repr error}"
@@ -2768,9 +2887,8 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
       expect (error.detail.contains "activity reaper claim")
         "rejected activity claim lost its exact transition context"
   awaitSignal workflowExited
-  awaitSignal handlerEntered
-  awaitSignal handlerExited
-  awaitSignal taskSettled
+  expect (← taskSettled.isResolved) "rejected claim did not join the published owner"
+  expectEq (← handlerCalls.get) 0 "rejected claim dispatched an Activity after shutdown"
   let quarantined ← owner.activitySupervisorSnapshot
   expect quarantined.valid
     "rejected activity claim damaged the last proof-bearing state"
@@ -3797,6 +3915,10 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
   let incoming ← updateRequestMessage "incoming-request" "incoming-update"
   let correlationIncoming ← updateRequestMessage
     "correlation-request" "correlation-update"
+  let missingInput ← encodedBody "Update request without input" <|
+    _root_.temporal.api.update.v1.Request.encode {
+      updateRequest "incoming-update" with input := none
+    }
   let malformedIncoming : ProtocolMessage := {
     incoming with
     body := some {
@@ -3950,11 +4072,28 @@ private def testWorkflowTaskLocalValidationFailuresContinue : IO Unit := do
       expectedHandlerCalls := 2
     },
     {
-      name := "malformed inbound Update request"
+      -- Invalid wire fails payload traversal before the handler. A valid
+      -- protobuf missing its Update input still reaches protocol validation.
+      name := "malformed inbound Update wire"
       badTask := {
         workflowTask with
         task_token := ByteArray.mk #[0x92, 0x00, 0xff, 0x93]
         messages := #[malformedIncoming]
+      }
+      badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
+        fun _ => fail "malformed Update wire reached the raw handler"
+      expectedHandlerCalls := 1
+      expectedCause := (.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE :
+        _root_.temporal.api.enums.v1.WorkflowTaskFailedCause).toInt32
+    },
+    {
+      name := "inbound Update request without input"
+      badTask := {
+        workflowTask with
+        task_token := ByteArray.mk #[0x92, 0x01, 0xff, 0x93]
+        messages := #[{
+          incoming with body := some { incoming.bodyD with value := missingInput }
+        }]
       }
       badHandler := Temporal.Worker.Runtime.WorkflowTaskHandler.ofCallback
         fun _ => pure (.ok { commands := #[] })
@@ -6552,6 +6691,8 @@ private def testShutdownWhileCapacityWaitingJoinsCleanly : IO Unit := do
     "shutdown during capacity wait retained private reservation custody"
 
 private def testActivitySpawnFailureSettlesExactToken : IO Unit := do
+  let commands ← Temporal.Worker.WorkerCommands.Registry.create
+  let registeredAtSpawn ← IO.mkRef (0 : Nat)
   let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
   let workflowExited : IO.Promise (Option Unit) ← IO.Promise.new
   let workflowCalls ← IO.mkRef (0 : Nat)
@@ -6588,10 +6729,14 @@ private def testActivitySpawnFailureSettlesExactToken : IO Unit := do
       pure (.ok (.completed none))
   }
   let effects : Temporal.Worker.Runtime.Effects := {
-    spawnActivity := fun _ =>
+    spawnActivity := fun _ => do
+      registeredAtSpawn.set (← commands.size)
       throw (IO.userError "injected activity spawn failure")
   }
-  let owner ← match ← (runtime service testHandlers effects).start with
+  let configured := {
+    runtime service testHandlers effects with workerCommands := some commands
+  }
+  let owner ← match ← configured.start with
     | .ok owner => pure owner
     | .error error => fail s!"spawn-failure worker start failed: {repr error}"
   match ← owner.await with
@@ -6604,6 +6749,8 @@ private def testActivitySpawnFailureSettlesExactToken : IO Unit := do
   awaitSignal workflowExited
   expectEq (← handlerCalls.get) 0
     "activity body ran without an allocated owner"
+  expectEq (← registeredAtSpawn.get) 1 "activity token was not registered before spawn"
+  expectEq (← commands.size) 0 "activity spawn failure leaked the registered token"
   let failures ← failedRequests.get
   expectEq failures.size 1
     "activity spawn failure did not settle its token exactly once"
@@ -6614,6 +6761,42 @@ private def testActivitySpawnFailureSettlesExactToken : IO Unit := do
       expectEq error.phase .supervisor
         "spawn-failure close lost the original failure"
   | .ok () => fail "spawn-failed worker close reported success"
+
+private def testActivityOwnerSetupFailureUnregistersToken : IO Unit := do
+  let commands ← Temporal.Worker.WorkerCommands.Registry.create
+  let signals : Temporal.Worker.Runtime.StopSignals := {
+    shutdown := ← Grpc.Cancellation.create
+    workflowPoll := ← Grpc.Cancellation.create
+    activityPoll := ← Grpc.Cancellation.create
+    nexusPoll := ← Grpc.Cancellation.create
+  }
+  let service := baseService (fun _ _ => fail "unexpected Workflow poll")
+    (fun _ _ => fail "unexpected Activity poll")
+  let startSetup : IO.Promise (Option Unit) ← IO.Promise.new
+  let effects : Temporal.Worker.Runtime.Effects := {
+    spawnActivity := fun _ => IO.asTask (do
+      awaitSignal startSetup
+      throw (IO.userError "injected Activity owner setup failure")) Task.Priority.dedicated
+  }
+  let configured := {
+    runtime service handlers effects (maxConcurrentActivities := 1)
+      (activitySlotSupplier := ← Temporal.Worker.SlotSupplier.fixed 1) with
+    workerCommands := some commands
+  }
+  let .ok supervisor ← Temporal.Worker.Runtime.ActivitySupervisor.create configured signals
+    | fail "could not create the Activity supervisor"
+  let .ok () ← supervisor.submitReserved activityTask (← supervisor.reserve)
+    | fail "Activity submission failed before asynchronous setup"
+  let registered ← commands.size
+  startSetup.resolve (some ())
+  supervisor.requestClose
+  let .ok () ← supervisor.reap | fail "the Activity supervisor failed to drain"
+  let some error ← supervisor.failure? | fail "the reaper lost the Activity setup failure"
+  expect (error.phase == .supervisor && error.detail.contains "could not be joined")
+    "the reaper did not observe the failed Activity owner task"
+  expectEq registered 1 "the Activity token was not registered before setup"
+  expectEq (← commands.size) 0 "the failed Activity owner leaked its token after reaping"
+  expectEq (← supervisor.snapshot).owned 0 "the failed Activity owner leaked its slot"
 
 private def testExactGenerationOwnsConcurrentTaskLifecycle : IO Unit := do
   let expectedNamespaceIdentity :=
@@ -9798,6 +9981,82 @@ private def testWorkerActivityRateSpacesHandlerStarts : IO Unit := do
   expect (observed[1]! - observed[0]! >= 40000000)
     "worker-local Activity rate did not space handler starts"
 
+/-- Cancel from the first sleep of a second reservation, before any body starts. -/
+private def testWorkerActivityRateCancellation (byServer : Bool) : IO Unit := do
+  let commands ← Temporal.Worker.WorkerCommands.Registry.create
+  let signals : Temporal.Worker.Runtime.StopSignals := {
+    shutdown := ← Grpc.Cancellation.create
+    workflowPoll := ← Grpc.Cancellation.create
+    activityPoll := ← Grpc.Cancellation.create
+    nexusPoll := ← Grpc.Cancellation.create
+  }
+  let now ← IO.mkRef (0 : Nat)
+  let sleeps ← IO.mkRef (0 : Nat)
+  let some limiter ← Temporal.Worker.ActivityRateLimiter.Limiter.create 1.0 {
+      nowNanos := now.get
+      sleepMilliseconds := fun ms => do
+        now.modify (· + ms * 1000000)
+        sleeps.modify (· + 1)
+        if byServer then
+          expect (← commands.cancel activityTask.task_token)
+            "the rate-limited task token was not registered"
+        else
+          signals.stopBodies
+    } | fail "could not construct an Activity rate limiter"
+  expect (← limiter.wait signals.shutdown) "the first reservation failed"
+  let calls ← IO.mkRef (0 : Nat)
+  let replies ← IO.mkRef (#[] : Array (ByteArray × Temporal.Worker.Runtime.ActivityReply))
+  let base := baseService (fun _ _ => fail "unexpected Workflow poll")
+    (fun _ _ => fail "unexpected Activity poll")
+  let service : Service := {
+    base with
+    completeActivityTask := fun request => do
+      replies.modify (·.push (request.task_token, .completed request.result))
+      pure (.ok ())
+    failActivityTask := fun request => do
+      replies.modify (·.push (request.task_token, .failed request.failureD))
+      pure (.ok ())
+    cancelActivityTask := fun request => do
+      replies.modify (·.push (request.task_token, .canceled request.details))
+      pure (.ok ())
+  }
+  let activityOnly := {
+    handlers with
+    pollerMode := .activityOnly
+    activity := fun _ => do
+      calls.modify (· + 1)
+      pure (.ok (.completed none))
+  }
+  -- Inline the owner so close cannot race the simulated cancellation.
+  let effects : Temporal.Worker.Runtime.Effects := {
+    spawnActivity := fun action => do pure (Task.pure (.ok (← action)))
+  }
+  let configured := {
+    runtime service activityOnly effects (maxConcurrentActivities := 1)
+      (activitySlotSupplier := ← Temporal.Worker.SlotSupplier.fixed 1) with
+    workerCommands := some commands
+    activityRateLimiter := some limiter
+  }
+  let .ok supervisor ← Temporal.Worker.Runtime.ActivitySupervisor.create configured signals
+    | fail "could not create the rate-limited Activity supervisor"
+  let .ok () ← supervisor.submitReserved activityTask (← supervisor.reserve)
+    | fail "rate-limited Activity submission failed"
+  supervisor.requestClose
+  let .ok () ← supervisor.reap
+    | fail "rate cancellation failed the Activity supervisor"
+  expectEq (← supervisor.snapshot).owned 0 "rate cancellation leaked an Activity slot"
+  expectEq (← commands.size) 0 "rate cancellation leaked the registered token"
+  expectEq (← sleeps.get) 1 "rate limiting kept sleeping after cancellation"
+  expectEq (← calls.get) 0 "a canceled rate wait dispatched the Activity"
+  let #[(token, reply)] ← replies.get
+    | fail "rate cancellation did not settle exactly once"
+  expect (token == activityTask.task_token) "rate cancellation changed the task token"
+  match byServer, reply with
+  | true, .canceled none => pure ()
+  | false, .failed failure =>
+      expectWorkerShutdownFailure failure "rate-limited Activity shutdown"
+  | _, _ => fail "rate cancellation lost its source during settlement"
+
 private def testInvalidWorkerActivityRatesFailBeforePolling : IO Unit := do
   for rate in #[0.0, -1.0, (1.0 / 0.0 : Float), (0.0 / 0.0 : Float)] do
     let polls ← IO.mkRef (0 : Nat)
@@ -10138,6 +10397,8 @@ def main : IO Unit := do
   testActivityTaskQueueRateReachesPollMetadata
   testInvalidActivityTaskQueueRatesFailBeforePolling
   testWorkerActivityRateSpacesHandlerStarts
+  testWorkerActivityRateCancellation false
+  testWorkerActivityRateCancellation true
   testInvalidWorkerActivityRatesFailBeforePolling
   testInvalidWorkerLocalActivityRatesFailBeforePolling
   testWorkflowPollerStartFailureResolvesReadiness
@@ -10153,6 +10414,10 @@ def main : IO Unit := do
   testWorkflowExternalStorageFailureClassification
   testWorkflowExternalReferenceWithoutDriver
   testActivityExternalStorageBoundaries
+  testActivityBeforeDispatch .cancelBeforeOwner
+  testActivityBeforeDispatch .cancelDuringRetrieval
+  testActivityBeforeDispatch .shutdownDuringRetrieval
+  testActivityBeforeDispatch .missingDriver
   testNexusExternalStorageBoundaries
   testKeyedQueriesReachWorkflowCompletion
   testProtocolMessagesReachWorkflowCompletion
@@ -10195,6 +10460,7 @@ def main : IO Unit := do
   testCapacityBackpressureWaitsBeforeSecondPoll
   testShutdownWhileCapacityWaitingJoinsCleanly
   testActivitySpawnFailureSettlesExactToken
+  testActivityOwnerSetupFailureUnregistersToken
   testExactGenerationOwnsConcurrentTaskLifecycle
   testExactGenerationRetriesLocalPollDeadline
   testLocalPollDeadlineSuccessResetsStreak

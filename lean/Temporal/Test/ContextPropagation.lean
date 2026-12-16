@@ -179,11 +179,184 @@ private def testWorkflowInterceptor : IO Unit := do
         "propagation collision lost its key"
   | .ok _ => fail "default Workflow propagation collision was accepted"
 
+open Temporal.Workflow
+
+private def codec : Payloads.Codec Unit := {
+  encode := fun _ => { payloads := #[] }
+  decode := fun input =>
+    if input.payloads.isEmpty then pure ()
+    else throw (.payloadCount "workflow input" 0 input.payloads.size)
+}
+
+private def firstTask (inputs : Array Replay.Event := #[]) : Engine.WorkflowTask :=
+  let scheduled := 2 + Int64.ofNat inputs.size
+  {
+    task_token := "token".toUTF8
+    workflow_execution := some { workflow_id := "workflow", run_id := "run" }
+    workflow_type := some { name := "Parent" }
+    workflow_execution_task_queue := some { name := "parent-queue" }
+    started_event_id := scheduled + 1
+    history := some { events := #[
+      { event_id := 1
+        event_type := Proto.eventWorkflowExecutionStarted
+        attributes := some (.workflow_execution_started_event_attributes {
+          workflow_type := some { name := "Parent" }
+          original_execution_run_id := "run", first_execution_run_id := "run"
+          attempt := 1
+        }) }
+    ] ++ inputs ++ #[
+      { event_id := scheduled
+        event_type := Proto.eventWorkflowTaskScheduled
+        attributes := some (.workflow_task_scheduled_event_attributes { attempt := 1 }) },
+      { event_id := scheduled + 1
+        event_type := Proto.eventWorkflowTaskStarted
+        event_time := some { seconds := 10 }
+        attributes := some (.workflow_task_started_event_attributes {
+          scheduled_event_id := scheduled
+        }) }
+    ] }
+  }
+
+open _root_.temporal.api.command.v1.Command.attributes_Type in
+private def testSummarizedWorkflowOperations : IO Unit := do
+  let registered : Registered Unit Unit := {
+    inputCodec := codec
+    resultCodec := codec
+    interceptors := #[tracePropagator.workflowInterceptor "trace-automatic"]
+    workflow := fun _ => do
+      let _ ← Activity.startTyped {
+        name := "Charge", inputCodec := codec, outputCodec := codec
+      } () { closeTimeouts := .startToClose { seconds := 5 }, summary := "charge" }
+      let _ ← Child.startTyped {
+        name := "Child", inputCodec := codec, resultCodec := codec
+      } () { workflowId := "child", staticSummary := "child" }
+      let _ ← Timer.startForWithOptions { seconds := 1 } { summary := "timer" }
+      let _ ← External.signalTyped { name := "Ready", inputCodec := codec } () {
+        execution := { workflow_id := "external" }
+        summary := "signal"
+      }
+      Workflow.quiesce
+  }
+  let result ← match Engine.run "payments" registered.frontend firstTask with
+    | .ok result => pure result
+    | .error error => fail s!"summarized Workflow failed: {repr error}"
+  let commands := result.completion.commands
+  expect (commands.map (fun cmd => (cmd.user_metadata.bind (·.summary)).map (·.data)) ==
+      #["charge", "child", "timer", "signal"].map (fun s =>
+        some (Payloads.stringPayload s).data))
+    "propagation changed summaries or command order"
+  let #[some (schedule_activity_task_command_attributes activity),
+        some (start_child_workflow_execution_command_attributes child),
+        some (start_timer_command_attributes timer),
+        some (signal_external_workflow_execution_command_attributes signal)] :=
+      commands.map (·.attributes)
+    | fail "propagation changed summarized command families"
+  for queue in #[activity.task_queue, child.task_queue] do
+    expect (queue.any fun q =>
+        q.name == "parent-queue" && q.kind == Proto.taskQueueKindNormal)
+      "summarized command omitted inherited queue"
+  for header in #[activity.header, child.header, signal.header] do
+    let some header := header | fail "summarized command omitted Header"
+    propagatedFields header.fields "summarized command lost propagated context"
+  expect (timer.timer_id == "temporal-lean-timer-3")
+    "propagation changed the summarized Timer identity"
+
+private def testSummarizedUpdateActivity : IO Unit := do
+  let registered : Registered Unit Unit := {
+    inputCodec := codec
+    resultCodec := codec
+    interceptors := #[tracePropagator.workflowInterceptor "trace-automatic"]
+    workflow := fun _ => Workflow.quiesce
+    asyncUpdate := some {
+      handle := fun _ update => pure do
+        let _ ← Activity.startTyped {
+          name := "Charge", inputCodec := codec, outputCodec := codec
+        } () {
+          closeTimeouts := .startToClose { seconds := 5 }
+          summary := "update charge"
+          header := update.request.input.bind (·.header)
+        }
+        pure {}
+    }
+  }
+  let task := fun (key : String) => firstTask #[{
+    event_id := 2
+    event_type := .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED
+    attributes := some (.workflow_execution_update_admitted_event_attributes {
+      request := some {
+        «meta» := some { update_id := "update-1" }
+        input := some {
+          name := "charge"
+          header := some {
+            fields := (Std.HashMap.emptyWithCapacity 1).insert
+              key (Payloads.stringPayload "caller")
+          }
+        }
+      }
+    })
+  }]
+  let result ← match Engine.run "payments" registered.frontend (task "tenant") with
+    | .ok result => pure result
+    | .error error => fail s!"summarized Update failed: {repr error}"
+  expect (result.completion.messages.map (·.id) ==
+      #["update-1/request/accept", "update-1/request/complete"])
+    "Update did not accept and complete around the Activity"
+  let some command := result.completion.commands[1]?
+    | fail "Update omitted the Activity"
+  let some (.schedule_activity_task_command_attributes activity) := command.attributes
+    | fail "Update changed Activity command order"
+  expect ((command.user_metadata.bind (·.summary)).map (·.data) ==
+      some (Payloads.stringPayload "update charge").data)
+    "Update lost the Activity summary"
+  expect (activity.task_queue.any (·.name == "parent-queue"))
+    "Update lost the inherited Activity task queue"
+  let some header := activity.header | fail "Update omitted the Activity Header"
+  propagatedFields header.fields "Update lost propagated Activity context"
+  expect ((← payloadText header "tenant") == "caller")
+    "propagation discarded the forwarded Update Header"
+  match Engine.run "payments" registered.frontend (task "trace-id") with
+  | .error (.frontendFailure 4 (.scheduler (.driverAbort (.handlerFailure detail)))) =>
+      expect (detail.contains "collision" && detail.contains "trace-id")
+        "Update Header collision lost its key"
+  | .error error => fail s!"unexpected Update error: {repr error}"
+  | .ok _ => fail "summarized Update Activity bypassed collision rejection"
+
+private def testSummarizedHeaderCollisions : IO Unit := do
+  let interceptor := tracePropagator.workflowInterceptor "trace-automatic"
+  let seq := Activation.OperationSeq.ofNat 1
+  let metadata : Command.UserMetadata := {
+    summary := some (Payloads.stringPayload "summary")
+  }
+  let actions : Array Action.Action := #[
+    .createActivityWithMetadata seq .TRY_CANCEL {} metadata,
+    .createLocalActivityWithMetadata seq {} metadata,
+    .createChildWithMetadata seq {} metadata,
+    .createExternalSignalWithMetadata seq {} metadata
+  ]
+  for action in actions do
+    let injected ← match interceptor.outbound action with
+      | .ok value => pure value
+      | .error detail => fail s!"summarized propagation failed: {detail}"
+    if let .createLocalActivityWithMetadata .. := action then
+      match injected with
+      | .createLocalActivityWithMetadata _ request actual _ =>
+          propagatedFields request.headers "summarized Local Activity lost context"
+          expect actual.summary.isSome "Local Activity lost summary"
+      | _ => fail "propagation changed summarized Local Activity kind"
+    match interceptor.outbound injected with
+    | .error detail =>
+        expect (detail.contains "collision" && detail.contains "trace-id")
+          "summarized propagation collision lost its key"
+    | .ok _ => fail "summarized action bypassed collision rejection"
+
 def run : IO Unit := do
   testRoundTripAndMerge
   testCollisionPolicies
   testValidationAndDecodeFailure
   testWorkflowInterceptor
+  testSummarizedWorkflowOperations
+  testSummarizedUpdateActivity
+  testSummarizedHeaderCollisions
   IO.println "Temporal context propagation tests passed"
 
 end Temporal.Test.ContextPropagation

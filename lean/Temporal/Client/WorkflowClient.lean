@@ -379,6 +379,8 @@ abbrev WireFailure := _root_.temporal.api.failure.v1.Failure
 inductive Error where
   | transport (error : Grpc.CallError)
   | interceptor (detail : String)
+  /-- An eager Workflow Task was returned but its handoff failed. -/
+  | eagerTaskHandoff (detail : String)
   | invalidStartResponse
   | invalidSignalWithStartResponse
   | invalidResetResponse
@@ -733,6 +735,8 @@ structure Client where
   private mk ::
   private invoker : TrustedUnaryInvoker
   private generationInvoker : TrustedGenerationInvoker
+  /-- A storage decorator can rewrite request bytes even inside a pinned generation. -/
+  externalStorage : Option Temporal.ExternalStorage.Config
 
 /-- Whether a WorkflowService operation may be replayed after an ambiguous
 transport failure. The conservative default is deliberately explicit: an
@@ -1096,8 +1100,7 @@ def withRpcRetryPolicyUsing
     (policy : RpcRetryPolicy := .default)
     (defaultDeadline : Grpc.RpcDeadline := .default)
     (effects : RpcRetryEffects := {}) : Client :=
-  .mk (retryingInvoker client.invoker policy defaultDeadline effects)
-    client.generationInvoker
+  { client with invoker := retryingInvoker client.invoker policy defaultDeadline effects }
 
 /-- Production selective WorkflowService retry policy. -/
 def withRpcRetryPolicy
@@ -1127,9 +1130,36 @@ private def visitExternalPayloadBytes
       match ← Temporal.ExternalStorage.retrieve storage payloads with
       | .ok restored => pure (.ok restored)
       | .error error => pure (.error s!"external payload retrieval failed: {repr error}")
-  match ← Temporal.ProtoPayloadVisitor.visit schema rootMessage bytes visitor with
-  | .ok visited => pure (.ok visited)
-  | .error _ => pure (.error <| if store then .requestEncoding else .responseDecoding)
+  if store then
+    let result ← Temporal.ProtoPayloadVisitor.visitWithContextHook schema rootMessage
+      bytes visitor (Temporal.ProtoPayloadVisitor.storageHook)
+    return result.mapError fun _ => .requestEncoding
+  -- DataBlob.data is opaque to the descriptor graph. Preserve the raw batches
+  -- (and their close-event semantics) while visiting each embedded History.
+  if rootMessage == "temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse" then
+    let .ok response :=
+        _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.decode bytes
+      | return .error .responseDecoding
+    if !response.raw_history.isEmpty then
+      -- Leave invalid response shapes and unsupported encodings to historyEventsOf.
+      if response.history.isSome || response.raw_history.any
+          (fun blob => blob.encoding_type != Temporal.Proto.encodingTypeProto3) then
+        return .ok bytes
+      let mut batches := #[]
+      for blob in response.raw_history do
+        match ← Temporal.ProtoPayloadVisitor.visit schema
+            "temporal.api.history.v1.History" blob.data visitor with
+        | .ok data => batches := batches.push { blob with data }
+        | .error _ =>
+            -- Malformed History retains its typed invalidRawHistory error.
+            -- A valid batch with a failed retrieval must never reach the caller.
+            if !(_root_.temporal.api.history.v1.History.decode blob.data).isOk then
+              return .ok bytes
+            return .error .responseDecoding
+      return _root_.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode
+        { response with raw_history := batches } |>.mapError fun _ => .responseDecoding
+  let result ← Temporal.ProtoPayloadVisitor.visit schema rootMessage bytes visitor
+  return result.mapError fun _ => .responseDecoding
 
 private def workflowStoreContext
     (temporalNamespace workflowType workflowId runId : String) :
@@ -1338,7 +1368,7 @@ def withExternalStorage
         withGeneration := fun action =>
           client.generationInvoker.withGeneration fun invoker =>
             action (decorate invoker)
-      })
+      } (some storage))
 
 def ofManagedChannel
     (channel :
@@ -1371,6 +1401,7 @@ def ofManagedChannel
           }
           pure (.ok (← action pinned))
     }
+    none
 
 def ofTrustedInvoker (invoker : TrustedUnaryInvoker) : Client :=
   .mk invoker {
@@ -1378,7 +1409,7 @@ def ofTrustedInvoker (invoker : TrustedUnaryInvoker) : Client :=
     -- them. They still exercise the same higher-rank API shape.
     withGeneration := fun action => do
       pure (.ok (← action invoker))
-  }
+  } none
 
 /-- Run against one exact connection generation for the callback's lifetime. -/
 def withGeneration
@@ -1391,7 +1422,7 @@ def withGeneration
       -- select a different shared generation.
       withGeneration := fun nested => do
         pure (.ok (← nested invoker))
-    })
+    } client.externalStorage)
 
 end Client
 
@@ -1430,6 +1461,12 @@ private def startOutcomeOf
       link := response.link
     }
 
+/-- Shared canonical wire representation for Start submission, persistence and replay. -/
+def encodeStartRequest (request : StartRequest) :
+    Except Protobuf.Encoding.ProtoError ByteArray :=
+  _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encodeWithOptions
+    Protobuf.Encoding.EncodeOptions.withDeterministic request
+
 private def startUsing
     (client : Client)
     (cancellation : Option Grpc.Cancellation)
@@ -1437,7 +1474,7 @@ private def startUsing
     IO (Except Error StartOutcome) := do
   let response ← match ← invoke client
       Temporal.Proto.startWorkflowExecutionMethod
-      _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encode
+      encodeStartRequest
       _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.decode
       none cancellation request with
     | .ok response => pure response

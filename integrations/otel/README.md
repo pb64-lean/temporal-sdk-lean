@@ -8,6 +8,8 @@
   unconditional suppression of replay-tagged events.
 - `telemetrySink`: existing client/worker interceptors feed bounded OTel counters.
   Labels use the finite SDK operation vocabulary, never workflow/run IDs.
+- `activityInterceptor`: extracts the Workflow parent from the Activity Header,
+  gives the handler a child context, and records failed or canceled replies as errors.
 - `hostOperation`: traces a real host-side invocation, preserving typed errors
   and explicit parent context. Do not invoke it inside deterministic Workflows.
 

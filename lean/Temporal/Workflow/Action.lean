@@ -105,6 +105,11 @@ inductive Action where
       (seq : OperationSeq)
       (attributes : Command.SignalExternalWorkflowAttributes)
       (cancellationScope : CancellationScope := .inherit)
+  | createExternalSignalWithMetadata
+      (seq : OperationSeq)
+      (attributes : Command.SignalExternalWorkflowAttributes)
+      (metadata : Command.UserMetadata)
+      (cancellationScope : CancellationScope := .inherit)
   | cancelExternalSignal (seq : OperationSeq)
   | cancelLocalScope
       (id : Nat) (cancellation : Activation.WorkflowCancellation)
@@ -114,6 +119,38 @@ inductive Action where
   | emitImmediate (intent : Command.Intent)
   | emitProtocol (effect : Command.ProtocolEffect)
   | selectTerminal (intent : Command.Intent)
+
+/-- Transform outbound requests with Temporal Headers, retaining any summary,
+cancellation policy, scope and operation sequence. -/
+def mapRequestsM {m : Type → Type} [Monad m] (action : Action)
+    (activity : Command.ScheduleActivityAttributes →
+      m Command.ScheduleActivityAttributes := pure)
+    (localActivity : Workflow.LocalActivity.Request →
+      m Workflow.LocalActivity.Request := pure)
+    (child : Command.StartChildWorkflowAttributes →
+      m Command.StartChildWorkflowAttributes := pure)
+    (signal : Command.SignalExternalWorkflowAttributes →
+      m Command.SignalExternalWorkflowAttributes := pure) : m Action := do
+  match action with
+  | .createActivity seq policy attrs scope =>
+      pure (.createActivity seq policy (← activity attrs) scope)
+  | .createActivityWithMetadata seq policy attrs metadata scope =>
+      pure (.createActivityWithMetadata seq policy (← activity attrs) metadata scope)
+  | .createLocalActivity seq request scope =>
+      pure (.createLocalActivity seq (← localActivity request) scope)
+  | .createLocalActivityWithMetadata seq request metadata scope =>
+      pure (.createLocalActivityWithMetadata seq (← localActivity request) metadata scope)
+  | .createChild seq attrs scope kind =>
+      pure (.createChild seq (← child attrs) scope kind)
+  | .createChildWithMetadata seq attrs metadata scope kind =>
+      pure (.createChildWithMetadata seq (← child attrs) metadata scope kind)
+  | .createChildPreservingControl seq attrs scope kind =>
+      pure (.createChildPreservingControl seq (← child attrs) scope kind)
+  | .createExternalSignal seq attrs scope =>
+      pure (.createExternalSignal seq (← signal attrs) scope)
+  | .createExternalSignalWithMetadata seq attrs metadata scope =>
+      pure (.createExternalSignalWithMetadata seq (← signal attrs) metadata scope)
+  | _ => pure action
 
 inductive Error where
   | store (error : Machine.Store.Error)
@@ -193,6 +230,10 @@ def apply (store : Store) : Action → Except Error Store
   | .createExternalSignal seq attributes cancellationScope =>
       acceptAllocation .externalSignal seq
         (Machine.Store.createExternalSignal store attributes cancellationScope)
+  | .createExternalSignalWithMetadata seq attributes metadata cancellationScope =>
+      acceptAllocation .externalSignal seq
+        (Machine.Store.createExternalSignal store attributes cancellationScope
+          (some metadata))
   | .cancelExternalSignal seq =>
       fromStore (Machine.Store.cancelExternalSignal store seq)
   | .cancelLocalScope id cancellation =>

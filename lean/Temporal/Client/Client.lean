@@ -1093,8 +1093,7 @@ def requestId (prepared : PreparedWorkflowStart Input Result) : String :=
 
 /-- Deterministic protobuf bytes suitable for durable custody. -/
 def encode (prepared : PreparedWorkflowStart Input Result) : Except Error ByteArray :=
-  _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encodeWithOptions
-      Protobuf.Encoding.EncodeOptions.withDeterministic prepared.request
+  Temporal.WorkflowClient.encodeStartRequest prepared.request
     |>.mapError fun _ => .preparedStartEncoding
 
 end PreparedWorkflowStart
@@ -1401,8 +1400,8 @@ structure Client where
   private startOwner :
     StartRequest →
       IO (Except ClientError Temporal.ExactStart.StartOwnership)
-  private startOwnerWith :
-    Temporal.ExactStart.StartMode → (Service → Service) → StartRequest →
+  private eagerStartOwner :
+    Temporal.ExactStart.InitialCall → (Service → Service) → StartRequest →
       IO (Except ClientError Temporal.ExactStart.StartOwnership)
   private replayStart :
     StartRequest → IO Temporal.ExactStart.ReplayFence
@@ -1435,6 +1434,17 @@ private def productionScope
     | .ok result => pure result
     | .error error => pure (.error (.transport error))
 }
+
+private def eagerStartWithScope
+    (scope : Temporal.WorkflowClient.ServiceScope)
+    (effects : Temporal.ExactStart.Effects)
+    (initialCall : Temporal.ExactStart.InitialCall)
+    (decorate : Service → Service)
+    (request : StartRequest) : IO (Except ClientError Temporal.ExactStart.StartOwnership) :=
+  Temporal.ExactStart.startWithOwnershipMode .eagerTransferred {
+    temporalNamespace := scope.temporalNamespace
+    run := fun action => scope.run fun service => action (decorate service)
+  } effects initialCall request
 
 private def runScopedUpdate
     (scope : Temporal.WorkflowClient.ServiceScope)
@@ -1569,14 +1579,7 @@ def ofService
   pure (.mk config scopedService none
     (fun request => Temporal.ExactStart.startWithOwnership
       scope startEffects .plain request)
-    (fun mode decorate request =>
-      let decorated : Temporal.WorkflowClient.ServiceScope := {
-        temporalNamespace := scope.temporalNamespace
-        run := fun action => scope.run fun scopedService =>
-          action (decorate scopedService)
-      }
-      Temporal.ExactStart.startWithOwnershipMode mode decorated
-        startEffects .plain request)
+    (eagerStartWithScope scope startEffects)
     (Temporal.ExactStart.replayUncertainStart scope)
     requestIds)
 
@@ -1603,7 +1606,7 @@ def createWithNamespaceProbe
   if namespaceIdentity.isEmpty ||
       256 < namespaceIdentity.toUTF8.size then
     return .error (.exactStart .invalidNamespaceResponse)
-  let finish (wire : WireClient) : Client :=
+  let finish (wire : WireClient) (config : Config) : Client :=
     let scope := productionScope wire config.temporalNamespace
       namespaceIdentity interceptors
     let rawService := Temporal.ClientInterceptor.intercept wire.service interceptors
@@ -1611,16 +1614,13 @@ def createWithNamespaceProbe
     .mk config service (some namespaceIdentity)
       (fun request => Temporal.ExactStart.startWithOwnership
         scope startEffects .plain request)
-      (fun mode decorate request =>
-        let decorated : Temporal.WorkflowClient.ServiceScope := {
-          temporalNamespace := scope.temporalNamespace
-          run := fun action => scope.run fun scopedService =>
-            action (decorate scopedService)
-        }
-        Temporal.ExactStart.startWithOwnershipMode mode decorated
-          startEffects .plain request)
+      (eagerStartWithScope scope startEffects)
       (Temporal.ExactStart.replayUncertainStart scope)
       requestIds
+  -- Inherit an existing wire decorator so every prepared Start entry point
+  -- sees the storage configuration, without adding a second traversal.
+  if config.externalStorage.isNone && client.externalStorage.isSome then
+    return .ok (finish client { config with externalStorage := client.externalStorage })
   let storage : Except Temporal.ExternalStorage.Error
       Temporal.ExternalStorage.Config := match config.externalStorage with
     | some storage => .ok storage
@@ -1634,7 +1634,7 @@ def createWithNamespaceProbe
           temporalNamespace := config.temporalNamespace
         })
       } with
-    | .ok client => pure (.ok (finish client))
+    | .ok client => pure (.ok (finish client config))
     | .error error =>
         pure (.error (.externalStorageConfiguration (reprStr error)))
 
@@ -2023,7 +2023,7 @@ private def updateWithStartRequest
   }
 
 private def signalWithStartMayHaveCommitted : ClientError → Bool
-  | .interceptor _ => false
+  | .interceptor _ | .eagerTaskHandoff _ => false
   | .invalidSignalWithStartResponse | .invalidStartResponse => true
   | .invalidResetResponse => false
   | .invalidNamespaceRequest
@@ -3029,8 +3029,7 @@ def restoreWorkflowStart
         encoded
       |>.mapError fun _ => Error.preparedStartMalformed
   let canonical ←
-    _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encodeWithOptions
-        Protobuf.Encoding.EncodeOptions.withDeterministic request
+    Temporal.WorkflowClient.encodeStartRequest request
       |>.mapError fun _ => Error.preparedStartEncoding
   unless canonical == encoded do
     throw .preparedStartNoncanonical
@@ -3145,7 +3144,7 @@ private def consumeEagerStartOutcome
       observed.set (transferred, outcome.link.or priorLink)
       return .ok outcome
   if task.task_token.isEmpty then
-    return .error (.interceptor
+    return .error (.eagerTaskHandoff
       "eager Start returned a Workflow Task without a task token")
   if !(task.workflow_execution.any fun execution =>
         execution.workflow_id == outcome.workflowId &&
@@ -3155,9 +3154,9 @@ private def consumeEagerStartOutcome
       pure (.error s!"eager Workflow Task containment threw: {exception}")
     match contained with
     | .ok () =>
-        return .error (.interceptor detail)
+        return .error (.eagerTaskHandoff detail)
     | .error containment =>
-        return .error (.interceptor
+        return .error (.eagerTaskHandoff
           s!"{detail}; containment was rejected: {containment}")
   let accepted : Except String Unit ← try
     handoff.accept task
@@ -3179,7 +3178,7 @@ private def consumeEagerStartOutcome
           observed.set (true, outcome.link.or priorLink)
           pure (.ok { outcome with eagerWorkflowTask := none })
       | .error containment =>
-          pure (.error (.interceptor
+          pure (.error (.eagerTaskHandoff
             s!"eager Workflow Task handoff failed and containment was rejected: {containment}"))
 
 private def eagerServiceDecorator
@@ -3242,7 +3241,7 @@ def startWorkflowEager
     | .ok request => pure request
     | .error error => return .error error
   let observed ← IO.mkRef (false, none)
-  match ← client.startOwnerWith .eagerTransferred
+  match ← client.eagerStartOwner .plain
       (eagerServiceDecorator handoff observed) request with
   | .error error => pure (.error (.exactStart error))
   | .ok ownership => eagerStartResult client workflow observed ownership
@@ -3261,7 +3260,7 @@ def replayWorkflowEager
       request.task_queue.any (·.name == handoff.taskQueue) do
     return .error (.exactStart .invalidStartResponse)
   let observed ← IO.mkRef (false, none)
-  match ← client.startOwnerWith .eagerTransferred
+  match ← client.eagerStartOwner .replay
       (eagerServiceDecorator handoff observed) request with
   | .error error => pure (.error (.exactStart error))
   | .ok ownership => eagerStartResult client workflow observed ownership

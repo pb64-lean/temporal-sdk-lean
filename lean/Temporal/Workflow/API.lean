@@ -314,43 +314,20 @@ structure Context where
   emitReplayLogs : Bool := false
 
 private def inheritActivityTaskQueue
-    (workflowTaskQueue : String) : Action.Action → Action.Action
-  | .createActivity seq policy attributes cancellationScope =>
-      if attributes.task_queue.isNone && !workflowTaskQueue.isEmpty then
-        .createActivity seq policy {
-          attributes with
-          task_queue := some {
-            name := workflowTaskQueue
-            kind := Temporal.Proto.taskQueueKindNormal
-          }
-        } cancellationScope
-      else
-        .createActivity seq policy attributes cancellationScope
-  | .createChild seq attributes cancellationScope cancellationType =>
-      if attributes.task_queue.isNone && !workflowTaskQueue.isEmpty then
-        .createChild seq {
-          attributes with
-          task_queue := some {
-            name := workflowTaskQueue
-            kind := Temporal.Proto.taskQueueKindNormal
-          }
-        } cancellationScope cancellationType
-      else
-        .createChild seq attributes cancellationScope cancellationType
-  | .createChildPreservingControl seq attributes cancellationScope
-      cancellationType =>
-      if attributes.task_queue.isNone && !workflowTaskQueue.isEmpty then
-        .createChildPreservingControl seq {
-          attributes with
-          task_queue := some {
-            name := workflowTaskQueue
-            kind := Temporal.Proto.taskQueueKindNormal
-          }
-        } cancellationScope cancellationType
-      else
-        .createChildPreservingControl seq attributes cancellationScope
-          cancellationType
-  | action => action
+    (workflowTaskQueue : String) (action : Action.Action) : Action.Action :=
+  if workflowTaskQueue.isEmpty then action
+  else
+    let queue : _root_.temporal.api.taskqueue.v1.TaskQueue := {
+      name := workflowTaskQueue
+      kind := Temporal.Proto.taskQueueKindNormal
+    }
+    Id.run <| Action.mapRequestsM action
+      (activity := fun attrs => pure {
+        attrs with task_queue := attrs.task_queue.orElse fun _ => some queue
+      })
+      (child := fun attrs => pure {
+        attrs with task_queue := attrs.task_queue.orElse fun _ => some queue
+      })
 
 private def recordedMarker?
     (markers : Array Activation.SideEffectMarker)
@@ -3708,13 +3685,14 @@ structure CancellationHandle where
   seq : Activation.OperationSeq
 deriving BEq, Repr
 
-/-- Typed outbound Signal routing and generated Header options. -/
+/-- Typed outbound Signal routing, generated Header and UI summary. -/
 structure SignalOptions where
   execution : WorkflowExecution
   temporalNamespace : String := ""
   header : Option Header := none
   childWorkflowOnly : Bool := false
   cancellationScope : CancellationScope := .inherit
+  summary : String := ""
 
 /-- Validated routing for one external Workflow cancellation request. -/
 structure CancellationOptions where
@@ -3725,12 +3703,16 @@ structure CancellationOptions where
 
 def signal
     (attributes : Command.SignalExternalWorkflowAttributes)
-    (cancellationScope : CancellationScope := .inherit) :
-    StatefulWorkflow Shared SignalHandle :=
+    (cancellationScope : CancellationScope := .inherit)
+    (summary : String := "") : StatefulWorkflow Shared SignalHandle :=
   ⟨fun next =>
     .allocateOperation .externalSignal fun seq =>
-      .emit (.createExternalSignal seq attributes cancellationScope)
-        (next ⟨seq⟩)⟩
+      let action : Action.Action := match operationUserMetadata summary with
+        | none => .createExternalSignal seq attributes cancellationScope
+        | some metadata =>
+            .createExternalSignalWithMetadata seq attributes metadata
+              cancellationScope
+      .emit action (next ⟨seq⟩)⟩
 
 /--
 Signal another Workflow using the same typed contract as Client signaling and
@@ -3755,7 +3737,7 @@ def signalTyped
       match Command.validate (.signalExternalWorkflow attributes) with
       | .error error => ⟨fun _ => .abort (.handlerFailure
           s!"Signal '{definition.name}' options are invalid: {repr error}")⟩
-      | .ok () => signal attributes options.cancellationScope
+      | .ok () => signal attributes options.cancellationScope options.summary
 
 def cancelSignal (handle : SignalHandle) : StatefulWorkflow Shared Unit :=
   ⟨fun next => .emit (.cancelExternalSignal handle.seq) (next ())⟩

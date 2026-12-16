@@ -77,6 +77,7 @@ inductive Phase where
   | configuration
   | workflowPoll
   | workflowHistory
+  | workflowStorage
   | workflowHandler
   | workflowResponse
   | activityPoll
@@ -496,6 +497,13 @@ private structure ActivitySettlement where
   lastHeartbeatDetails : Option Payloads := none
   suppressSettlement : Bool := false
 
+/-- Before dispatch, server cancellation takes precedence over local shutdown. -/
+private def activityInterruption?
+    (shutdown serverCancellation : Grpc.Cancellation) : IO (Option ActivityReply) := do
+  if ← serverCancellation.isCancelled then return some (.canceled none)
+  if ← shutdown.isCancelled then return some locallyInterruptedReply
+  pure none
+
 private def reportHeartbeatFailure
     (effects : Temporal.Worker.Liveness.Effects) (detail : String) : IO Unit := do
   try effects.reportHeartbeatFailure detail catch _ => pure ()
@@ -531,6 +539,7 @@ private def superviseActivity
     (temporalNamespace taskQueue workerIdentity : String)
     (shutdown : Grpc.Cancellation)
     (serverCancellation : Grpc.Cancellation)
+    (rateLimiter : Option Temporal.Worker.ActivityRateLimiter.Limiter)
     (sendHeartbeat : HeartbeatSender)
     (logger : Option Temporal.Logging.Logger)
     (body : ActivityContext → IO (Except String ActivityReply))
@@ -542,9 +551,21 @@ private def superviseActivity
     (localTimeoutBufferMilliseconds : Nat :=
       Temporal.Worker.Liveness.defaultLocalActivityTimeoutBufferMilliseconds) :
     IO ActivitySettlement := do
+  let admitted ← match rateLimiter with
+    | none => pure true
+    | some limiter => limiter.waitUntil do
+        pure ((← serverCancellation.isCancelled) || (← shutdown.isCancelled))
+  if let some reply ← activityInterruption? shutdown serverCancellation then
+    return { reply }
+  unless admitted do return { reply := locallyInterruptedReply }
   let owned ← Temporal.Worker.Liveness.execute shutdown sendHeartbeat
-    (fun record cancellationInfo cancellation =>
-      body {
+    (fun record cancellationInfo cancellation => do
+      -- Liveness schedules the body separately. A cancellation in that gap
+      -- can precede its interruption record, so keep it distinct from a
+      -- handler-selected reply.
+      if let some reply ← activityInterruption? shutdown serverCancellation then
+        return .error reply
+      Except.ok <$> body {
         task
         temporalNamespace
         taskQueue
@@ -576,9 +597,10 @@ private def superviseActivity
           s!"Temporal activity liveness failed: {repr error}"
       }
   let latest := settled.latest.map fun details => details.getD {}
-  let reply := match settled.body with
-    | .ok reply => reply
-    | .error detail => failureReply detail
+  let reply ← match settled.body with
+    | .error reply => return { reply, suppressSettlement := settled.suppressSettlement }
+    | .ok (.ok reply) => pure reply
+    | .ok (.error detail) => pure (failureReply detail)
   let primary? := settled.interruption.map (·.primary)
   if settled.suppressSettlement then
     return {
@@ -1937,6 +1959,7 @@ private def awaitPollReadinesses
 
 private inductive PublishedActivity where
   | spawned (task : ActivityOwnedTask)
+      (registration : Temporal.Worker.WorkerCommands.Registration)
   | inline (result : Except Error Unit)
 deriving Nonempty
 
@@ -3361,13 +3384,6 @@ private def failGenericWorkflowLease
     Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
     { «message» := detail }
 
-private def failExternalStorageWorkflowLease
-    (runtime : Runtime) (task : WorkflowTask)
-    (resourceId detail : String) : IO (Except Error Unit) :=
-  failWorkflowLease runtime task resourceId
-    .WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
-    { «message» := Temporal.Payloads.boundedFailureDetail detail }
-
 initialize workflowPayloadSchema :
     Except String Temporal.ProtoPayloadVisitor.Schema ← pure (
   Temporal.ProtoPayloadVisitor.Schema.create
@@ -3390,40 +3406,36 @@ private def visitApiPayloadBytes
   | .ok visited => pure (.ok visited)
   | .error error => pure (.error s!"Temporal payload traversal failed: {repr error}")
 
-private def retrieveWorkflowTaskPayloads
-    (runtime : Runtime) (task : WorkflowTask) :
-    IO (Except String WorkflowTask) := do
-  let encoded ← match
-      _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode task with
+private def retrieveTaskPayloads
+    (runtime : Runtime) (rootMessage : String)
+    (encode : α → Except Protobuf.Encoding.ProtoError ByteArray)
+    (decode : ByteArray → Except Protobuf.Encoding.ProtoError α)
+    (task : α) : IO (Except String α) := do
+  let encoded ← match encode task with
     | .ok encoded => pure encoded
-    | .error error => return .error s!"could not encode Workflow Task for external retrieval: {error}"
-  if runtime.externalStorage.isNone then
-    let found ← IO.mkRef false
-    let detector : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
-      if payloads.payloads.any Temporal.ExternalStorage.isReference then
-        found.set true
-      pure (.ok payloads)
-    let _ ← visitApiPayloadBytes
-      "temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse"
-      encoded detector
-    if ← found.get then
-      return .error "externally stored payload encountered without a configured driver"
-    return .ok task
-  let some storage := runtime.externalStorage
-    | return .error "external storage configuration disappeared"
+    | .error error => return .error s!"could not encode {rootMessage}: {error}"
   let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
-    match ← Temporal.ExternalStorage.retrieve storage payloads with
-    | .ok restored => pure (.ok restored)
-    | .error error =>
-        pure (.error s!"external payload retrieval failed: {repr error}")
-  let visited ← match ← visitApiPayloadBytes
-      "temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse"
-      encoded visitor with
+    match runtime.externalStorage with
+    | none =>
+        if payloads.payloads.any Temporal.ExternalStorage.isReference then
+          return .error "externally stored payload encountered without a configured driver"
+        return .ok payloads
+    | some storage =>
+        let restored ← Temporal.ExternalStorage.retrieve storage payloads
+        return restored.mapError fun error => s!"external payload retrieval failed: {repr error}"
+  let visited ← match ← visitApiPayloadBytes rootMessage encoded visitor with
     | .ok visited => pure visited
     | .error detail => return .error detail
-  pure <| _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.decode
-    visited |>.mapError fun error =>
-      s!"could not decode externally restored Workflow Task: {error}"
+  if runtime.externalStorage.isNone then return .ok task
+  return (decode visited).mapError fun error =>
+    s!"could not decode externally restored {rootMessage}: {error}"
+
+private def retrieveWorkflowTaskPayloads
+    (runtime : Runtime) (task : WorkflowTask) :
+    IO (Except String WorkflowTask) :=
+  retrieveTaskPayloads runtime "temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse"
+    _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode
+    _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.decode task
 
 private def storeWorkflowCompletionPayloads
     (runtime : Runtime) (task : WorkflowTask)
@@ -3494,7 +3506,7 @@ private def storeWorkflowCompletionPayloads
       childContext?.map visitorForContext |>.getD inherited
   let visited ← match ← visitApiPayloadBytes
       "temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest"
-      encoded (visitorForContext context) (some hook) with
+      encoded (visitorForContext context) (some (Temporal.ProtoPayloadVisitor.storageHook hook)) with
     | .ok visited => pure visited
     | .error detail => return .error detail
   pure <|
@@ -3537,7 +3549,8 @@ private def visitStoredApiMessage
     match ← Temporal.ExternalStorage.store storage context payloads with
     | .ok stored => pure (.ok stored)
     | .error error => pure (.error s!"external payload storage failed: {repr error}")
-  let visited ← match ← visitApiPayloadBytes rootMessage encoded visitor with
+  let visited ← match ← visitApiPayloadBytes rootMessage encoded visitor
+      (some (Temporal.ProtoPayloadVisitor.storageHook)) with
     | .ok visited => pure visited
     | .error detail => return .error detail
   pure <| decode visited |>.mapError fun error =>
@@ -3545,75 +3558,19 @@ private def visitStoredApiMessage
 
 private def retrieveActivityTaskPayloads
     (runtime : Runtime) (task : ActivityTask) :
-    IO (Except String ActivityTask) := do
-  let encoded ← match
-      _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode task with
-    | .ok encoded => pure encoded
-    | .error error => return .error s!"could not encode Activity Task for external retrieval: {error}"
-  if runtime.externalStorage.isNone then
-    let found ← IO.mkRef false
-    let detector : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
-      if payloads.payloads.any Temporal.ExternalStorage.isReference then
-        found.set true
-      pure (.ok payloads)
-    let _ ← visitApiPayloadBytes
-      "temporal.api.workflowservice.v1.PollActivityTaskQueueResponse"
-      encoded detector
-    if ← found.get then
-      return .error "externally stored payload encountered without a configured driver"
-    return .ok task
-  let some storage := runtime.externalStorage
-    | return .error "external storage configuration disappeared"
-  let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
-    match ← Temporal.ExternalStorage.retrieve storage payloads with
-    | .ok restored => pure (.ok restored)
-    | .error error =>
-        pure (.error s!"external payload retrieval failed: {repr error}")
-  let visited ← match ← visitApiPayloadBytes
-      "temporal.api.workflowservice.v1.PollActivityTaskQueueResponse"
-      encoded visitor with
-    | .ok visited => pure visited
-    | .error detail => return .error detail
-  pure <| _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.decode
-    visited |>.mapError fun error =>
-      s!"could not decode externally restored Activity Task: {error}"
+    IO (Except String ActivityTask) :=
+  retrieveTaskPayloads runtime "temporal.api.workflowservice.v1.PollActivityTaskQueueResponse"
+    _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode
+    _root_.temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.decode task
 
 private def nexusStoreContext : Temporal.ExternalStorage.StoreContext := {}
 
 private def retrieveNexusTaskPayloads
     (runtime : Runtime) (task : NexusTask) :
-    IO (Except String NexusTask) := do
-  let encoded ← match
-      _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode task with
-    | .ok encoded => pure encoded
-    | .error error => return .error s!"could not encode Nexus Task for external retrieval: {error}"
-  if runtime.externalStorage.isNone then
-    let found ← IO.mkRef false
-    let detector : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
-      if payloads.payloads.any Temporal.ExternalStorage.isReference then
-        found.set true
-      pure (.ok payloads)
-    let _ ← visitApiPayloadBytes
-      "temporal.api.workflowservice.v1.PollNexusTaskQueueResponse"
-      encoded detector
-    if ← found.get then
-      return .error "externally stored payload encountered without a configured driver"
-    return .ok task
-  let some storage := runtime.externalStorage
-    | return .error "external storage configuration disappeared"
-  let visitor : Temporal.ProtoPayloadVisitor.Visitor := fun payloads => do
-    match ← Temporal.ExternalStorage.retrieve storage payloads with
-    | .ok restored => pure (.ok restored)
-    | .error error =>
-        pure (.error s!"external payload retrieval failed: {repr error}")
-  let visited ← match ← visitApiPayloadBytes
-      "temporal.api.workflowservice.v1.PollNexusTaskQueueResponse"
-      encoded visitor with
-    | .ok visited => pure visited
-    | .error detail => return .error detail
-  pure <| _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.decode
-    visited |>.mapError fun error =>
-      s!"could not decode externally restored Nexus Task: {error}"
+    IO (Except String NexusTask) :=
+  retrieveTaskPayloads runtime "temporal.api.workflowservice.v1.PollNexusTaskQueueResponse"
+    _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode
+    _root_.temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.decode task
 
 private def legacyQueryFailureMessage
     (detail : String) (failure : Failure) : String :=
@@ -3657,6 +3614,16 @@ private def failLegacyQueryLease
     error_message := legacyQueryFailureMessage detail failure
     failure := some failure
   } cause
+
+private def failExternalStorageWorkflowLease
+    (runtime : Runtime) (task : WorkflowTask)
+    (resourceId detail : String) : IO (Except Error Unit) :=
+  let detail := Temporal.Payloads.boundedFailureDetail detail
+  let cause := _root_.temporal.api.enums.v1.WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
+  if task.query.isSome then
+    failLegacyQueryLease runtime task detail { «message» := detail } cause
+  else
+    failWorkflowLease runtime task resourceId cause { «message» := detail }
 
 private def failTaskLease
     (runtime : Runtime) (task : WorkflowTask)
@@ -3863,7 +3830,13 @@ private def fetchHistoryFromStart
       firstEvents first.next_page_token 1 false with
     | .ok fetched => pure fetched
     | .error error => return .error error
-  let fetched := fetchedTask.historyD.events
+  -- The polled tail was restored before cache acquisition. Restore the
+  -- newly fetched History before comparing overlapping events with it.
+  let fetched ← match ← retrieveTaskPayloads runtime "temporal.api.history.v1.History"
+      _root_.temporal.api.history.v1.History.encode
+      _root_.temporal.api.history.v1.History.decode fetchedTask.historyD with
+    | .ok history => pure history.events
+    | .error detail => return .error (.localFailure .workflowStorage detail)
   let tail := task.historyD.events
   let merged ← match mergeHistoryFromStart fetched tail with
     | .ok merged => pure merged
@@ -4141,15 +4114,33 @@ private def activityResourceId? (task : ActivityTask) : Option String :=
   else
     workflowResourceId? task.workflow_execution
 
+private def registerActivityCancellation
+    (runtime : Runtime) (task : ActivityTask) :
+    IO (Except Error (Grpc.Cancellation × Temporal.Worker.WorkerCommands.Registration)) := do
+  let some workerCommands := runtime.workerCommands
+    | return .error (.localFailure .supervisor
+        "Temporal Worker Command routing was not initialized")
+  try
+    let cancellation ← Grpc.Cancellation.create
+    match ← workerCommands.register task.task_token cancellation with
+    | .ok registration => pure (.ok (cancellation, registration))
+    | .error .emptyTaskToken =>
+        pure (.error (.localFailure .activityPoll
+          "Temporal returned an activity task without a task token"))
+    | .error .duplicateTaskToken =>
+        pure (.error (.localFailure .supervisor
+          "Temporal delivered an Activity task token already owned locally"))
+  catch _ =>
+    pure (.error (.localFailure .supervisor
+      "could not register Temporal Activity cancellation"))
+
 private def handleActivityTask
     (runtime : Runtime)
     (signals : StopSignals)
-    (task : ActivityTask) :
+    (task : ActivityTask)
+    (serverCancellation : Grpc.Cancellation) :
     IO (Except Error Bool) := do
   let task := canonicalizeActivityInput task
-  if task.task_token.isEmpty then
-    return .error (.localFailure .activityPoll
-      "Temporal returned an activity task without a task token")
   let standalone := !task.activity_run_id.isEmpty
   let resourceId? := activityResourceId? task
   if resourceId?.isNone then
@@ -4159,12 +4150,6 @@ private def handleActivityTask
       (.failed { «message» := primary.detail })
     return .error primary
   let resourceId := resourceId?.getD ""
-  let task ← match ← retrieveActivityTaskPayloads runtime task with
-    | .ok task => pure task
-    | .error detail =>
-        match ← settleActivityExternalStorageFailure runtime task resourceId detail with
-        | .ok () => return .ok true
-        | .error error => return .error error
   let malformedScope := if standalone then
     task.workflow_execution.isSome || task.workflow_type.isSome ||
       task.activity_id.isEmpty
@@ -4193,32 +4178,29 @@ private def handleActivityTask
           pure (.error .notFound)
         else
           pure (.error (.other s!"{repr error}"))
-  let some workerCommands := runtime.workerCommands
-    | return .error (.localFailure .supervisor
-        "Temporal Worker Command routing was not initialized")
-  let serverCancellation ← Grpc.Cancellation.create
-  let registration ←
-    match ← workerCommands.register task.task_token serverCancellation with
-    | .ok registration => pure registration
-    | .error .emptyTaskToken =>
-        return .error (.localFailure .activityPoll
-          "Temporal returned an activity task without a task token")
-    | .error .duplicateTaskToken =>
-        return .error (.localFailure .supervisor
-          "Temporal delivered an Activity task token already owned locally")
-  let settlement ← try
-    superviseActivity task runtime.temporalNamespace
-      runtime.taskQueue runtime.identity signals.shutdown serverCancellation
-      sendHeartbeat (activityLogger runtime task)
-      (fun context => do
-        try runtime.handlers.activity context
-        catch _ => pure (.error "activity handler threw unexpectedly"))
-      runtime.handlers.activityLivenessEffects
-      runtime.defaultActivityHeartbeatThrottleMilliseconds
-      runtime.maximumActivityHeartbeatThrottleMilliseconds
-      runtime.localActivityTimeoutBufferMilliseconds
-  finally
-    registration.unregister
+  -- A command may already have arrived while this owner was waiting to run.
+  let interrupted? := activityInterruption? signals.shutdown serverCancellation
+  let settlement : ActivitySettlement ← if let some reply ← interrupted? then
+    pure { reply }
+  else
+    let retrieved ← retrieveActivityTaskPayloads runtime task
+    match retrieved, ← interrupted? with
+    | _, some reply => pure { reply }
+    | .error detail, none =>
+        match ← settleActivityExternalStorageFailure runtime task resourceId detail with
+        | .ok () => return .ok true
+        | .error error => return .error error
+    | .ok task, none =>
+        superviseActivity task runtime.temporalNamespace
+          runtime.taskQueue runtime.identity signals.shutdown serverCancellation
+          runtime.activityRateLimiter sendHeartbeat (activityLogger runtime task)
+          (fun context => do
+            try runtime.handlers.activity context
+            catch _ => pure (.error "activity handler threw unexpectedly"))
+          runtime.handlers.activityLivenessEffects
+          runtime.defaultActivityHeartbeatThrottleMilliseconds
+          runtime.maximumActivityHeartbeatThrottleMilliseconds
+          runtime.localActivityTimeoutBufferMilliseconds
   unless settlement.suppressSettlement do
     settleActivityOrAbandon runtime task resourceId settlement.reply
       settlement.lastHeartbeatDetails
@@ -4296,14 +4278,31 @@ private def ActivitySupervisor.submitReserved
           | .ok (), .error _ => return .error error
           | .ok (), .ok () => return .error error
       | .promoted => pure ()
+      -- Promotion made this slot visible to the reaper, even if registration
+      -- or spawning fails before an owner can publish a result.
+      let finishInline := fun (result : Except Error Unit) => do
+        let result ← match ← supervisor.finishRunning slot result with
+          | .ok () => pure result
+          | .error error => pure (Except.error error)
+        slot.publication.resolve (.inline result)
+        pure result
+      let (serverCancellation, registration) ←
+        match ← registerActivityCancellation supervisor.runtime task with
+        | .ok registered => pure registered
+        | .error error =>
+            -- A duplicate token belongs to the existing owner alone.
+            if let some metrics := supervisor.runtime.activityTaskMetrics then
+              metrics.record true
+            return ← finishInline (.error error)
       let action : IO (Except Error Unit) := do
-        if let some limiter := supervisor.runtime.activityRateLimiter then
-          discard <| limiter.wait supervisor.signals.shutdown
         let result ← try
           handleActivityTask supervisor.runtime supervisor.signals task
+            serverCancellation
         catch _ =>
           pure (.error (.localFailure .supervisor
             "Temporal activity owner failed unexpectedly"))
+        finally
+          registration.unregister
         let failed := match result with
           | .ok failed => failed
           | .error _ => true
@@ -4320,20 +4319,34 @@ private def ActivitySupervisor.submitReserved
         pure (Except.error error)
       match spawned with
       | .ok owner =>
-          slot.publication.resolve (.spawned owner)
+          slot.publication.resolve (.spawned owner registration)
           pure (.ok ())
       | .error _ =>
+          registration.unregister
           let primary := Error.localFailure .supervisor
             "could not allocate a Temporal activity owner"
           let result : Except Error Unit ←
             match ← settleUnstartedActivity supervisor.runtime task primary.detail with
             | .ok () => pure (Except.error primary)
             | .error cleanup => pure (Except.error cleanup)
-          let result ← match ← supervisor.finishRunning slot result with
-            | .ok () => pure result
-            | .error error => pure (Except.error error)
-          slot.publication.resolve (.inline result)
-          pure result
+          finishInline result
+
+private def ActivitySlot.join (slot : ActivitySlot) : IO (Except Error Unit) := do
+  match ← IO.wait slot.publication.result? with
+  | none =>
+      pure (.error (.localFailure .supervisor
+        s!"Temporal activity owner {slot.sequence} was not published"))
+  | some (.inline result) => pure result
+  | some (.spawned task registration) =>
+      let result ← IO.wait task
+      -- A custom spawner can fail before calling the action.
+      -- Unregister is idempotent by ID, even if the task token was reused.
+      registration.unregister
+      match result with
+      | .ok result => pure result
+      | .error _ =>
+          pure (.error (.localFailure .supervisor
+            s!"Temporal activity owner {slot.sequence} could not be joined"))
 
 private partial def ActivitySupervisor.reap
     (supervisor : ActivitySupervisor) : IO (Except Error Unit) := do
@@ -4344,11 +4357,7 @@ private partial def ActivitySupervisor.reap
       -- still awaited. This prevents a checker regression from orphaning
       -- already-transferred Temporal activity tokens or live task owners.
       for slot in ownedSlots do
-        let published ← IO.wait slot.publication.result?
-        match published with
-        | none => pure ()
-        | some (.inline _) => pure ()
-        | some (.spawned task) => discard <| IO.wait task
+        discard <| slot.join
       pure (.error error)
   | .stop => pure (.ok ())
   | .wait wake =>
@@ -4359,19 +4368,7 @@ private partial def ActivitySupervisor.reap
           return .error error
       supervisor.reap
   | .slot slot =>
-      let published ← IO.wait slot.publication.result?
-      let result ←
-        match published with
-        | none =>
-            pure (.error (.localFailure .supervisor
-              s!"Temporal activity owner {slot.sequence} was not published"))
-        | some (.inline result) => pure result
-        | some (.spawned task) =>
-            match ← IO.wait task with
-            | .ok result => pure result
-            | .error _ =>
-                pure (.error (.localFailure .supervisor
-                  s!"Temporal activity owner {slot.sequence} could not be joined"))
+      let result ← slot.join
       match ← supervisor.finishJoined slot result with
       | .ok () => supervisor.reap
       | .error error =>
@@ -5203,6 +5200,10 @@ private def workflowLoopAdmitted
         else
           prepareWorkflow runtime signals ingestionTimeMilliseconds task
       let prepared ← match preparedResult with
+        | .error { phase := .workflowStorage, detail, .. } =>
+            match ← failExternalStorageWorkflowLease runtime task resourceId detail with
+            | .ok () => return ← continuePoll .clear
+            | .error cleanup => return .error cleanup
         | .error error =>
             match ← failTaskLease runtime task resourceId error.detail with
             | .error cleanup => return .error cleanup

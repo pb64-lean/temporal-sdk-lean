@@ -294,7 +294,7 @@ def store
         | .ok payload => pure payload
         | .error error => return .error error
       result := result.set! index encoded
-  pure (.ok { payloads := result })
+  pure (.ok { payloads with payloads := result })
 
 /-- Resolve every canonical or legacy claim reference in stable input order. -/
 def retrieve
@@ -342,6 +342,6 @@ def retrieve
         claims.size restored.size)
     for offset in List.range indices.size do
       result := result.set! indices[offset]! restored[offset]!
-  pure (.ok { payloads := result })
+  pure (.ok { payloads with payloads := result })
 
 end Temporal.ExternalStorage

@@ -1,4 +1,5 @@
 import Temporal.Client.Connection
+import Grpc
 
 /-!
 # Standalone Client connection tests
@@ -548,6 +549,97 @@ private def testTerminalCleanupRetainsOwner : IO Unit := do
       closeOwner owner
       fail "terminal initialization cleanup produced a usable owner"
 
+-- Public, test-only Ed25519 fixtures. The CA (seed 2a repeated) signed
+-- a v3 serverAuth leaf for localhost and 127.0.0.1 (seed 07 repeated).
+-- The certificate validity windows overlap from 2020 through 2118.
+private def loopbackCA := r#"-----BEGIN CERTIFICATE-----
+MIIBZzCCARmgAwIBAgIBCjAFBgMrZXAwKDEmMCQGA1UEAwwdVGVtcG9yYWwgU0RL
+IGxvb3BiYWNrIHRlc3QgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAw
+MDBaMCgxJjAkBgNVBAMMHVRlbXBvcmFsIFNESyBsb29wYmFjayB0ZXN0IENBMCow
+BQYDK2VwAyEAGX9rI+FshTLGq8g4+s1ep4m+DHaykgM0A5v6iz02jWGjZjBkMB8G
+A1UdIwQYMBaAFNIk53cVlhcZYx/d7vM4KnRT48wtMBIGA1UdEwEB/wQIMAYBAf8C
+AQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBTSJOd3FZYXGWMf3e7zOCp0U+PM
+LTAFBgMrZXADQQDz2SC6wHvesxTcNSxMAraGQRVnm5rJEk+TC2n1FeZ9laL0EU1J
+KHqU4LZa3WQeXpKTOLefDG7Lz2zX6vT7r08B
+-----END CERTIFICATE-----
+"#
+
+private def localhostCertificate := r#"-----BEGIN CERTIFICATE-----
+MIIBgDCCATKgAwIBAgIBCzAFBgMrZXAwKDEmMCQGA1UEAwwdVGVtcG9yYWwgU0RL
+IGxvb3BiYWNrIHRlc3QgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjExOTAxMDEwMDAw
+MDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAqMAUGAytlcAMhAOpKbGPinFIKvvVQ
+exMuxfmVR3auvr57kkIe6mkURtIso4GSMIGPMAwGA1UdEwEB/wQCMAAwDgYDVR0P
+AQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGCCWxvY2Fs
+aG9zdIcEfwAAATAdBgNVHQ4EFgQUTF7OQCOgNB7irP/MTRcVSoVPAuUwHwYDVR0j
+BBgwFoAU0iTndxWWFxljH93u8zgqdFPjzC0wBQYDK2VwA0EAJdm2t3KrZFOr2SZP
+rDSaDNAopsxHLkqeBFXauoM/l2y6LoekmY8DfZWlEV84vLSIBHAs4yQIs7SElNK+
+Mx3/Bw==
+-----END CERTIFICATE-----
+"#
+
+private def namespaceId := "00000000-0000-0000-0000-00000000000a"
+
+open _root_.temporal.api.workflowservice.v1 in
+private def loopbackService : Grpc.Registry :=
+  Grpc.Registry.empty
+    |>.registerUnary Temporal.Proto.describeNamespaceMethod (fun request => do
+      let .ok probe := DescribeNamespaceRequest.decode request.data
+        | throw (Grpc.Status.invalidArgument "invalid namespace probe")
+      unless probe.«namespace» == "payments" && !probe.weak_consistency do
+        throw (Grpc.Status.invalidArgument "wrong namespace probe")
+      let .ok data := DescribeNamespaceResponse.encode {
+          namespace_info := some { name := probe.«namespace», id := namespaceId }
+        } | throw (Grpc.Status.internal "could not encode namespace")
+      return { data, status := Grpc.Status.ok })
+    |>.registerUnary Temporal.Proto.countWorkflowExecutionsMethod (fun request => do
+      let .ok count := CountWorkflowExecutionsRequest.decode request.data
+        | throw (Grpc.Status.invalidArgument "invalid visibility request")
+      unless count.«namespace» == "payments" && count.query == "WorkflowType = 'Charge'" do
+        throw (Grpc.Status.invalidArgument "wrong visibility request")
+      let .ok data := CountWorkflowExecutionsResponse.encode { count := 37 }
+        | throw (Grpc.Status.internal "could not encode count")
+      return { data, status := Grpc.Status.ok })
+
+private def callLoopback (port : UInt16) : IO Unit := do
+  -- Inject only the test trust source. Keep the production resolver, connector,
+  -- hostname and ALPN checks, namespace probe, and WorkflowService channel.
+  let dependencies := { Grpc.ManagedChannel.Dependencies.production with
+    loadTrust := Http2.TrustAnchors.loadWith { Http2.TrustAnchors.productionBackend with
+      getEnvironment := fun _ => pure (some "loopback-ca.pem")
+      read := fun _ => pure (.ok loopbackCA.toUTF8)
+    }
+  }
+  let owner ← match ← Connection.createWithHooks
+      (pure (.ok { validAccess with address := s!"https://localhost:{port}" }))
+      { createChannel := Grpc.ManagedChannel.createWith dependencies } with
+    | .ok owner => pure owner
+    | .error error => fail s!"TLS namespace probe failed: {repr error}"
+  try
+    expectEq owner.client.namespaceIdentity? (some namespaceId) "TLS namespace probe"
+    let cancellation ← Grpc.Cancellation.create
+    match ← owner.client.countWorkflowExecutions cancellation "WorkflowType = 'Charge'" with
+    | .ok response => expectEq response.count 37 "TLS visibility count"
+    | .error error => fail s!"TLS CountWorkflowExecutions failed: {repr error}"
+  finally
+    closeOwner owner
+
+private def testLoopbackTls : IO Unit := do
+  let chain ← IO.ofExcept (TLS13.X509.PEM.decodeCertificates localhostCertificate)
+  let server ← Grpc.Server.serveTls loopbackService
+    { certificateChain := chain, signingKey := ByteArray.mk (Array.replicate 32 7) }
+    { address := Grpc.Server.loopback 0 }
+  try
+    let port := match server.localAddress with
+      | .v4 addr => addr.port
+      | .v6 addr => addr.port
+    let client ← IO.asTask (callLoopback port) .dedicated
+    match ← IO.wait client with
+    | .ok () => IO.println "Loopback TLS DescribeNamespace and CountWorkflowExecutions passed"
+    | .error error => throw error
+  finally
+    Grpc.Server.shutdown server
+    Grpc.Server.wait server
+
 private def liveSmoke : IO Unit := do
   let some address ← IO.getEnv "TEMPORAL_LEAN_LIVE_ADDRESS" | return
   let temporalNamespace :=
@@ -592,6 +684,7 @@ def main : IO Unit := do
   testNeedsDriverCleanupRetainsOwner
   testStillClosingCleanupRetainsOwner
   testTerminalCleanupRetainsOwner
+  testLoopbackTls
   liveSmoke
   IO.println "Temporal standalone Client connection tests passed"
 

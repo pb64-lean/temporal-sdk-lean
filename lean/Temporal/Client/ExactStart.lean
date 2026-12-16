@@ -64,6 +64,14 @@ private def runScoped
   catch _ =>
     pure (.error (.transport .actionFailed))
 
+/-- Only the inner RPC status can establish a Start or Describe fence.
+The outer result covers namespace validation and connection acquisition. -/
+private def runScopedRpc
+    (scope : ServiceScope)
+    (action : Service → IO (Except ClientError Result)) :
+    IO (Except ClientError (Except ClientError Result)) :=
+  runScoped scope fun service => do pure (.ok (← action service))
+
 /--
 The current run starts close-history traversal.  `firstRunId` is the immutable
 mutation fence across Continue-As-New, retry, and reset.
@@ -81,6 +89,8 @@ immutable request cannot be substituted or ignored at this proof boundary.
 -/
 inductive InitialCall where
   | plain
+  /-- Uncancelled replay of a retained, already ambiguous Start. -/
+  | replay
   | withCancellation
       (cancellation : Grpc.Cancellation)
 
@@ -106,7 +116,7 @@ private def alreadyExists : ClientError → Bool
   | _ => false
 
 private def ambiguousStart : ClientError → Bool
-  | .interceptor _ => false
+  | .interceptor _ | .eagerTaskHandoff _ => false
   | .invalidStartResponse => true
   | .invalidSignalWithStartResponse => false
   | .invalidResetResponse => false
@@ -158,8 +168,18 @@ private def ambiguousStart : ClientError → Bool
   | .transport .callActionFailed
   | .transport .cleanupUncertain => true
 
+/-- The namespace can disappear between the scope probe and Describe.
+An unreadable or inconsistent rich status cannot establish absence either. -/
 private def definitelyAbsent : ClientError → Bool
-  | .transport (.rpc status _) => status.code == .notFound
+  | .transport (.rpc status none) => status.code == .notFound
+  | .transport (.rpc status (some encoded)) =>
+      status.code == .notFound &&
+        match _root_.google.rpc.Status.decode encoded with
+        | .error _ => false
+        | .ok rich =>
+            rich.code == Int32.ofNat status.code.toNat &&
+              !rich.details.any fun detail =>
+                detail.type_url.endsWith "/temporal.api.errordetails.v1.NamespaceNotFoundFailure"
   | _ => false
 
 private def validCurrentStatus (status : Int32) : Bool :=
@@ -527,14 +547,15 @@ private inductive Reconciliation where
 
 private def reconcile
     (scope : ServiceScope) (request : StartRequest) : IO Reconciliation := do
-  let result ← runScoped scope fun service =>
+  let result ← runScopedRpc scope fun service =>
     service.describeDetailed (describeRequest request)
   match result with
-  | .ok description =>
+  | .error error => pure (.unresolved error)
+  | .ok (.ok description) =>
       match chainFromDescription request.workflow_id description with
       | .ok chain => pure (.found chain)
       | .error error => pure (.unresolved error)
-  | .error error =>
+  | .ok (.error error) =>
       if definitelyAbsent error then pure .absent
       else pure (.unresolved error)
 
@@ -585,13 +606,14 @@ def replayUncertainStart
     (scope : ServiceScope) (request : StartRequest) : IO ReplayFence := do
   unless requestMatchesScope .ordinary scope request do
     return .unresolved .invalidStartResponse
-  let result ← runScoped scope fun service => service.start request
+  let result ← runScopedRpc scope fun service => service.start request
   match result with
-  | .ok outcome =>
+  | .error error => pure (.unresolved error)
+  | .ok (.ok outcome) =>
       match chainFromStart .ordinary request outcome with
       | .ok chain => pure (.confirmed chain)
       | .error error => pure (.unresolved error)
-  | .error error =>
+  | .ok (.error error) =>
       if alreadyExists error then describeAfterReplayFence scope request
       else pure (.unresolved error)
 
@@ -604,22 +626,24 @@ private partial def startWithOwnershipFrom
     (attempt : Nat)
     (sawAmbiguity : Bool) :
     IO (Except ClientError StartOwnership) := do
-  let result ← runScoped scope fun service =>
+  let result ← runScopedRpc scope fun service =>
     if attempt == 0 then
       match initialCall with
-      | .plain => service.start request
+      | .plain | .replay => service.start request
       | .withCancellation cancellation =>
           service.startWithCancellation cancellation request
     else
       service.start request
   let checked : Except ClientError WorkflowChain :=
     match result with
-    | .ok outcome => chainFromStart mode request outcome
-    | .error error => .error error
+    | .ok (.ok outcome) => chainFromStart mode request outcome
+    | .error error | .ok (.error error) => .error error
   match checked with
   | .ok chain => pure (.ok (.confirmed chain))
+  -- A returned task needs immediate attention even after an ambiguous Start.
+  | .error (.eagerTaskHandoff detail) => pure (.error (.interceptor detail))
   | .error error =>
-      if alreadyExists error && sawAmbiguity then
+      if result.isOk && alreadyExists error && sawAmbiguity then
         match ← describeAfterReplayFence scope request with
         | .confirmed chain => pure (.ok (.confirmed chain))
         | .absent => pure (.error error)
@@ -655,7 +679,8 @@ def startWithOwnershipMode
     IO (Except ClientError StartOwnership) := do
   unless requestMatchesScope mode scope request do
     return .error .invalidStartResponse
-  startWithOwnershipFrom mode scope effects initialCall request 0 false
+  startWithOwnershipFrom mode scope effects initialCall request 0
+    (initialCall matches .replay)
 
 /-- Acquire ordinary non-eager exact Start ownership. -/
 def startWithOwnership

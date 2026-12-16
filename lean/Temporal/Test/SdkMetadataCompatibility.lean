@@ -187,27 +187,31 @@ deriving BEq, DecidableEq, Repr
 
 private def createInitiatingOperation
     (operation : InitiatingOperation)
-    (store : Engine.MachineStore) : Except String Engine.MachineStore := do
+    (store : Engine.MachineStore)
+    (userMetadata : Option Command.UserMetadata := none) :
+    Except String Engine.MachineStore := do
   match operation with
   | .activity =>
       let allocation ← fromStore "Activity allocation failed" <|
         Machine.Store.createActivity store .TRY_CANCEL
-          expectedActivityAttributes
+          expectedActivityAttributes (userMetadata := userMetadata)
       pure allocation.store
   | .child =>
       let allocation ← fromStore "Child allocation failed" <|
         Machine.Store.createChild store expectedChildAttributes
+          (userMetadata := userMetadata)
       pure allocation.store
 
 private def operationFrontend
     (replayOperation : InitiatingOperation)
-    (currentOperation : Option InitiatingOperation := none) :
+    (currentOperation : Option InitiatingOperation := none)
+    (userMetadata : Option Command.UserMetadata := none) :
     Engine.Frontend Nat String := {
   initial := 0
   activate := fun phase store _ => do
     let store ←
       if phase == 0 then
-        createInitiatingOperation replayOperation store
+        createInitiatingOperation replayOperation store userMetadata
       else
         match currentOperation with
         | some operation => createInitiatingOperation operation store
@@ -618,6 +622,39 @@ private def currentOnlyHistory : Array Event := #[
   workflowTaskStarted 3 2
 ]
 
+private def testSummarizedIdentityReplay : IO Unit := do
+  let metadata : Command.UserMetadata := {
+    summary := some { data := "operation".toUTF8 }
+  }
+  for (operation, idField, typeField) in #[
+      (InitiatingOperation.activity, "activity_id", "activity_type"),
+      (InitiatingOperation.child, "workflow_id", "workflow_type")
+    ] do
+    let frontend := operationFrontend operation (userMetadata := some metadata)
+    let live ← getEngineOk s!"summarized {repr operation} start failed" <|
+      Engine.run "payments" frontend (task currentOnlyHistory 0 3)
+    let flags := live.completion.coreUsedFlags
+    expect (flags == #[SdkMetadata.coreIdAndTypeChecks])
+      s!"summarized {repr operation} omitted Core flag 1"
+    let some command := live.completion.commands[0]?
+      | fail "summarized operation omitted its wire command"
+    expect command.user_metadata.isSome "summarized command lost its metadata"
+    let replay := fun id name =>
+      Engine.run "payments" frontend <| task (currentOnlyHistory ++ #[
+        workflowTaskCompleted 4 2 3 flags,
+        { initiatingEvent operation id name with user_metadata := command.user_metadata },
+        workflowTaskScheduled 6,
+        workflowTaskStarted 7 6
+      ]) 3 7
+    let (id, name) := expectedRecordedIdentity operation
+    let matched ← getEngineOk "unchanged summarized replay failed" (replay id name)
+    expect (matched.matchedCommands.map (·.eventId) == #[5])
+      "summarized replay did not match the recorded command"
+    expectStrictIdentityMismatch operation idField (replay "changed-id" name)
+      "summarized operation lost ID checking"
+    expectStrictIdentityMismatch operation typeField (replay id "ChangedType")
+      "summarized operation lost type checking"
+
 private def testCoreIdAndTypeFlagEmission : IO Unit := do
   for operation in #[InitiatingOperation.activity, .child] do
     let emitted ← getEngineOk s!"live {repr operation} execution failed" <|
@@ -801,6 +838,7 @@ def runTests : IO Unit := do
   testEngineObservesZeroCommandCompletions
   testCoreIdAndTypeReplayBranches
   testCoreIdAndTypeFlagEmission
+  testSummarizedIdentityReplay
   testProductionClosedReplayCompatibility
   testScriptedReplayerCompatibility
   testRetainedSessionRejectsCompletionMetadata

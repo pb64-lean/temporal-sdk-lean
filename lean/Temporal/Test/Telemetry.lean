@@ -37,6 +37,44 @@ private def testStructuredAdapters : IO Unit := do
     },
   ]) "telemetry adapters changed event order, scope, phase, or outcome"
 
+open Temporal.Worker.Runtime in
+private def testActivityReplyOutcomes : IO Unit := do
+  let events ← IO.mkRef (#[] : Array Event)
+  let sink : Sink := { emit := fun event => events.modify (·.push event) }
+  let base := Handlers.ofActivityRegistry Registry.empty
+  let context : ActivityContext := {
+    task := { activity_type := some { name := "missing" } }
+    shutdown := ← Grpc.Cancellation.create
+    cancellation := ← Grpc.Cancellation.create
+    cancellationInfo := pure none
+    heartbeat := fun _ => pure (.ok ())
+  }
+  let check := fun (handlers : Handlers) (expected : Outcome) => do
+    events.set #[]
+    let intercepted := Temporal.Worker.Interceptor.intercept handlers
+      #[sink.workerInterceptor]
+    let reply ← intercepted.activity context
+    expect ((← events.get) == #[
+      { operation := .worker .activity, phase := .started },
+      { operation := .worker .activity, phase := .completed, outcome := some expected }
+    ]) s!"Activity telemetry did not report {repr expected}"
+    pure reply
+  -- Registry dispatch returns a terminal failure inside a successful dispatch.
+  let .ok (.failed failure) ← check base .failed
+    | fail "telemetry replaced the registry's failed Activity reply"
+  expect (failure.«message».contains "missing")
+    "telemetry lost the failed Activity diagnostic"
+  let checkReply := fun (reply : Except String ActivityReply) =>
+    check { base with activity := fun _ => pure reply }
+  let .ok (.canceled _) ← checkReply (.ok (.canceled none)) .failed
+    | fail "telemetry replaced a canceled Activity reply"
+  let .error "rejected" ← checkReply (.error "rejected") .failed
+    | fail "telemetry replaced an Activity handler error"
+  let .ok (.completed _) ← checkReply (.ok (.completed none)) .succeeded
+    | fail "telemetry replaced a completed Activity reply"
+  let .ok .willCompleteAsync ← checkReply (.ok .willCompleteAsync) .succeeded
+    | fail "telemetry replaced an asynchronous Activity reply"
+
 private def testSinkFailureIsolation : IO Unit := do
   let sink : Sink := {
     emit := fun _ => throw (IO.userError "collector unavailable")
@@ -74,6 +112,7 @@ private def testPrometheusExporter : IO Unit := do
 
 def run : IO Unit := do
   testStructuredAdapters
+  testActivityReplyOutcomes
   testSinkFailureIsolation
   testPrometheusExporter
   IO.println "Temporal telemetry tests passed"

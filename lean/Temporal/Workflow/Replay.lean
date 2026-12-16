@@ -115,6 +115,7 @@ def kindOfEvent? (eventType : Int32) : Option CommandKind :=
 
 inductive Error where
   | sdkMetadata (error : SdkMetadata.Error)
+  | invalidCommand (commandIndex : Nat) (error : Command.Error)
   | unexpectedRecordedCommand
       (eventId : Int64) (actual : CommandKind) (commandIndex : Nat)
   | missingRecordedCommand (commandIndex : Nat) (expected : CommandKind)
@@ -509,7 +510,7 @@ private def isPatchVisibilityUpsert (event : Event) : Bool :=
 private def advanceUpdateProtocol
     (cursor : Cursor) (event : Event) (expected : Intent) :
     Except Error UpdateLedger :=
-  match expected with
+  match expected.withoutUserMetadata with
   | .protocolMessage protocol =>
       match protocol.expectedEvent, event.attributes with
       | .updateAccepted updateId requestMessageId _,
@@ -655,10 +656,10 @@ private partial def consumeEvent
 private partial def firstRequiredCommand?
     (commands : Array Intent) (index : Nat) : Option (Nat × Intent) :=
   match commands[index]? with
-  | some (.withUserMetadata _ (.setPatchMarker _)) =>
-      firstRequiredCommand? commands (index + 1)
-  | some (.setPatchMarker _) => firstRequiredCommand? commands (index + 1)
-  | some intent => some (index, intent)
+  | some intent =>
+      if (patchFromIntent? intent).isSome then
+        firstRequiredCommand? commands (index + 1)
+      else some (index, intent)
   | none => none
 
 /--
@@ -681,6 +682,10 @@ def matchRecordedCommandsWithLedger
     (ledgerOwnedLocalActivityMarkerEventIds : Array Int64 := #[])
     (idAndTypeChecksAlreadyEnabled : Bool := false) :
     Except Error MatchResult := do
+  -- Optional commands can be skipped without visiting any event.
+  for h : index in [:commands.size] do
+    if let .error error := Command.validate commands[index] then
+      throw (.invalidCommand index error)
   match SdkMetadata.validateEvents events with
   | .ok () => pure ()
   | .error error => throw (.sdkMetadata error)

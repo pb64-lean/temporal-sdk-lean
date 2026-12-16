@@ -150,6 +150,7 @@ private def fromCommandReplayError
     Except Temporal.Failure.Error TaskFailure :=
   let detail := s!"Workflow command replay failed: {repr error}"
   match error with
+  | .invalidCommand _ _ => handler detail
   | .sdkMetadata _ => unsupportedFeature detail
   | .unsupportedRecordedCommand _ _ => unsupportedFeature detail
   | .malformedRecordedCommand _ _
