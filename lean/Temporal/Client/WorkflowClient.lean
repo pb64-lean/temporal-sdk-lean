@@ -7,6 +7,9 @@ public import Temporal.Proto.WorkerWire
 public import Temporal.ExternalStorage
 public import Temporal.ProtoPayloadVisitor
 public import Grpc.ManagedChannel
+-- The pinned channel has no public getter for its configured RPC deadline.
+-- First-policy setup must use the same deadline as Generation.invoke.
+import all Grpc.ManagedChannel
 public import Std.Async
 
 public section
@@ -524,6 +527,8 @@ structure StartOutcome extends Execution where
   /-- Exact Workflow Task lease transferred by an eager Start response. -/
   eagerWorkflowTask : Option
     _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse := none
+  /-- The wire adapter already settled the transferred task after retrieval failed. -/
+  eagerTaskContained : Bool := false
   /-- Canonical Start backlink, when supplied by the server. -/
   link : Option _root_.temporal.api.common.v1.Link := none
 
@@ -543,6 +548,7 @@ private def optionalEncodedEqual
     left.workflowId == right.workflowId && left.runId == right.runId &&
       left.firstExecutionRunId == right.firstExecutionRunId &&
       left.disposition == right.disposition && left.status == right.status &&
+      left.eagerTaskContained == right.eagerTaskContained &&
       optionalEncodedEqual
         _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode
         left.eagerWorkflowTask right.eagerWorkflowTask &&
@@ -551,7 +557,7 @@ private def optionalEncodedEqual
 
 instance : Repr StartOutcome where
   reprPrec outcome _ :=
-    s!"StartOutcome(workflowId := {repr outcome.workflowId}, runId := {repr outcome.runId}, firstExecutionRunId := {repr outcome.firstExecutionRunId}, disposition := {repr outcome.disposition}, status := {outcome.status}, eagerWorkflowTask := {outcome.eagerWorkflowTask.isSome}, link := {outcome.link.isSome})"
+    s!"StartOutcome(workflowId := {repr outcome.workflowId}, runId := {repr outcome.runId}, firstExecutionRunId := {repr outcome.firstExecutionRunId}, disposition := {repr outcome.disposition}, status := {outcome.status}, eagerWorkflowTask := {outcome.eagerWorkflowTask.isSome}, eagerTaskContained := {outcome.eagerTaskContained}, link := {outcome.link.isSome})"
 
 /--
 Validated result of one atomic Signal-With-Start request. The optional first
@@ -583,6 +589,17 @@ def StartOutcome.execution (outcome : StartOutcome) : Execution := {
 def StartOutcome.firstRunId (outcome : StartOutcome) : String :=
   if outcome.firstExecutionRunId.isEmpty then outcome.runId
   else outcome.firstExecutionRunId
+
+private def Execution.matchesTask (expected : Execution)
+    (task : _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) : Bool :=
+  Temporal.Identifiers.isSafeNonBlank expected.workflowId &&
+    Temporal.Identifiers.isSafeNonBlank expected.runId &&
+    task.workflow_execution.any fun execution =>
+      execution.workflow_id == expected.workflowId && execution.run_id == expected.runId
+
+def StartOutcome.matchesTask (outcome : StartOutcome)
+    (task : _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) : Bool :=
+  outcome.execution.matchesTask task
 
 structure RequestIdEvidence where
   eventType : Int32
@@ -734,7 +751,7 @@ structure TrustedGenerationInvoker where
 structure Client where
   private mk ::
   private invoker : TrustedUnaryInvoker
-  private generationInvoker : TrustedGenerationInvoker
+  private generationInvoker : Option Grpc.Cancellation → TrustedGenerationInvoker
   /-- A storage decorator can rewrite request bytes even inside a pinned generation. -/
   externalStorage : Option Temporal.ExternalStorage.Config
 
@@ -794,6 +811,7 @@ private def safeReadMethods : List Grpc.MethodName := [
 Mutation candidates whose generated request has a server-defined idempotency
 key. Start-like operations are deliberately absent even when they carry a
 request ID: that ID is not a durable fence across closure and identifier reuse.
+Schedule mutations also lack a fence against a replacement Schedule.
 -/
 private def deduplicatedMutationMethods : List Grpc.MethodName := [
   Temporal.Proto.requestCancelWorkflowExecutionMethod,
@@ -804,9 +822,6 @@ private def deduplicatedMutationMethods : List Grpc.MethodName := [
   Temporal.Proto.pauseActivityExecutionMethod,
   Temporal.Proto.unpauseActivityExecutionMethod,
   Temporal.Proto.resetActivityExecutionMethod,
-  Temporal.Proto.createScheduleMethod,
-  Temporal.Proto.updateScheduleMethod,
-  Temporal.Proto.patchScheduleMethod,
   Temporal.Proto.updateWorkflowExecutionMethod
 ]
 
@@ -953,21 +968,6 @@ private def requestHasStableDeduplicationKey
       (fun request =>
         !request.request_id.isEmpty && !request.activity_id.isEmpty &&
           !request.run_id.isEmpty) bytes
-  else if method == Temporal.Proto.createScheduleMethod then
-    decodedRequestSatisfies
-      _root_.temporal.api.workflowservice.v1.CreateScheduleRequest.decode
-      (fun request =>
-        !request.request_id.isEmpty && !request.schedule_id.isEmpty) bytes
-  else if method == Temporal.Proto.updateScheduleMethod then
-    decodedRequestSatisfies
-      _root_.temporal.api.workflowservice.v1.UpdateScheduleRequest.decode
-      (fun request =>
-        !request.request_id.isEmpty && !request.schedule_id.isEmpty) bytes
-  else if method == Temporal.Proto.patchScheduleMethod then
-    decodedRequestSatisfies
-      _root_.temporal.api.workflowservice.v1.PatchScheduleRequest.decode
-      (fun request =>
-        !request.request_id.isEmpty && !request.schedule_id.isEmpty) bytes
   else if method == Temporal.Proto.updateWorkflowExecutionMethod then
     decodedRequestSatisfies
       _root_.temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest.decode
@@ -1342,6 +1342,10 @@ private def externalStorageInvoker
         deadline cancellation requestBytes with
       | .ok bytes => pure bytes
       | .error error => return .error error
+    -- Start owns any transferred task before retrieval can fail. Its typed
+    -- boundary below performs that traversal with the original token in hand.
+    if method == Temporal.Proto.startWorkflowExecutionMethod then
+      return (decode responseBytes).mapError fun _ => .responseDecoding
     let responseBytes ← match ← visitExternalPayloadBytes schema storage context
         false outputType responseBytes with
       | .ok bytes => pure bytes
@@ -1364,11 +1368,11 @@ def withExternalStorage
   | .ok payloadSchema =>
       let decorate : TrustedUnaryInvoker → TrustedUnaryInvoker := fun invoker =>
         externalStorageInvoker invoker payloadSchema storage context
-      .ok (.mk (decorate client.invoker) {
+      .ok (.mk (decorate client.invoker) (fun cancellation => {
         withGeneration := fun action =>
-          client.generationInvoker.withGeneration fun invoker =>
+          (client.generationInvoker cancellation).withGeneration fun invoker =>
             action (decorate invoker)
-      } (some storage))
+      }) (some storage))
 
 def ofManagedChannel
     (channel :
@@ -1391,38 +1395,44 @@ def ofManagedChannel
             Grpc.ManagedChannel.unaryWithDeadlineAndCancellation
               channel deadline cancellation method encode decode request
     }
-    {
+    (fun cancellation => {
       withGeneration := fun action =>
-        Grpc.ManagedChannel.withGeneration channel fun generation => do
+        let run := fun (generation : Grpc.ManagedChannel.Generation Grpc.Client.Connection) => do
           let pinned : TrustedUnaryInvoker := {
             invoke := fun method encode decode deadline cancellation request =>
               Grpc.ManagedChannel.Generation.invoke
                 generation method encode decode deadline cancellation request
           }
           pure (.ok (← action pinned))
-    }
+        match cancellation with
+        | some signal =>
+            Grpc.ManagedChannel.withGenerationWithFirstPolicy channel
+              channel.configuration.deadline (some signal) run
+        | none => Grpc.ManagedChannel.withGeneration channel run
+    })
     none
 
 def ofTrustedInvoker (invoker : TrustedUnaryInvoker) : Client :=
-  .mk invoker {
-    -- Deterministic test invokers have no reconnecting resource beneath
-    -- them. They still exercise the same higher-rank API shape.
+  .mk invoker (fun _ => {
+    -- Test invokers and already-pinned invokers never reconnect.
     withGeneration := fun action => do
       pure (.ok (← action invoker))
-  } none
+  }) none
+
+private def withGenerationUsing
+    (client : Client)
+    (cancellation : Option Grpc.Cancellation)
+    (action : Client → IO Result) :
+    IO (Except Grpc.CallError Result) :=
+  (client.generationInvoker cancellation).withGeneration fun invoker =>
+    action { ofTrustedInvoker invoker with externalStorage := client.externalStorage }
 
 /-- Run against one exact connection generation for the callback's lifetime. -/
 def withGeneration
     (client : Client)
     (action : Client → IO Result) :
     IO (Except Grpc.CallError Result) :=
-  client.generationInvoker.withGeneration fun invoker =>
-    action (.mk invoker {
-      -- A nested scope is already pinned and therefore must not reacquire or
-      -- select a different shared generation.
-      withGeneration := fun nested => do
-        pure (.ok (← nested invoker))
-    } client.externalStorage)
+  client.withGenerationUsing none action
 
 end Client
 
@@ -1467,19 +1477,135 @@ def encodeStartRequest (request : StartRequest) :
   _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.encodeWithOptions
     Protobuf.Encoding.EncodeOptions.withDeterministic request
 
+private def restoreStartResponse
+    (storage : Temporal.ExternalStorage.Config) (bytes : ByteArray) :
+    IO (Except Error StartResponse) := do
+  let failure := Error.transport .responseDecoding
+  try
+    let .ok schema := Client.externalStorageSchema | return .error failure
+    let .ok bytes ← Client.visitExternalPayloadBytes schema storage {} false
+        "temporal.api.workflowservice.v1.StartWorkflowExecutionResponse" bytes
+      | return .error failure
+    pure <| (_root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.decode
+      bytes).mapError fun _ => failure
+  catch _ => pure (.error failure)
+
+private def getSystemInfoUsing
+    (client : Client) (cancellation : Option Grpc.Cancellation) :
+    IO (Except Error GetSystemInfoResponse) :=
+  invoke client Temporal.Proto.getSystemInfoMethod
+    _root_.temporal.api.workflowservice.v1.GetSystemInfoRequest.encode
+    _root_.temporal.api.workflowservice.v1.GetSystemInfoResponse.decode
+    none cancellation {}
+
+/-- Settle an unusable task without reusing the Start cancellation signal. -/
+private def containStartTask
+    (client : Client) (request : StartRequest)
+    (task : _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse)
+    (cause : _root_.temporal.api.enums.v1.WorkflowTaskFailedCause) :
+    IO (Except Error Unit) := do
+  let info ← try getSystemInfoUsing client none catch _ => pure (.error (.transport .actionFailed))
+  let .ok info := info
+    | return .error (.eagerTaskHandoff "Could not verify SDK metadata support for eager settlement")
+  unless info.capabilities.any (·.sdk_metadata) do
+    return .error (.eagerTaskHandoff "Eager settlement requires Workflow Task SDK metadata support")
+  let detail := "Could not validate or restore the eager Start response"
+  let contained ← try
+    if task.query.isSome then
+      let result ← invoke client Temporal.Proto.respondQueryTaskCompletedMethod
+        _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.encode
+        _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.decode
+        none none {
+          task_token := task.task_token
+          «namespace» := request.«namespace»
+          completed_type := .QUERY_RESULT_TYPE_FAILED
+          error_message := detail
+          failure := some { «message» := detail }
+          poller_group_id := task.poller_group_id
+          cause
+        }
+      pure result.isOk
+    else
+      let workflowId := task.workflow_executionD.workflow_id
+      let result ← invoke client Temporal.Proto.respondWorkflowTaskFailedMethod
+        _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.encode
+        _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.decode
+        none none {
+          task_token := task.task_token
+          «namespace» := request.«namespace»
+          resource_id := if workflowId.isEmpty then request.workflow_id else workflowId
+          identity := request.identity
+          failure := some { «message» := detail }
+          cause
+        }
+      pure result.isOk
+  catch _ => pure false
+  unless contained do
+    return .error (.eagerTaskHandoff s!"{detail}. Task settlement failed")
+  pure (.ok ())
+
+private def startOnGeneration
+    (client : Client)
+    (cancellation : Option Grpc.Cancellation)
+    (request : StartRequest) :
+    IO (Except Error StartOutcome) := do
+  let (response, bytes) ← match ← invoke client
+      Temporal.Proto.startWorkflowExecutionMethod
+      encodeStartRequest
+      (fun bytes =>
+        (_root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.decode bytes).map
+          fun response => (response, bytes))
+      none cancellation request with
+    | .ok response => pure response
+    | .error error => return .error error
+  -- A deduplicated retry need not repeat the lease. Check its identity even
+  -- when the envelope is invalid and payload retrieval will be skipped.
+  let expected : Execution := { workflowId := request.workflow_id, runId := response.run_id }
+  let mismatched := response.eager_workflow_task.any fun task => !expected.matchesTask task
+  if response.eager_workflow_task.any (·.task_token.isEmpty) then
+    return .error (.eagerTaskHandoff
+      "eager Start returned a Workflow Task without a task token")
+  let validated := startOutcomeOf request response
+  let result ← match validated, client.externalStorage with
+    | .ok outcome, some storage => do
+        pure <| (← restoreStartResponse storage bytes).map fun restored =>
+          { outcome with eagerWorkflowTask := restored.eager_workflow_task, link := restored.link }
+    | _, _ => pure validated
+  let some task := response.eager_workflow_task | return result
+  if result.isOk && !mismatched then return result
+  let cause := match result with
+    | .error (.transport .responseDecoding) =>
+        _root_.temporal.api.enums.v1.WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
+    | _ => Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+  if let .error error ← containStartTask client request task cause then return .error error
+  if mismatched then
+    return .error (.eagerTaskHandoff
+      "eager Start returned a Workflow Task for another execution")
+  -- A retry can omit both the settled lease and its backlink.
+  let .ok outcome := validated
+    | return .error (.eagerTaskHandoff "eager Start returned an invalid Start response")
+  return .ok { outcome with eagerWorkflowTask := none, eagerTaskContained := true }
+
 private def startUsing
     (client : Client)
     (cancellation : Option Grpc.Cancellation)
     (request : StartRequest) :
     IO (Except Error StartOutcome) := do
-  let response ← match ← invoke client
-      Temporal.Proto.startWorkflowExecutionMethod
-      encodeStartRequest
-      _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.decode
-      none cancellation request with
-    | .ok response => pure response
-    | .error error => return .error error
-  pure (startOutcomeOf request response)
+  -- Even an ordinary Start can receive an unexpected task. Keep its issuing
+  -- generation through retrieval, capability verification and containment.
+  if ← Client.cancellationRequested cancellation then
+    return .error (.transport .ownerCancelled)
+  -- Retirement can replace the callback result with the very transport
+  -- failure that prevented settlement. That is not a retryable Start.
+  let handoff ← IO.mkRef (none : Option Error)
+  match ← client.withGenerationUsing cancellation fun pinned => do
+    let result ← startOnGeneration pinned cancellation request
+    if let .error error@(.eagerTaskHandoff _) := result then
+      handoff.set (some error)
+    pure result
+  with
+  | .ok result => pure result
+  | .error error => pure (.error ((← handoff.get).getD (.transport error)))
 
 /--
 Start a workflow without installing a local cancellation capability.
@@ -1594,10 +1720,7 @@ def getClusterInfo
 def getSystemInfo
     (client : Client) (cancellation : Grpc.Cancellation) :
     IO (Except Error GetSystemInfoResponse) :=
-  invoke client Temporal.Proto.getSystemInfoMethod
-    _root_.temporal.api.workflowservice.v1.GetSystemInfoRequest.encode
-    _root_.temporal.api.workflowservice.v1.GetSystemInfoResponse.decode
-    none (some cancellation) {}
+  getSystemInfoUsing client (some cancellation)
 
 def getSearchAttributes
     (client : Client) (cancellation : Grpc.Cancellation) :

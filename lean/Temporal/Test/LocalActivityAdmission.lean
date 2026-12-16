@@ -335,6 +335,47 @@ private def testWorkerLocalActivityRateSpacesAdmission : IO Unit := do
   release second
   closeAndDrain admission
 
+/-- A pending turn forces admission through waitForRelease while it owns
+both the only capacity lease and an unused supplier permit. -/
+private def testRateWaitExceptionReleasesCapacity : IO Unit := do
+  let some limiter ← Temporal.Worker.ActivityRateLimiter.Limiter.create 1 {
+      nowNanos := pure 0
+      sleepMilliseconds := fun _ => fail "unexpected pacing delay"
+      waitForRelease := fun _ _ => fail "rate wait failed"
+    } | fail "valid Local Activity rate was rejected"
+  let some turn ← limiter.reserveUntil | fail "missing pending turn"
+  let issued ← IO.mkRef 0
+  let releases ← IO.mkRef (#[] : Array (Array UInt8 × Bool))
+  let supplier := Temporal.Worker.SlotSupplier.Supplier.custom "LocalCustom" {
+    reserve := fun _ _ => do
+      let id ← issued.modifyGet fun n => (n + 1, n + 1)
+      return some { token := ByteArray.mk #[id.toUInt8] }
+    tryReserve := fun _ => pure none
+    release := fun permit info => releases.modify (·.push (permit.token.data, info.isSome))
+  }
+  let .ok admission ← Admission.create 1 (some limiter) (some supplier)
+    | fail "rate-limited admission creation failed"
+  let shutdown ← freshCancellation
+  let attempt := admission.acquire shutdown (slotInfo := some { activityId := "local-id" })
+  try
+    discard <| attempt
+    fail "admission swallowed the rate wait failure"
+  catch error =>
+    expectEq error.toString "rate wait failed" "rate wait exception"
+  let failed ← admission.snapshot
+  expect (failed.valid && failed.activeLeaseIds.isEmpty && failed.waiterTickets.isEmpty &&
+      failed.nextLeaseId == 2) "rate wait failure leaked the capacity lease"
+  expectEq (← releases.get) #[(#[1], false)] "unused permit release"
+  turn.releaseUnused
+  let .ok lease ← attempt | fail "admission failed after the rate wait exception"
+  let retry ← admission.snapshot
+  expect (retry.activeLeaseIds == #[2] && retry.nextWaiterTicket == 1)
+    "the next admission did not acquire immediately"
+  release lease
+  closeAndDrain admission
+  expectEq (← issued.get) 2 "supplier reservation count"
+  expectEq (← releases.get) #[(#[1], false), (#[2], true)] "exact supplier releases"
+
 private def testCustomSupplierOwnsExactAttempt : IO Unit := do
   let reservations ← IO.mkRef
     (#[] : Array Temporal.Worker.SlotSupplier.ReservationContext)
@@ -384,6 +425,7 @@ def run : IO Unit := do
   testCloseWakesRejectsAndDrains
   testConcurrentCapacityBound
   testWorkerLocalActivityRateSpacesAdmission
+  testRateWaitExceptionReleasesCapacity
   testCustomSupplierOwnsExactAttempt
   IO.println "Temporal Local Activity admission tests passed"
 

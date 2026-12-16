@@ -893,6 +893,32 @@ private def testHeartbeatReplayChain : IO Unit := do
   | some (Command.Intent.completeWorkflow _) => pure ()
   | _ => fail "heartbeat replay did not resume past explicit quiescence"
 
+  let registration := { checkpointRegistration with
+    workflow := fun _ => do
+      let _ ← Timer.start {
+        timer_id := "before-local"
+        start_to_fire_timeout := some (duration 60)
+      }
+      let _ ← LocalActivity.executeOnce (request 1)
+      let value ← Workflow.mutableSideEffect "config" stringCodec
+        (fun _ => "live") (· == ·)
+      unless value == "recorded" do Workflow.failMessage "wrong mutable value"
+      Workflow.quiesce }
+  let recorded := MutableSideEffect.markerAttributes "config" 0
+    (stringCodec.encode "recorded")
+  let withMutable := history.extract 0 12 ++ #[markerRecorded 13 11 recorded,
+    workflowTaskScheduled 14, workflowTaskStarted 15 14 1_700_000_100]
+  let mutableDrive ← getOk "heartbeat lost Mutable Side Effect" <|
+    Engine.runDriven "payments" registration.frontend (task withMutable 10 15)
+  match mutableDrive.view with
+  | .complete result =>
+      expect (result.matchedCommands.map (·.eventId) == #[5, 13])
+        "mutable marker was not matched after the Local Activity"
+      match result.completion.intents.toList with
+      | [.completeWorkflow _] => pure ()
+      | _ => fail "mutable marker replay did not complete cleanly"
+  | .suspended _ => fail "mutable marker replay dispatched live local work"
+
 private def testHeartbeatRefreshesWorkflowContext : IO Unit := do
   let initial := task #[
     workflowStarted,

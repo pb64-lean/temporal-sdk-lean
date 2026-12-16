@@ -301,6 +301,13 @@ private def testSignalLifecycle : IO Unit := do
   | some job => checkSignalJob job .succeeded (some 11) "Signal success"
   | none => fail "Signal success omitted its resolution"
 
+  let asyncFailure ← getOk "asynchronous signal failure rejected"
+    (Signal.applyEvent initiated.machine
+      (signalFailed (workflowTaskCompletedEventId := 0)))
+  expect (asyncFailure.machine.state == .failed && asyncFailure.jobs.size == 1)
+    "asynchronous signal failure did not resolve"
+  let some resolution := asyncFailure.jobs[0]? | fail "missing asynchronous failure"
+  checkSignalJob resolution .failed (some 11) "asynchronous signal"
   let failed ← getOk "Signal failure transition failed"
     (Signal.applyEvent initiated.machine (signalFailed
       (cause :=
@@ -418,6 +425,13 @@ private def testCancelLifecycle : IO Unit := do
       checkCancelJob job .succeeded (some 21) "external cancellation success"
   | none => fail "external cancellation success omitted its resolution"
 
+  let asyncFailure ← getOk "asynchronous cancel failure rejected"
+    (CancelRequest.applyEvent initiated.machine
+      (cancelFailed (workflowTaskCompletedEventId := 0) (commandId := "")))
+  expect (asyncFailure.machine.state == .failed && asyncFailure.jobs.size == 1)
+    "asynchronous cancel failure did not resolve"
+  let some resolution := asyncFailure.jobs[0]? | fail "missing asynchronous failure"
+  checkCancelJob resolution .failed (some 21) "asynchronous cancel"
   let failed ← getOk "external cancellation failure failed"
     (CancelRequest.applyEvent initiated.machine (cancelFailed
       (cause :=

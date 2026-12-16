@@ -139,8 +139,8 @@ link and exact Workflow Task token, validates the acknowledged run, and
 synchronously transfers or terminally contains that token before publishing
 the result-anchored handle. `Runtime.eagerWorkflowTaskHandoff` runs transferred
 work through the ordinary supervised Workflow engine and settlement path.
-Supplied Retry Policies require a positive maximum-attempt count so event-1
-reconciliation cannot depend on a cluster-level default.
+Retry Policies accept a nonnegative maximum-attempt count. Zero means
+unlimited attempts. A positive count includes the initial attempt.
 `Connection.Access.rpcRetryPolicy` separately controls bounded host-side RPC
 retry. It retries only an explicit allow-list of reviewed safe reads and
 mutations whose frozen canonical request contains a validated deduplication key

@@ -385,8 +385,9 @@ private def applyFailed
     | throw (.malformedEvent .signal event.event_id .signalFailed)
   requireReference .signal event .initiatedEventId initiatedEventId
     attributes.initiated_event_id
-  requireReference .signal event .workflowTaskCompletedEventId
-    workflowTaskCompletedEventId attributes.workflow_task_completed_event_id
+  if attributes.workflow_task_completed_event_id != 0 then
+    requireReference .signal event .workflowTaskCompletedEventId
+      workflowTaskCompletedEventId attributes.workflow_task_completed_event_id
   let some actualTarget :=
       targetOf? attributes.«namespace» attributes.workflow_execution
     | throw (.malformedEvent .signal event.event_id .signalFailed)
@@ -565,14 +566,16 @@ private def applyFailed
     | throw (.malformedEvent .cancelRequest event.event_id .cancelFailed)
   requireReference .cancelRequest event .initiatedEventId initiatedEventId
     attributes.initiated_event_id
-  requireReference .cancelRequest event .workflowTaskCompletedEventId
-    workflowTaskCompletedEventId attributes.workflow_task_completed_event_id
+  if attributes.workflow_task_completed_event_id != 0 then
+    requireReference .cancelRequest event .workflowTaskCompletedEventId
+      workflowTaskCompletedEventId attributes.workflow_task_completed_event_id
   let some actualTarget :=
       targetOf? attributes.«namespace» attributes.workflow_execution
     | throw (.malformedEvent .cancelRequest event.event_id .cancelFailed)
   checkTarget .cancelRequest event (effectiveTarget machine) actualTarget
-  checkIdentity .cancelRequest event .commandId machine.commandId
-    attributes.control
+  if !attributes.control.isEmpty then
+    checkIdentity .cancelRequest event .commandId machine.commandId
+      attributes.control
   pure {
     machine := { machine with state := .failed }
     jobs := #[job machine

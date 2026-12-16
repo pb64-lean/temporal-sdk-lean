@@ -171,7 +171,7 @@ private partial def chunkQuerySnapshotList
 
 /--
 Chunk a complete history. `replayThroughStartedEventId` is the poll response's
-physical previous-start frontier. Failed and timed-out physical attempts have
+last successfully completed task start. Failed and timed-out attempts have
 already been folded before this value classifies logical activation endings.
 A zero value therefore marks every open Workflow Task activation as new.
 -/

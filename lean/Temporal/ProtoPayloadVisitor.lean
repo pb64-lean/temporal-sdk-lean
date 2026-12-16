@@ -177,10 +177,10 @@ private partial def visitMessage
     match childType, record.value with
     | some childType, .LEN childBytes =>
         let visited ← match ← visitMessage schema (normalizeName childType)
-            childBytes visitor hook (depth + 1) with
+            childBytes.toByteArray visitor hook (depth + 1) with
           | .ok visited => pure visited
           | .error error => return .error error
-        records := records.push { record with value := .LEN visited }
+        records := records.push { record with value := .LEN (ByteSlice.ofByteArray visited) }
     | _, _ => records := records.push record
   pure <| encodeWire { records }
 

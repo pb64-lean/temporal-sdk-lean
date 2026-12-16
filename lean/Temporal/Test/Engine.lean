@@ -933,11 +933,30 @@ private def testFailedPhysicalAttemptIsFolded : IO Unit := do
     workflowTaskStarted 6 5
   ]
   let result ← getOk "failed physical attempt was not folded" <|
-    Engine.run "payments" countingFrontend (task history 3 6)
+    Engine.run "payments" countingFrontend (task history 0 6)
   expect (result.activationCount == 1 &&
       result.finalState.calls == 1 &&
       result.finalState.startedEventId == 6)
     "a failed physical attempt created a frontend activation"
+  let timeout := { event 6 Temporal.Proto.eventWorkflowTaskTimedOut with
+    attributes := some (.workflow_task_timed_out_event_attributes {
+      scheduled_event_id := 5
+      started_event_id := 0
+      timeout_type := .TIMEOUT_TYPE_SCHEDULE_TO_START
+    }) }
+  let prefixEvents := #[workflowStarted, workflowTaskScheduled 2,
+    workflowTaskStarted 3 2, workflowTaskCompleted 4 2 3,
+    workflowTaskScheduled 5, timeout]
+  let recovered ← getOk "sticky timeout prevented normal queue recovery" <|
+    Engine.run "payments" countingFrontend (task (prefixEvents ++
+      #[workflowTaskScheduled 7, workflowTaskStarted 8 7]) 3 8)
+  expect (recovered.activationCount == 2 && recovered.finalState.startedEventId == 8)
+    "unstarted sticky timeout created an activation"
+  expect (History.normalizeQuerySnapshot (task prefixEvents 3 0)).isOk
+    "unstarted sticky timeout poisoned the direct Query snapshot"
+  expect (!(History.normalizeQuerySnapshot (task (prefixEvents.pop.push
+    (workflowTaskTimedOut 6 5 0)) 3 0)).isOk)
+    "accepted an unstarted timeout without a schedule-to-start cause"
 
 private def terminalFrontend (duplicate : Bool) : Frontend Unit String := {
   initial := ()
@@ -1656,7 +1675,7 @@ private def testRetainedSessionFoldsFailedPhysicalAttempt : IO Unit := do
   ]
   let result ← getOk "incremental failed attempt was not folded" <|
     Engine.advanceSession "payments" started.session
-      (task delta 8 11)
+      (task delta 3 11)
   expect (result.activationCount == 1 &&
       result.finalState.phase == 2 &&
       result.finalState.startedEventIds == #[3, 11] &&

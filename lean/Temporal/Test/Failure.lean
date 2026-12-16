@@ -53,7 +53,7 @@ private def canceledInfo?
 
 private def unknownFields (value : UInt8) : UnknownFields :=
   (Std.HashMap.emptyWithCapacity 1).insert 99
-    #[Protobuf.Encoding.ProtoVal.LEN (bytes #[value])]
+    #[Protobuf.Encoding.ProtoVal.LEN (ByteSlice.ofByteArray (bytes #[value]))]
 
 private def encodeWire (wire : WireFailure) (detail : String) : IO ByteArray :=
   match _root_.temporal.api.failure.v1.Failure.encode wire with

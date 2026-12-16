@@ -129,16 +129,44 @@ def intKey (name : String) : Except Error (Key Int) :=
           throw (.integerOutOfRange name)
         pure integer
 
+/-- Expand the binary significand exactly using integer arithmetic. Seventeen
+significant decimal digits suffice to round-trip every finite binary64 value.
+Retain the six-place spelling for exact multiples below 2^52. -/
+private def doubleDocument (value : Float) : String := Id.run do
+  let bits := value.toBits.toNat
+  let sign := if bits >= 2^63 then "-" else ""
+  let exponent := bits / 2^52 % 2048
+  let significand := bits % 2^52 + (if exponent == 0 then 0 else 2^52)
+  -- The binary exponent is biased by 1023 and the fraction has 52 bits.
+  -- Subnormals use exponent one with no implicit leading bit.
+  let scale : Nat := 1075 - max 1 exponent
+  let digits := significand * 2^(exponent - 1075) * 5^scale
+  if exponent < 1075 && digits % 10^(scale - 6) == 0 then
+    let micros := digits * 10^6 / 10^scale
+    let fraction := (toString (1000000 + micros % 1000000)).drop 1
+    return s!"{sign}{micros / 1000000}.{fraction}"
+  let drop : Nat := (toString digits).length - 17
+  let divisor := 10^drop
+  let rounded := (digits + divisor / 2) / divisor
+  return s!"{sign}{rounded}e{(drop : Int) - scale}"
+
 /-- A finite IEEE-754 double Search Attribute key. -/
-def doubleKey (name : String) : Except Error (Key Float) :=
-  key name "Double"
-    (fun value => do
+def doubleKey (name : String) : Except Error (Key Float) := do
+  let base ← key name "Double"
+    (fun value : Float => do
       unless value.isFinite do throw (.nonfiniteDouble name)
-      pure (toString value)) fun
+      pure (doubleDocument value)) fun
     | .number value _ =>
         let value := value.toFloat
         if value.isFinite then pure value else throw (.nonfiniteDouble name)
     | _ => throw (.invalidValue name)
+  pure { base with decode := fun payload => do
+    let value ← base.decode payload
+    -- JsonNumber stores a signed integer mantissa, losing the sign of zero.
+    if value == 0 && (String.fromUTF8? payload.data).any
+        (fun text => text.trimAsciiStart.startsWith "-") then
+      return -0.0
+    pure value }
 
 /-- An ISO-8601 Datetime Search Attribute key. -/
 def datetimeKey (name : String) : Except Error (Key Std.Time.DateTime) :=

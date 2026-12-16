@@ -61,7 +61,7 @@ private def testFailedAttemptIsFolded : IO Unit := do
     event 9 Temporal.Proto.eventWorkflowTaskFailed,
     event 10 Temporal.Proto.eventWorkflowTaskScheduled,
     event 11 Temporal.Proto.eventWorkflowTaskStarted
-  ] 8 11
+  ] 3 11
   expect (chunks.size == 2) "failed attempt created an activation"
   expect (ids chunks[0]! == idRange 1 3) "initial failed-attempt chunk changed"
   expect (ids chunks[1]! == idRange 4 11) "failed attempt was not folded"
@@ -76,7 +76,7 @@ private def testFirstFailureThenCurrentRetry : IO Unit := do
     event 4 Temporal.Proto.eventWorkflowTaskFailed,
     event 5 Temporal.Proto.eventWorkflowTaskScheduled,
     event 6 Temporal.Proto.eventWorkflowTaskStarted
-  ] 3 6
+  ] 0 6
   expect (chunks.size == 1)
     "the first failed attempt created a replay activation"
   expect (ids chunks[0]! == idRange 1 6)
@@ -99,7 +99,7 @@ private def testCommittedCommandsThenFailedRetry : IO Unit := do
     event 9 Temporal.Proto.eventWorkflowTaskFailed,
     event 10 Temporal.Proto.eventWorkflowTaskScheduled,
     event 11 Temporal.Proto.eventWorkflowTaskStarted
-  ] 8 11
+  ] 3 11
   expect (chunks.size == 2)
     "a failed retry split the committed logical task"
   expect (ids chunks[0]! == idRange 1 3)
@@ -123,7 +123,7 @@ private def testTimedOutAttemptKeepsBufferedEvents : IO Unit := do
     event 12 Temporal.Proto.eventWorkflowTaskTimedOut,
     event 13 Temporal.Proto.eventWorkflowTaskScheduled,
     event 14 Temporal.Proto.eventWorkflowTaskStarted
-  ] 11 14
+  ] 3 14
   expect (chunks.size == 2) "timed-out attempt created an activation"
   expect (ids chunks[0]! == idRange 1 3) "timeout initial chunk changed"
   expect (ids chunks[1]! == idRange 4 14)
@@ -140,7 +140,7 @@ private def testInitialFailedAttemptsInitializeOnce : IO Unit := do
     event 7 Temporal.Proto.eventWorkflowTaskTimedOut,
     event 8 Temporal.Proto.eventWorkflowTaskScheduled,
     event 9 Temporal.Proto.eventWorkflowTaskStarted
-  ] 6 9
+  ] 0 9
   expect (chunks.size == 1) "initial failed attempts created replay activations"
   expect (ids chunks[0]! == idRange 1 9)
     "initial failed attempts did not carry into the current activation"
@@ -161,7 +161,7 @@ private def testManyFailedAttemptsInitializeOnce : IO Unit := do
     event 10 Temporal.Proto.eventWorkflowTaskFailed,
     event 11 Temporal.Proto.eventWorkflowTaskScheduled,
     event 12 Temporal.Proto.eventWorkflowTaskStarted
-  ] 9 12
+  ] 0 12
   expect (chunks.size == 1)
     "multiple failed and timed-out attempts created logical activations"
   expect (ids chunks[0]! == idRange 1 12)

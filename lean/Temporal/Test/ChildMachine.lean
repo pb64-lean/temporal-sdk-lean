@@ -384,6 +384,12 @@ private def testStartLifecycle : IO Unit := do
     "initiation lost its Workflow Task reference"
   expect acknowledged.jobs.isEmpty "initiation resolved child start too early"
 
+  let asyncFailure ← getOk "asynchronous child start failure rejected"
+    (applyEvent acknowledged.machine (startFailedEvent (workflowTaskCompletedEventId := 0)))
+  expect (asyncFailure.machine.state == .startFailed && asyncFailure.jobs.size == 1)
+    "asynchronous child failure did not resolve the start"
+  let some resolution := asyncFailure.jobs[0]? | fail "missing asynchronous failure"
+  checkStartJob resolution "failed" (some 6)
   let failed ← getOk "valid child start failure failed"
     (applyEvent acknowledged.machine startFailedEvent)
   expect (failed.machine.state == .startFailed)

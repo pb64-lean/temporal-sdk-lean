@@ -525,16 +525,14 @@ private def applyStartFailed
     | throw (.malformedEvent event.event_id .startFailed .attributes)
   requireReference event .initiatedEventId initiatedEventId
     attributes.initiated_event_id
-  let completionEventId ← requirePositiveReference event
-    .workflowTaskCompletedEventId attributes.workflow_task_completed_event_id
   let some expectedCompletionEventId :=
       machine.originatingWorkflowTaskCompletedEventId
     | throw (.nondeterminism (.illegalEvent machine.state event.event_id
         .startFailed))
-  unless completionEventId == expectedCompletionEventId do
-    throw (.malformedReference (.mismatch event.event_id
-      .workflowTaskCompletedEventId expectedCompletionEventId.toInt64
-      completionEventId.toInt64))
+  -- Asynchronous failures identify the initiation only.
+  if attributes.workflow_task_completed_event_id != 0 then
+    requireReference event .workflowTaskCompletedEventId
+      expectedCompletionEventId attributes.workflow_task_completed_event_id
   requireWorkflowId machine event attributes.workflow_id
   requireInitiatingIdentity machine event attributes.«namespace»
     attributes.control

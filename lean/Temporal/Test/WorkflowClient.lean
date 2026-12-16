@@ -1,4 +1,6 @@
-import Temporal.Client.WorkflowClient
+module
+
+import all Temporal.Client.WorkflowClient
 
 namespace Temporal.Test.WorkflowClient
 
@@ -80,6 +82,11 @@ private structure UpdateWithStartHarness where
   result : IO.Ref
     (Except Grpc.CallError UpdateWithStartResponse)
 
+private def systemInfoBytes (supported : Bool) : Except Grpc.CallError ByteArray :=
+  _root_.temporal.api.workflowservice.v1.GetSystemInfoResponse.encode {
+    capabilities := some { sdk_metadata := supported }
+  } |>.mapError fun _ => .responseDecoding
+
 private def Harness.client (h : Harness) : Client :=
   Client.ofTrustedInvoker {
     invoke := fun method encode decode deadline cancellation request => do
@@ -114,6 +121,15 @@ private def Harness.client (h : Harness) : Client :=
                 (_root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode
                   (← h.startResponse.get))
                 |>.mapError fun _ => .responseDecoding
+        else if method == Temporal.Proto.getSystemInfoMethod then
+          pure (systemInfoBytes true)
+        else if method == Temporal.Proto.respondWorkflowTaskFailedMethod then
+          let .ok failed :=
+              _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode
+                encodedRequest | return .error .requestEncoding
+          unless failed.task_token == "eager-token".toUTF8 && cancellation.isNone do
+            return .error .requestEncoding
+          pure (.ok ByteArray.empty)
         else if method == Temporal.Proto.describeNamespaceMethod then
           match
               _root_.temporal.api.workflowservice.v1.DescribeNamespaceRequest.decode
@@ -1199,6 +1215,39 @@ private def testStartOwnershipEvidence : IO Unit := do
   | .error .invalidHistoryResponse => pure ()
   | _ => fail "a non-initial history event was accepted as Start evidence"
 
+private def testCancellableStartDuringConnect : IO Unit := do
+  let .ok endpoint := Grpc.Endpoint.parse "http://127.0.0.1:7233"
+    | fail "invalid test endpoint"
+  let entered : IO.Promise Unit ← IO.Promise.new
+  let release : IO.Promise Unit ← IO.Promise.new
+  let dependencies := Grpc.ManagedChannel.Dependencies.production
+  let channel ← Grpc.ManagedChannel.createWith { dependencies with
+      connector := { dependencies.connector with
+        connect := fun _ _ => do
+          entered.resolve ()
+          discard <| IO.wait release.result?
+          pure .failed }
+    } { endpoint }
+  try
+    let .ok storage := Temporal.ExternalStorage.Config.create #[]
+      | fail "could not configure payload storage"
+    let .ok client := (Client.ofManagedChannel channel).withExternalStorage storage {}
+      | fail "could not decorate the lazy client"
+    let cancellation ← Grpc.Cancellation.create
+    let caller ← IO.asTask (WorkflowClient.startWithCancellation client cancellation startRequest)
+      .dedicated
+    discard <| IO.wait entered.result?
+    cancellation.cancel
+    -- Keep the connector blocked until the caller returns. A setup deadline
+    -- would report localDeadlineExceeded instead of ownerCancelled.
+    match ← IO.wait caller with
+    | .ok (.error (.transport .ownerCancelled)) => pure ()
+    | .ok (.error error) => fail s!"lazy Start lost cancellation: {repr error}"
+    | _ => fail "lazy Start did not return caller cancellation"
+  finally
+    release.resolve ()
+    let .ok () ← channel.close | fail "could not join the blocked connector"
+
 private def testCancellableStartCapability : IO Unit := do
   let h ← harness
   let client := Harness.client h
@@ -1873,9 +1922,110 @@ private def testEagerStartResponseCustody : IO Unit := do
       expect outcome.link.isSome "eager Start response dropped its canonical link"
   | .error error => fail s!"eager Start response failed: {repr error}"
   match ← WorkflowClient.start (Harness.client h) startRequest with
-  | .error .invalidStartResponse => pure ()
+  | .error (.eagerTaskHandoff "eager Start returned an invalid Start response") => pure ()
   | .error error => fail s!"unexpected non-eager Start error: {repr error}"
   | .ok _ => fail "non-eager Start accepted an unexpected eager task lease"
+  h.startResponse.modify fun response => { response with first_execution_run_id := "other" }
+  match ← WorkflowClient.start (Harness.client h) eagerRequest with
+  | .error (.eagerTaskHandoff "eager Start returned an invalid Start response") => pure ()
+  | _ => fail "malformed eager Start envelope lost its handoff failure"
+  let failures := (← h.captured.get).calls.filter fun call =>
+    call.path == Temporal.Proto.respondWorkflowTaskFailedMethod.path
+  expect (failures.size == 2) "rejected Start envelopes lost eager task custody"
+  -- A readable response without external storage must enforce the same
+  -- lease checks before handing the task to its caller.
+  for task in #[{ eagerTask with task_token := ByteArray.empty },
+      { eagerTask with workflow_execution := none },
+      { eagerTask with workflow_execution := some {
+        workflow_id := "workflow-7", run_id := "other-run" } }] do
+    h.startResponse.modify fun response => { response with
+      first_execution_run_id := "run-7", eager_workflow_task := some task }
+    let .error (.eagerTaskHandoff _) ← WorkflowClient.start (Harness.client h) eagerRequest
+      | fail "a malformed readable task escaped eager containment"
+  let failures := (← h.captured.get).calls.filter fun call =>
+    call.path == Temporal.Proto.respondWorkflowTaskFailedMethod.path
+  expect (failures.size == 4) "readable malformed tasks did not settle their two usable tokens"
+
+private def testEagerContainmentGeneration (supported : Bool) : IO Unit := do
+  let current ← IO.mkRef "A"
+  let calls ← IO.mkRef (#[] : Array String)
+  let .ok storage := Temporal.ExternalStorage.Config.create #[{
+      name := "acme:replace"
+      type := "MemoryDriver"
+      store := fun _ _ => fail "unexpected store"
+      retrieve := fun _ => do
+        calls.modify (·.push "retrieve")
+        current.set "B"
+        pure (.error "payload unavailable")
+    }] | fail "could not configure the retrieval failure"
+  let .ok reference := Temporal.ExternalStorage.encodeReference {
+      driver_name := "acme:replace"
+      claim_data := ({} : Std.HashMap String String).insert "key" "input"
+    } 64 | fail "could not encode the eager input reference"
+  let token := "from-A".toUTF8
+  let .ok response := _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode {
+      run_id := "run-7"
+      started := true
+      eager_workflow_task := some {
+        task_token := token
+        workflow_execution := some { workflow_id := startRequest.workflow_id, run_id := "run-7" }
+        history := some { events := #[{
+          event_id := 1
+          event_type := Temporal.Proto.eventWorkflowExecutionStarted
+          attributes := some (.workflow_execution_started_event_attributes {
+            input := some { payloads := #[reference] }
+          })
+        }] }
+      }
+    } | fail "could not encode the eager Start response"
+  -- The reconnecting invoker follows the current generation on every call.
+  -- A leased invoker keeps the generation selected at entry.
+  let invoker (generation : IO String) : TrustedUnaryInvoker := {
+    invoke := fun method encode decode _ cancellation request => do
+      let name ← generation
+      calls.modify (·.push s!"{name}.{method.method}")
+      if method == Temporal.Proto.startWorkflowExecutionMethod then
+        if let some signal := cancellation then signal.cancel
+        return (decode response).mapError fun _ => .responseDecoding
+      if cancellation.isSome then return .error .ownerCancelled
+      if method == Temporal.Proto.getSystemInfoMethod then
+        let .ok bytes := systemInfoBytes (supported || name == "B")
+          | return .error .responseDecoding
+        return (decode bytes).mapError fun _ => .responseDecoding
+      unless method == Temporal.Proto.respondWorkflowTaskFailedMethod do
+        return .error .actionFailed
+      let .ok bytes := encode request | return .error .requestEncoding
+      let .ok failed :=
+          _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode bytes
+        | return .error .requestEncoding
+      unless failed.task_token == token do return .error .requestEncoding
+      return (decode ByteArray.empty).mapError fun _ => .responseDecoding
+  }
+  let raw := Client.mk (invoker current.get) (fun cancellation => {
+    withGeneration := fun action => do
+      expectEq cancellation.isSome supported "Start changed the setup cancellation policy"
+      let name ← current.get
+      calls.modify (·.push s!"lease {name}")
+      let result ← action (invoker (pure name))
+      calls.modify (·.push s!"release {name}")
+      pure (.ok result)
+  }) none
+  let .ok client := raw.withExternalStorage storage {} | fail "could not wrap the Start client"
+  let request := { startRequest with request_eager_execution := true }
+  let result ← if supported then
+      WorkflowClient.startWithCancellation client (← Grpc.Cancellation.create) request
+    else WorkflowClient.start client request
+  let expected := #["lease A", "A.StartWorkflowExecution", "retrieve", "A.GetSystemInfo"]
+  if supported then
+    let .ok outcome := result | fail "the issuing generation did not contain the token"
+    expect (outcome.eagerTaskContained && outcome.eagerWorkflowTask.isNone)
+      "wire containment did not consume the eager token"
+    expectEq (← calls.get) (expected ++ #["A.RespondWorkflowTaskFailed", "release A"])
+      "wire containment escaped the Start lease"
+  else
+    let .error (.eagerTaskHandoff _) := result | fail "unsupported generation confirmed Start"
+    expectEq (← calls.get) (expected.push "release A")
+      "an unsupported generation or its replacement received the eager token"
 
 private def testMethodsDeadlinesCancellationAndRequests : IO Unit := do
   let h ← harness
@@ -3781,6 +3931,8 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
             started := true
             eager_workflow_task := some {
               task_token := ByteArray.mk #[1]
+              workflow_execution := some {
+                workflow_id := "workflow-client-storage", run_id := "run-client-storage" }
               query := some {
                 query_type := "status"
                 query_args := some { payloads := #[storedInput] }
@@ -3871,8 +4023,21 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
     } 64 with
     | .ok reference => pure reference
     | .error error => fail s!"Client driverless reference failed: {repr error}"
+  let contained ← IO.mkRef (#[] : Array ByteArray)
   let driverlessRaw := Client.ofTrustedInvoker {
-    invoke := fun method encode decode _ _ request => do
+    invoke := fun method encode decode _ cancellation request => do
+      if method == Temporal.Proto.getSystemInfoMethod then
+        let .ok bytes := systemInfoBytes true | return .error .responseDecoding
+        return (decode bytes).mapError fun _ => .responseDecoding
+      if method == Temporal.Proto.respondQueryTaskCompletedMethod then
+        let .ok bytes := encode request | return .error .requestEncoding
+        let .ok failed :=
+            _root_.temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.decode bytes
+          | return .error .requestEncoding
+        unless failed.completed_type == .QUERY_RESULT_TYPE_FAILED && cancellation.isNone do
+          return .error .requestEncoding
+        contained.modify (·.push failed.task_token)
+        return (decode ByteArray.empty).mapError fun _ => .responseDecoding
       if method != Temporal.Proto.startWorkflowExecutionMethod then
         return .error .actionFailed
       match encode request with
@@ -3924,12 +4089,14 @@ private def testExternalStorageUnaryBoundary : IO Unit := do
         request_id := "request-driverless"
         request_eager_execution := true
       } with
-    | .error (.transport .responseDecoding) => pure ()
+    | .error (.eagerTaskHandoff _) => pure ()
     | .error error => fail s!"driverless Client error changed: {repr error}"
     | .ok _ => fail "Client accepted an external reference without a driver"
   match driverless with
   | .ok client => exerciseDriverless client
   | .error error => fail s!"driverless Client wrapper failed: {repr error}"
+  expect ((← contained.get) == #[ByteArray.mk #[2]])
+    "driverless Start did not settle the exact eager query token once"
 
 private def testExternalStoragePreCancellation : IO Unit := do
   let storeCalls ← IO.mkRef (0 : Nat)
@@ -3987,6 +4154,10 @@ private def deterministicRetryEffects
 }
 
 private def testSelectiveRpcRetry : IO Unit := do
+  for method in [Temporal.Proto.createScheduleMethod, Temporal.Proto.updateScheduleMethod,
+      Temporal.Proto.patchScheduleMethod, Temporal.Proto.deleteScheduleMethod] do
+    expectEq (rpcRetryDisposition method) .ambiguous
+      "a Schedule mutation could target a replacement Schedule"
   expectEq (rpcRetryDisposition Temporal.Proto.describeNamespaceMethod)
     .safeRead "DescribeNamespace was not classified as a safe read"
   expectEq (rpcRetryDisposition Temporal.Proto.requestCancelWorkflowExecutionMethod)
@@ -4013,6 +4184,25 @@ private def testSelectiveRpcRetry : IO Unit := do
     "descending RPC retry backoff bounds were accepted"
   let some policy := RpcRetryPolicy.create? 2 1500 1500
     | fail "valid RPC retry policy was rejected"
+  let triggers ← IO.mkRef (#[] : Array String)
+  let current ← IO.mkRef "original"
+  let schedules := Client.ofTrustedInvoker {
+    invoke := fun _ _ _ _ _ _ => do
+      let target ← current.get
+      triggers.modify (·.push target)
+      current.set "replacement"
+      pure (.error (.rpc (Grpc.Status.error .unavailable "lost acknowledgement")))
+  }
+  let retried := schedules.withRpcRetryPolicyUsing policy .default
+    (deterministicRetryEffects (← IO.mkRef 0) (← IO.mkRef #[]))
+  match ← WorkflowClient.patchSchedule retried (← Grpc.Cancellation.create) {
+      «namespace» := "default", schedule_id := "daily", identity := "tester",
+      request_id := "trigger-1", patch := some { trigger_immediately := some {} }
+    } with
+  | .error (.transport (.rpc status _)) =>
+      expect (status.code == .unavailable) "lost trigger acknowledgement changed status"
+  | _ => fail "ambiguous Schedule trigger did not surface the transport failure"
+  expectEq (← triggers.get) #["original"] "retry triggered the replacement Schedule"
   let clock ← IO.mkRef 1000
   let sleeps ← IO.mkRef (#[] : Array Nat)
   let calls ← IO.mkRef (0 : Nat)
@@ -4403,8 +4593,11 @@ def run : IO Unit := do
   testDescribeNamespaceWireNumbers
   testQueryWireNumbers
   testEagerStartResponseCustody
+  testEagerContainmentGeneration true
+  testEagerContainmentGeneration false
   testStartOwnershipEvidence
   testCancellableStartCapability
+  testCancellableStartDuringConnect
   testFullHistoryPageNormalization
   testReverseHistoryPageTransport
   testCancellableStartFailureParity
@@ -4446,5 +4639,5 @@ def run : IO Unit := do
 
 end Temporal.Test.WorkflowClient
 
-def main : IO Unit :=
+public def main : IO Unit :=
   Temporal.Test.WorkflowClient.run

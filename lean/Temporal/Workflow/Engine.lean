@@ -1045,7 +1045,8 @@ private def applyChunk
       let cursor := {
         cursor with localActivityContinuation := some continuedActivation
       }
-      if jobs.isEmpty && sideEffects.isEmpty && patches.isEmpty then
+      let noMarkers := sideEffects.isEmpty && patches.isEmpty && mutableSideEffects.isEmpty
+      if jobs.isEmpty && noMarkers then
         driveChunk frontend {
           cursor
           current
@@ -1060,8 +1061,7 @@ private def applyChunk
           forceCreateNewWorkflowTask := false
           workflowTime := continuedActivation.metadata.timestamp
         }
-      else if jobs.all isLocalActivityResumeJob && sideEffects.isEmpty &&
-          patches.isEmpty then
+      else if jobs.all isLocalActivityResumeJob && noMarkers then
         let some resume := frontend.resumeLocal
           | throw (.missingLocalActivityResumer (startedEventId chunk))
         let turn ← match resume cursor.state drained.store

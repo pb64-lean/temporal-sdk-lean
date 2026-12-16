@@ -137,52 +137,28 @@ private def replayThrough : Mode → Int64
   | .closed => 9_223_372_036_854_775_807
   | .currentTask previousStartedEventId => previousStartedEventId
 
-private structure PhysicalStartedFrontier where
-  previous : Int64 := 0
-  current : Int64 := 0
-
-private def physicalStartedFrontier
-    (events : Array Event) : PhysicalStartedFrontier :=
-  events.foldl (fun frontier event =>
-    if event.event_type == Temporal.Proto.eventWorkflowTaskStarted then
-      { previous := frontier.current, current := event.event_id }
-    else
-      frontier) {}
-
-/--
-Logical chunking deliberately hides failed and timed-out physical attempts.
-The poll frontier is nevertheless a physical Started Event ID, so validate it
-against the two latest physical starts before relying on the logical
-boundaries.
--/
-private def validatePhysicalOpenFrontier
-    (events : Array Event) (previousStartedEventId currentStartedEventId : Int64) :
-    Except Error Unit := do
-  let frontier := physicalStartedFrontier events
-  unless frontier.previous == previousStartedEventId &&
-      frontier.current == currentStartedEventId do
-    throw (.invalidOpenFrontier previousStartedEventId currentStartedEventId)
-
+/-- Only committed activations advance the previous-start frontier. -/
 private def validateCurrentBoundaries
-    (previousStartedEventId : Int64) : List Chunk → Except Error Int64
+    (previousStartedEventId lastCompletedStart : Int64) : List Chunk → Except Error Unit
   | [] => throw (.historyStillOpen 0)
   | [current] =>
       match current.ending with
       | .workflowExecution eventId => throw (.historyAlreadyClosed eventId)
       | .workflowTask startedEventId => do
-          unless startedEventId > previousStartedEventId &&
+          unless lastCompletedStart == previousStartedEventId &&
+              startedEventId > previousStartedEventId &&
               !current.replayActivation do
             throw (Error.invalidOpenFrontier
               previousStartedEventId startedEventId)
-          pure startedEventId
+          pure ()
   | replay :: rest => do
       match replay.ending with
       | .workflowExecution eventId => throw (.historyAlreadyClosed eventId)
-      | .workflowTask startedEventId =>
+      | .workflowTask startedEventId => do
           unless startedEventId <= previousStartedEventId &&
               replay.replayActivation do
             throw (.invalidOpenFrontier previousStartedEventId startedEventId)
-      validateCurrentBoundaries previousStartedEventId rest
+          validateCurrentBoundaries previousStartedEventId startedEventId rest
 
 /-- Run the scripted matcher against one decoded History without an RPC. -/
 def run
@@ -200,10 +176,7 @@ def run
     | .ok chunks => pure chunks
     | .error error => throw (.taskChunk error)
   if let .currentTask previousStartedEventId := mode then
-    let currentStartedEventId ←
-      validateCurrentBoundaries previousStartedEventId chunks.toList
-    validatePhysicalOpenFrontier events previousStartedEventId
-      currentStartedEventId
+    validateCurrentBoundaries previousStartedEventId 0 chunks.toList
   let cursor ← chunks.foldlM (applyChunk frontend) {
     state := frontend.initial
   }

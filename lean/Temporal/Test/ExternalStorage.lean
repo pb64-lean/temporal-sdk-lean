@@ -86,7 +86,7 @@ def run : IO Unit := do
       { data := ByteArray.mk #[4, 5] }
     ]
     «Unknown.Fields» := (Std.HashMap.emptyWithCapacity 1).insert 99
-      #[Protobuf.Encoding.ProtoVal.LEN "future-field".toUTF8]
+      #[Protobuf.Encoding.ProtoVal.LEN (ByteSlice.ofByteArray "future-field".toUTF8)]
   }
   let references ← match ← Temporal.ExternalStorage.store config {
       target := some (.workflow {

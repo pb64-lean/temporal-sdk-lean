@@ -600,6 +600,83 @@ private def loopbackService : Grpc.Registry :=
         | throw (Grpc.Status.internal "could not encode count")
       return { data, status := Grpc.Status.ok })
 
+open _root_.temporal.api.workflowservice.v1 in
+private def testStartContainmentRetirement (failProbe direct : Bool) : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let token := "generation-A".toUTF8
+  let registry := loopbackService
+    |>.registerUnary Temporal.Proto.startWorkflowExecutionMethod (fun _ => do
+      let first ← calls.modifyGet fun log => (log.isEmpty, log.push "start")
+      -- A malformed fresh response transfers a token. A retry on B would
+      -- deduplicate the request without repeating that token.
+      let .ok data := StartWorkflowExecutionResponse.encode {
+          run_id := "run-1"
+          started := first
+          first_execution_run_id := if first then "other-run" else "run-1"
+          eager_workflow_task := if first then some { task_token := token } else none
+        } | throw (Grpc.Status.internal "could not encode Start")
+      return { data, status := Grpc.Status.ok })
+    |>.registerUnary Temporal.Proto.getSystemInfoMethod (fun _ => do
+      calls.modify (·.push "probe")
+      if failProbe then throw (Grpc.Status.error .unavailable "probe unavailable")
+      let .ok data := GetSystemInfoResponse.encode { capabilities := some { sdk_metadata := true } }
+        | throw (Grpc.Status.internal "could not encode capabilities")
+      return { data, status := Grpc.Status.ok })
+    |>.registerUnary Temporal.Proto.respondWorkflowTaskFailedMethod (fun request => do
+      let .ok failed := RespondWorkflowTaskFailedRequest.decode request.data
+        | throw (Grpc.Status.invalidArgument "invalid settlement")
+      if failed.task_token == token then calls.modify (·.push "settle")
+      throw (Grpc.Status.error .unavailable "settlement unavailable"))
+  let server ← Grpc.Server.serve registry { address := Grpc.Server.loopback 0 }
+  try
+    let port := match server.localAddress with
+      | .v4 addr => addr.port
+      | .v6 addr => addr.port
+    let some deadline := Grpc.RpcDeadline.ofSeconds? 15 | fail "invalid test deadline"
+    let access := { validAccess with address := s!"http://127.0.0.1:{port}", deadline }
+    let generations ← IO.mkRef 0
+    let owner ← match ← Connection.createWithHooks (pure (.ok access)) {
+        createChannel := Grpc.ManagedChannel.createWith {
+          Grpc.ManagedChannel.Dependencies.production with
+          beforeInitializationOpen := generations.modify (· + 1)
+        }
+      } { next := pure "request-1" } { sleepMs := fun _ => calls.modify (·.push "retry") } with
+      | .ok owner => pure owner
+      | .error error => fail s!"could not connect to the Start service: {repr error}"
+    try
+      let detail ← if direct then do
+          let .error (.eagerTaskHandoff detail) ← owner.service.startWithCancellation
+              (← Grpc.Cancellation.create) {
+                «namespace» := access.temporalNamespace
+                workflow_id := "workflow-1"
+                request_eager_execution := true
+              } | fail "generation teardown masked the wire handoff failure"
+          pure detail
+        else do
+          let codec : Temporal.Payloads.Codec Unit := {
+            encode := fun _ => {}
+            decode := fun _ => .ok ()
+          }
+          let .error (.exactStart (.eagerTaskHandoff detail)) ← owner.client.startWorkflowEager
+              { name := "Charge", inputCodec := codec, resultCodec := codec }
+              () { workflowId := "workflow-1" } {
+                temporalNamespace := access.temporalNamespace
+                taskQueue := access.defaultTaskQueue
+                accept := fun _ => fail "malformed Start reached the Worker"
+                contain := fun _ _ => fail "malformed Start escaped wire containment"
+              } | fail "ExactStart lost the handoff failure during generation teardown"
+          pure detail
+      expect (detail.contains (if failProbe then "SDK metadata" else "settlement failed"))
+        "Start lost the original containment diagnostic"
+      expectEq (← calls.get) (if failProbe then #["start", "probe"] else #["start", "probe", "settle"])
+        "unresolved custody triggered another Start"
+      expectEq (← generations.get) 1 "Start selected a replacement generation"
+    finally
+      closeOwner owner
+  finally
+    Grpc.Server.shutdown server
+    Grpc.Server.wait server
+
 private def callLoopback (port : UInt16) : IO Unit := do
   -- Inject only the test trust source. Keep the production resolver, connector,
   -- hostname and ALPN checks, namespace probe, and WorkflowService channel.
@@ -684,6 +761,9 @@ def main : IO Unit := do
   testNeedsDriverCleanupRetainsOwner
   testStillClosingCleanupRetainsOwner
   testTerminalCleanupRetainsOwner
+  for failProbe in [true, false] do
+    testStartContainmentRetirement failProbe false
+    testStartContainmentRetirement failProbe true
   testLoopbackTls
   liveSmoke
   IO.println "Temporal standalone Client connection tests passed"

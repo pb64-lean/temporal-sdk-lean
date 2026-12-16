@@ -698,10 +698,6 @@ private def UpdateWithStartOptions.workflowOptions
   timeSkippingConfig := options.timeSkippingConfig
 }
 
-private def retainedStartMapPayload
-    (payload : _root_.temporal.api.common.v1.Payload) : Bool :=
-  !payload.data.isEmpty && payload.data != "[]".toUTF8
-
 namespace WorkflowOptions
 
 private def maximumDurationSeconds : Int64 :=
@@ -795,7 +791,7 @@ private def validateSearchAttributes
     (attributes : Option SearchAttributes) : Except Error Unit := do
   let some attributes := attributes | return
   for (key, payload) in attributes.indexed_fields.toList do
-    if retainedStartMapPayload payload then
+    if Temporal.ExactStart.retainedMapPayload payload then
       let some attributeType := payload.metadata.get? "type"
         | throw (.invalidWorkflowOptions (.invalidSearchAttributeType key))
       unless canonicalSearchAttributeType attributeType do
@@ -1113,17 +1109,30 @@ abbrev EagerWorkflowTask :=
   _root_.temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse
 
 /--
-Two-stage custody transfer for a Workflow Task returned by eager Start.
-`accept` owns the token on success. On rejection or exception the Client calls
-`contain`; `contain` must terminally settle or enqueue the exact token before
-returning success. This makes every callback outcome explicit ownership rather
-than a best-effort notification.
+Custody transfer for a Workflow Task returned by eager Start. Success requires
+ownership or terminal settlement of the exact token. A mismatched execution
+goes directly to `contain` without entering the Worker.
 -/
 structure EagerWorkflowTaskHandoff where
   temporalNamespace : String
   taskQueue : String
   accept : EagerWorkflowTask → IO (Except String Unit)
   contain : EagerWorkflowTask → String → IO (Except String Unit)
+  /-- A generation-bound Worker must finish fallback inside `accept`. Once
+  that scope closes, even an exception cannot authorize another attempt. -/
+  acceptHandlesContainment : Bool := false
+
+def EagerWorkflowTaskHandoff.acceptOrContain
+    (handoff : EagerWorkflowTaskHandoff) (task : EagerWorkflowTask) :
+    IO (Except String Unit) := do
+  let accepted ← try handoff.accept task catch exception =>
+    pure (.error s!"eager Workflow Task acceptance threw: {exception}")
+  let .error detail := accepted | return .ok ()
+  if handoff.acceptHandlesContainment then return .error detail
+  let contained ← try handoff.contain task detail catch exception =>
+    pure (.error s!"eager Workflow Task containment threw: {exception}")
+  pure <| contained.mapError fun error =>
+    s!"eager Workflow Task handoff failed and containment was rejected: {error}"
 
 structure EagerStartConfirmation (Result : Type) where
   handle : Temporal.WorkflowHandle.Handle Result
@@ -1360,12 +1369,12 @@ def patch
 def pause
     (handle : ScheduleHandle) (cancellation : Grpc.Cancellation)
     (note : String) : IO (Except Error Unit) :=
-  handle.patch cancellation { pause := note }
+  handle.patch cancellation { pause := if note.isEmpty then "Paused via SDK" else note }
 
 def unpause
     (handle : ScheduleHandle) (cancellation : Grpc.Cancellation)
     (note : String) : IO (Except Error Unit) :=
-  handle.patch cancellation { unpause := note }
+  handle.patch cancellation { unpause := if note.isEmpty then "Unpaused via SDK" else note }
 
 def trigger
     (handle : ScheduleHandle) (cancellation : Grpc.Cancellation)
@@ -1760,7 +1769,7 @@ private def filteredPayloadMap
     (fields : Std.HashMap String _root_.temporal.api.common.v1.Payload) :
     Std.HashMap String _root_.temporal.api.common.v1.Payload :=
   fields.toList.foldl (fun retained (key, payload) =>
-    if retainedStartMapPayload payload then retained.insert key payload
+    if Temporal.ExactStart.retainedMapPayload payload then retained.insert key payload
     else retained) {}
 
 private def requestMemo (memo : Option Memo) : Option Memo := do
@@ -3141,14 +3150,12 @@ private def consumeEagerStartOutcome
     IO (Except ClientError Temporal.WorkflowClient.StartOutcome) := do
   let some task := outcome.eagerWorkflowTask
     | let (transferred, priorLink) ← observed.get
-      observed.set (transferred, outcome.link.or priorLink)
+      observed.set (transferred || outcome.eagerTaskContained, priorLink.or outcome.link)
       return .ok outcome
   if task.task_token.isEmpty then
     return .error (.eagerTaskHandoff
       "eager Start returned a Workflow Task without a task token")
-  if !(task.workflow_execution.any fun execution =>
-        execution.workflow_id == outcome.workflowId &&
-          execution.run_id == outcome.runId) then
+  if !outcome.matchesTask task then
     let detail := "eager Start returned a Workflow Task for another execution"
     let contained ← try handoff.contain task detail catch exception =>
       pure (.error s!"eager Workflow Task containment threw: {exception}")
@@ -3158,28 +3165,12 @@ private def consumeEagerStartOutcome
     | .error containment =>
         return .error (.eagerTaskHandoff
           s!"{detail}; containment was rejected: {containment}")
-  let accepted : Except String Unit ← try
-    handoff.accept task
-  catch exception =>
-    pure (.error s!"eager Workflow Task acceptance threw: {exception}")
-  match accepted with
+  match ← handoff.acceptOrContain task with
+  | .error detail => pure (.error (.eagerTaskHandoff detail))
   | .ok () =>
       let (_, priorLink) ← observed.get
-      observed.set (true, outcome.link.or priorLink)
+      observed.set (true, priorLink.or outcome.link)
       pure (.ok { outcome with eagerWorkflowTask := none })
-  | .error detail =>
-      let contained : Except String Unit ← try
-        handoff.contain task detail
-      catch exception =>
-        pure (.error s!"eager Workflow Task containment threw: {exception}")
-      match contained with
-      | .ok () =>
-          let (_, priorLink) ← observed.get
-          observed.set (true, outcome.link.or priorLink)
-          pure (.ok { outcome with eagerWorkflowTask := none })
-      | .error containment =>
-          pure (.error (.eagerTaskHandoff
-            s!"eager Workflow Task handoff failed and containment was rejected: {containment}"))
 
 private def eagerServiceDecorator
     (handoff : EagerWorkflowTaskHandoff)
@@ -3340,8 +3331,8 @@ def signalWithStartWorkflow
 
 /--
 Atomically start a Workflow (or apply the selected running-ID policy) and
-admit one typed Workflow Update through exactly one `ExecuteMultiOperation`
-RPC. The Start request ID is generated once; both caller-owned Update IDs and
+submit one typed Workflow Update through exactly one `ExecuteMultiOperation`
+RPC. The Start request ID is generated once. Both caller-owned Update IDs and
 the complete canonical request remain unchanged for the logical operation.
 
 A confirmed result contains two capabilities pinned to the same exact run. A

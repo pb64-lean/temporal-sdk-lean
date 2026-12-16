@@ -39,7 +39,7 @@ def run : IO Unit := do
     input := some {
       payloads := #[payload "arg-1", payload "arg-2"]
       «Unknown.Fields» := (Std.HashMap.emptyWithCapacity 1).insert 99
-        #[Protobuf.Encoding.ProtoVal.LEN "future-field".toUTF8]
+        #[Protobuf.Encoding.ProtoVal.LEN (ByteSlice.ofByteArray "future-field".toUTF8)]
     }
     memo := some { fields := (({} : Std.HashMap String Temporal.Payloads.Payload)
       |>.insert "memo" (payload "memo")) }

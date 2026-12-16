@@ -173,11 +173,15 @@ private def testIncrementalFailedAttempt : IO Unit := do
       event 7 Temporal.Proto.eventWorkflowTaskFailed,
       event 8 Temporal.Proto.eventWorkflowTaskScheduled,
       event 9 Temporal.Proto.eventWorkflowTaskStarted
-    ] 6 9) continuation with
+    ] 3 9) continuation with
     | .ok timeline => pure timeline
     | .error error => fail s!"incremental failed attempt was rejected: {repr error}"
-  expect (timeline.previousStartedEventId == 6)
-    "failed attempt was not represented by the physical replay frontier"
+  expect (timeline.previousStartedEventId == 3)
+    "failed attempt advanced the successful replay frontier"
+  expectError (normalizeIncremental (task (timeline.frames.flatMap (·.events))
+      6 9) continuation)
+    (fun | .previousStartedEventMismatch 6 3 => true | _ => false)
+    "failure was accepted as a successful previous start"
   expect (timeline.frames.size == 2 && timeline.frames[0]!.replay &&
       !timeline.frames[1]!.replay)
     "failed attempt physical replay ownership changed"

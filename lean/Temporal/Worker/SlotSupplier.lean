@@ -80,8 +80,10 @@ namespace Lease
 private def create (callbacks : Callbacks) (permit : Permit) : IO Lease := do
   pure (.mk permit callbacks (← Std.Mutex.new {}))
 
-/-- Publish task metadata at most once and never after release. -/
-def markUsed (lease : Lease) (info : SlotInfo) : IO Bool := do
+/-- Publish task metadata at most once and never after release. A caller
+that rejects a failed callback still owns the permit and must release it. -/
+def markUsed (lease : Lease) (info : SlotInfo)
+    (rejectOnCallbackError : Bool := false) : IO Bool := do
   let publish ← lease.state.atomically do
     let state ← get
     if state.released || state.used.isSome then
@@ -90,7 +92,8 @@ def markUsed (lease : Lease) (info : SlotInfo) : IO Bool := do
       set { state with used := some info }
       pure true
   if publish then
-    try lease.callbacks.markUsed lease.permit info catch _ => pure ()
+    try lease.callbacks.markUsed lease.permit info
+    catch _ => return !rejectOnCallbackError
   pure publish
 
 /-- Release this permit exactly once, retaining the published task metadata. -/
@@ -140,30 +143,40 @@ private def natToken (value : Nat) : ByteArray :=
   toString value |>.toUTF8
 
 private def tryFixed
-    (capacity : Nat) (state : Std.Mutex FixedState) : IO (Option Permit) :=
+    (capacity : Nat) (state : Std.Mutex FixedState) :
+    IO (Except Grpc.Cancellation Permit) :=
   state.atomically do
     let current ← get
+    -- Subscribe to exactly the generation in which capacity was exhausted.
     if current.issued >= capacity then
-      pure none
+      pure (.error current.wake)
     else
       set { current with
         nextId := current.nextId + 1
         issued := current.issued + 1
       }
-      pure (some { token := natToken current.nextId })
+      pure (.ok { token := natToken current.nextId })
 
 private partial def reserveFixed
     (capacity : Nat) (state : Std.Mutex FixedState)
     (cancellation : Grpc.Cancellation) : IO (Option Permit) := do
   if ← cancellation.isCancelled then return none
-  let attempt ← tryFixed capacity state
-  if attempt.isSome then return attempt
-  let wake ← state.atomically do pure (← get).wake
+  let wake ← match ← tryFixed capacity state with
+    | .ok permit => return some permit
+    | .error wake => pure wake
   let selected ← (Std.Async.Selectable.one #[
     Std.Async.Selectable.case cancellation.selector fun _ => pure false,
     Std.Async.Selectable.case wake.selector fun _ => pure true
   ]).block
   if selected then reserveFixed capacity state cancellation else pure none
+
+private def releaseFixed (state : Std.Mutex FixedState) : IO Unit := do
+  let oldWake ← state.atomically do
+    let current ← get
+    let fresh ← Grpc.Cancellation.create
+    set { current with issued := current.issued - 1, wake := fresh }
+    pure current.wake
+  oldWake.cancel
 
 /-- A bounded fixed-size supplier. -/
 def fixed (capacity : Nat) : IO (Option Supplier) := do
@@ -172,14 +185,8 @@ def fixed (capacity : Nat) : IO (Option Supplier) := do
   let state ← Std.Mutex.new ({ wake } : FixedState)
   let callbacks : Callbacks := {
     reserve := fun _ cancellation => reserveFixed capacity state cancellation
-    tryReserve := fun _ => tryFixed capacity state
-    release := fun _ _ => do
-      let oldWake ← state.atomically do
-        let current ← get
-        let fresh ← Grpc.Cancellation.create
-        set { current with issued := current.issued - 1, wake := fresh }
-        pure current.wake
-      oldWake.cancel
+    tryReserve := fun _ => Except.toOption <$> tryFixed capacity state
+    release := fun _ _ => releaseFixed state
   }
   pure (some (Supplier.custom "Fixed" callbacks (some capacity)))
 

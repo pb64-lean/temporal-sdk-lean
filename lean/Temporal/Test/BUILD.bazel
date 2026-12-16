@@ -678,8 +678,8 @@ lean_test(
 lean_test(
     name = "client_connection_test",
     srcs = ["ClientConnection.lean"],
-    # The macOS sandbox blocks the in-process TLS listener on loopback.
-    tags = ["no-sandbox"],
+    # Permit the in-process TLS loopback listener in the macOS sandbox.
+    tags = ["requires-network"],
     deps = [
         "//lean/Temporal/Client:connection",
         "@rules_lean_grpc//:grpc_lean",

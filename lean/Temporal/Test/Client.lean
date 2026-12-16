@@ -169,6 +169,7 @@ private def configuredMemo : Memo := {
   fields := (Std.HashMap.emptyWithCapacity 2)
     |>.insert "note" (Temporal.Payloads.stringPayload "memo-value")
     |>.insert "empty" { data := ByteArray.empty }
+    |>.insert "null" (Temporal.Payloads.jsonPayload "null")
 }
 
 private def configuredSearchAttributePayload :=
@@ -2178,7 +2179,8 @@ private def testPreparedWorkflowReplay : IO Unit := do
 /-- Capture bytes below the production namespace scope and payload traversal. -/
 private def startWireClient
     (ids : GeneratorHarness)
-    (respond : Grpc.MethodName → ByteArray → IO (Except Grpc.CallError ByteArray)) :
+    (respond : Grpc.MethodName → ByteArray → IO (Except Grpc.CallError ByteArray))
+    (attempts : Nat := 1) :
     IO Client := do
   let wire := Temporal.WorkflowClient.Client.ofTrustedInvoker {
     invoke := fun method encode decode _ _ request => do
@@ -2188,7 +2190,7 @@ private def startWireClient
       | .ok bytes => pure <| decode bytes |>.mapError fun _ => .responseDecoding
   }
   match ← Client.createWithNamespaceProbe wire config ids.generator
-      (fun _ => pure (.ok "namespace-id")) (effects (← IO.mkRef 0) 1) with
+      (fun _ => pure (.ok "namespace-id")) (effects (← IO.mkRef 0) attempts) with
   | .ok client => pure client
   | .error error => fail s!"wire Client construction failed: {repr error}"
 
@@ -2225,7 +2227,7 @@ private def testPreparedWireBytes : IO Unit := do
       encode := fun input => {
         payloads := #[richPayload input.summary]
         «Unknown.Fields» := (Std.HashMap.emptyWithCapacity 1).insert 99
-          #[Protobuf.Encoding.ProtoVal.LEN "future-field".toUTF8]
+          #[Protobuf.Encoding.ProtoVal.LEN (ByteSlice.ofByteArray "future-field".toUTF8)]
       } }
     resultCodec
   }
@@ -2854,7 +2856,7 @@ private def testEagerWorkflowStartHandoff : IO Unit := do
       pure (.error "settlement failed")
   }
   match ← failedClient.replayWorkflowEager workflow retained failedHandoff with
-  | .error (.exactStart (.interceptor detail)) =>
+  | .error (.exactStart (.eagerTaskHandoff detail)) =>
       expect (detail ==
           "eager Workflow Task handoff failed and containment was rejected: settlement failed")
         "eager replay lost the containment diagnostic"
@@ -2862,6 +2864,108 @@ private def testEagerWorkflowStartHandoff : IO Unit := do
   expect ((← unsettled.get) == #[eagerTask.task_token] &&
       (← failedHarness.captured.get).starts.size == 1)
     "failed containment retried Start or lost the unsettled token"
+
+private inductive EagerRetrievalFailure where
+  | afterAmbiguity (sdkMetadata : Bool)
+  | missingToken
+  | mismatchedWorkflowId
+
+private def testContainedEagerStartEvidence (scenario : EagerRetrievalFailure)
+    (conflictingFirstRun : Bool := false) : IO Unit := do
+  let .ok reference := Temporal.ExternalStorage.encodeReference {
+      driver_name := "acme:missing"
+      claim_data := ({} : Std.HashMap String String).insert "key" "input"
+    } 64 | fail "could not encode the eager input reference"
+  let task : EagerWorkflowTask := {
+    task_token := "transfer".toUTF8
+    workflow_execution := some { workflow_id := "workflow-1", run_id := "run-eager" }
+    history := some { events := #[{
+      event_id := 1
+      event_type := Temporal.Proto.eventWorkflowExecutionStarted
+      attributes := some (.workflow_execution_started_event_attributes {
+        input := some { payloads := #[reference] }
+      })
+    }] }
+  }
+  let (task, freshAttempt, sdkMetadata) := match scenario with
+    | .afterAmbiguity supported => (task, 2, supported)
+    | .missingToken => ({ task with task_token := ByteArray.empty }, 1, true)
+    | .mismatchedWorkflowId =>
+        ({ task with workflow_execution := some {
+          workflow_id := "returned-workflow", run_id := "run-eager" } }, 1, true)
+  let starts ← IO.mkRef (#[] : Array ByteArray)
+  let settled ← IO.mkRef (#[] : Array (ByteArray × String))
+  let probes ← IO.mkRef 0
+  let ids ← generator ["eager-storage"]
+  let client ← startWireClient ids (attempts := 3) fun method bytes => do
+    if method == Temporal.Proto.describeNamespaceMethod then return namespaceBytes
+    if method == Temporal.Proto.getSystemInfoMethod then
+      probes.modify (· + 1)
+      return _root_.temporal.api.workflowservice.v1.GetSystemInfoResponse.encode {
+        capabilities := some { sdk_metadata := sdkMetadata }
+      } |>.mapError fun _ => .responseDecoding
+    if method == Temporal.Proto.respondWorkflowTaskFailedMethod then
+      let .ok failed :=
+          _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode bytes
+        | return .error .requestEncoding
+      let expectedCause := if conflictingFirstRun then
+          Temporal.Proto.workflowTaskFailedCauseWorkerUnhandledFailure
+        else .WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
+      unless failed.cause == expectedCause do
+        return .error .requestEncoding
+      settled.modify (·.push (failed.task_token, failed.resource_id))
+      return .ok ByteArray.empty
+    unless method == Temporal.Proto.startWorkflowExecutionMethod do
+      return .error .actionFailed
+    starts.modify (·.push bytes)
+    let attempt := (← starts.get).size
+    if attempt < freshAttempt then return .error .localDeadlineExceeded
+    -- Only the fresh response transfers a task and carries the backlink.
+    return _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode {
+      run_id := "run-eager"
+      started := attempt == freshAttempt
+      first_execution_run_id := if conflictingFirstRun && attempt == freshAttempt then
+          "conflicting-first-run" else ""
+      eager_workflow_task := if attempt == freshAttempt then some task else none
+      link := if attempt == freshAttempt then some configuredLink else none
+    } |>.mapError fun _ => .responseDecoding
+  let handoff : EagerWorkflowTaskHandoff := {
+    temporalNamespace := config.temporalNamespace
+    taskQueue := "payments-default"
+    accept := fun _ => fail "unrestored eager task reached the Worker"
+    contain := fun _ _ => fail "already settled eager task reached containment twice"
+  }
+  let result ← client.startWorkflowEager workflow
+      { name := "storage", count := 1 } { workflowId := "workflow-1" } handoff
+  unless scenario matches .afterAmbiguity _ do
+    expect ((← starts.get).size == 1) "a malformed eager task triggered a Start retry"
+    let .error (.exactStart (.eagerTaskHandoff _)) := result
+      | fail "a malformed eager task lost its handoff failure during retrieval"
+    if task.task_token.isEmpty then
+      expect ((← probes.get) == 0 && (← settled.get).isEmpty)
+        "a tokenless task triggered settlement"
+    else
+      expect ((← probes.get) == 1 && (← settled.get) == #[(task.task_token, "returned-workflow")])
+        "settlement did not use the returned task's exact token and Workflow ID"
+    return
+  expect ((← probes.get) == 1) "failed retrieval did not verify SDK metadata exactly once"
+  let #[first, second] ← starts.get | fail "a validated Start was replayed after containment"
+  expect (first == second && (← ids.calls.get) == 1) "eager retry changed the frozen Start"
+  unless sdkMetadata do
+    let .error (.exactStart (.eagerTaskHandoff _)) := result
+      | fail "unsupported eager settlement did not fail closed after an ambiguous Start"
+    expect (← settled.get).isEmpty "an unsupported generation received the eager token"
+    return
+  let .ok (.confirmed confirmation) := result
+    | fail "a confirmed and contained eager Start became ambiguous"
+  expect (confirmation.handle.identity.runId == "run-eager" && confirmation.taskTransferred)
+    "containment lost the exact execution or transfer evidence"
+  let some (.workflow link) := confirmation.link.bind (·.variant)
+    | fail "containment lost the original Start link"
+  expect (link.workflow_id == "linked-workflow" && link.run_id == "linked-run" &&
+      link.reason == "origin") "containment changed the Start link"
+  expect ((← settled.get) == #[(task.task_token, "workflow-1")])
+    "the transferred lease was not settled once"
 
 private def testEagerReplayCollision : IO Unit := do
   let current : Temporal.WorkflowClient.Description := {
@@ -4126,6 +4230,12 @@ def run : IO Unit := do
   testCurrentWorkflowHandle
   testWorkerDeploymentManagement
   testEagerWorkflowStartHandoff
+  testContainedEagerStartEvidence .missingToken
+  testContainedEagerStartEvidence .mismatchedWorkflowId
+  testContainedEagerStartEvidence .missingToken (conflictingFirstRun := true)
+  testContainedEagerStartEvidence .mismatchedWorkflowId (conflictingFirstRun := true)
+  testContainedEagerStartEvidence (.afterAmbiguity true)
+  testContainedEagerStartEvidence (.afterAmbiguity false)
   testEagerReplayCollision
   testStandaloneActivityLifecycle
   testStandaloneActivitySearchAttributeValidation

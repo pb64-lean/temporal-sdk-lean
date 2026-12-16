@@ -1,4 +1,6 @@
-import Temporal.Worker.SlotSupplier
+module
+
+import all Temporal.Worker.SlotSupplier
 
 namespace Temporal.Test.SlotSupplier
 
@@ -39,6 +41,16 @@ private def testFixedCapacityAndCancellation : IO Unit := do
     | fail "released fixed capacity was not reusable"
   discard <| replacement.release
   discard <| second.release
+
+private def testReleaseBeforeSubscription : IO Unit := do
+  let state ← Std.Mutex.new ({ wake := ← Grpc.Cancellation.create } : FixedState)
+  let .ok _ ← tryFixed 1 state | fail "first reservation failed"
+  let .error wake ← tryFixed 1 state | fail "second reservation exceeded capacity"
+  -- Force the release between the failed attempt and installing its selector.
+  releaseFixed state
+  expect (← wake.isCancelled) "reservation subscribed to the wrong wake generation"
+  let .ok _ ← tryFixed 1 state | fail "woken waiter found no available capacity"
+  releaseFixed state
 
 private def testCustomLifecycleIsExactlyOnce : IO Unit := do
   let marks ← IO.mkRef (#[] : Array SlotInfo)
@@ -187,6 +199,7 @@ private def testResourceBasedTuner : IO Unit := do
 
 def run : IO Unit := do
   testFixedCapacityAndCancellation
+  testReleaseBeforeSubscription
   testCustomLifecycleIsExactlyOnce
   testResourceThresholdsAndMinimum
   testResourceZeroMinimum
@@ -197,4 +210,4 @@ def run : IO Unit := do
 
 end Temporal.Test.SlotSupplier
 
-def main : IO Unit := Temporal.Test.SlotSupplier.run
+public def main : IO Unit := Temporal.Test.SlotSupplier.run

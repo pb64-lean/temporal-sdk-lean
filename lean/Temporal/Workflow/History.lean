@@ -17,11 +17,10 @@ frame of a sticky delta, contains the preceding Workflow Task outcome, the
 command and external events that followed it, and the next scheduled/started
 preamble.
 
-These frames are a structural representation, not replay activations. Frames
-ending at or before `previous_started_event_id` carry a physical-frontier hint,
-but a later logical pass must still fold failed, timed-out, and replay-empty
-attempts before Workflow code is run. The frame ending at `started_event_id` is
-the current physical task.
+The frames describe physical attempts. All starts before the current task
+are historical. Only successful completions advance `previous_started_event_id`.
+A later logical pass folds failed and timed-out attempts before Workflow code
+runs. The frame ending at `started_event_id` is the current physical task.
 -/
 
 namespace Temporal.Workflow.History
@@ -38,7 +37,7 @@ structure Frame where
   events : Array Event
   scheduledEventId : Int64
   startedEventId : Int64
-  /-- This physical start is at or before the poll's previous-start frontier. -/
+  /-- This physical start precedes the current task, including failed attempts. -/
   replay : Bool
 deriving Inhabited
 
@@ -46,7 +45,7 @@ deriving Inhabited
 structure Timeline where
   private mk ::
   frames : Array Frame
-  /-- The physical start frontier through which activations must be replayed. -/
+  /-- Start ID of the last successfully completed task, or zero. -/
   previousStartedEventId : Int64
   currentStartedEventId : Int64
 
@@ -115,13 +114,22 @@ private structure Cursor where
   boundary : Boundary := .idle
   segment : Array Event := #[]
   frames : Array Frame := #[]
-  lastStartedEventId : Option Int64 := none
+  lastCompletedStart : Int64 := 0
   sawCurrent : Bool := false
 
 private def isWorkflowTaskOutcome (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventWorkflowTaskCompleted ||
     eventType == Temporal.Proto.eventWorkflowTaskFailed ||
     eventType == Temporal.Proto.eventWorkflowTaskTimedOut
+
+/-- The sticky queue can time out before a Worker ever starts the task. -/
+def isScheduleToStartTimeout (event : Event) (scheduled : Int64) : Bool :=
+  event.event_type == Temporal.Proto.eventWorkflowTaskTimedOut &&
+    match event.attributes with
+    | some (.workflow_task_timed_out_event_attributes attrs) =>
+        attrs.timeout_type == .TIMEOUT_TYPE_SCHEDULE_TO_START &&
+          attrs.scheduled_event_id == scheduled && attrs.started_event_id == 0
+    | _ => false
 
 private def consume
     (previousStartedEventId currentStartedEventId : Int64)
@@ -141,7 +149,7 @@ private def consume
   else if event.event_type == Temporal.Proto.eventWorkflowTaskStarted then
     match cursor.boundary with
     | .scheduled scheduledEventId =>
-        let replay := event.event_id <= previousStartedEventId
+        let replay := event.event_id < currentStartedEventId
         unless replay || event.event_id == currentStartedEventId do
           throw (.unexpectedStartedEvent event.event_id
             previousStartedEventId currentStartedEventId)
@@ -156,17 +164,26 @@ private def consume
             startedEventId := event.event_id
             replay
           }
-          lastStartedEventId := some event.event_id
+          lastCompletedStart := cursor.lastCompletedStart
           sawCurrent := cursor.sawCurrent || !replay
         }
     | .idle | .started _ =>
         throw (.workflowTaskStartedWithoutSchedule event.event_id)
   else if isWorkflowTaskOutcome event.event_type then
     match cursor.boundary with
-    | .started _ =>
+    | .started started =>
+        if event.event_type == Temporal.Proto.eventWorkflowTaskCompleted then
+          if started > previousStartedEventId then
+            throw (.unexpectedStartedEvent started previousStartedEventId
+              currentStartedEventId)
+          pure { cursor with boundary := .idle, segment, lastCompletedStart := started }
+        else
+          pure { cursor with boundary := .idle, segment }
+    | .scheduled scheduled =>
+        unless isScheduleToStartTimeout event scheduled do
+          throw (.workflowTaskOutcomeWithoutStart event.event_id)
         pure { cursor with boundary := .idle, segment }
-    | .idle | .scheduled _ =>
-        throw (.workflowTaskOutcomeWithoutStart event.event_id)
+    | .idle => throw (.workflowTaskOutcomeWithoutStart event.event_id)
   else
     match cursor.boundary with
     | .started _ => throw (.eventInsideOpenWorkflowTask event.event_id)
@@ -183,6 +200,21 @@ private partial def consumeAll
         cursor event
       consumeAll previousStartedEventId currentStartedEventId
         (expectedEventId + 1) next rest
+
+private def finishTimeline (task : WorkflowTask) (cursor : Cursor) :
+    Except Error Timeline := do
+  let .started openEventId := cursor.boundary
+    | throw .historyDoesNotEndAtCurrentWorkflowTask
+  unless cursor.sawCurrent && openEventId == task.started_event_id do
+    throw .historyDoesNotEndAtCurrentWorkflowTask
+  unless cursor.lastCompletedStart == task.previous_started_event_id do
+    throw (.previousStartedEventMismatch task.previous_started_event_id
+      cursor.lastCompletedStart)
+  pure {
+    frames := cursor.frames
+    previousStartedEventId := task.previous_started_event_id
+    currentStartedEventId := task.started_event_id
+  }
 
 /--
 Validate and partition the complete non-sticky history carried by one poll.
@@ -201,31 +233,7 @@ def normalize (task : WorkflowTask) : Except Error Timeline := do
       task.started_event_id)
   let cursor ← consumeAll task.previous_started_event_id task.started_event_id
     1 {} history.events.toList
-  match cursor.boundary, cursor.lastStartedEventId with
-  | .started openEventId, some lastStartedEventId =>
-      unless openEventId == task.started_event_id &&
-          lastStartedEventId == task.started_event_id &&
-          cursor.sawCurrent do
-        throw .historyDoesNotEndAtCurrentWorkflowTask
-  | _, _ => throw .historyDoesNotEndAtCurrentWorkflowTask
-  if task.previous_started_event_id == 0 then
-    unless cursor.frames.size == 1 do
-      let actual :=
-        if cursor.frames.size < 2 then 0
-        else cursor.frames[cursor.frames.size - 2]!.startedEventId
-      throw (.previousStartedEventMismatch 0 actual)
-  else
-    let actual :=
-      if cursor.frames.size < 2 then 0
-      else cursor.frames[cursor.frames.size - 2]!.startedEventId
-    unless actual == task.previous_started_event_id do
-      throw (.previousStartedEventMismatch
-        task.previous_started_event_id actual)
-  pure {
-    frames := cursor.frames
-    previousStartedEventId := task.previous_started_event_id
-    currentStartedEventId := task.started_event_id
-  }
+  finishTimeline task cursor
 
 /--
 Validate and partition the partial History carried by a sticky poll. The
@@ -254,28 +262,8 @@ def normalizeIncremental
   let cursor ← consumeAll task.previous_started_event_id task.started_event_id
     (continuation.lastEventId + 1) {
       boundary := .started continuation.startedEventId
-      lastStartedEventId := some continuation.startedEventId
     } history.events.toList
-  match cursor.boundary, cursor.lastStartedEventId with
-  | .started openEventId, some lastStartedEventId =>
-      unless openEventId == task.started_event_id &&
-          lastStartedEventId == task.started_event_id &&
-          cursor.sawCurrent do
-        throw .historyDoesNotEndAtCurrentWorkflowTask
-  | _, _ => throw .historyDoesNotEndAtCurrentWorkflowTask
-  let actualPreviousStartedEventId :=
-    if cursor.frames.size < 2 then
-      continuation.startedEventId
-    else
-      cursor.frames[cursor.frames.size - 2]!.startedEventId
-  unless actualPreviousStartedEventId == task.previous_started_event_id do
-    throw (.previousStartedEventMismatch task.previous_started_event_id
-      actualPreviousStartedEventId)
-  pure {
-    frames := cursor.frames
-    previousStartedEventId := task.previous_started_event_id
-    currentStartedEventId := task.started_event_id
-  }
+  finishTimeline task cursor
 
 private def isFinalWorkflowEvent (eventType : EventType) : Bool :=
   eventType == Temporal.Proto.eventWorkflowExecutionCompleted ||
@@ -318,8 +306,11 @@ private def consumeQueryEvent
             else
               cursor.lastCompletedStartedEventId
         }
-    | .idle | .scheduled _ =>
-        throw (.workflowTaskOutcomeWithoutStart event.event_id)
+    | .scheduled scheduled =>
+        unless isScheduleToStartTimeout event scheduled do
+          throw (.workflowTaskOutcomeWithoutStart event.event_id)
+        pure { cursor with boundary := .idle }
+    | .idle => throw (.workflowTaskOutcomeWithoutStart event.event_id)
   else
     match cursor.boundary with
     | .started _ => throw (.eventInsideOpenWorkflowTask event.event_id)

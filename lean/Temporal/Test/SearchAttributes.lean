@@ -69,6 +69,15 @@ private def testCanonicalTypes : IO Unit := do
       (← getOk "KeywordList read failed" <| keywordList.get wire) ==
         some #["us-east", "eu-west"])
     "typed Search Attribute reads changed a canonical value"
+  for value in #[0.0000001, -0.0000001, -0.0, 1.2345678901234567, 1.0e300,
+      Float.ofBits 1, Float.ofBits 0x8000000000000001,
+      Float.ofBits 0x000fffffffffffff, Float.ofBits 0x0010000000000000,
+      Float.ofBits 0x7fefffffffffffff, Float.ofBits 0xffefffffffffffff] do
+    let encoded ← getOk "precise Double encoding failed" <| double.value value
+    let some decoded ← getOk "precise Double read failed" <| double.get (ofValues #[encoded])
+      | fail "Double value was lost"
+    expect (decoded.toBits == value.toBits)
+      s!"Double bits {value.toBits} changed to {decoded.toBits} via {dataString encoded.payload}"
   let peerPayload := Temporal.Payloads.stringPayload "2026-08-11T09:30:00.123Z"
   let peerDatetime : Wire := {
     indexed_fields := ({} : Std.HashMap String Payload).insert "DueAt" {

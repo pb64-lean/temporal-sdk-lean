@@ -220,6 +220,84 @@ private def testFinalHeartbeatNotFoundSurvivesFastCompletion : IO Unit := do
   expectEq (← calls.get) 1
     "the final NOT_FOUND heartbeat was not attempted exactly once"
 
+private def expectClosingNotFound
+    (result : Except Error (Settlement String String String))
+    (sent : Array String) : IO Unit := do
+  let .ok settlement := result | fail "closing heartbeat supervision failed"
+  expectBodyOk settlement.body "done" "closing heartbeat changed the body result"
+  expectEq sent #["first"] "the closing heartbeat was not sent exactly once"
+  expectEq settlement.latest (some "first") "the closing heartbeat was lost"
+  expectEq settlement.pending none "the closing heartbeat remained pending"
+  expectEq settlement.interruption (some { primary := .notFound })
+    "a timeout displaced the closing heartbeat's NOT_FOUND"
+  expect settlement.suppressSettlement "NOT_FOUND allowed a terminal RPC"
+
+/-- Finish the body during initialization or the first deadline check.
+Even a throwing clock must preserve the result and closing heartbeat. -/
+private def testCloseDuringClockRead (now : IO Nat) (closeOnRead : Nat := 2) : IO Unit := do
+  let shutdown ← Grpc.Cancellation.create
+  let clockEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let joinTask ← IO.mkRef (fail "missing body task" : IO Unit)
+  let reads ← IO.mkRef 0
+  let sent ← IO.mkRef (#[] : Array String)
+  let result : Except Error (Settlement String String String) ← execute shutdown
+    (fun details => do
+      sent.modify (·.push details)
+      pure (.error .notFound))
+    (fun record _ _ => do
+      awaitSignal clockEntered
+      expect (← record "first") "the closing body could not record"
+      pure (.ok "done"))
+    {
+      observeBody := fun _ finished => joinTask.set finished
+      nowMilliseconds := do
+        let read ← reads.modifyGet fun n => (n + 1, n + 1)
+        if read < closeOnRead then return 0
+        clockEntered.resolve (some ())
+        (← joinTask.get)
+        now
+    }
+    (heartbeatTimeoutMilliseconds := some 100)
+    (localTimeoutBufferMilliseconds := 0)
+  expectEq (← reads.get) closeOnRead "the body did not close during the supervisor clock read"
+  expectClosingNotFound result (← sent.get)
+
+/-- Keep both the body and its report live until the timer wins selection.
+Join the body task before the timeout latch and only then release NOT_FOUND. -/
+private def testCloseAfterInFlightTimerWins (throwAfterClose : Bool) : IO Unit := do
+  let shutdown ← Grpc.Cancellation.create
+  let recorded : IO.Promise (Option Unit) ← IO.Promise.new
+  let sending : IO.Promise (Option Unit) ← IO.Promise.new
+  let timerWon : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseReport : IO.Promise (Option Unit) ← IO.Promise.new
+  let joinTask ← IO.mkRef (fail "missing body task" : IO Unit)
+  let sent ← IO.mkRef (#[] : Array String)
+  let result : Except Error (Settlement String String String) ← execute shutdown
+    (fun details => do
+      sent.modify (·.push details)
+      sending.resolve (some ())
+      awaitSignal releaseReport
+      pure (.error .notFound))
+    (fun record _ _ => do
+      expect (← record "first") "the in-flight heartbeat was rejected"
+      recorded.resolve (some ())
+      awaitSignal timerWon
+      pure (.ok "done"))
+    {
+      observeBody := fun _ finished => joinTask.set finished
+      beforeSupervise := awaitSignal recorded
+      nowMilliseconds := pure 0
+      sleepMilliseconds := fun _ _ => awaitSignal sending
+      beforeInFlightTimeout := do
+        timerWon.resolve (some ())
+        (← joinTask.get)
+        releaseReport.resolve (some ())
+        if throwAfterClose then fail "timer failed after body completion"
+    }
+    (heartbeatTimeoutMilliseconds := some 100)
+    (localTimeoutBufferMilliseconds := 0)
+  expectClosingNotFound result (← sent.get)
+
 /--
 Shutdown may win while a heartbeat is in flight. The owner still joins and
 inspects that exact report, so a concurrent NOT_FOUND prevents the later
@@ -633,6 +711,29 @@ private def testStartToCloseTimeoutInterruptsAndJoinsBody : IO Unit := do
 ## Local ownership failures
 -/
 
+private def testStartToCloseUsesRemainingBudget : IO Unit := do
+  let shutdown ← Grpc.Cancellation.create
+  let now ← IO.mkRef 60
+  let waits ← IO.mkRef (#[] : Array Nat)
+  let result : Except Error (Settlement String String Unit) ← execute shutdown
+    (fun _ => fail "unexpected heartbeat during start-to-close timeout")
+    (fun _ _ cancellation => do
+      cancellation.wait
+      pure (.error "interrupted"))
+    {
+      nowMilliseconds := now.get
+      sleepMilliseconds := fun ms _ => do
+        waits.modify (·.push ms)
+        now.modify (· + ms)
+    }
+    (localTimeoutBufferMilliseconds := 5)
+    (startToCloseDeadlineMilliseconds := some 75)
+  let .ok settlement := result | fail "absolute Activity deadline failed"
+  expectEq (← waits.get) #[20] "admission time was added back to the Activity deadline"
+  expect (settlement.suppressSettlement &&
+      settlement.interruption.any (·.primary == .timedOut))
+    "absolute deadline did not retain server timeout ownership"
+
 private def testShutdownInterruptsAndJoinsBody : IO Unit := do
   let shutdown ← Grpc.Cancellation.create
   shutdown.cancel
@@ -784,6 +885,12 @@ def run : IO Unit := do
   testFirstHeartbeatIsImmediateAndNonblocking
   testAcceptedFirstHeartbeatPrecedesSettlement
   testFinalHeartbeatNotFoundSurvivesFastCompletion
+  testCloseDuringClockRead (pure 99)
+  testCloseDuringClockRead (pure 100)
+  testCloseDuringClockRead (fail "initial clock failed") (closeOnRead := 1)
+  testCloseDuringClockRead (fail "deadline clock failed")
+  testCloseAfterInFlightTimerWins false
+  testCloseAfterInFlightTimerWins true
   testShutdownInspectsInFlightNotFound
   testRapidHeartbeatsCoalesceLatest
   testControlFlagsAndPrecedence
@@ -793,6 +900,7 @@ def run : IO Unit := do
   testHeartbeatTimeoutInterruptsAndJoinsBody
   testHeartbeatCompletionResetsBufferedTimeout
   testStartToCloseTimeoutInterruptsAndJoinsBody
+  testStartToCloseUsesRemainingBudget
   testShutdownInterruptsAndJoinsBody
   testServerCommandInterruptsAndJoinsBody
   testServerCommandJoinsInFlightHeartbeat

@@ -1,5 +1,6 @@
 module
 
+import all Temporal.Worker.ActivityRateLimiter
 import all Temporal.Worker.Runtime
 meta import Temporal.Worker.Runtime
 
@@ -814,16 +815,77 @@ private def testWorkflowContextCallbackPreferenceAndPropagation : IO Unit := do
       taskEvents[0]!.metadata.workflowAttempt == 0)
     "Workflow Task logging confused task attempts with execution attempts"
 
+/-- Only the fresh Start carries the matching task and backlink. After wire
+containment, ExactStart must never confirm a retry that lacks both. -/
+private def testMalformedEagerStart : IO Unit := do
+  let starts ← IO.mkRef 0
+  let settled ← IO.mkRef (#[] : Array ByteArray)
+  let wire := Temporal.WorkflowClient.Client.ofTrustedInvoker {
+    invoke := fun method encode decode _ _ request => do
+      let bytes ← if method == Temporal.Proto.startWorkflowExecutionMethod then do
+        let fresh ← starts.modifyGet fun n => (n == 0, n + 1)
+        encodedBody "Start" <|
+          _root_.temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode {
+            run_id := "run-1"
+            started := fresh
+            first_execution_run_id := if fresh then "conflicting-run" else ""
+            eager_workflow_task := if fresh then some workflowTask else none
+            link := if fresh then some { variant := some (.workflow {
+              «namespace» := "default", workflow_id := "origin", run_id := "origin-run"
+            }) } else none
+          }
+      else if method == Temporal.Proto.getSystemInfoMethod then
+        encodedBody "capabilities" <|
+          _root_.temporal.api.workflowservice.v1.GetSystemInfoResponse.encode {
+            capabilities := some { sdk_metadata := true }
+          }
+      else if method == Temporal.Proto.respondWorkflowTaskFailedMethod then do
+        let .ok bytes := encode request | return .error .requestEncoding
+        let .ok failed :=
+            _root_.temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode bytes
+          | return .error .requestEncoding
+        settled.modify (·.push failed.task_token)
+        pure ByteArray.empty
+      else return .error .actionFailed
+      pure <| (decode bytes).mapError fun _ => .responseDecoding
+  }
+  let .ok client := Temporal.Client.Client.ofService wire.service {
+      temporalNamespace := "default", defaultTaskQueue := "queue-1", identity := "client-1"
+    } { next := pure "eager-request" } { sleepMs := fun _ => pure (), maximumAttempts := 3 }
+    | fail "could not construct the eager Client"
+  let codec : Temporal.Payloads.Codec Unit := { encode := fun _ => {}, decode := fun _ => .ok () }
+  let result ← client.startWorkflowEager {
+      name := exampleWorkflowType, inputCodec := codec, resultCodec := codec
+    } () { workflowId := workflowResourceId } {
+      temporalNamespace := "default"
+      taskQueue := "queue-1"
+      accept := fun _ => fail "invalid eager Start reached the Worker"
+      contain := fun _ _ => fail "the Worker received an already settled task"
+    }
+  expect ((← settled.get) == #[workflowTask.task_token]) "eager task was not settled exactly once"
+  expectEq (← starts.get) 1 "Client retried Start after settling a malformed response"
+  let .error (.exactStart (.eagerTaskHandoff "eager Start returned an invalid Start response")) :=
+      result | fail "Client lost the invalid eager Start handoff error"
+
 private def testTransferredEagerWorkflowTaskUsesWorkerRuntime : IO Unit := do
   let completions ← IO.mkRef (#[] : Array WorkflowCompletionRequest)
+  let failures ← IO.mkRef (#[] : Array ByteArray)
   let base := baseService
     (fun _ _ => fail "eager handoff used the base Workflow poll")
     (fun _ _ => fail "eager handoff polled Activities")
+  let queries ← IO.mkRef (#[] : Array ByteArray)
   let service : Service := {
     base with
+    namespaceIdentity := fun _ => pure (.ok "namespace-1")
+    respondQueryTaskCompleted := fun request => do
+      queries.modify (·.push request.task_token)
+      pure (.ok ())
     completeWorkflowTask := fun request => do
       completions.modify (·.push request)
       pure (.ok {})
+    failWorkflowTask := fun request => do
+      failures.modify (·.push request.task_token)
+      pure (.ok ())
   }
   let eagerHandlers : Temporal.Worker.Runtime.Handlers := {
     handlers with pollerMode := .workflowOnly
@@ -837,6 +899,273 @@ private def testTransferredEagerWorkflowTaskUsesWorkerRuntime : IO Unit := do
       requests[0]!.task_token == workflowTask.task_token &&
       requests[0]!.commands.size == 1)
     "transferred eager Workflow Task bypassed ordinary Worker settlement"
+  let query := { workflowTask with query := some { query_type := "legacy" } }
+  let .ok () ← handoff.accept query | fail "legacy eager query did not settle"
+  expect ((← queries.get) == #[query.task_token]) "legacy query settlement lost its token"
+  for (identity, supported) in [("different", true), ("namespace-1", false)] do
+    let selected ← IO.mkRef 0
+    let configured := { runtime service eagerHandlers with
+      namespaceIdentity := "namespace-1"
+      runWorkerGenerationForTest := some fun action => do
+        selected.modify (· + 1)
+        pure (.ok (← action { service with
+          namespaceIdentity := fun _ => pure (.ok identity)
+          sdkMetadataSupported := pure (.ok supported) })) }
+    let checked ← configured.eagerWorkflowTaskHandoff
+    let .error _ ← checked.acceptOrContain workflowTask | fail "unverified eager generation ran"
+    expectEq (← selected.get) 1 "eager rejection selected another generation"
+    expectEq (← completions.get).size 1 "unverified eager task reached settlement"
+    expect (← failures.get).isEmpty "an unverified generation received the eager token"
+  let pinnedFailures ← IO.mkRef (#[] : Array ByteArray)
+  let verified := { runtime service eagerHandlers with
+    namespaceIdentity := "namespace-1"
+    runWorkerGenerationForTest := some fun action => do
+      pure (.ok (← action { service with
+        failWorkflowTask := fun request => do
+          pinnedFailures.modify (·.push request.task_token)
+          pure (.ok ()) })) }
+  let checked ← verified.eagerWorkflowTaskHandoff
+  let .ok () ← checked.contain workflowTask "cannot dispatch"
+    | fail "verified eager containment failed"
+  expect ((← pinnedFailures.get) == #[workflowTask.task_token] && (← failures.get).isEmpty)
+    "containment did not settle exclusively on the verified service"
+  let unidentified := { service with namespaceIdentity := fun _ => pure (.ok "") }
+  let unpinned ← (runtime unidentified eagerHandlers).eagerWorkflowTaskHandoff
+  let .error _ ← unpinned.contain workflowTask "cannot dispatch"
+    | fail "an empty namespace identity authorized containment"
+  expect (← failures.get).isEmpty "containment used an unidentified namespace"
+
+private def retirementTestChannel (connectCount : IO.Ref Nat) (closes : IO.Ref (Array Nat)) :
+    IO (Grpc.ManagedChannel Nat) := do
+  let endpoint ← match
+      Grpc.Endpoint.parse "http://127.0.0.1:7233" with
+    | .ok endpoint => pure endpoint
+    | .error error => fail s!"retirement test endpoint failed: {repr error}"
+  let configuration : Grpc.ManagedChannel.Config := { endpoint }
+  let destinations ← match ← Grpc.NameResolver.resolveWith
+      (fun _ _ => fail "literal retirement endpoint reached DNS") endpoint with
+    | .ok destinations => pure destinations
+    | .error error => fail s!"retirement test resolution failed: {error}"
+  let nextResource ← IO.mkRef (100 : Nat)
+  let dependencies : Grpc.ManagedChannel.Dependencies Nat := {
+    resolve := fun _ => pure (.ok destinations)
+    loadTrust := fail "plaintext retirement test loaded trust anchors"
+    connector := {
+      connect := fun _ register => do
+        connectCount.modify (· + 1)
+        let resource ← nextResource.get
+        nextResource.set (resource + 1)
+        let some receipt ← register resource
+          | fail "retirement test connector registration was rejected"
+        pure (.connected receipt)
+      selectedAlpn := fun _ =>
+        fail "plaintext retirement test queried ALPN"
+      close := fun resource => closes.modify (·.push resource)
+    }
+  }
+  Grpc.ManagedChannel.createWith dependencies configuration
+
+/-- The sticky reset runs while closing the one-shot cache. Its UNAVAILABLE
+retires the generation after the original completion has succeeded. -/
+private def testEagerStickyRetirementAfterSettlement : IO Unit := do
+  let calls ← IO.mkRef (#[] : Array String)
+  let resets ← IO.mkRef (#[] : Array String)
+  let cleanup ← IO.mkRef (#[] : Array String)
+  let .ok client := Temporal.Client.Client.ofService {
+      start := fun _ => do
+        calls.modify (·.push "start")
+        pure (.ok {
+          workflowId := workflowResourceId, runId := "run-1", eagerWorkflowTask := some workflowTask
+        })
+      describe := fun _ => fail "unexpected Describe"
+      requestCancel := fun _ => fail "unexpected Cancel"
+      getClosePage := fun _ _ => fail "unexpected History"
+    } { temporalNamespace := "default", defaultTaskQueue := "queue-1", identity := "client-1" }
+      { next := pure "eager-request" }
+    | fail "could not construct the eager Client"
+  let callbacks := { handlers with
+    startRetained? := some fun _ => pure (.ok {
+      reply := { commands := #[] }
+      retained := {
+        advance := fun _ => fail "unexpected advance"
+        query := fun _ => fail "unexpected query"
+        dispose := calls.modify (·.push "dispose")
+      }
+    }) }
+  let base := baseService (fun _ _ => fail "unexpected Workflow poll")
+    (fun _ _ => fail "unexpected Activity poll")
+  let connects ← IO.mkRef 0
+  let closes ← IO.mkRef #[]
+  let shared ← retirementTestChannel connects closes
+  try
+    let worker := { runtime base callbacks {
+        reportStickyResetFailure := fun detail => resets.modify (·.push detail)
+        reportWorkerShutdownFailure := fun detail => cleanup.modify (·.push detail)
+      } (maxConcurrentWorkflowTasks := 2) with
+      sticky := some { taskQueue := "sticky-queue", maxCachedWorkflows := 2 }
+      runWorkerGenerationForTest := some fun action =>
+        Grpc.ManagedChannel.TestSupport.withGeneration shared fun generation => do
+          let result ← action { base with
+            namespaceIdentity := fun _ => pure (.ok "namespace-1")
+            completeWorkflowTask := fun request => do
+              let sent ← generation.invoke fun _ _ => do
+                let valid := request.task_token == workflowTask.task_token &&
+                  !request.intermediate_page && request.sticky_attributes.isSome
+                calls.modify (·.push (if valid then "complete" else "unexpected completion"))
+                pure (.ok ())
+              match sent with
+              | .ok () => pure (.ok {})
+              | .error error => pure (.error (.transport error))
+            failWorkflowTask := fun _ => do
+              calls.modify (·.push "fail")
+              pure (.ok ())
+            resetStickyTaskQueue := fun request => do
+              let reset ← generation.invoke fun _ _ => do
+                calls.modify (·.push s!"reset {request.executionD.run_id}")
+                pure (.error (.rpc (Grpc.Status.error .unavailable "reset unavailable")))
+              pure (reset.mapError .transport) }
+          pure (.ok result) }
+    let codec : Temporal.Payloads.Codec Unit := { encode := fun _ => {}, decode := fun _ => .ok () }
+    let result ← client.startWorkflowEager {
+        name := exampleWorkflowType, inputCodec := codec, resultCodec := codec
+      } () { workflowId := workflowResourceId } (← worker.eagerWorkflowTaskHandoff)
+    expectEq (← calls.get) #["start", "complete", "dispose", "reset run-1"]
+      "sticky cleanup changed the eager settlement sequence"
+    expectEq (← connects.get) 1 "sticky cleanup selected another generation"
+    expectEq (← closes.get) #[100] "the sticky reset did not retire the generation"
+    let .ok (.confirmed confirmation) := result
+      | fail "generation retirement lost the confirmed eager Start"
+    expect (confirmation.handle.identity.workflowId == workflowResourceId &&
+        confirmation.handle.identity.runId == "run-1" && confirmation.taskTransferred)
+      "generation retirement lost the exact handle or transfer evidence"
+    let #[reset] ← resets.get | fail "missing sticky reset diagnostic"
+    let #[retirement] ← cleanup.get | fail "missing generation cleanup diagnostic"
+    expect (reset.contains "status code 14" && retirement.contains "status code 14" &&
+        retirement.contains "after terminal settlement")
+      "cleanup diagnostics lost the retirement cause"
+  finally
+    let .ok () ← shared.close | fail "could not close the eager test channel"
+
+private def testEagerFallbackGeneration (retired : Bool) : IO Unit := do
+  let current ← IO.mkRef "A"
+  let calls ← IO.mkRef (#[] : Array String)
+  let tokens ← IO.mkRef (#[] : Array ByteArray)
+  let base := baseService (fun _ _ => fail "unexpected Workflow poll")
+    (fun _ _ => fail "unexpected Activity poll")
+  let worker := { runtime base with
+    namespaceIdentity := "namespace-1"
+    runWorkerGenerationForTest := some fun action => do
+      let name ← current.get
+      calls.modify (·.push s!"lease {name}")
+      let result ← action { base with
+        namespaceIdentity := fun _ => pure (.ok "namespace-1")
+        sdkMetadataSupported := pure (.ok true)
+        completeWorkflowTask := fun request => do
+          tokens.modify (·.push request.task_token)
+          calls.modify (·.push s!"complete {name}")
+          -- A fresh selection would now find an equally capable B.
+          current.set "B"
+          if retired then return .error unavailable
+          pure (.error (.transport (.rpc (Grpc.Status.error .invalidArgument "rejected"))))
+        failWorkflowTask := fun request => do
+          tokens.modify (·.push request.task_token)
+          calls.modify (·.push s!"contain {name}")
+          if retired && name == "A" then return .error (.transport .channelClosed)
+          pure (.ok ()) }
+      calls.modify (·.push s!"release {name}")
+      pure (.ok result) }
+  let handoff ← worker.eagerWorkflowTaskHandoff
+  let result ← handoff.acceptOrContain workflowTask
+  expect (result.isOk == !retired) "eager fallback ignored the original generation's failure"
+  expectEq (← calls.get) #["lease A", "complete A", "contain A", "release A"]
+    "eager containment crossed the original generation lease"
+  expect ((← tokens.get) == #[workflowTask.task_token, workflowTask.task_token])
+    "eager fallback changed the transferred token"
+
+private def testEagerPluginFailureAfterSettlement : IO Unit := do
+  let released ← IO.Promise.new
+  let calls ← IO.mkRef (#[] : Array (String × ByteArray))
+  let reports ← IO.mkRef (#[] : Array String)
+  let service : Service := {
+    baseService (fun _ _ => fail "unexpected Workflow poll")
+      (fun _ _ => fail "unexpected Activity poll") with
+    namespaceIdentity := fun _ => pure (.ok "namespace-1")
+    completeWorkflowTask := fun request => do
+      calls.modify (·.push ("complete", request.task_token))
+      pure (.ok {})
+    failWorkflowTask := fun request => do
+      calls.modify (·.push ("fail", request.task_token))
+      pure (.ok ())
+  }
+  -- The used slot is released after the completion RPC has returned and
+  -- the one-shot service has recorded settlement of the exact token.
+  let supplier := Temporal.Worker.SlotSupplier.Supplier.custom "workflow" {
+    reserve := fun _ _ => pure (some {})
+    tryReserve := fun _ => pure none
+    release := fun _ used => do
+      if used.isSome then released.resolve (some ())
+  }
+  let worker := runtime service handlers {
+      reportWorkerShutdownFailure := fun detail => reports.modify (·.push detail)
+    } (workflowSlotSupplier := some supplier) (plugins := #[{
+      name := "late-rejection"
+      start := fun _ => do
+        awaitSignal released
+        pure (.error "rejected after completion")
+    }])
+  let handoff ← worker.eagerWorkflowTaskHandoff
+  let .ok () ← handoff.acceptOrContain workflowTask
+    | fail "a late plugin rejection lost eager settlement"
+  expect ((← calls.get) == #[("complete", workflowTask.task_token)])
+    "plugin startup cleanup submitted a duplicate terminal response"
+  expect ((← reports.get).any (·.contains "late-rejection"))
+    "the plugin failure after settlement was lost"
+
+private def testEagerWorkflowPolling : IO Unit := do
+  let completed ← IO.mkRef (#[] : Array ByteArray)
+  let service : Service := {
+    baseService (fun _ _ => fail "unexpected base Workflow poll")
+      (fun _ _ => fail "unexpected base Activity poll") with
+    namespaceDescription? := some fun _ => pure (.ok {
+      identity := "namespace-1"
+      workerPollCompleteOnShutdownSupported := true
+    })
+    completeWorkflowTask := fun request => do
+      completed.modify (·.push request.task_token)
+      pure (.ok {})
+  }
+  let workflowOnly := { handlers with pollerMode := .workflowOnly }
+  let spawned ← IO.mkRef (#[] : Array Nat)
+  let effects : Temporal.Worker.Runtime.Effects := {
+    spawnWorkflowPoller := fun index action => do
+      spawned.modify (·.push index)
+      IO.asTask action Task.Priority.dedicated
+  }
+  -- Exercise shutdown independently of the public handoff's poller bound.
+  -- Both pollers reach readiness, so one is waiting for local cancellation.
+  let two := runtime service workflowOnly effects (maxConcurrentWorkflowTasks := 2)
+  let .ok pinned ← two.pinGeneration service (← IO.mkRef none)
+    | fail "could not pin the synthetic poll service"
+  expect pinned.workerPollCompleteOnShutdownSupported "missing server shutdown capability"
+  let .ok () ← pinned.runPinnedWorkflowTask workflowTask
+    | fail "two synthetic pollers failed to join after settlement"
+  expectEq (← spawned.get) #[0, 1] "the shutdown test did not run two pollers"
+  expect ((← completed.get) == #[workflowTask.task_token]) "eager shutdown lost settlement"
+
+  spawned.set #[]
+  let some supplier ← Temporal.Worker.SlotSupplier.fixed 1 | fail "missing Workflow slot"
+  let three := runtime service workflowOnly effects (maxConcurrentWorkflowTasks := 3)
+    (workflowSlotSupplier := some supplier)
+  let handoff ← three.eagerWorkflowTaskHandoff
+  let task := { workflowTask with task_token := "one-slot".toUTF8 }
+  let .ok () ← handoff.accept task | fail "single-slot eager handoff failed"
+  expectEq (← spawned.get) #[0] "eager startup waited for ordinary Workflow pollers"
+  expect ((← completed.get) == #[workflowTask.task_token, task.task_token])
+    "single-slot eager handoff did not settle exactly once"
+  let some permit ← supplier.tryReserve {
+      kind := .workflow, taskQueue := three.taskQueue, workerIdentity := three.identity }
+    | fail "eager handoff retained the sole Workflow slot"
+  discard <| permit.release
 
 private def testZeroWorkflowTaskCapacityFailsBeforePolling : IO Unit := do
   let workflowPolls ← IO.mkRef (0 : Nat)
@@ -1062,6 +1391,56 @@ private def testAllWorkflowPollersReachReadinessAndJoin : IO Unit := do
     "Workflow close did not join every configured poller"
   expect (!prematureReadiness)
     "aggregate Workflow readiness returned before every poller started"
+
+private def testSupplierStartupFailure : IO Unit := do
+  for nexus in [false, true] do
+    for throws in [false, true] do
+      let supplier := Temporal.Worker.SlotSupplier.Supplier.custom "early-exit" {
+        reserve := fun _ _ =>
+          if throws then fail "supplier failed" else pure none
+        tryReserve := fun _ => pure none
+      }
+      let events ← IO.mkRef #[]
+      let service := baseService (fun _ _ => fail "unexpected Workflow poll")
+        (fun _ _ => fail "unexpected Activity poll")
+      let callbacks := if nexus then
+          Temporal.Worker.Runtime.Handlers.ofNexusRegistry .empty
+        else { handlers with pollerMode := .workflowOnly }
+      let configured := { runtime service callbacks
+          (plugins := #[lifecyclePlugin "readiness" events]) with
+        workflowSlotSupplier := some supplier
+        nexusSlotSupplier := some supplier }
+      match ← configured.start with
+      | .ok owner =>
+          discard <| owner.close
+          fail "supplier exit falsely reported readiness"
+      | .error error =>
+          expect (error.phase == .supervisor && error.detail.contains "slot reservation")
+            s!"supplier startup lost its error: {repr error}"
+      expect (← events.get).isEmpty "a plugin started without polling readiness"
+
+private def testLongEmptyWorkflowPollLoop : IO Unit := do
+  let issued ← IO.mkRef 0
+  let released ← IO.mkRef 0
+  let supplier := Temporal.Worker.SlotSupplier.Supplier.custom "counting" {
+    reserve := fun _ _ => do
+      unless (← issued.get) == (← released.get) do fail "overlapping leases"
+      issued.modify (· + 1)
+      pure (some {})
+    tryReserve := fun _ => pure none
+    release := fun _ _ => released.modify (· + 1)
+  }
+  let finished : IO.Promise (Option Unit) ← IO.Promise.new
+  let service := baseService (fun cancellation _ => do
+    if (← issued.get) <= 20000 then return .ok none
+    finished.resolve (some ())
+    cancellation.wait
+    pure (.error cancelled)) (fun _ _ => fail "unexpected Activity poll")
+  let .ok owner ← (runtime service { handlers with pollerMode := .workflowOnly }
+      (workflowSlotSupplier := some supplier)).start | fail "empty poll startup failed"
+  awaitSignal finished
+  let .ok () ← owner.close | fail "empty polls did not drain"
+  expectEq (← released.get) 20001 "empty polls accumulated leases"
 
 private def testWorkflowPollerStartFailureResolvesReadiness : IO Unit := do
   let workflowPolls ← IO.mkRef (0 : Nat)
@@ -1972,13 +2351,102 @@ private def testActivityExternalStorageBoundaries : IO Unit := do
     })
     "standalone Activity storage driver lost its execution target"
 
+/-- Block the first receipt sample while a canonical Worker Command batch
+targets every returned token, including the last sibling in an eager batch. -/
+private def testActivityReceiptClock (eager : Bool) (throws : Bool := false) : IO Unit := do
+  let registry ← Temporal.Worker.WorkerCommands.Registry.create
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let release : IO.Promise (Option Unit) ← IO.Promise.new
+  let settled : IO.Promise (Option Unit) ← IO.Promise.new
+  let first := { activityTask with start_to_close_timeout := some { seconds := 1 } }
+  let tasks := if eager then
+      #[first, { first with activity_id := "sibling", task_token := "sibling".toUTF8 }]
+    else #[first]
+  let delivered ← IO.mkRef false
+  let base := baseService
+    (fun cancellation _ => do
+      if eager && !(← delivered.get) then
+        delivered.set true
+        return .ok (some workflowTask)
+      Grpc.Cancellation.wait cancellation
+      pure (.error cancelled))
+    (fun cancellation _ => do
+      if !eager && !(← delivered.get) then
+        delivered.set true
+        return .ok (some first)
+      Grpc.Cancellation.wait cancellation
+      pure (.error cancelled))
+  let replies ← IO.mkRef (#[] : Array (ByteArray × String))
+  let record (token : ByteArray) (kind : String) := do
+    let count ← replies.modifyGet fun prior => (prior.size + 1, prior.push (token, kind))
+    if count == tasks.size then settled.resolve (some ())
+    pure (.ok () : Except Temporal.WorkerClient.Error Unit)
+  let service : Service := { base with
+    completeWorkflowTask := fun _ => pure (.ok { activity_tasks := tasks })
+    completeActivityTask := fun request => record request.task_token "completed"
+    failActivityTask := fun request => record request.task_token request.failureD.«message»
+    cancelActivityTask := fun request => record request.task_token "canceled"
+  }
+  let calls ← IO.mkRef 0
+  let reads ← IO.mkRef 0
+  let configuredHandlers := { handlers with
+    pollerMode := if eager then handlers.pollerMode else .activityOnly
+    workflow := fun _ => pure (.ok {
+      commands := tasks.map fun task => eagerActivityCommandFor task.activity_id })
+    activityLivenessEffects := { nowMilliseconds := do
+      let read ← reads.modifyGet fun n => (n, n + 1)
+      if read == 0 then
+        entered.resolve (some ())
+        awaitSignal release
+        if throws then fail "receipt clock failed"
+      pure 0 }
+    activity := fun _ => do
+      calls.modify (· + 1)
+      pure (.ok (.completed none))
+  }
+  let configured := { runtime service configuredHandlers with workerCommands := some registry }
+  let .ok owner ← configured.start | fail "receipt-clock Worker failed to start"
+  awaitSignal entered
+  let registered ← registry.size
+  let response ← registry.execute { commands := if throws then #[] else tasks.map fun task =>
+    { type := some (.cancel_activity { task_token := task.task_token }) } }
+  release.resolve (some ())
+  awaitSignal settled
+  let .ok () ← owner.close | fail "receipt-clock settlement stopped the Worker"
+  expectEq registered tasks.size "the receipt clock ran before all tokens were registered"
+  expectEq response.results.size (if throws then 0 else tasks.size) "missing command acknowledgment"
+  expectEq (← reads.get) 1 "dispatch continued after receipt cancellation or clock failure"
+  expectEq (← calls.get) 0 "an Activity ran after receipt cancellation or clock failure"
+  let observed ← replies.get
+  expectEq observed.size tasks.size "incorrect receipt settlement count"
+  for task in tasks do
+    expect (observed.any fun (token, kind) =>
+      token == task.task_token && (if throws then kind.contains "receipt" else kind == "canceled"))
+      "the receipt settlement lost its token or cancellation"
+  expectEq (← registry.size) 0 "receipt settlement leaked an Activity registration"
+  expectEq (← owner.activitySupervisorSnapshot).owned 0 "receipt settlement leaked a slot"
+
 private inductive ActivityBeforeDispatch where
   | cancelBeforeOwner
+  | cancelDuringMark
+  | cancelDuringRateClock (read : Nat)
+  | expiredDuringReservation (throwPacing : Bool)
+  | expiredAfterAdmission (read : Nat)
+  | cancelDuringDispatchClock
+  | heartbeatTimeoutDuringDispatchClock
+  | storageRejected
+  | expiredDuringRetrieval
+  | expiredDuringFailedRetrieval
+  | expiredDuringRateWait (oversleep : Bool)
+  | expiredOnReceipt
+  | deadlineClockFailure (read : Nat)
+  | rateClockFailure
   | cancelDuringRetrieval
   | shutdownDuringRetrieval
   | missingDriver
 
-private def testActivityBeforeDispatch (scenario : ActivityBeforeDispatch) : IO Unit := do
+private def testActivityBeforeDispatch (scenario : ActivityBeforeDispatch)
+    (failLivenessClock : Bool := false) : IO Unit := do
   let commands ← Temporal.Worker.WorkerCommands.Registry.create
   let signals : Temporal.Worker.Runtime.StopSignals := {
     shutdown := ← Grpc.Cancellation.create
@@ -1990,8 +2458,22 @@ private def testActivityBeforeDispatch (scenario : ActivityBeforeDispatch) : IO 
       driver_name := "acme:cancel"
       claim_data := ({} : Std.HashMap String String).insert "key" "input"
     } 64 | fail "could not encode the Activity input reference"
+  let now ← IO.mkRef (0 : Nat)
+  let reports ← IO.mkRef (#[] : Array String)
+  let timed := { activityTask with start_to_close_timeout := some { seconds := 1 } }
   let task := match scenario with
-    | .cancelBeforeOwner => activityTask
+    | .cancelBeforeOwner | .cancelDuringMark => activityTask
+    | .heartbeatTimeoutDuringDispatchClock => { activityTask with
+        heartbeat_timeout := some { seconds := 1 }
+        start_to_close_timeout := some { seconds := 10 } }
+    | .expiredOnReceipt => { timed with started_time := some { seconds := 1 } }
+    | .cancelDuringRateClock _ | .cancelDuringDispatchClock | .expiredAfterAdmission _
+    | .expiredDuringReservation _
+    | .expiredDuringRateWait false | .deadlineClockFailure _ | .rateClockFailure => timed
+    | .expiredDuringRateWait true =>
+        { timed with start_to_close_timeout := some { seconds := 10, nanos := 1000000 } }
+    | .expiredDuringRetrieval | .expiredDuringFailedRetrieval =>
+        { timed with input := some { payloads := #[reference] } }
     | _ => { activityTask with input := some { payloads := #[reference] } }
   let .ok storage := Temporal.ExternalStorage.Config.create #[{
       name := "acme:cancel"
@@ -2002,12 +2484,17 @@ private def testActivityBeforeDispatch (scenario : ActivityBeforeDispatch) : IO 
         | .cancelDuringRetrieval =>
             expect (← commands.cancel task.task_token)
               "the Activity token was not registered during retrieval"
+        | .expiredDuringRetrieval => now.set 10000
+        | .expiredDuringFailedRetrieval =>
+            now.set 10000
+            return .error "storage unavailable after deadline"
         | .shutdownDuringRetrieval => signals.stopBodies
         | _ => fail "unexpected Activity retrieval"
         pure (.ok #[Temporal.Payloads.stringPayload "input"])
     }] | fail "could not configure Activity input retrieval"
   let externalStorage := match scenario with
-    | .cancelDuringRetrieval | .shutdownDuringRetrieval => some storage
+    | .cancelDuringRetrieval | .shutdownDuringRetrieval
+    | .expiredDuringRetrieval | .expiredDuringFailedRetrieval => some storage
     | _ => none
   let calls ← IO.mkRef (0 : Nat)
   let replies ← IO.mkRef (#[] : Array (ByteArray × Temporal.Worker.Runtime.ActivityReply))
@@ -2019,6 +2506,8 @@ private def testActivityBeforeDispatch (scenario : ActivityBeforeDispatch) : IO 
       pure (.ok ())
     failActivityTask := fun request => do
       replies.modify (·.push (request.task_token, .failed request.failureD))
+      if let .storageRejected := scenario then
+        return .error (.transport (.rpc (Grpc.Status.error .notFound "expired")))
       pure (.ok ())
     cancelActivityTask := fun request => do
       replies.modify (·.push (request.task_token, .canceled request.details))
@@ -2031,10 +2520,98 @@ private def testActivityBeforeDispatch (scenario : ActivityBeforeDispatch) : IO 
       calls.modify (· + 1)
       pure (.ok (.completed none))
   }
+  -- After receipt and the two retrieval checks, the limiter reads the clock
+  -- on four. Five precedes Liveness and six belongs to the body task.
+  let gatedRead := match scenario with
+    | .cancelDuringRateClock read => some read
+    | .cancelDuringDispatchClock => some 5
+    | _ => none
+  let clockEntered : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseClock : IO.Promise (Option Unit) ← IO.Promise.new
+  let bodyCancellation : IO.Promise (IO Unit) ← IO.Promise.new
+  let reads ← IO.mkRef 0
+  let activityOnly := { activityOnly with activityLivenessEffects := {
+    observeBody := fun waitCancelled waitFinished => do
+      bodyCancellation.resolve waitCancelled
+      -- Keep the supervisor off the clock until the final dispatch check
+      -- has run in the body.
+      if scenario matches .cancelDuringRateClock 6 | .deadlineClockFailure 6 |
+          .expiredAfterAdmission 6 then waitFinished
+    beforeSupervise := do
+      -- Keep the supervisor from taking the body's clock read.
+      if let .cancelDuringDispatchClock := scenario then awaitSignal releaseClock
+      if let .heartbeatTimeoutDuringDispatchClock := scenario then awaitSignal clockEntered
+    nowMilliseconds := do
+      let read ← reads.modifyGet fun n => (n + 1, n + 1)
+      -- For a body joined by observeBody after read six, read seven is
+      -- Liveness initialization. Its failure must preserve the body's outcome.
+      if failLivenessClock && read == 7 then fail "Liveness clock failed"
+      if let .heartbeatTimeoutDuringDispatchClock := scenario then
+        -- Block the body on read five. The supervisor starts at zero on
+        -- read six and expires the heartbeat on read seven.
+        if read == 5 then
+          clockEntered.resolve (some ())
+          let some waitCancelled ← IO.wait bodyCancellation.result?
+            | fail "missing Activity body cancellation signal"
+          waitCancelled
+          return 2000
+        if read == 7 then return 2000
+      if gatedRead == some read then
+        clockEntered.resolve (some ())
+        awaitSignal releaseClock
+      if let .deadlineClockFailure target := scenario then
+        if read == target then throw (IO.userError "deadline clock failed")
+      if let .expiredDuringReservation throwPacing := scenario then
+        if read == 4 then now.set 1000
+        if !throwPacing && read == 5 then fail "deadline clock failed after expiry"
+      if let .expiredAfterAdmission target := scenario then
+        if read == target then now.set 1000
+      now.get
+  } }
+  let limiter ← match scenario with
+    | .cancelDuringRateClock _ | .expiredAfterAdmission _ | .expiredDuringReservation _
+    | .deadlineClockFailure 5 | .deadlineClockFailure 6 =>
+        let some limiter ← Temporal.Worker.ActivityRateLimiter.Limiter.create 0.1 {
+            nowNanos := do
+              if let .expiredDuringReservation true := scenario then
+                if (← reads.get) == 4 then fail "pacing clock failed after expiry"
+              pure ((← now.get) * 1000000)
+            sleepMilliseconds := fun ms => now.modify (· + ms)
+            waitForRelease := fun _ _ => fail "the previous owner left its turn pending"
+          } | fail "invalid limiter"
+        pure (some limiter)
+    | .rateClockFailure => do
+        let first ← IO.mkRef true
+        Temporal.Worker.ActivityRateLimiter.Limiter.create 1 {
+          nowNanos := do
+            if ← first.modifyGet fun pending => (pending, false) then fail "rate clock failed"
+            IO.monoNanosNow
+        }
+    | .expiredDuringRateWait oversleep =>
+        let some limiter ← Temporal.Worker.ActivityRateLimiter.Limiter.create 0.1 {
+            nowNanos := do pure ((← now.get) * 1000000)
+            sleepMilliseconds := fun ms => now.modify fun current =>
+              let wake := current + ms
+              if oversleep && wake == 10000 then 10002 else wake
+          } | fail "invalid limiter"
+        discard <| limiter.wait signals.shutdown
+        pure (some limiter)
+    | _ => pure none
+  let canceledAtMark ← IO.mkRef false
+  let supplier ← match scenario with
+    | .cancelDuringMark =>
+        pure <| some <| Temporal.Worker.SlotSupplier.Supplier.custom "cancel-at-mark" {
+          reserve := fun _ _ => pure (some {})
+          tryReserve := fun _ => pure (some {})
+          markUsed := fun _ _ => do
+            canceledAtMark.set (← commands.cancel task.task_token)
+        }
+    | _ => Temporal.Worker.SlotSupplier.fixed 1
   -- Hold the owner behind a gate until submission has returned.
   let startOwner : IO.Promise (Option Unit) ← IO.Promise.new
   let owner ← IO.mkRef (none : Option Temporal.Worker.Runtime.ActivityOwnedTask)
   let effects : Temporal.Worker.Runtime.Effects := {
+    reportAbandonedActivitySettlement := fun detail => reports.modify (·.push detail)
     spawnActivity := fun action => do
       let spawned ← IO.asTask (do
         awaitSignal startOwner
@@ -2044,10 +2621,15 @@ private def testActivityBeforeDispatch (scenario : ActivityBeforeDispatch) : IO 
   }
   let configured := {
     runtime service activityOnly effects (maxConcurrentActivities := 1)
-      (activitySlotSupplier := ← Temporal.Worker.SlotSupplier.fixed 1)
+      (activitySlotSupplier := supplier)
       (externalStorage := externalStorage) with
     workerCommands := some commands
+    activityRateLimiter := limiter
   }
+  let configured := match scenario with
+    | .heartbeatTimeoutDuringDispatchClock =>
+        { configured with localActivityTimeoutBufferMilliseconds := 0 }
+    | _ => configured
   let .ok supervisor ← Temporal.Worker.Runtime.ActivitySupervisor.create configured signals
     | fail "could not create an Activity supervisor without a rate limiter"
   let .ok () ← supervisor.submitReserved task (← supervisor.reserve)
@@ -2056,19 +2638,102 @@ private def testActivityBeforeDispatch (scenario : ActivityBeforeDispatch) : IO 
     | .cancelBeforeOwner => commands.cancel task.task_token
     | _ => pure true
   startOwner.resolve (some ())
+  if gatedRead.isSome then
+    awaitSignal clockEntered
+    let response ← commands.execute { commands := #[{
+      type := some (.cancel_activity { task_token := task.task_token }) }] }
+    releaseClock.resolve (some ())
+    expectEq response.results.size 1 "missing cancellation acknowledgment"
   let some spawned ← owner.get | fail "Activity submission did not spawn an owner"
   -- Closing the supervisor also signals shutdown, so wait for the real outcome first.
-  discard <| IO.wait spawned
-  supervisor.requestClose
-  let .ok () ← supervisor.reap | fail "the Activity supervisor failed to drain"
+  let .ok (.ok ()) ← IO.wait spawned | fail "pre-dispatch owner failed"
+  expect (!(← signals.shutdown.isCancelled) || (match scenario with
+      | .shutdownDuringRetrieval => true | _ => false))
+    "pre-dispatch settlement stopped the Worker"
   expect delivered "the token was not registered when Activity submission returned"
   expectEq (← calls.get) 0 "a canceled or unreadable Activity reached the handler"
+  expectEq (← commands.size) 0 "the first Activity leaked its token"
+  let firstReplies ← replies.get
+  let firstReads ← reads.get
+  if failLivenessClock then
+    expectEq firstReads 7 "the Liveness clock did not fail after the body finished"
+  let reaper ← IO.asTask supervisor.reap Task.Priority.dedicated
+  let next? ← if scenario matches .cancelDuringRateClock _ | .expiredDuringRateWait _ |
+      .expiredDuringReservation _ |
+      .expiredAfterAdmission _ | .expiredOnReceipt | .deadlineClockFailure _ | .rateClockFailure then
+    if let .expiredDuringRateWait oversleep := scenario then
+      expect firstReplies.isEmpty "an expired Activity raced the server timeout"
+      expectEq (← now.get) (if oversleep then 10002 else 1000)
+        "rate wait ignored the simulated wakeup"
+    let next := { activityTask with
+      task_token := "eligible".toUTF8
+      start_to_close_timeout := some { seconds := 10 } }
+    let .ok () ← supervisor.submitReserved next (← supervisor.reserve)
+      | fail "could not submit the next eligible Activity"
+    let some nextOwner ← owner.get | fail "no eligible Activity owner"
+    let .ok (.ok ()) ← IO.wait nextOwner | fail "eligible Activity owner failed"
+    pure (some next)
+  else pure none
+  supervisor.requestClose
+  let .ok (.ok ()) ← IO.wait reaper | fail "the Activity supervisor failed to drain"
+  if let some next := next? then
+    if let .cancelDuringRateClock read := scenario then
+      expectEq firstReads (if read == 6 then 7 else read)
+        "the canceled Activity took an unexpected deadline clock read"
+    if scenario matches .cancelDuringRateClock _ | .deadlineClockFailure 5 |
+        .deadlineClockFailure 6 then
+      expectEq (← now.get) 0 "a skipped handler consumed the available rate turn"
+    if let .expiredDuringReservation throwPacing := scenario then
+      expectEq firstReads (if throwPacing then 4 else 5) "missed the clock failure after expiry"
+    if scenario matches .expiredAfterAdmission _ | .expiredDuringReservation _ then
+      expectEq (← now.get) 1000 "an expired reservation delayed the next Activity"
+    -- After a late wake the 10 s turn is already available. The next owner
+    -- must start immediately at 10,002 ms without waiting for a 20 s turn.
+    if let .expiredDuringRateWait oversleep := scenario then
+      expectEq (← now.get) (if oversleep then 10002 else 10000)
+        "the expired Activity consumed the next admission"
+    expectEq (← calls.get) 1 "the next eligible Activity was not dispatched"
+    let #[(token, .completed _)] := (← replies.get).extract firstReplies.size
+      | fail "eligible Activity did not complete once"
+    expect (token == next.task_token) "the wrong Activity was admitted"
   expectEq (← commands.size) 0 "the Activity owner leaked its token"
   expectEq (← supervisor.snapshot).owned 0 "the Activity owner leaked its slot"
-  let #[(token, reply)] ← replies.get | fail "the Activity did not settle exactly once"
+  match scenario with
+  | .expiredDuringRateWait _ | .expiredAfterAdmission _ | .expiredDuringReservation _ =>
+      expect firstReplies.isEmpty "an expired Activity raced the server timeout"
+      return
+  | .heartbeatTimeoutDuringDispatchClock =>
+      expectEq firstReads 7 "the heartbeat timeout did not overlap the final dispatch check"
+      expect firstReplies.isEmpty "the timed-out body sent a terminal Activity reply"
+      return
+  | .expiredDuringRetrieval | .expiredDuringFailedRetrieval =>
+      expect (← replies.get).isEmpty "an expired Activity raced the server timeout"
+      if let .expiredDuringFailedRetrieval := scenario then
+        expectEq (← now.get) 10000 "the failing retrieval did not run"
+      return
+  | _ => pure ()
+  let #[(token, reply)] := firstReplies | fail "the Activity did not settle exactly once"
   expect (token == task.task_token) "the Activity settlement changed its task token"
   match scenario, reply with
+  | .expiredOnReceipt, .failed failure =>
+      expect (failure.«message».contains "expired") "an expired receipt lost its failure"
+  | .deadlineClockFailure read, .failed failure =>
+      -- After a failure inside the body, Liveness also reads its start clock.
+      expectEq firstReads (if read == 6 then 7 else read)
+        "Activity continued after a deadline clock failure"
+      expect (failure.«message».contains (if read == 1 then "receipt" else "deadline"))
+        "the Activity failure lost the deadline diagnostic"
+  | .rateClockFailure, .failed failure =>
+      expect (failure.«message».contains "rate admission")
+        "the Activity failure lost the rate admission diagnostic"
+  | .cancelDuringMark, .canceled none =>
+      expect (← canceledAtMark.get) "markUsed observed no task registration"
+  | .storageRejected, .failed failure =>
+      expect (failure.«message».contains "external storage failure" &&
+        (← reports.get).size == 1) "storage settlement rejection was not reported"
   | .cancelBeforeOwner, .canceled none
+  | .cancelDuringRateClock _, .canceled none
+  | .cancelDuringDispatchClock, .canceled none
   | .cancelDuringRetrieval, .canceled none => pure ()
   | .shutdownDuringRetrieval, .failed failure =>
       expectWorkerShutdownFailure failure "shutdown during Activity retrieval"
@@ -2343,6 +3008,98 @@ private def testProtocolMessagesReachWorkflowCompletion : IO Unit := do
     | _ => ""
   expectEq commandMessageIds #[acceptance.id, response.id]
     "Workflow completion changed protocol command correlation"
+
+private def testStickyUpdateAcrossDeltas : IO Unit := do
+  let updateId := "update-live"
+  let request ← updateRequestMessage "update-live/request" updateId 2
+  let acceptance ← updateAcceptanceMessage "update-live/request/accept" request.id updateId 2
+  let response ← updateResponseMessage "update-live/request/complete" updateId
+  let accepted : _root_.temporal.api.history.v1.HistoryEvent := {
+    event_id := 6
+    event_type := .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
+    attributes := some (.workflow_execution_update_accepted_event_attributes {
+      protocol_instance_id := updateId
+      accepted_request_message_id := "update-live/request"
+      accepted_request_sequencing_event_id := 2
+      accepted_request := some (updateRequest updateId)
+    })
+  }
+  let completed : _root_.temporal.api.history.v1.HistoryEvent := {
+    event_id := 10
+    event_type := .EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED
+    attributes := some (.workflow_execution_update_completed_event_attributes {
+      «meta» := some { update_id := updateId }
+      accepted_event_id := 6
+      outcome := some { value := some (.success {}) }
+    })
+  }
+  let delta := fun (previous : Int64) event => { workflowTask with
+    task_token := ByteArray.mk #[previous.toInt.toNat.toUInt8]
+    started_event_id := previous + 4
+    previous_started_event_id := previous
+    history := some { events := #[
+      { event_id := previous + 1, event_type := Temporal.Proto.eventWorkflowTaskCompleted },
+      event,
+      { event_id := previous + 3, event_type := Temporal.Proto.eventWorkflowTaskScheduled },
+      { event_id := previous + 4, event_type := Temporal.Proto.eventWorkflowTaskStarted }
+    ] } }
+  let empty : Temporal.Worker.Runtime.RecordedUpdates := {}
+  let some pending := empty.observe (delta 4 accepted)
+    | fail "valid recorded Update acceptance rejected"
+  let some closed := pending.observe (delta 8 completed)
+    | fail "valid recorded Update completion rejected"
+  expect ((empty.observe (delta 8 completed)).isNone &&
+      (pending.observe (delta 4 accepted)).isNone &&
+      (closed.observe (delta 8 completed)).isNone &&
+      (closed.observe (delta 4 accepted)).isNone)
+    "sticky correlation accepted an orphan or duplicate Update"
+  let initial := { workflowTask with
+    started_event_id := 4
+    messages := #[request]
+    history := some { events := workflowTask.historyD.events ++ #[
+      { event_id := 2, event_type := Temporal.Proto.eventWorkflowExecutionSignaled },
+      { event_id := 3, event_type := Temporal.Proto.eventWorkflowTaskScheduled },
+      { event_id := 4, event_type := Temporal.Proto.eventWorkflowTaskStarted }
+    ] } }
+  let tasks := #[initial, delta 4 accepted, delta 8 completed]
+  let polled ← IO.mkRef 0
+  let advanced ← IO.mkRef (#[] : Array Int64)
+  let settled ← IO.mkRef (#[] : Array ByteArray)
+  let done : IO.Promise (Option Unit) ← IO.Promise.new
+  let base := baseService (fun cancellation request => do
+    if request.task_queueD.name == "sticky-queue" then
+      let i ← polled.modifyGet fun n => (n, n + 1)
+      if let some task := tasks[i]? then return .ok (some task)
+      done.resolve (some ())
+    cancellation.wait
+    pure (.error cancelled)) (fun _ _ => fail "unexpected Activity poll")
+  let service := { base with
+    completeWorkflowTask := fun request => do
+      settled.modify (·.push request.task_token)
+      pure (.ok {})
+    resetStickyTaskQueue := fun _ => pure (.ok ()) }
+  let retained : Temporal.Worker.Runtime.RetainedWorkflow := {
+    advance := fun task => do
+      advanced.modify (·.push task.started_event_id)
+      if task.started_event_id == 8 then
+        return .ok { reply := {
+          commands := #[protocolCommand response.id], messages := #[response] } }
+      pure (.ok { reply := { commands := #[] } })
+    query := fun _ => pure (.error "unexpected query")
+  }
+  let callbacks := { handlers with
+    pollerMode := .workflowOnly
+    startRetained? := some fun _ => pure (.ok {
+      reply := { commands := #[protocolCommand acceptance.id], messages := #[acceptance] }
+      retained }) }
+  let configured := { runtime service callbacks (maxConcurrentWorkflowTasks := 2) with
+    sticky := some { taskQueue := "sticky-queue", maxCachedWorkflows := 2 } }
+  let .ok owner ← configured.start | fail "sticky Update Worker did not start"
+  awaitSignal done
+  let .ok () ← owner.close | fail "sticky Update Worker failed to drain"
+  expectEq (← advanced.get) #[8, 12] "Update deltas escaped the retained session"
+  expect ((← settled.get) == tasks.map (·.task_token))
+    "completion in the following delta lost its prior acceptance"
 
 private def testDurableUpdateProtocolShapesReachWorkflowCompletion : IO Unit := do
   let updateId := "update-durable"
@@ -2875,7 +3632,10 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
         candidate.claimedSequences.contains sequence &&
           !previous.claimedSequences.contains sequence)
   }
-  let owner ← match ← (runtime service testHandlers effects 1).start with
+  let some supplier ← Temporal.Worker.SlotSupplier.fixed 1
+    | fail "fixed supplier rejected capacity one"
+  let owner ← match ← (runtime service testHandlers effects 1
+      (activitySlotSupplier := some supplier)).start with
     | .ok owner => pure owner
     | .error error =>
         fail s!"rejected-claim worker start failed: {repr error}"
@@ -2888,6 +3648,10 @@ private def testRejectedClaimDrainsPublishedOwner : IO Unit := do
         "rejected activity claim lost its exact transition context"
   awaitSignal workflowExited
   expect (← taskSettled.isResolved) "rejected claim did not join the published owner"
+  let some replacement ← supplier.tryReserve {
+      kind := .activity, taskQueue := "queue-1", workerIdentity := "worker-1"
+    } | fail "quarantined owner leaked the supplier permit"
+  discard <| replacement.release
   expectEq (← handlerCalls.get) 0 "rejected claim dispatched an Activity after shutdown"
   let quarantined ← owner.activitySupervisorSnapshot
   expect quarantined.valid
@@ -3430,6 +4194,46 @@ private def testCompletionPlanningFailureFailsExactLeaseAndContinues :
   | .error error =>
       fail s!"settled planning failure killed the worker: {repr error}"
   awaitSignal activityPollExited
+
+private def testEagerSettlementRequiresOriginalToken : IO Unit := do
+  let commands := #[
+    markerCommand (String.ofList (List.replicate 220 'x')),
+    markerCommand (String.ofList (List.replicate 220 'y'))
+  ]
+  let (limit, _) ← paginationFixture (expectedWorkflowCompletionRequest commands)
+  let followup := { workflowTask with task_token := "distinct-followup".toUTF8 }
+  let workflowOnly := { handlers with
+    pollerMode := .workflowOnly
+    workflow := fun _ => pure (.ok { commands }) }
+  for legacyQuery in [false, true] do
+    let settled ← IO.mkRef (#[] : Array ByteArray)
+    let service : Service := {
+      baseService (fun _ _ => fail "unexpected Workflow poll")
+        (fun _ _ => fail "unexpected Activity poll") with
+      namespaceDescription? := some fun _ => pure (.ok {
+        identity := "namespace-1"
+        workflowTaskCompletionPaginationSupported := true
+      })
+      completeWorkflowTask := fun request => do
+        unless request.intermediate_page do fail "expected an intermediate page"
+        pure (.ok { workflow_task := some { followup with
+          query := if legacyQuery then some { query_type := "legacy" } else none } })
+      respondQueryTaskCompleted := fun request => do
+        settled.modify (·.push request.task_token)
+        pure (.ok ())
+      failWorkflowTask := fun request => do
+        settled.modify (·.push request.task_token)
+        if request.task_token == workflowTask.task_token then return .error unavailable
+        pure (.ok ())
+    }
+    let worker := runtime service workflowOnly
+      (workflowTaskCompletionMaximumRequestBytes := limit)
+    let .ok pinned ← worker.pinGeneration service (← IO.mkRef none)
+      | fail "could not pin the eager pagination service"
+    let .error _ ← pinned.runPinnedWorkflowTask workflowTask
+      | fail "settling a distinct follow-up masked failure of the eager token"
+    expect ((← settled.get) == #[followup.task_token, workflowTask.task_token])
+      "the distinct follow-up did not settle before the original token failed"
 
 private def testIntermediateCompletionResponseContainsTransferredTokens :
     IO Unit := do
@@ -5299,6 +6103,104 @@ private def testCompletionResponseSettlesEveryTransferredToken : IO Unit := do
   | .ok () => fail "close lost the returned Workflow Task failure"
   | .error _ => pure ()
 
+private inductive EagerBatchCase where
+  | normal
+  | released
+  | throws
+  | duplicateOwner
+  | malformed
+deriving BEq
+
+private def testEagerActivityBatchRegistration (scenario : EagerBatchCase) : IO Unit := do
+  let registry ← Temporal.Worker.WorkerCommands.Registry.create
+  let signals : Temporal.Worker.Runtime.StopSignals := {
+    shutdown := ← Grpc.Cancellation.create
+    workflowPoll := ← Grpc.Cancellation.create
+    activityPoll := ← Grpc.Cancellation.create
+    nexusPoll := ← Grpc.Cancellation.create
+  }
+  let tasks := #["A", "B", "C"].map fun id =>
+    let task := { activityTask with activity_id := id, task_token := id.toUTF8 }
+    if id == "A" && scenario == .malformed then { task with activity_type := none }
+    else task
+  let prior ← if scenario == .duplicateOwner then do
+      let .ok registration ← registry.register "A".toUTF8 (← Grpc.Cancellation.create)
+        | fail "could not register the original owner of A"
+      pure (some registration)
+    else pure none
+  let delivered ← IO.mkRef false
+  let releases ← IO.mkRef 0
+  let supplier := Temporal.Worker.SlotSupplier.Supplier.custom "batch" {
+    reserve := fun _ _ => fail "unexpected ordinary reservation"
+    tryReserve := fun _ => pure (some {})
+    markUsed := fun _ info => do
+      if info.activityId == "A" then
+        delivered.set (← registry.cancel "B".toUTF8)
+      if info.activityId == "B" && scenario == .throws then
+        fail "the supplier failed to mark B used"
+    release := fun _ used => do
+      releases.modify (· + 1)
+      if scenario == .duplicateOwner && used.isNone then
+        delivered.set (← registry.cancel "B".toUTF8)
+  }
+  let ran ← IO.mkRef (#[] : Array String)
+  let replies ← IO.mkRef (#[] : Array (ByteArray × String))
+  let service : Service := {
+    baseService (fun _ _ => fail "unexpected Workflow poll")
+      (fun _ _ => fail "unexpected Activity poll") with
+    completeActivityTask := fun request => do
+      replies.modify (·.push (request.task_token, "completed"))
+      pure (.ok ())
+    cancelActivityTask := fun request => do
+      replies.modify (·.push (request.task_token, "canceled"))
+      pure (.ok ())
+    failActivityTask := fun request => do
+      if scenario == .malformed && request.task_token == "A".toUTF8 then
+        delivered.set (← registry.cancel "B".toUTF8)
+      replies.modify (·.push (request.task_token, "failed"))
+      pure (.ok ())
+  }
+  let batchHandlers := { handlers with
+    activity := fun context => do
+      ran.modify (·.push context.task.activity_id)
+      pure (.ok (.completed none)) }
+  -- Run each owner inline to observe the exact order of callbacks and replies.
+  let configured := { runtime service batchHandlers {
+      spawnActivity := fun action => do pure (Task.pure (.ok (← action)))
+    } 3 (activitySlotSupplier := some supplier) with workerCommands := some registry }
+  let .ok supervisor ← Temporal.Worker.Runtime.ActivitySupervisor.create configured signals
+    | fail "could not create the batch supervisor"
+  let .ok prepared ← Temporal.Worker.Runtime.prepareEagerWorkflowCompletion supervisor {
+      commands := tasks.map fun task => eagerActivityCommandFor task.activity_id }
+    | fail "could not reserve the eager batch"
+  expectEq prepared.reservations.size 3 "incomplete eager batch"
+  if scenario == .released then
+    let some second := prepared.reservations[1]? | fail "missing second reservation"
+    expect (← second.slot.supplierLease.release) "could not force a rejected markUsed"
+  let result ← Temporal.Worker.Runtime.handleEagerActivityTasks supervisor
+    workflowTask.workflow_execution exampleWorkflowType true prepared.reservations tasks
+  supervisor.requestClose
+  let .ok () ← supervisor.reap | fail "could not drain the eager batch"
+  expect (← delivered.get) "A's callback could not cancel B"
+  expectEq result.isOk (scenario == .normal || scenario == .malformed)
+    "incorrect batch submission result"
+  let firstReply := match scenario with
+    | .duplicateOwner => #[]
+    | .malformed => #[("A".toUTF8, "failed")]
+    | _ => #[("A".toUTF8, "completed")]
+  let ranA := scenario != .duplicateOwner && scenario != .malformed
+  expectEq (← ran.get) (if ranA then #["A", "C"] else #["C"])
+    "a rejected or canceled task ran, or a sibling was lost"
+  let expected := if scenario == .released || scenario == .throws then "failed" else "canceled"
+  expect ((← replies.get) == firstReply ++ #[("B".toUTF8, expected), ("C".toUTF8, "completed")])
+    "incorrect eager batch settlement"
+  if let some registration := prior then
+    expect (← registry.cancel "A".toUTF8) "a rejected registration removed the original owner"
+    registration.unregister
+  expectEq (← releases.get) 3 "a batch permit was lost or released twice"
+  expectEq (← registry.size) 0 "the eager batch leaked a registered token"
+  expectEq (← supervisor.snapshot).owned 0 "the eager batch leaked a slot"
+
 private def testEligibleEagerActivitiesExecuteAndReleaseUnusedReservation :
     IO Unit := do
   let workflowDelivered ← IO.mkRef false
@@ -6380,6 +7282,44 @@ private def testOrdinaryAbsentActivityInputIsCanonicalized : IO Unit := do
   expectEq (releasedSlots.filter Option.isSome).size 1
     "custom Activity supplier changed used-versus-unused release provenance"
 
+private def testActivityCompletionReleasesCapacityOutOfOrder : IO Unit := do
+  let first : IO.Promise (Option Unit) ← IO.Promise.new
+  let third : IO.Promise (Option Unit) ← IO.Promise.new
+  let finished : IO.Promise (Option Unit) ← IO.Promise.new
+  let polls ← IO.mkRef 0
+  let completions ← IO.mkRef (#[] : Array ByteArray)
+  let base := baseService (fun _ _ => fail "unexpected Workflow poll")
+    (fun cancellation _ => do
+      let index ← polls.modifyGet fun n => (n, n + 1)
+      if index < 3 then
+        return .ok (some { activityTask with
+          task_token := ByteArray.mk #[index.toUInt8], activity_id := toString index })
+      cancellation.wait
+      pure (.error cancelled))
+  let service := { base with completeActivityTask := fun request => do
+    completions.modify (·.push request.task_token)
+    if (← completions.get).size == 3 then finished.resolve (some ())
+    pure (.ok ()) }
+  let callbacks := { handlers with
+    pollerMode := .activityOnly
+    activity := fun context => do
+      match context.task.activity_id with
+      | "0" => first.resolve (some ()); awaitSignal third
+      | "1" => awaitSignal first
+      | "2" => third.resolve (some ())
+      | _ => fail "unexpected Activity"
+      pure (.ok (.completed none)) }
+  let .ok owner ← (runtime service callbacks (maxConcurrentActivities := 2)
+      (activitySlotSupplier := ← Temporal.Worker.SlotSupplier.fixed 2)).start
+    | fail "out-of-order Activity worker failed to start"
+  awaitSignal finished
+  let .ok () ← owner.close | fail "out-of-order Activity worker failed to drain"
+  let tokens ← completions.get
+  expect (tokens.size == 3 && tokens[0]? == some (ByteArray.mk #[1]) &&
+      tokens.contains (ByteArray.mk #[0]) && tokens.contains (ByteArray.mk #[2]))
+    "B did not free capacity for C while A waited on C"
+  expectEq (← owner.activitySupervisorSnapshot).owned 0 "out-of-order join leaked capacity"
+
 private def testOrdinaryActivityRepollsWhileBodyBlocksAndCloseJoins :
     IO Unit := do
   let workflowEntered : IO.Promise (Option Unit) ← IO.Promise.new
@@ -7166,37 +8106,9 @@ generation.
 private def testRetirementClassPollFailureSelectsFreshGeneration : IO Unit := do
   let expectedNamespaceIdentity :=
     "00000000-0000-0000-0000-0000000000bb"
-  let endpoint ← match
-      Grpc.Endpoint.parse "http://127.0.0.1:7233" with
-    | .ok endpoint => pure endpoint
-    | .error error => fail s!"retirement test endpoint failed: {repr error}"
-  let configuration : Grpc.ManagedChannel.Config := { endpoint }
-  let destinations ← match ← Grpc.NameResolver.resolveWith
-      (fun _ _ => fail "literal retirement endpoint reached DNS") endpoint with
-    | .ok destinations => pure destinations
-    | .error error => fail s!"retirement test resolution failed: {error}"
   let connectCount ← IO.mkRef (0 : Nat)
-  let nextResource ← IO.mkRef (100 : Nat)
   let closes ← IO.mkRef (#[] : Array Nat)
-  let dependencies : Grpc.ManagedChannel.Dependencies Nat := {
-    resolve := fun _ => pure (.ok destinations)
-    loadTrust := fail "plaintext retirement test loaded trust anchors"
-    connector := {
-      connect := fun _ register => do
-        connectCount.modify (· + 1)
-        let resource ← nextResource.get
-        nextResource.set (resource + 1)
-        let some receipt ← register resource
-          | fail "retirement test connector registration was rejected"
-        pure (.connected receipt)
-      selectedAlpn := fun _ =>
-        fail "plaintext retirement test queried ALPN"
-      close := fun resource => closes.modify (·.push resource)
-    }
-  }
-  let shared ←
-    Grpc.ManagedChannel.createWith
-      dependencies configuration
+  let shared ← retirementTestChannel connectCount closes
   let generationRuns ← IO.mkRef (0 : Nat)
   let workflowPolls ← IO.mkRef (0 : Nat)
   let sleeps ← IO.mkRef (0 : Nat)
@@ -8585,7 +9497,7 @@ private def testWorkerCommandCancelsExactActivity : IO Unit := do
   let commands ← Temporal.Worker.WorkerCommands.Registry.create
   let configured := {
     runtime service (Temporal.Worker.Runtime.Handlers.ofActivityRegistry registry)
-      with workerCommands := some commands
+      (maxConcurrentActivities := 1) with workerCommands := some commands
   }
   let owner ← match ← configured.start with
     | .ok owner => pure owner
@@ -8595,9 +9507,11 @@ private def testWorkerCommandCancelsExactActivity : IO Unit := do
   expect (← commands.cancel exact.task_token)
     "the active Activity task token was not claimed"
   awaitSignal settled
+  -- The RPC signals settlement before the owner unregisters. With one slot,
+  -- the next poll proves that the owner has finished and released the slot.
+  awaitSignal repolled
   expect (!(← commands.cancel exact.task_token))
     "a settled Activity task token remained registered"
-  awaitSignal repolled
   match ← owner.close with
   | .ok () => pure ()
   | .error error =>
@@ -8851,6 +9765,123 @@ private def testRegistryHeartbeatNotFoundSuppressesSettlement : IO Unit := do
   let snapshot ← owner.activitySupervisorSnapshot
   expectEq snapshot.owned 0
     "NOT_FOUND retained an Activity capacity owner after worker close"
+
+/-- A timer error after body closure still has to account for the last RPC. -/
+private def testClosingHeartbeatAfterTimerFailure : IO Unit := do
+  let recorded : IO.Promise (Option Unit) ← IO.Promise.new
+  let sending : IO.Promise (Option Unit) ← IO.Promise.new
+  let timerWon : IO.Promise (Option Unit) ← IO.Promise.new
+  let releaseReport : IO.Promise (Option Unit) ← IO.Promise.new
+  let joinBody ← IO.mkRef (fail "missing body task" : IO Unit)
+  let terminal ← IO.mkRef 0
+  let reply := do
+    terminal.modify (· + 1)
+    pure (.ok () : Except Temporal.WorkerClient.Error Unit)
+  let service : Service := {
+    baseService (fun _ _ => fail "unexpected Workflow poll")
+      (fun _ _ => fail "unexpected Activity poll") with
+    heartbeatActivityTask := fun _ => do
+      sending.resolve (some ())
+      awaitSignal releaseReport
+      pure (.error (.transport (.rpc (Grpc.Status.error .notFound "gone"))))
+    completeActivityTask := fun _ => reply
+    failActivityTask := fun _ => reply
+    cancelActivityTask := fun _ => reply
+  }
+  let configured := runtime service { handlers with
+    activity := fun context => do
+      let .ok () ← context.heartbeat none | fail "heartbeat rejected"
+      recorded.resolve (some ())
+      awaitSignal timerWon
+      pure (.ok (.completed none))
+    activityLivenessEffects := {
+      observeBody := fun _ finished => joinBody.set finished
+      beforeSupervise := awaitSignal recorded
+      nowMilliseconds := pure 0
+      sleepMilliseconds := fun _ _ => awaitSignal sending
+      beforeInFlightTimeout := do
+        timerWon.resolve (some ())
+        (← joinBody.get)
+        releaseReport.resolve (some ())
+        fail "timer failed after body completion"
+    }
+  }
+  let signals : Temporal.Worker.Runtime.StopSignals := {
+    shutdown := ← Grpc.Cancellation.create
+    workflowPoll := ← Grpc.Cancellation.create
+    activityPoll := ← Grpc.Cancellation.create
+    nexusPoll := ← Grpc.Cancellation.create
+  }
+  let task := { activityTask with heartbeat_timeout := some { seconds := 1 } }
+  let .ok false ← Temporal.Worker.Runtime.handleActivityTask configured signals task
+      (← Grpc.Cancellation.create) (some { monotonicMs := 0, wallNanos := 0 })
+    | fail "timer failure displaced the completed Activity"
+  expectEq (← terminal.get) 0 "timer failure allowed a terminal RPC after NOT_FOUND"
+
+/-- A Worker Command arriving during cancelAndJoin cannot acknowledge cancellation
+on behalf of a handler that already started. -/
+private def testCancellationDuringSupervisorFailure : IO Unit := do
+  let entered : IO.Promise (Option Unit) ← IO.Promise.new
+  let joining : IO.Promise (Option Unit) ← IO.Promise.new
+  let release : IO.Promise (Option Unit) ← IO.Promise.new
+  let commands ← Temporal.Worker.WorkerCommands.Registry.create
+  let canceled ← IO.mkRef 0
+  let completed ← IO.mkRef 0
+  let failures ← IO.mkRef (#[] : Array (ByteArray × String))
+  let service : Service := {
+    baseService (fun _ _ => fail "unexpected Workflow poll")
+      (fun _ _ => fail "unexpected Activity poll") with
+    cancelActivityTask := fun _ => do
+      canceled.modify (· + 1)
+      pure (.ok ())
+    completeActivityTask := fun _ => do
+      completed.modify (· + 1)
+      pure (.ok ())
+    failActivityTask := fun request => do
+      failures.modify (·.push (request.task_token, request.failureD.«message»))
+      pure (.ok ())
+  }
+  let activityHandlers := { handlers with
+    activity := fun context => do
+      entered.resolve (some ())
+      context.cancellation.wait
+      joining.resolve (some ())
+      awaitSignal release
+      pure (.ok (.completed none))
+    activityLivenessEffects := {
+      beforeSupervise := awaitSignal entered
+      nowMilliseconds := fail "Liveness initialization clock failed"
+    }
+  }
+  let configured := { runtime service activityHandlers with workerCommands := some commands }
+  let signals : Temporal.Worker.Runtime.StopSignals := {
+    shutdown := ← Grpc.Cancellation.create
+    workflowPoll := ← Grpc.Cancellation.create
+    activityPoll := ← Grpc.Cancellation.create
+    nexusPoll := ← Grpc.Cancellation.create
+  }
+  let .ok (serverCancellation, registration) ←
+      Temporal.Worker.Runtime.registerActivityCancellation configured activityTask
+    | fail "could not register the Activity for Worker Commands"
+  -- Supply the receipt so the first clock read is Liveness initialization.
+  let owner ← IO.asTask (Temporal.Worker.Runtime.handleActivityTask configured signals
+    activityTask serverCancellation (some { monotonicMs := 0, wallNanos := 0 }))
+    Task.Priority.dedicated
+  awaitSignal joining
+  discard <| commands.execute { commands := #[{
+    type := some (.cancel_activity { task_token := activityTask.task_token }) }] }
+  release.resolve (some ())
+  let result ← IO.wait owner
+  registration.unregister
+  expect (← serverCancellation.isCancelled) "the Worker Command missed the live Activity"
+  expectEq (← canceled.get) 0 "supervision failure fabricated a cancellation acknowledgment"
+  expectEq (← completed.get) 0 "handler completion masked the supervision failure"
+  let #[(token, detail)] ← failures.get | fail "expected exactly one Activity failure"
+  expect (token == activityTask.task_token) "supervision failure changed the task token"
+  let expected := Temporal.Worker.Liveness.Error.supervisorException
+  expectEq detail s!"Temporal activity liveness failed: {repr expected}"
+    "the Worker Command displaced the supervision failure"
+  let .ok (.ok true) := result | fail "the Activity owner lost the supervision failure"
 
 /-- A cancellation notification does not overwrite a body's successful result. -/
 private def testRegistryCancellationPreservesBodyCompletion : IO Unit := do
@@ -9928,6 +10959,61 @@ private def testInvalidActivityTaskQueueRatesFailBeforePolling : IO Unit := do
     expectEq (← polls.get) 0
       "invalid Activity task-queue rate reached the service"
 
+/-- Use the limiter created by Runtime.start. A single slot makes the next
+poll proof that the previous owner settled and released its registration. -/
+private def testWorkerRateWithPausedLivenessClock : IO Unit := do
+  let tokens := #["clock-failure", "live", "also-live"].map String.toUTF8
+  let registry ← Temporal.Worker.WorkerCommands.Registry.create
+  let polls ← IO.mkRef 0
+  let drained : IO.Promise (Option Unit) ← IO.Promise.new
+  let base := baseService (fun _ _ => fail "unexpected Workflow poll")
+    (fun cancellation _ => do
+      let index ← polls.modifyGet fun n => (n, n + 1)
+      if let some token := tokens[index]? then
+        return .ok (some { activityTask with
+          task_token := token
+          start_to_close_timeout := some { seconds := 1 } })
+      drained.resolve (some ())
+      Grpc.Cancellation.wait cancellation
+      pure (.error cancelled))
+  let completed ← IO.mkRef (#[] : Array ByteArray)
+  let failed ← IO.mkRef (#[] : Array (ByteArray × String))
+  let service : Service := { base with
+    completeActivityTask := fun request => do
+      completed.modify (·.push request.task_token)
+      pure (.ok ())
+    failActivityTask := fun request => do
+      failed.modify (·.push (request.task_token, request.failureD.«message»))
+      pure (.ok ())
+  }
+  let reads ← IO.mkRef 0
+  let ran ← IO.mkRef (#[] : Array ByteArray)
+  let activityOnly := { handlers with
+    pollerMode := .activityOnly
+    activityLivenessEffects := { nowMilliseconds := do
+      -- Receipt and both retrieval checks succeed. Fail inside rate admission
+      -- once, then leave the liveness clock at zero for two timed starts.
+      let read ← reads.modifyGet fun n => (n + 1, n + 1)
+      if read == 4 then fail "liveness clock failed during rate admission"
+      pure 0 }
+    activity := fun context => do
+      ran.modify (·.push context.task.task_token)
+      pure (.ok (.completed none))
+  }
+  let configured := { runtime service activityOnly (maxConcurrentActivities := 1) with
+    workerCommands := some registry
+    workerActivitiesPerSecond := some 20.0 }
+  let .ok owner ← configured.start | fail "rate-limited Worker failed to start"
+  awaitSignal drained
+  let .ok () ← owner.close | fail "rate admission clock failure stopped the Worker"
+  let #[(token, detail)] ← failed.get | fail "expected exactly one clock failure"
+  expect (token == tokens[0]! && detail.contains "rate admission")
+    "the throwing liveness clock lost its rate admission failure"
+  expect ((← ran.get) == tokens.extract 1 && (← completed.get) == tokens.extract 1)
+    "a live Activity expired on the limiter's clock or failed to complete"
+  expectEq (← registry.size) 0 "rate admission leaked a registration"
+  expectEq (← owner.activitySupervisorSnapshot).owned 0 "rate admission leaked a slot"
+
 private def testWorkerActivityRateSpacesHandlerStarts : IO Unit := do
   let polls ← IO.mkRef (0 : Nat)
   let starts ← IO.mkRef (#[] : Array Nat)
@@ -9980,6 +11066,255 @@ private def testWorkerActivityRateSpacesHandlerStarts : IO Unit := do
     "worker Activity rate test did not execute both handlers"
   expect (observed[1]! - observed[0]! >= 40000000)
     "worker-local Activity rate did not space handler starts"
+
+/-- A second waiter can use the 10 s turn while the first is still asleep. -/
+private def testActivityRateOverlappingWaits : IO Unit := do
+  let now ← IO.mkRef 0
+  let ready : IO.Promise (Option Unit) ← IO.Promise.new
+  let resume : IO.Promise (Option Unit) ← IO.Promise.new
+  let some limiter ← Temporal.Worker.ActivityRateLimiter.Limiter.create 0.1 {
+      nowNanos := do pure ((← now.get) * 1000000)
+      sleepMilliseconds := fun ms => do
+        now.modify (· + ms)
+        if (← now.get) == 10000 then
+          ready.resolve (some ())
+          awaitSignal resume
+    } | fail "could not construct an Activity rate limiter"
+  expect (← limiter.waitUntil (pure false)) "initial admission failed"
+  let deadline := some (10001 * 1000000)
+  let late ← IO.asTask (limiter.waitUntil (pure false) deadline) Task.Priority.dedicated
+  awaitSignal ready
+  let admitted ← limiter.waitUntil (pure false) deadline
+  let start ← now.get
+  now.set 10002
+  resume.resolve (some ())
+  let .ok false ← IO.wait late | fail "an oversleeping waiter was admitted after its deadline"
+  expect (admitted && start == 10000) "a sleeping waiter reserved the 10 s turn"
+
+private inductive ClaimScenario where
+  | command
+  | shutdown
+  | body
+  | deadline (attempts : Nat)
+  | pacingClock (withDeadline : Bool)
+  | spacing
+deriving BEq
+
+/-- Gate each dispatch sample until the mutex is held, then wait for the
+failed try-lock before advancing time. The real clock only bounds failure. -/
+private def testContendedActivityClaim (source : ClaimScenario) : IO Unit := do
+  let command ← Grpc.Cancellation.create
+  let now ← IO.mkRef 0
+  let reads ← IO.mkRef 0
+  let held ← IO.mkRef 0
+  let contended ← IO.mkRef 0
+  let awaitCount (count : IO.Ref Nat) (target : Nat) : IO Unit := do
+    let cutoff := (← IO.monoMsNow) + 5000
+    while (← count.get) < target do
+      if (← IO.monoMsNow) >= cutoff then fail s!"claim did not reach attempt {target}"
+      IO.sleep 1
+  let attempts := match source with
+    | .deadline n => n
+    | .pacingClock false => 0
+    | _ => 1
+  let deadline := if source matches .deadline _ | .pacingClock true then some 1000 else none
+  let some limiter ← Temporal.Worker.ActivityRateLimiter.Limiter.create 0.1 {
+      nowNanos := do
+        let sample ← now.get
+        let read ← reads.modifyGet fun n => (n + 1, n + 1)
+        -- The reservation takes read one, then each claim attempt reads once.
+        if read > 1 && read ≤ attempts + 1 then awaitCount held (read - 1)
+        if let .pacingClock _ := source then
+          if read == attempts + 2 then command.cancel
+        return if source == .spacing then sample * 1000000 else 0
+      sleepMilliseconds := fun ms => do
+        unless source == .spacing do fail "a rejected claim consumed capacity"
+        now.modify (· + ms)
+      waitForRelease := fun _ _ => fail "a rejected claim left a pending turn"
+    } | fail "invalid limiter"
+  let limiter := { limiter with onClaimContention := contended.modify (· + 1) }
+  let start : Temporal.Worker.Runtime.ActivityStart := {
+    limiter := some limiter, deadline, effects := { nowMilliseconds := now.get }
+    pending := ← IO.mkRef none
+    observedExpiry := ← IO.mkRef false
+    dispatched := ← IO.mkRef false
+  }
+  let context : Temporal.Worker.Runtime.ActivityContext := {
+    task := activityTask
+    shutdown := ← Grpc.Cancellation.create
+    cancellation := ← Grpc.Cancellation.create
+    cancellationInfo := pure none
+    heartbeat := fun _ => fail "unexpected heartbeat"
+  }
+  let starts ← IO.mkRef (#[] : Array Nat)
+  let handler (ctx : Temporal.Worker.Runtime.ActivityContext) := do
+    starts.modify (·.push (← now.get))
+    handlers.activity ctx
+  start.reserve #[command, context.shutdown]
+  let some turn ← start.pending.get | fail "missing provisional start"
+  let task ← IO.asTask (start.dispatch command context handler) Task.Priority.dedicated
+  for attempt in [1:attempts + 1] do
+    awaitCount reads (attempt + 1)
+    limiter.state.atomically do
+      held.set attempt
+      awaitCount contended attempt
+      if attempt == attempts then
+        match source with
+        | .command => command.cancel
+        | .shutdown => context.shutdown.cancel
+        | .body => context.cancellation.cancel
+        | .deadline _ => now.set 1001
+        | .spacing => now.set 9999
+        | .pacingClock _ => pure ()
+  let next := { context with
+    task := { activityTask with task_token := "next".toUTF8 }
+    shutdown := ← Grpc.Cancellation.create
+    cancellation := ← Grpc.Cancellation.create }
+  let fresh ← Grpc.Cancellation.create
+  if source == .spacing then
+    let .ok (.ok (.ok (.completed none))) ← IO.wait task | fail "A did not dispatch"
+    expectEq (← starts.get) #[9999] "A did not start at release"
+    let nextStart ← limiter.state.atomically do pure (← get).nextStartNanos
+    expectEq nextStart (19999 * 1000000) "the limiter committed A's stale dispatch time"
+    now.set 10000
+    start.reserve #[fresh, next.shutdown]
+    let .ok (.ok (.completed none)) ← start.dispatch fresh next handler
+      | fail "B did not dispatch"
+    expectEq (← starts.get) #[9999, 19999] "B did not wait a full interval after A"
+    return
+  let .ok (.error early) ← IO.wait task | fail "the interrupted claim dispatched"
+  expectEq (← starts.get).size 0 "a rejected claim reached the Activity handler"
+  expect (← turn.released.isCancelled) "the rejected claim did not wake waiters"
+  match source, early.reply with
+  | .command, .canceled none | .pacingClock _, .canceled none => pure ()
+  | .deadline _, .failed failure =>
+      -- The retry observes expiry before taking another pacing sample.
+      expectEq (← reads.get) (attempts + 1) "claim read the pacing clock after expiry"
+      expect early.suppressSettlement "expiry did not leave settlement to the server"
+      expectEq failure.«message» "Activity start-to-close deadline expired before dispatch"
+        "claim lost the deadline expiry"
+  | .shutdown, .failed failure => expectWorkerShutdownFailure failure "during claim"
+  | .body, .failed failure =>
+      expect (failure.«message».contains "canceled before dispatch") "lost body cancellation"
+  | _, _ => fail "claim lost the interruption source"
+  let start := { start with deadline := none, observedExpiry := ← IO.mkRef false }
+  start.reserve #[fresh, next.shutdown]
+  let .ok (.ok (.completed none)) ← start.dispatch fresh next handlers.activity
+    | fail "the next eligible Activity did not dispatch immediately"
+
+private inductive ClaimOrder where
+  | superseded
+  | delayed
+  | expiresOnRetry
+deriving BEq
+
+/-- A reserves at zero. Read five precedes Liveness, six checks dispatch
+and seven is the sole deadline read in claim, before the pacing sample. -/
+private def testActivityClaimOrder (order : ClaimOrder) (gatedRead : Nat := 5)
+    (pausedDeadline : Bool := false) (failAfterExpiry : Bool := false) : IO Unit := do
+  let now ← IO.mkRef 0
+  let reads ← IO.mkRef 0
+  let expiryReads ← IO.mkRef 0
+  let paused : IO.Promise (Option Unit) ← IO.Promise.new
+  let resume : IO.Promise (Option Unit) ← IO.Promise.new
+  let starts ← IO.mkRef (#[] : Array (String × Nat))
+  let bodies ← IO.mkRef 0
+  let some limiter ← Temporal.Worker.ActivityRateLimiter.Limiter.create 0.1 {
+      nowNanos := do pure ((← now.get) * 1000000)
+      sleepMilliseconds := fun ms => now.modify (· + ms)
+    } | fail "could not construct an Activity rate limiter"
+  let activityOnly := {
+    handlers with
+    pollerMode := .activityOnly
+    activityLivenessEffects := {
+      nowMilliseconds := do
+        if (← reads.modifyGet fun n => (n + 1, n + 1)) == gatedRead then
+          paused.resolve (some ())
+          awaitSignal resume
+        -- A's replacement reservation observes its original 20 s deadline.
+        -- Fail the following check inside the same body.
+        if failAfterExpiry && (← now.get) == 20000 then
+          if (← expiryReads.modifyGet fun n => (n, n + 1)) == 1 then
+            fail "deadline clock failed after reacquisition expired"
+        if pausedDeadline then pure 0 else now.get
+      observeBody := fun _ waitFinished => do
+        bodies.modify (· + 1)
+        waitFinished
+    }
+    activity := fun context => do
+      if order == .delayed && context.task.activity_id == "A" then
+        expectEq (← reads.get) 7 "unexpected deadline read count at dispatch"
+      let start ← now.get
+      starts.modify (·.push (context.task.activity_id, start))
+      pure (.ok (.completed none))
+  }
+  let replies ← IO.mkRef (#[] : Array (ByteArray × String))
+  let record (token : ByteArray) (kind : String) := do
+    replies.modify (·.push (token, kind))
+    pure (.ok () : Except Temporal.WorkerClient.Error Unit)
+  let service := {
+    baseService (fun _ _ => fail "unexpected Workflow poll")
+      (fun _ _ => fail "unexpected Activity poll") with
+    completeActivityTask := fun request => record request.task_token "completed"
+    failActivityTask := fun request => record request.task_token "failed"
+    cancelActivityTask := fun request => record request.task_token "canceled"
+  }
+  let signals : Temporal.Worker.Runtime.StopSignals := {
+    shutdown := ← Grpc.Cancellation.create
+    workflowPoll := ← Grpc.Cancellation.create
+    activityPoll := ← Grpc.Cancellation.create
+    nexusPoll := ← Grpc.Cancellation.create
+  }
+  let effects : Temporal.Worker.Runtime.Effects := {
+    spawnActivity := fun action => do pure (Task.pure (.ok (← action)))
+  }
+  let configured := {
+    runtime service activityOnly effects
+      (maxConcurrentActivities := 2)
+      (activitySlotSupplier := ← Temporal.Worker.SlotSupplier.fixed 2) with
+    workerCommands := some (← Temporal.Worker.WorkerCommands.Registry.create)
+    activityRateLimiter := some limiter
+  }
+  let .ok supervisor ← Temporal.Worker.Runtime.ActivitySupervisor.create configured signals
+    | fail "could not create the Activity supervisor"
+  let submit (name : String) : IO Unit := do
+    let task := { activityTask with
+      activity_id := name
+      task_token := name.toUTF8
+      start_to_close_timeout := some {
+        seconds := if name == "A" && order == .expiresOnRetry then 20 else 30 } }
+    let .ok () ← supervisor.submitReserved task (← supervisor.reserve)
+      | fail s!"could not submit {name}"
+  let first ← IO.asTask (submit "A") Task.Priority.dedicated
+  let some (some ()) ← IO.waitAny [paused.result?, first.map fun _ => none]
+    | fail s!"A finished before deadline read {gatedRead}"
+  if order == .delayed then
+    now.set 9999
+  else
+    now.set 10000
+    submit "B"
+  resume.resolve (some ())
+  let .ok () ← IO.wait first | fail "the delayed Activity owner failed"
+  if order == .delayed then
+    expectEq (← starts.get) #[("A", 9999)] "A did not dispatch when the clock resumed"
+    let nextStart ← limiter.state.atomically do pure (← get).nextStartNanos
+    expectEq nextStart (19999 * 1000000) "A committed a stale pacing sample"
+    now.set 10000
+    submit "B"
+  supervisor.requestClose
+  let .ok () ← supervisor.reap | fail "the Activity supervisor failed to drain"
+  let expected := match order with
+    | .superseded => #[("B", 10000), ("A", 20000)]
+    | .delayed => #[("A", 9999), ("B", 19999)]
+    | .expiresOnRetry => #[("B", 10000)]
+  expectEq (← starts.get) expected "Activity dispatch ignored spacing or the original deadline"
+  expect ((← replies.get) == expected.map fun (name, _) => (name.toUTF8, "completed"))
+    "unexpected Activity settlement"
+  expectEq (← bodies.get) 2 "reacquiring a turn started a new Liveness body"
+  if failAfterExpiry then
+    expect ((← expiryReads.get) >= 2) "the retry did not reach the throwing clock"
+    expect (← limiter.waitUntil) "the expired retry blocked the next admission"
+    expectEq (← now.get) 20000 "the expired retry consumed the next turn"
 
 /-- Cancel from the first sleep of a second reservation, before any body starts. -/
 private def testWorkerActivityRateCancellation (byServer : Bool) : IO Unit := do
@@ -10377,7 +11712,13 @@ def main : IO Unit := do
   testWorkerPluginValidationPrecedesPolling
   testActivitySupervisorSnapshotRejectsInvalidOwnership
   testWorkflowContextCallbackPreferenceAndPropagation
+  testMalformedEagerStart
   testTransferredEagerWorkflowTaskUsesWorkerRuntime
+  testEagerFallbackGeneration false
+  testEagerFallbackGeneration true
+  testEagerPluginFailureAfterSettlement
+  testEagerStickyRetirementAfterSettlement
+  testEagerWorkflowPolling
   testZeroWorkflowTaskCapacityFailsBeforePolling
   testWorkerStartupLogging
   testRequiredRetentionConfigurationFailsBeforePolling
@@ -10396,11 +11737,30 @@ def main : IO Unit := do
   testWorkerCommandCapabilityGatesSharedPoller
   testActivityTaskQueueRateReachesPollMetadata
   testInvalidActivityTaskQueueRatesFailBeforePolling
+  testWorkerRateWithPausedLivenessClock
   testWorkerActivityRateSpacesHandlerStarts
+  testActivityRateOverlappingWaits
+  testContendedActivityClaim .command
+  testContendedActivityClaim .shutdown
+  testContendedActivityClaim .body
+  testContendedActivityClaim (.deadline 1)
+  testContendedActivityClaim (.deadline 2)
+  testContendedActivityClaim (.deadline 3)
+  testContendedActivityClaim .spacing
+  testContendedActivityClaim (.pacingClock false)
+  testContendedActivityClaim (.pacingClock true)
+  testActivityClaimOrder .superseded
+  for gatedRead in #[5, 7] do
+    testActivityClaimOrder .delayed gatedRead
+    testActivityClaimOrder .delayed gatedRead (pausedDeadline := true)
+  testActivityClaimOrder .expiresOnRetry
+  testActivityClaimOrder .expiresOnRetry (failAfterExpiry := true)
   testWorkerActivityRateCancellation false
   testWorkerActivityRateCancellation true
   testInvalidWorkerActivityRatesFailBeforePolling
   testInvalidWorkerLocalActivityRatesFailBeforePolling
+  testSupplierStartupFailure
+  testLongEmptyWorkflowPollLoop
   testWorkflowPollerStartFailureResolvesReadiness
   testConcurrentWorkflowCapacityAllowsPeerProgress
   testWorkflowCapacityOneBackpressuresPolling
@@ -10414,13 +11774,43 @@ def main : IO Unit := do
   testWorkflowExternalStorageFailureClassification
   testWorkflowExternalReferenceWithoutDriver
   testActivityExternalStorageBoundaries
+  testActivityReceiptClock false
+  testActivityReceiptClock true
+  testActivityReceiptClock true (throws := true)
   testActivityBeforeDispatch .cancelBeforeOwner
+  testActivityBeforeDispatch .cancelDuringMark
+  testActivityBeforeDispatch .cancelDuringDispatchClock
+  testActivityBeforeDispatch .heartbeatTimeoutDuringDispatchClock
+  testActivityBeforeDispatch (.cancelDuringRateClock 4)
+  testActivityBeforeDispatch (.cancelDuringRateClock 5)
+  testActivityBeforeDispatch (.cancelDuringRateClock 6)
+  testActivityBeforeDispatch (.expiredDuringReservation false)
+  testActivityBeforeDispatch (.expiredDuringReservation true)
+  testActivityBeforeDispatch (.expiredAfterAdmission 5)
+  testActivityBeforeDispatch (.expiredAfterAdmission 6)
+  testActivityBeforeDispatch (.expiredAfterAdmission 6) (failLivenessClock := true)
+  testActivityBeforeDispatch (.cancelDuringRateClock 6) (failLivenessClock := true)
+  testActivityBeforeDispatch .storageRejected
+  testActivityBeforeDispatch (.expiredDuringRateWait false)
+  testActivityBeforeDispatch (.expiredDuringRateWait true)
+  testActivityBeforeDispatch .expiredDuringRetrieval
+  testActivityBeforeDispatch .expiredDuringFailedRetrieval
+  testActivityBeforeDispatch .expiredOnReceipt
+  -- Throw at receipt, before retrieval, after retrieval or after rate admission.
+  testActivityBeforeDispatch (.deadlineClockFailure 1)
+  testActivityBeforeDispatch (.deadlineClockFailure 2)
+  testActivityBeforeDispatch (.deadlineClockFailure 3)
+  testActivityBeforeDispatch (.deadlineClockFailure 4)
+  testActivityBeforeDispatch (.deadlineClockFailure 5)
+  testActivityBeforeDispatch (.deadlineClockFailure 6)
+  testActivityBeforeDispatch .rateClockFailure
   testActivityBeforeDispatch .cancelDuringRetrieval
   testActivityBeforeDispatch .shutdownDuringRetrieval
   testActivityBeforeDispatch .missingDriver
   testNexusExternalStorageBoundaries
   testKeyedQueriesReachWorkflowCompletion
   testProtocolMessagesReachWorkflowCompletion
+  testStickyUpdateAcrossDeltas
   testDurableUpdateProtocolShapesReachWorkflowCompletion
   testAdditionalActivityTypeDispatch
   testUnsupportedWorkflowTypesSettleExactTokens
@@ -10433,6 +11823,7 @@ def main : IO Unit := do
   testExhaustedBufferLossSettlesOriginalLease
   testPaginationRetainsEagerReservationAcrossRestart
   testCompletionPlanningFailureFailsExactLeaseAndContinues
+  testEagerSettlementRequiresOriginalToken
   testIntermediateCompletionResponseContainsTransferredTokens
   testIntermediateCompletionResponseDefersOriginalTokenAlias
   testLegacyQuerySettlesThroughDirectRpc
@@ -10448,6 +11839,11 @@ def main : IO Unit := do
   testHistoryFailureSettlesAndContinues
   testCompletionResponseSettlesEveryTransferredToken
   testEligibleEagerActivitiesExecuteAndReleaseUnusedReservation
+  testEagerActivityBatchRegistration .normal
+  testEagerActivityBatchRegistration .released
+  testEagerActivityBatchRegistration .throws
+  testEagerActivityBatchRegistration .duplicateOwner
+  testEagerActivityBatchRegistration .malformed
   testEagerActivitySettlesBeforeRetainedPublishFailureSurfaces
   testEagerSelectionClearsIneligibleRequests
   testEagerReservationAuditFailureSettlesWorkflowToken
@@ -10456,6 +11852,7 @@ def main : IO Unit := do
   testUnexpectedEagerTasksFailWithoutWaitingForCapacity
   testUnexpectedMalformedEagerDoesNotAbandonLaterToken
   testOrdinaryAbsentActivityInputIsCanonicalized
+  testActivityCompletionReleasesCapacityOutOfOrder
   testOrdinaryActivityRepollsWhileBodyBlocksAndCloseJoins
   testCapacityBackpressureWaitsBeforeSecondPoll
   testShutdownWhileCapacityWaitingJoinsCleanly
@@ -10489,6 +11886,8 @@ def main : IO Unit := do
   testWorkerCommandCancelsExactActivity
   testRegistryCanceledFlushesLatestPendingHeartbeat
   testRegistryHeartbeatNotFoundSuppressesSettlement
+  testClosingHeartbeatAfterTimerFailure
+  testCancellationDuringSupervisorFailure
   testRegistryCancellationPreservesBodyCompletion
   testRegistryFailureRetainsLatestHeartbeatDetails
   testRegistryUnknownTypeSettlesExactTokenThroughRuntime

@@ -441,14 +441,7 @@ private partial def awaitTicket
       | .ok () => admission.awaitTicket shutdown abort requestCancel supplierLease ticket
   | .acquired leaseId wakeNext =>
       wakeNext.forM (·.cancel)
-      let lease := Lease.mk admission leaseId supplierLease
-      if (← IO.checkCanceled) ||
-          (← cancellationRequested shutdown abort requestCancel) then
-        match ← releaseLease lease with
-        | .ok () => pure (.failed .cancelled false)
-        | .error error => pure (.failed error false)
-      else
-        pure (.acquired lease)
+      pure (.acquired (.mk admission leaseId supplierLease))
 
 /--
 Acquire one FIFO capacity lease, observing the exact Worker shutdown signal,
@@ -477,15 +470,7 @@ def acquire
   | .closed =>
       supplierLease.forM fun lease => discard <| lease.release
       return .error .closed
-  | .acquired leaseId =>
-      let lease := Lease.mk admission leaseId supplierLease
-      if (← IO.checkCanceled) ||
-          (← cancellationRequested shutdown abort requestCancel) then
-        match ← releaseLease lease with
-        | .ok () => return .error .cancelled
-        | .error error => return .error error
-      else
-        pure lease
+  | .acquired leaseId => pure (Lease.mk admission leaseId supplierLease)
   | .queued waiter =>
       let result ← admission.awaitTicket shutdown abort requestCancel
         supplierLease waiter.ticket
@@ -502,30 +487,26 @@ def acquire
           | .error cleanup =>
               supplierLease.forM fun lease => discard <| lease.release
               return .error cleanup
-  let admitted : Except Error Lease ← match admission.rateLimiter with
-  | none => pure (Except.ok acquired)
-  | some limiter =>
-      let live ← limiter.waitUntil do
-        pure ((← IO.checkCanceled) ||
-          (← cancellationRequested shutdown abort requestCancel))
-      if live then
-        pure (Except.ok acquired)
-      else
-        match ← releaseLease acquired with
-        | .ok () => pure (Except.error .cancelled)
-        | .error error => pure (Except.error error)
-  let lease ← match admitted with
-    | .ok lease => pure lease
-    | .error error => return .error error
-  match lease.supplierLease, slotInfo with
-  | some supplierLease, some info =>
-      unless (← supplierLease.markUsed info) do
-        match ← releaseLease lease with
-        | .ok () => return .error (.invariantViolation
-            "Local Activity slot was already used or released")
-        | .error error => return .error error
-  | _, _ => pure ()
-  pure (.ok lease)
+  -- Immediate and queued acquisitions now own both resources. Keep cleanup
+  -- outside the checks so each failed acquisition releases them exactly once.
+  let check : IO (Option Error) := do
+    if (← IO.checkCanceled) || (← cancellationRequested shutdown abort requestCancel) then
+      return some .cancelled
+    if let some limiter := admission.rateLimiter then
+      unless ← limiter.waitUntil IO.checkCanceled
+          (cancellations := #[some shutdown, abort, requestCancel].filterMap id) do
+        return some .cancelled
+    if let (some permit, some info) := (acquired.supplierLease, slotInfo) then
+      unless ← permit.markUsed info do
+        return some (.invariantViolation "Local Activity slot was already used or released")
+    return none
+  let failure ← try check catch error =>
+    discard <| releaseLease acquired
+    throw error
+  let some error := failure | return .ok acquired
+  match ← releaseLease acquired with
+  | .ok () => return .error error
+  | .error cleanup => return .error cleanup
 
 /--
 Stop new admission and wake every queued caller. Existing leases retain exact

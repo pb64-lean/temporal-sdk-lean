@@ -220,6 +220,16 @@ private def testLifecycleAndPagination : IO Unit := do
       state.counts[0]!.query == "ScheduleId STARTS_WITH 'schedule-'")
     "Schedule matching/count changed their canonical request fields"
   expect ((← ids.get).isEmpty) "Schedule mutations regenerated or skipped request IDs"
+  ids.set ["pause-default", "unpause-default"]
+  let .ok () ← created.handle.pause cancellation ""
+    | fail "empty pause note rejected"
+  let .ok () ← created.handle.unpause cancellation ""
+    | fail "empty unpause note rejected"
+  let patches := (← captured.get).patches
+  expect (patches.size == 5 &&
+      patches[3]!.patch.any (fun p => !p.pause.isEmpty && p.unpause.isEmpty) &&
+      patches[4]!.patch.any (fun p => !p.unpause.isEmpty && p.pause.isEmpty))
+    "empty notes did not produce distinct effective Schedule controls"
 
 private def testValidationAndPageBound : IO Unit := do
   let captured ← IO.mkRef ({} : Captured)

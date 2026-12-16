@@ -338,6 +338,21 @@ private def testMalformedOkRemainsUncertain : IO Unit := do
   expectEq (← sleeps.get) 4
     "malformed Start outcomes changed the bounded retry delay count"
 
+private def testUnconsumedTaskStopsReplay : IO Unit := do
+  let starts ← IO.mkRef 0
+  let sleeps ← IO.mkRef 0
+  let service := inertService fun _ => do
+    starts.modify (· + 1)
+    pure (.ok { validOutcome with
+      firstExecutionRunId := "conflicting-first-run"
+      eagerWorkflowTask := some { task_token := "unconsumed".toUTF8 } })
+  let .error (.eagerTaskHandoff _) ← startWithOwnershipMode .eagerTransferred
+      (scope service) (countingEffects sleeps) .replay { validRequest with
+        request_eager_execution := true }
+    | fail "an unconsumed eager task became an ambiguous Start"
+  expectEq (← starts.get) 1 "an unconsumed eager task triggered a Start retry"
+  expectEq (← sleeps.get) 0 "an unconsumed eager task triggered a retry delay"
+
 /-!
 The preflight fence is deliberately outside `Scope.run`. Blank identities,
 unsafe ownership policies, eager or server-internal payloads, and a
@@ -925,6 +940,7 @@ private def testConfiguredStartRequiresCompleteEvidence : IO Unit := do
       fields := (Std.HashMap.emptyWithCapacity 3)
         |>.insert "empty" { data := ByteArray.empty }
         |>.insert "empty-array" { data := "[]".toUTF8 }
+        |>.insert "null" (richPayload "null")
         |>.insert "kept" keptMemo
     }
     search_attributes := some {
@@ -1112,6 +1128,7 @@ private def testExactReplayFenceCanProveAbsence : IO Unit := do
 
 def main : IO Unit := do
   testMalformedOkRemainsUncertain
+  testUnconsumedTaskStopsReplay
   testInvalidPreflightMakesNoRpc
   testUnsafeDescribedRunIdsRemainUnresolved
   testCancellationOnlyOnInitialAttempt

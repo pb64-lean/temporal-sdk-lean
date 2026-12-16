@@ -316,7 +316,12 @@ private def applyWorkflowTaskEvent
               event.event_type.toInt32)
         pure (attributes.scheduled_event_id, attributes.started_event_id)
     match boundary with
-    | .idle | .scheduled _ =>
+    | .scheduled scheduled =>
+        unless History.isScheduleToStartTimeout event scheduled do
+          throw (.workflowTaskOutcomeWithoutStart event.event_id
+            event.event_type.toInt32)
+        pure .idle
+    | .idle =>
         throw (.workflowTaskOutcomeWithoutStart event.event_id
           event.event_type.toInt32)
     | .started scheduled started =>

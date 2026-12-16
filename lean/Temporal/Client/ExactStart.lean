@@ -69,8 +69,18 @@ The outer result covers namespace validation and connection acquisition. -/
 private def runScopedRpc
     (scope : ServiceScope)
     (action : Service → IO (Except ClientError Result)) :
-    IO (Except ClientError (Except ClientError Result)) :=
-  runScoped scope fun service => do pure (.ok (← action service))
+    IO (Except ClientError (Except ClientError Result)) := do
+  -- The namespace scope can own the outermost generation lease. Its
+  -- teardown must not turn an unresolved task into an ambiguous Start.
+  let handoff ← IO.mkRef (none : Option ClientError)
+  let scopeResult ← runScoped scope fun service => do
+    let result ← action service
+    if let .error error@(.eagerTaskHandoff _) := result then
+      handoff.set (some error)
+    pure (.ok result)
+  if let .error (.transport _) := scopeResult then
+    if let some error ← handoff.get then return .ok (.error error)
+  pure scopeResult
 
 /--
 The current run starts close-history traversal.  `firstRunId` is the immutable
@@ -204,9 +214,10 @@ private def isSafeNonBlank (value : String) : Bool :=
 private def validIdentifier (value : String) : Bool :=
   isSafeNonBlank value
 
-private def retainedMapPayload
+/-- Temporal drops these literal data values from event-one payload maps. -/
+def retainedMapPayload
     (payload : _root_.temporal.api.common.v1.Payload) : Bool :=
-  !payload.data.isEmpty && payload.data != "[]".toUTF8
+  !payload.data.isEmpty && payload.data != "[]".toUTF8 && payload.data != "null".toUTF8
 
 private def canonicalSearchAttributeType (value : ByteArray) : Bool :=
   #["Text", "Keyword", "Int", "Double", "Bool", "Datetime", "KeywordList"]
@@ -313,9 +324,10 @@ def validateOrdinaryRequest
 private def chainFromStart
     (mode : StartMode) (request : StartRequest) (outcome : StartOutcome) :
     Except ClientError WorkflowChain :=
-  if request.workflow_id.isEmpty ||
+  if outcome.eagerWorkflowTask.isSome then
+    .error (.eagerTaskHandoff "Start returned a Workflow Task without transferring custody")
+  else if request.workflow_id.isEmpty ||
       !successfulStartIsFenced mode request ||
-      outcome.eagerWorkflowTask.isSome ||
       outcome.workflowId != request.workflow_id ||
       !validIdentifier outcome.runId ||
       !validIdentifier outcome.firstRunId ||
@@ -606,13 +618,11 @@ def replayUncertainStart
     (scope : ServiceScope) (request : StartRequest) : IO ReplayFence := do
   unless requestMatchesScope .ordinary scope request do
     return .unresolved .invalidStartResponse
-  let result ← runScopedRpc scope fun service => service.start request
+  let result ← runScopedRpc scope fun service => do
+    pure <| (← service.start request).bind (chainFromStart .ordinary request)
   match result with
   | .error error => pure (.unresolved error)
-  | .ok (.ok outcome) =>
-      match chainFromStart .ordinary request outcome with
-      | .ok chain => pure (.confirmed chain)
-      | .error error => pure (.unresolved error)
+  | .ok (.ok chain) => pure (.confirmed chain)
   | .ok (.error error) =>
       if alreadyExists error then describeAfterReplayFence scope request
       else pure (.unresolved error)
@@ -626,22 +636,16 @@ private partial def startWithOwnershipFrom
     (attempt : Nat)
     (sawAmbiguity : Bool) :
     IO (Except ClientError StartOwnership) := do
-  let result ← runScopedRpc scope fun service =>
-    if attempt == 0 then
-      match initialCall with
-      | .plain | .replay => service.start request
-      | .withCancellation cancellation =>
-          service.startWithCancellation cancellation request
-    else
-      service.start request
-  let checked : Except ClientError WorkflowChain :=
-    match result with
-    | .ok (.ok outcome) => chainFromStart mode request outcome
-    | .error error | .ok (.error error) => .error error
-  match checked with
+  let result ← runScopedRpc scope fun service => do
+    let response ← match attempt, initialCall with
+      | 0, .withCancellation cancellation => service.startWithCancellation cancellation request
+      | _, _ => service.start request
+    -- Classify an unconsumed task while the scope still owns its generation.
+    pure <| response.bind (chainFromStart mode request)
+  match result.bind id with
   | .ok chain => pure (.ok (.confirmed chain))
   -- A returned task needs immediate attention even after an ambiguous Start.
-  | .error (.eagerTaskHandoff detail) => pure (.error (.interceptor detail))
+  | .error error@(.eagerTaskHandoff _) => pure (.error error)
   | .error error =>
       if result.isOk && alreadyExists error && sawAmbiguity then
         match ← describeAfterReplayFence scope request with

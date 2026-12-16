@@ -285,7 +285,7 @@ private def retryFrontend : Frontend Nat := {
 
 private def testFirstFailureThenCurrentRetry : IO Unit := do
   let result ← match run retryFrontend firstFailedRetryHistory
-      (.currentTask 3) with
+      (.currentTask 0) with
     | .ok result => pure result
     | .error error => fail s!"first failed-attempt replay failed: {repr error}"
   expect (result.finalState == 1 && result.activationCount == 1)
@@ -322,7 +322,7 @@ private def testCommittedCommandsThenFailedRetry : IO Unit := do
       | 11 => pure (activations.push started, #[.completeWorkflow {}])
       | _ => throw s!"failed physical attempt activated at {started}"
   }
-  let result ← match run frontend history (.currentTask 8) with
+  let result ← match run frontend history (.currentTask 3) with
     | .ok result => pure result
     | .error error => fail s!"failed-retry command replay failed: {repr error}"
   expect (result.finalState == #[3, 11])
@@ -358,7 +358,7 @@ private def testMultipleFailedAttemptsFoldTogether : IO Unit := do
       else
         throw s!"failed or timed-out attempt activated at {started}"
   }
-  let result ← match run frontend history (.currentTask 9) with
+  let result ← match run frontend history (.currentTask 0) with
     | .ok result => pure result
     | .error error => fail s!"multi-attempt replay failed: {repr error}"
   expect (result.finalState == #[12] && result.activationCount == 1)
@@ -438,8 +438,8 @@ private def testExactPreviousStartedFrontier : IO Unit := do
         expect (actualPrevious == previous && actualCurrent == current) detail
     | .error error => fail s!"{detail}: wrong error {repr error}"
     | .ok _ => fail s!"{detail}: invalid frontier was accepted"
-  expectInvalid firstFailedRetryHistory 0 6
-    "zero frontier skipped a failed physical attempt"
+  expectInvalid firstFailedRetryHistory 3 6
+    "a failed physical start advanced the successful frontier"
   expectInvalid firstFailedRetryHistory 4 6
     "a WorkflowTaskFailed event was accepted as the previous-start frontier"
 

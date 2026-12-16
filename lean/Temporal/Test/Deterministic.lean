@@ -808,7 +808,7 @@ private def testRandomResetRetainedReplayEquivalence : IO Unit := do
   let (resetFirst, resetSecond) := randomValuesForRun resetRunId
   let started ← getOk "reset randomness retained-session start failed" <|
     Engine.startSession "payments" randomDefinition.frontend <|
-      randomTask randomResetHistory 8 11
+      randomTask randomResetHistory 3 11
   let some startedShared := started.finalState.shared
     | fail "reset randomness start omitted shared state"
   expect (startedShared.draws == #[initialValue, resetFirst])
