@@ -1175,7 +1175,7 @@
     },
     "@@rules_lean+//lean:extensions.bzl%lean": {
       "general": {
-        "bzlTransitiveDigest": "Nc4sTS2xxDYjEi2y/DLAyUTNfGMIu0VPT1wupiClfWk=",
+        "bzlTransitiveDigest": "UOokcPcOR4nfwpBM/tgP6D/I9RcBhRmM+LdfIBiEKb4=",
         "usagesDigest": "KdhVm5WvZGtlTN/8N21yHV8sTSDYq1qoq7JgroeocQ4=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
